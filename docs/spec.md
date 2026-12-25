@@ -1,0 +1,2172 @@
+# CatLang Specification
+
+## Introduction
+
+CatLang is a statically typed systems programming language for game development. It compiles to native code and does not use garbage collection.
+
+This document defines the language. It is written so that a programmer can learn all of CatLang by reading it.
+
+## Design Goals
+
+1. **Type safety with inference.** Every program is statically type-checked. The compiler infers types wherever it can, so that safety does not depend on verbose annotations.
+2. **Functional style without functional restrictions.** Functions are first-class values, and the syntax supports a functional style where it improves readability. CatLang is not a purely functional language: mutation and side effects are ordinary parts of it.
+3. **Footguns are possible, but not promoted.** The language does not forbid a useful construct because it is error-prone. It does make the safer alternative the one a programmer reaches for first.
+4. **Simplicity.** The language is small enough to understand from its specification, and its behavior is never surprising. One general rule is preferred over several special cases.
+
+## Syntax
+
+### Comments
+
+`//` starts a comment that continues to the end of the line. `/*` starts a comment that continues to the matching `*/`. Comments of the second kind can be nested, so code that already contains comments can be commented out.
+
+`///` starts a documentation comment, which describes the declaration that follows it.
+
+### Keywords
+
+The following words are reserved, and cannot be used as names:
+
+```
+as break case const continue defer dyn else embed enum errdefer extern
+false fn for global if implement import in interface let match module
+params private return self Self struct true type unchecked uninit union
+var via where while
+```
+
+`default` is a keyword at the start of a `match` arm, and the name of a function everywhere else (see [Default Values](#default-values)).
+
+### Statement Endings
+
+A statement ends at the end of its line. A semicolon is not needed.
+
+A statement continues on the next line if either of these is true:
+
+- The statement is incomplete at the end of the line. For example, a `(` or `[` is still open, or the line ends with a binary operator.
+- The next line starts with something that cannot begin a statement, such as `.`, `&&`, `/`, or `else`.
+
+```
+let nearby = enemies.iter()
+    .filter(e => e.is_alive())  // continues: "." cannot begin a statement
+    .map(e => e.position)
+
+let total = base -
+    bonus                       // continues: the line above is incomplete
+
+let wrong = base
+    - bonus                     // error: a new statement whose value is unused
+```
+
+`+`, `-`, `*`, `&`, `(`, and `[` can begin a statement, so a line that starts with one of them is a new statement unless the previous line is incomplete. The spacing around an operator never changes the meaning of a program.
+
+A line that starts with the short form of a variant, such as `.North`, continues the previous statement. To end a block with a variant, write `Direction.North` or `return .North`.
+
+A semicolon can separate two statements on the same line.
+
+### Unused Values
+
+If a statement produces a value and the program does not use it, the statement is a compile error. This does not apply to the last expression in a block, because it is the value of the block, unless the block ends with an implicit `()` (see [Blocks](#blocks)).
+
+This rule applies to every type except [`()`](#unit), which has no useful value. In particular, a program cannot ignore a returned `Result` by accident.
+
+To discard a value on purpose, assign it to `_`:
+
+```
+_ = save_settings(config)
+```
+
+`_` stands for a value that is not needed. It can be used wherever a program would otherwise give a new name to a value, including in patterns, closure parameters, and loops. It is not a variable, so it cannot be read.
+
+```
+case .Bow(_) => 1
+(_, e) => e.health
+for _ in 0..3 { spawn_enemy() }
+```
+
+## Module System
+
+### Program Start
+
+A program starts at the function `main`. It can be declared in any module in the root folder of the program (see [Finding Modules](#finding-modules)). A program must have exactly one, and a second one in another module is a compile error. A `main` in a library is not the start of the program.
+
+`main` takes no parameters. It returns either nothing or a `Result<(), E>`, where `E` implements `Display`:
+
+```
+fn main() -> Result<(), LoadError> {
+    let level = load_level("intro.lvl")?
+    run(level)
+}
+```
+
+If `main` returns a failure, the program prints the error and ends with the exit code 1. Command-line arguments are available through the standard library.
+
+### Modules and Files
+
+Each source file is a module, named after the file. Source files have the extension `.cat`. A module uses the contents of another module by importing it.
+
+```
+import physics         // use as physics.raycast
+import math.{Vector3}  // use as Vector3
+
+let hit = physics.raycast(origin, Vector3.up())
+```
+
+Modules can import each other in a circle.
+
+Importing a module also brings the methods of its anonymous interfaces into scope (see [Extending Types](#extending-types)). Implementations of named interfaces do not have to be imported, because they apply in the whole program. To call the function of a named interface with dot notation, the interface itself must be in scope.
+
+### Folders
+
+A file inside a folder is a module whose path includes the folder: the file `enemies/boss` is the module `enemies.boss`. A file named `index` takes the name of its folder: the file `enemies/index` is the module `enemies`. If a folder has no `index` file, the modules inside it can be imported, but the folder itself cannot.
+
+### Nested Modules
+
+A file can declare modules inside itself, to group names.
+
+```
+// in the file physics
+module units {
+    let gravity = 9.81
+}
+
+// in another file, after importing physics
+physics.units.gravity
+```
+
+### Visibility
+
+Every declaration is visible to other modules unless it is marked `private`. A private declaration is visible only in the module that declares it and in the modules nested inside that module, at any depth. This rule applies to functions, types, fields, methods, global variables, and nested modules.
+
+```
+struct Player {
+    position: Vec2
+    health: i32
+    private respawn_timer: f32  // visible only in this module
+}
+
+private fn update_timer(p: *Player) { ... }
+```
+
+A nested module can therefore use the private declarations of the module that contains it, but not the other way around:
+
+```
+module physics {
+    private fn step() { ... }
+
+    module debug {
+        private fn draw() { ... }
+        fn trace() { step() }  // allowed: debug is inside physics
+    }
+
+    fn run() { debug.draw() }  // error: draw is private to debug
+}
+```
+
+### Module Conflicts
+
+Two modules with the same path are a compile error. For example, the files `random` and `random/index` both define the module `random`. In the same way, a nested module `boss` declared in `enemies/index` conflicts with the file `enemies/boss`.
+
+### Finding Modules
+
+A program has one root folder. The path in an `import` always starts at the root, wherever the import is written. For example, `import enemies.boss` refers to the file `enemies/boss.cat` in the root folder, or to a module `boss` nested in the module `enemies`.
+
+A library is another root folder with a name. The compiler flag `--lib` provides it:
+
+```
+--lib physics=path/to/physics
+```
+
+The modules of the library are then imported through its name, as in `import physics.shapes`. The file `index` in the root folder of the library is the module `physics` itself. Inside the library, paths start at the root folder of the library.
+
+If a library and a module in the root folder of the program have the same name, it is a compile error, as for any other [module conflict](#module-conflicts).
+
+Project files, package managers, and the versions of libraries are not part of this specification.
+
+## Type System
+
+CatLang is statically typed. Types are inferred where possible:
+
+- The type of a local variable is inferred from its starting value.
+- The parameter and return types of a closure are inferred from its body and from the place where it is used.
+- The parameter types of a named function must be written. Its return type is inferred from its body if it is not written.
+
+A type can be written wherever it could be inferred. If the compiler cannot infer a type, the program must state it. For example, a function that calls itself, directly or through other functions, must state its return type if the compiler cannot determine it otherwise. A function declared in an interface has no body, so it must state its return type.
+
+Functions are first-class values: they can be stored in variables, passed as arguments, and returned from functions. See [Closures](#closures).
+
+### Numeric Types
+
+Integer types are written `i` (signed) or `u` (unsigned) followed by a size in bits. `usize` is described in [Indexes and Lengths](#indexes-and-lengths). Floating-point types are written `f` followed by a size in bits. The numeric types are `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, and `f64`.
+
+#### Conversions
+
+A number converts to another numeric type automatically if the other type can represent every value of the original type exactly. Every other numeric conversion must be written explicitly.
+
+```
+let small: u8 = 200
+let big: i32 = small       // allowed: every u8 fits in an i32
+let exact: f64 = big       // allowed: an f64 represents every i32 exactly
+
+let back: u8 = big         // error: might not fit
+let ratio: f32 = big       // error: might lose precision
+let ratio2 = f32(big)      // allowed: explicit
+```
+
+If the operands of an arithmetic operator have different types, one operand converts to the type of the other by the same rule. If neither type can represent every value of the other, as with `i32` and `u32`, the operation is a compile error.
+
+An operation is performed in the type of its operands, before any conversion of the result:
+
+```
+// a and b are u8
+let sum: i32 = a + b       // the addition can wrap, because it is a u8 addition
+let sum2: i32 = i32(a) + b // the addition is an i32 addition
+```
+
+The form `T(x)` converts `x` to the numeric type `T`. It is allowed only if the conversion works for every value of the type of `x`. This includes conversions to a floating-point type, which can round the value.
+
+A conversion that does not work for every value is written in one of these ways, and `T(x)` is a compile error:
+
+```
+// x is an i32
+u8(x)         // error: an i32 might not fit
+x as u8       // a ?u8, which is .None if x does not fit
+x as! u8      // stops the program if x does not fit
+u8.wrap(x)    // keeps the low bits: 300 gives 44
+```
+
+A [cast](#casts) from a floating-point type to an integer type drops the fraction. It is not possible if the result does not fit, or if the value is not a number. Every integer type has a `wrap` function, which converts from any integer type.
+
+A numeric literal takes the type that its context requires. A literal that the type cannot represent, such as `300` for a `u8`, is a compile error.
+
+If the context does not require a type, an integer literal has the type `i32` and a floating-point literal has the type `f32`:
+
+```
+let count = 10         // i32
+let big: u64 = 10      // u64
+let speed = 1.5        // f32
+let exact: f64 = 0.1   // f64, with the full precision of an f64
+```
+
+#### Indexes and Lengths
+
+Indexes and lengths have the type `usize`, an unsigned integer with the size of a memory address. It has at least 32 bits, so `u8`, `u16`, and `u32` convert to `usize` automatically on every platform. A `usize` converts to a `u64` automatically. Every other conversion to or from `usize` must be written explicitly, even if it could not lose information on a particular platform:
+
+```
+let i: i32 = 3
+items[i]            // error: an i32 can be negative
+items[i as! usize]  // allowed: stops the program if i is negative
+```
+
+A subtraction from a length can wrap around. If `items` is empty, `items.len() - 1` is the largest `usize`. The compiler flag [`--check-overflow`](#integer-overflow) reports this.
+
+### Tuples
+
+A tuple groups a fixed number of values, which can have different types. Its type is written as the types of its elements in parentheses:
+
+```
+fn min_max(items: []const f32) -> (f32, f32) { ... }
+
+let range = min_max(scores)
+range.0                          // the first element
+let (low, high) = min_max(scores)
+```
+
+Parentheses around one type or value only group it, so `(f32)` is the same type as `f32`. There is no tuple with one element.
+
+A tuple implements `Equal`, `Comparable`, `Hash`, `Display`, or `Default` if all of its elements do.
+
+### Unit
+
+The type `()`, called unit, is the tuple with no elements. It has exactly one value, which is also written `()`. Unit is the type of something that has no useful value, such as an assignment, a loop, or a call to a function that returns nothing. A value of type `()` takes no memory.
+
+Because unit is an ordinary type, it can be used wherever a type is expected:
+
+```
+fn save(path: string) -> Result<(), IoError> { ... }
+```
+
+`fn(Event)` is a short form of `fn(Event) -> ()`.
+
+### Never
+
+`Never` is the type of an expression that never finishes, because control goes somewhere else. `return`, `break`, `continue`, and a call to `panic` have this type. `Never` has no values, and converts to every type, so such an expression can be used where any type is expected:
+
+```
+let level = match find_level(id) {
+    case .Ok(l) => l
+    case .Err(_) => return .None
+}
+```
+
+A function that never returns can declare `Never` as its return type.
+
+### Structs
+
+A struct is a type made up of named fields. A struct definition contains only data. Functions that belong to the type are declared separately (see [Methods](#methods)). Types share data by composition: a struct can contain other structs as fields. Types share behavior through [interfaces](#interfaces). There is no inheritance, and no struct type is a subtype of another.
+
+A value of a struct type is written as the name of the type, followed by its fields. A field can have a default value, which is used if the field is left out. Leaving out a field that has no default value is a compile error.
+
+```
+struct Enemy {
+    position: Vec2
+    health: i32 = 100
+    target: ?*Player = .None
+}
+
+let a = Enemy { position: spawn_point }  // health and target use their defaults
+let b = Enemy { health: 50 }             // error: position has no value
+```
+
+The default value of a field is evaluated each time a struct value is created without that field.
+
+#### Embedding
+
+A struct can mark a field of struct type as embedded. The fields and methods of the embedded struct can then be used as if they belonged to the outer struct.
+
+```
+struct Entity { position: Vec2, health: i32 }
+implement Entity {
+    fn heal(self: *Self, amount: i32) { self.health += amount }
+}
+
+struct Player { embed entity: Entity, score: i32 }
+
+player.position         // equivalent to player.entity.position
+player.entity.position  // also valid
+player.heal(10)         // equivalent to player.entity.heal(10)
+```
+
+The `self` of an embedded method is the embedded struct. In the example, `heal` receives the `Entity`, and has no access to `score`.
+
+Embedding is only a shorthand for access through the field. It does not change the memory layout of the outer struct, and it does not make the outer type usable in place of the embedded type. To pass the `Entity` of a `Player` to a function, write `player.entity`.
+
+If embedding would give a struct two fields with the same name, the struct definition is a compile error. This applies to a conflict between the embedded struct and the outer struct, and to a conflict between two embedded structs. Methods are not part of the struct definition, so two methods with the same name are not an error there. Instead, a call that could mean either one is an error (see [Method Selection](#method-selection)).
+
+#### Embedding and Interfaces
+
+Embedding shares the methods of anonymous interfaces, such as `heal` above, but not those of named interfaces. If `Entity` implements `Damageable`, `Player` does not implement it, and the functions of `Damageable` cannot be called on a `Player` through embedding.
+
+A struct can declare that it implements an interface through an embedded field. Each function of the interface then calls the same function on that field:
+
+```
+implement Damageable for Player via entity
+
+// is equivalent to
+implement Damageable for Player {
+    fn damage(self: *Self, amount: i32) { self.entity.damage(amount) }
+}
+```
+
+If a function cannot be passed on in this way, for example because it returns a `Self`, the short form is a compile error.
+
+### Methods
+
+An `implement` block declares functions that belong to a type. It is separate from the definition of the type, and works for structs and enums. A function that takes a `self` parameter is a method, and is called on a value of the type. A function without a `self` parameter is called on the type itself.
+
+```
+struct Vector3 { x: f32, y: f32, z: f32 }
+
+implement Vector3 {
+    fn dot(self, other: Vector3) -> f32 { ... }
+    fn scale(self: *Self, factor: f32) { ... }
+    fn lerp(a: Vector3, b: Vector3, t: f32) -> Vector3 { ... }
+}
+
+a.dot(b)                 // method
+Vector3.lerp(a, b, 0.5)  // function of the type
+```
+
+Inside the block, `Self` means the type that the block belongs to.
+
+#### Pointers and the Dot
+
+The value before a `.` is converted between a value and a pointer as needed:
+
+- If a method expects a pointer and `x` is a variable that holds a value, `x.f()` means `(&x).f()`.
+- If `p` is a pointer, `p.field` and `p.f()` use the value that `p` points to.
+
+```
+var player = Player { health: 50 }
+let p = &player
+
+player.heal(10)  // heal takes a *Self, so this means (&player).heal(10)
+p.health         // the health field of player
+```
+
+The rules for `const` still apply. If `player` is declared with `let`, its address is a `*const Player`, and calling a method that expects a `*Player` is a compile error.
+
+This conversion covers one level. A pointer to a pointer must be followed explicitly first. It applies only to the value before the `.`, so an ordinary argument still needs `&`, as in `heal_all(&player)`.
+
+#### Method Selection
+
+A block without an interface name, as above, implements an anonymous interface (see [Extending Types](#extending-types)). Every method therefore comes from an implementation of some interface, and all of them follow the same rules.
+
+`x.f()` can match methods from several implementations. The most specific one is used, as for any [overloaded function](#function-overloading), and a tie is a compile error at the call. For example, `Player` can implement `Damageable` even if it embeds a struct that has its own method `damage`:
+
+```
+implement Entity { fn damage(self: *Self, amount: i32) { ... } }
+implement Damageable for Player { fn damage(self: *Self, amount: i32) { ... } }
+
+player.damage(5)         // error: could mean either one
+player.entity.damage(5)  // the method of Entity
+```
+
+#### Qualified Calls
+
+A method can also be called through the name of its type or of its interface. `self` is then an ordinary first argument:
+
+```
+Vector3.dot(a, b)              // the same as a.dot(b)
+Damageable.damage(&player, 5)  // the function of Damageable
+```
+
+A call through the name of an interface selects the function of that interface, so it resolves a tie. The first argument follows the rules for ordinary arguments, so `&` must be written if the method expects a pointer.
+
+In the same way, a method can be used as a function value, as in `vectors.iter().map(Vector3.length)`.
+
+#### Limits
+
+A function declared outside an `implement` block is not a method, and cannot be called with dot notation on its first argument. `x.f(y)` is not another way to write `f(x, y)`.
+
+A type can have a field and a method with the same name. If the field holds a value that can be called, `x.f()` could mean either one, and is a compile error. `(x.f)()` calls the value in the field.
+
+### Pointers and Constants
+
+`*` and `const` are unary type operators. Each applies to the type on its right:
+
+- `*T` is a pointer to a `T`.
+- `const T` is a `T` that cannot be changed. If `T` is a struct, its fields cannot be changed either.
+
+A pointer is a single memory address. A pointer is never null. A pointer that might be missing has the type `?*T` (see [Option](#option)). A pointer can still dangle, because the compiler does not check that the memory it points to is live (see [Memory Management](#memory-management)).
+
+The operators combine without further rules:
+
+| Type | Meaning | Can change the pointer | Can change the `Player` |
+| --- | --- | --- | --- |
+| `*Player` | pointer to a `Player` | yes | yes |
+| `*const Player` | pointer to a constant `Player` | yes | no |
+| `const *Player` | constant pointer to a `Player` | no | yes |
+| `const *const Player` | constant pointer to a constant `Player` | no | no |
+
+A constant pointer does not make the value it points to constant. A function parameter `p: *Player` is fixed, so the function cannot make `p` point elsewhere, but it can change the `Player`.
+
+The `&` operator takes the address of a variable. If the variable has type `T`, the result has type `*T`. A `let` variable has a `const` type, so its address is a pointer to a constant:
+
+```
+fn heal(p: *Player) { p.health += 10 }
+
+var a = Player { health: 100 }
+let b = Player { health: 100 }
+
+heal(&a)  // allowed: &a is a *Player
+heal(&b)  // error: &b is a *const Player
+```
+
+The `*` operator before an expression follows a pointer. If `p` has type `*T`, `*p` is the `T` that it points to. It can be read, and it can be replaced unless `p` is a pointer to a constant:
+
+```
+let p = &a
+let copy = *p                // reads the whole Player
+*p = Player { health: 100 }  // replaces the whole Player
+```
+
+Fields and methods do not need `*`, because the `.` already works through a pointer (see [Pointers and the Dot](#pointers-and-the-dot)). `*p.target` follows the pointer in the field `target`.
+
+A `*T` can be used where a `*const T` is expected. The reverse is an error.
+
+A [cast](#casts) can remove `const` from a pointer.
+
+### Arrays, Slices, and Ranges
+
+Arrays, slices, and ranges are built into the language.
+
+- `[N]T` is an array of `N` elements of type `T`. `N` is known during compilation. The array stores its elements directly, so copying an array copies its elements.
+- `[]T` is a slice, which refers to a sequence of elements stored somewhere else. It consists of a pointer to the first element and a length, so copying a slice does not copy the elements. `len()` gives the length, and `ptr()` gives the pointer.
+- A range is a sequence of numbers between two ends. It can be used in a `for` loop, and to take a part of an array or a slice.
+
+```
+let primes = [2, 3, 5, 7]          // an array of 4 elements
+let grid: [64]u8 = load_grid()
+let part: []const u8 = grid[0..8]
+for i in 0..grid.len() { print(grid[i]) }
+```
+
+`a..b` is a range that starts at `a` and does not include `b`. `a..=b` is a range that starts at `a` and includes `b`:
+
+```
+for i in 0..count { ... }  // 0, 1, ..., count - 1
+for i in 1..=5 { ... }     // 1, 2, 3, 4, 5
+```
+
+When a range takes a part of an array or a slice, either end can be left out. `items[..8]` is the first eight elements, and `items[8..]` is every element after them.
+
+`[N]` and `[]` are unary type operators, and combine with `*`, `const`, and `?` in the same way. For example, `[]const Enemy` is a slice of enemies that cannot be changed through the slice, and `[]*Enemy` is a slice of pointers to enemies.
+
+An index or range that is outside the bounds of an array or slice is a failed [runtime check](#runtime-checks). A slice can dangle in the same way as a pointer. For example, a slice of a growable list dangles after the list moves its elements to a larger block of memory.
+
+An array literal converts to a slice automatically in the places described in [Temporary Storage](#temporary-storage). The slice is valid until the enclosing block ends:
+
+```
+fn largest(values: []const i32) -> i32 { ... }
+
+largest([3, 9, 4])
+```
+
+Growable lists and other collections that allocate memory are not part of the language. They are provided by a standard library, as ordinary types that take an allocator.
+
+### Strings
+
+`string` is a built-in type. It is a read-only view of UTF-8 text that is stored somewhere else. Like a slice, it consists of a pointer and a length, so copying a string does not copy the text, and a string can dangle. A string literal has the type `string`.
+
+A character in UTF-8 can take several bytes, so a string cannot be indexed directly. A program states whether it means bytes or characters:
+
+```
+let name = "Mittens"
+
+name[0]                        // error
+name.bytes()[0]                // the first byte
+for c in name.chars() { ... }  // each character in turn
+```
+
+String types that can be changed or that allocate memory are not part of the language. They are provided by a standard library.
+
+For the same reason, a range cannot take part of a string directly. `name.bytes()[0..4]` gives the first four bytes.
+
+A character has the type `char`, which holds one Unicode code point. A character literal is written in single quotes, as in `'w'`.
+
+String and character literals can contain these escape sequences:
+
+| Escape | Meaning |
+| --- | --- |
+| `\n` | new line |
+| `\t` | tab |
+| `\"` | double quote |
+| `\'` | single quote |
+| `\\` | backslash |
+| `\u{1F431}` | the Unicode code point with this hexadecimal number |
+
+#### Formatted Literals
+
+A literal with the prefix `f` can contain expressions in braces:
+
+```
+print(f"Score: {score}, lives: {lives}")
+let title = f"Level {n}".to_string(a)  // a is an allocator
+```
+
+A formatted literal is not a `string`. It is a value that holds the text and a copy of the value of each expression, in the same way that a [closure](#closures) holds its captures. Creating one does not allocate memory. It implements `Display`, the interface for conversion to text, and the text is produced only when the value is printed or converted.
+
+The type of each expression must implement `Display`. In a formatted literal, `{{` and `}}` stand for single braces. In an ordinary string, braces have no special meaning.
+
+A function that takes a `string` does not accept a formatted literal. The literal must be converted first, with a function that takes an allocator.
+
+A format can follow the expression after a colon:
+
+| Format | Effect | Example | Result |
+| --- | --- | --- | --- |
+| `.2` | number of decimal places | `f"{1.5:.2}"` | `1.50` |
+| `x` | hexadecimal | `f"{255:x}"` | `ff` |
+| `b` | binary | `f"{5:b}"` | `101` |
+| `8` | minimum width | `f"{42:8}"` | 42, filled with spaces to 8 characters |
+| `08` | minimum width, filled with zeros | `f"{42:08}"` | `00000042` |
+| `<8` `>8` `^8` | minimum width, aligned left, right, or centered | `f"{name:<8}"` | the name, followed by spaces |
+
+### Discriminated Unions
+
+A discriminated union is a type whose values each hold exactly one of a fixed set of variants. The value records which variant it holds. A variant can carry data.
+
+`enum` declares a discriminated union. A variant can carry named fields, unnamed values, or nothing:
+
+```
+enum Weapon {
+    Sword { sharpness: i32, length: f32 }
+    Bow(i32)
+    Unarmed
+}
+
+enum Direction { North, South, East, West }
+```
+
+A program inspects a union with [`match`](#match), which must handle every variant.
+
+The name of a variant is always written with its type, as in `Direction.North`. The type can be left out, but not the `.`, where the compiler can infer it from the context:
+
+```
+let a = Direction.North
+let b: Direction = .North
+let c: Weapon = .Bow(5)
+```
+
+This applies both when a program creates a value and in patterns.
+
+#### Type Joins
+
+`A | B` is the type of a value that is either an `A` or a `B`. It works like an anonymous enum with one variant for each type, except that the variants have no names. The value records which type it holds.
+
+```
+struct Sword { sharpness: i32, length: f32 }
+struct Bow { power: i32 }
+
+type Loadout = Sword | Bow
+```
+
+A pattern selects a type in a join with a name, a `:`, and the type. If the value is not needed, the name is `_`:
+
+```
+match weapon {
+    case s: Sword => swing(s)
+    case _: Bow => shoot()
+}
+```
+
+The short form with a `.` is only for the variants of a declared `enum`. If a join includes an enum, a pattern can select the variants of that enum directly:
+
+```
+enum Weapon { Sword(i32), Mace(i32) }
+
+let target: *Player | List<Enemy> | Weapon = ...
+
+match target {
+    case p: *Player => follow(p)
+    case list: List<Enemy> => scatter(list)
+    case .Sword(sharpness) => parry(sharpness)
+    case .Mace(weight) => dodge(weight)
+}
+```
+
+Arms that cover every variant of the enum cover the enum. `case w: Weapon` also covers it, and holds the whole enum value. If two enums in the join have a variant with the same name, the pattern must include the name of the enum, as in `Weapon.Sword(sharpness)`.
+
+Two joins of the same types are the same type, wherever they are written and whatever the order of the types. `A | B` and `B | A` are one type. A type that appears more than once in a join counts once, so `A | A` is the same type as `A`. This can happen when the types are type parameters.
+
+A join is compared with other types by its contents. A declared `enum` is not: it is a different type from every other enum, even if the variants are the same.
+
+A value converts to a join automatically in these cases:
+
+- A value of type `A` converts to any join that includes `A`.
+- A value of a join converts to any join that includes all of its types.
+
+A `Result<T, E>` also converts to a `Result<T, F>` automatically if `E` converts to the join `F` by these rules.
+
+```
+let w: Sword | Bow = Sword { sharpness: 5, length: 1.2 }
+let x: Sword | Bow | Staff = w
+let y: Sword | Bow = x  // error: x might hold a Staff
+```
+
+`|` is a binary type operator, and its operands can be any types, such as `*Player | List<Enemy>`. The unary type operators apply before it, so `*A | B` means `(*A) | B`. A join of joins is one join: `(A | B) | C` is the same type as `A | B | C`.
+
+### Generics
+
+Types and functions can take type parameters, which are written in angle brackets after the name.
+
+```
+struct List<T> { ... }
+fn sort<T: Comparable>(items: []T) { ... }
+
+let names: List<string> = ...
+```
+
+A call to a generic function can omit the type arguments if the compiler can infer them. Otherwise the call must state them:
+
+```
+sort(enemies)         // T is inferred from enemies
+sort<Enemy>(enemies)  // T is stated
+```
+
+In an expression, `<` can start a list of type arguments or be a comparison operator. It starts a list of type arguments if both of these are true:
+
+- The text between `<` and the matching `>` can be read as a list of types.
+- The `>` is followed by something that can follow a type argument list, as listed below.
+
+Otherwise it is a comparison. Parentheses select the other meaning:
+
+```
+f(a < b, c > (d))    // one argument: a call to a<b, c>
+f((a < b), c > (d))  // two arguments: two comparisons
+```
+
+The following can come after a type argument list: `(` `)` `[` `]` `{` `}` `.` `,` `;` `:` `?` `==` `!=` `|` `^` `&&` `||` `&`, and the end of a line or file.
+
+A generic definition states what it requires of a type parameter by naming the interfaces that the type must implement (see [Interfaces](#interfaces)).
+
+The compiler checks a generic definition once, on its own, using only the requirements it declares. A use of the definition with a type that does not meet those requirements is an error at the point of use.
+
+The compiler makes a separate copy of a generic function for each combination of type arguments that the program uses. Functions that the copy calls through its interface requirements are therefore known during compilation, and can be inlined.
+
+The [`@shared` annotation](#annotations) on a generic function requests one shared copy instead, which looks up those functions at runtime. This changes how the function is compiled, but not its signature or how it is called.
+
+A shared copy finds the functions of an interface in a table, as a `dyn` value does. It is a compile error to use `@shared` on a function that calls an interface function with type parameters of its own and no body, because the table cannot hold a version for every type argument. Functions that take another `Self`, such as `Comparable.compare`, are allowed, because both values are known to have the same type.
+
+### Interfaces
+
+An interface declares a set of functions that a type can implement. A type implements an interface only through an explicit declaration. Having functions with matching names and signatures is not enough.
+
+```
+interface Comparable {
+    fn compare(self, other: Self) -> Ordering
+}
+
+implement Comparable for Enemy {
+    fn compare(self, other: Enemy) -> Ordering { ... }
+}
+
+fn sort<T: Comparable>(items: []T) { ... }
+```
+
+#### Provided Functions
+
+A function in an interface can have a body. An implementation then does not have to declare the function, and uses the body from the interface if it does not:
+
+```
+interface Allocator {
+    // must be implemented
+    fn alloc(self: *Self, size: usize, align: usize) -> ?*u8
+    fn free_bytes(self: *Self, ptr: *u8, size: usize)
+
+    // provided: these call the functions above
+    fn create<T: Default>(self: *Self) -> *T { ... }
+    fn create<T>(self: *Self, value: T) -> *T { ... }
+    fn free<T>(self: *Self, ptr: *const T) { ... }
+    ...
+}
+```
+
+An implementation can replace a provided function with its own version, unless the function has type parameters. A `dyn` value finds functions in a fixed table, which cannot hold a version for every type argument, so a call through `dyn` would miss the replacement.
+
+A provided function with type parameters can be called through a `dyn` value, because its body is known. A function with type parameters but no body cannot.
+
+#### Extending Types
+
+Code adds methods to a type only by implementing an interface for it. The type can be defined in the same module or elsewhere. The functions of the interface can then be called on a value of the type with dot notation, wherever the interface is in scope.
+
+The interface can be anonymous. An implementation without an interface name declares an interface and implements it in one step:
+
+```
+implement Vector3 {
+    fn to_screen(self, camera: *const Camera) -> Vec2 { ... }
+}
+
+// is equivalent to
+interface <unnamed> {
+    fn to_screen(self, camera: *const Camera) -> Vec2
+}
+implement <unnamed> for Vector3 {
+    fn to_screen(self, camera: *const Camera) -> Vec2 { ... }
+}
+
+position.to_screen(camera)
+```
+
+An anonymous interface has no name, so it cannot be used as a requirement on a type parameter or with `dyn`. In every other way it follows the same rules as a named interface.
+
+An anonymous interface comes into scope when the module that declares it is imported.
+
+#### Automatic Implementations
+
+For the interfaces in this table, the compiler can write the implementation. A program requests it with an `implement` declaration that has no body:
+
+```
+implement Equal for Vec2      // compares every field
+
+implement Equal for Entity {  // written by hand
+    fn equal(self, other: Self) -> bool { self.id == other.id }
+}
+```
+
+| Interface | Used for | Automatic implementation |
+| --- | --- | --- |
+| `Equal` | `==` and `!=` | every field is equal |
+| `Comparable` | `<`, `<=`, `>`, `>=` | compares the fields in the order in which they are declared |
+| `Hash` | hashing | combines the hashes of every field |
+| `Display` | conversion to text | the name of the type and every field |
+| `Default` | `default()` | the default value of each field, or the `Default` of its type if the field has none |
+
+The type of every field must implement the interface, except that `Default` does not require this of a field that has a default value. Otherwise the request is a compile error. For an enum, the automatic `Default` is the first variant that is declared. If that variant carries data, the type of each value in it must implement `Default`, or have a default value if it is a named field. For an enum, two values are equal if they hold the same variant and its contents are equal. A variant that is declared earlier is ordered before one that is declared later.
+
+A type that does not implement `Equal` cannot be compared with `==`, and a type that does not implement `Comparable` cannot be ordered. `a != b` always means the opposite of `a == b`.
+
+The built-in types implement `Equal`. Numbers are compared by value, strings by their text, and pointers by address. Slices are compared by their contents, so the time that a comparison takes depends on their length.
+
+The operators `==` and `<` on floating-point types follow the IEEE 754 standard. In particular, a value that is not a number (NaN) is not equal to itself. `Comparable.compare` orders NaN after every other value, so that sorting always has a defined result.
+
+Floating-point types do not implement `Hash`, so a struct with a floating-point field cannot request it. The standard library provides `OrderedFloat`, a type that holds a floating-point value and can be compared and hashed consistently.
+
+#### Where Implementations Are Declared
+
+An implementation can be declared in any module, including one that defines neither the interface nor the type. A program can therefore connect two libraries that do not know about each other.
+
+A program can contain only one implementation of a named interface for a given type. If the interface has type parameters, each combination of type arguments counts separately, so `Mul<f32, Vec2>` and `Mul<Vec2, Vec2>` can both be implemented for `Vec2`. A second implementation is a compile error, even if it is in a different module. The implementation applies in the whole program, so a type implements an interface in the same way everywhere.
+
+Implementations that apply to different sets of types are not duplicates, even if the sets overlap (see [Specialization](#specialization)). Two anonymous blocks for the same type are not duplicates either, because each one implements an interface of its own.
+
+#### Default Values
+
+A type that has a natural default value can implement `Default`:
+
+```
+interface Default {
+    fn default() -> Self
+}
+```
+
+A call to `default()` without the name of a type gives the default value of the type that the context expects:
+
+```
+fn load_level(path: string, a: dyn Allocator = default()) -> Result<Level, LoadError> { ... }
+
+let a: dyn Allocator = default()  // the heap
+```
+
+If the context does not determine a type, the call is a compile error. The default value of `dyn Allocator` is the general-purpose heap allocator.
+
+`default` is a keyword only at the start of a `match` arm, so it does not conflict with this function.
+
+#### Specialization
+
+More than one implementation of an interface can apply to the same type. The most specific one is used, and a tie is a compile error. This is the same rule that selects between overloaded functions (see [Function Overloading](#function-overloading)).
+
+```
+implement Copy for List<T> where T: Copy { ... }  // general
+implement Copy for List<u8> { ... }               // used for List<u8>
+```
+
+The choice depends on the actual type, including inside generic code. A generic function that requires `T: Copy` uses the second implementation when `T` is `List<u8>`.
+
+#### Interface Values
+
+An interface value holds a value whose type is known only at runtime. Its type is written `dyn` followed by the name of the interface.
+
+```
+fn draw_all(widgets: []dyn Widget) { ... }    // elements can have different types
+fn draw_all<T: Widget>(widgets: []T) { ... }  // all elements have the same type
+```
+
+A `dyn` value consists of two pointers: one to the underlying value, and one to a table of the functions that implement the interface for its type. A call through a `dyn` value looks up the function in that table at runtime.
+
+Creating a `dyn` value does not allocate memory and does not copy the underlying value. As with any reference, the programmer is responsible for keeping the underlying value alive.
+
+A pointer converts to a `dyn` value automatically. If `Arena` implements `Allocator`, a `*Arena` can be used where a `dyn Allocator` is expected:
+
+```
+fn load_level(path: string, a: dyn Allocator = default()) -> Result<Level, LoadError> { ... }
+
+load_level("intro.lvl", &level_arena)
+```
+
+The `&` shows that the function receives a reference. A value that is not a pointer converts only to a `dyn const` type, and only in the places described in [Temporary Storage](#temporary-storage).
+
+`dyn const Widget` is an interface value that cannot change its underlying value. A `*const T` converts to `dyn const Widget` but not to `dyn Widget`, and a `dyn Widget` converts to `dyn const Widget`. Only functions that do not need a writable `self` can be called through it.
+
+A function that takes another `Self` or returns one, such as `Comparable.compare`, cannot be called through a `dyn` value, because the type of the other value is not known during compilation. The other functions of the interface can still be called.
+
+`dyn Widget` implements `Widget` if every function of `Widget` can be called through a `dyn` value. It can then be used as the type argument of generic code that requires `Widget`.
+
+An interface name without `dyn` is not the type of a value. It can only state a requirement on a type parameter.
+
+### Option
+
+`Option<T>` is the type of a value that might be missing. It is an ordinary generic discriminated union with two variants: `Some`, which carries a `T`, and `None`, which carries nothing. The unary type operator `?` is shorthand for it: `?T` means `Option<T>`.
+
+A program must check that the value is present before it can use the `T` (see [Unwrapping](#unwrapping)).
+
+```
+fn find_target(e: *Enemy) -> ?*Player { ... }
+
+if let target = find_target(enemy) {
+    attack(target)  // target is a *Player
+}
+```
+
+A `T` converts to a `?T` automatically, and becomes the value that `Some` carries:
+
+```
+var target: ?*Player = player  // the same as .Some(player)
+target = .None
+```
+
+`?*T` has the same size as `*T`. The missing case is represented as a null pointer.
+
+### Closures
+
+A closure is a function value that uses local variables from an enclosing scope. It is said to capture those variables.
+
+```
+let range = 10.0
+let nearby = enemies.iter().filter(e => distance(e, player) < range)  // captures range and player
+```
+
+A closure is written as its parameters, followed by `=>` and its body. The body is an expression, which can be a block. Parentheses around the parameters are optional if there is exactly one parameter and its type is not written.
+
+```
+e => e.is_alive()
+(sum, e) => sum + e.health
+(e: Enemy) => e.is_alive()
+() => { score_changed() }
+```
+
+A closure stores its captures in the closure value itself, in the same way that a struct stores its fields. Creating a closure does not allocate memory.
+
+Each closure has its own type, because different closures store different captures. Code that accepts a closure uses the same two mechanisms as for any interface:
+
+- **A type parameter.** The function to call is known at compile time, and the call can be inlined.
+- **A `dyn` value.** Closures with different types can be used interchangeably, for example in a list of event handlers. The programmer chooses where each closure is stored, and keeps it alive while it is in use.
+
+#### Function Types
+
+`fn(A, B) -> R` is an interface. It is implemented by every function and closure that takes parameters of types `A` and `B` and returns an `R`. If the function returns nothing, `-> R` can be left out.
+
+```
+fn filter<T, F: fn(T) -> bool>(items: []T, keep: F) { ... }  // chosen at compile time
+var handlers: List<dyn fn(Event)>                            // chosen at runtime
+```
+
+As with any interface, a function type can state a requirement on a type parameter or be used with `dyn`, and it is not the type of a value on its own.
+
+The compiler provides the implementations of function types. This is the one exception to the rule that a type implements an interface only through an explicit declaration.
+
+#### Capture Mode
+
+A closure captures a variable by copy unless the closure lists it as a reference. A copy is made when the closure is created, so later changes to the original variable do not affect it.
+
+```
+var total = 0
+enemies.iter().for_each([&total] e => { total += e.health })
+print(total)  // the sum
+```
+
+Inside the closure, a variable captured by reference refers to the original variable. The programmer is responsible for making sure that the closure is not used after the variable's scope ends. The compiler does not reject a closure because a captured reference might dangle.
+
+A variable captured by copy is fixed inside the closure, even if the original was declared with `var`. If the closure above did not list `&total`, the assignment to `total` would be a compile error.
+
+### Result
+
+`Result<T, E>` is the type of an operation that can fail. It is an ordinary generic discriminated union with two variants: `Ok`, which carries a `T` and means success, and `Err`, which carries an `E` and means failure.
+
+A function reports a failure that its caller is expected to handle by returning a `Result`. CatLang has no exceptions. See [Error Propagation](#error-propagation).
+
+A `T` converts to a `Result<T, E>` automatically, and becomes the value that `Ok` carries. A failure must be written with its variant:
+
+```
+fn find_level(id: usize) -> Result<Level, LoadError> {
+    if id >= levels.len() { return .Err(.BadId) }
+    levels[id]  // the same as Result.Ok(levels[id])
+}
+```
+
+A call that ignores a returned `Result` is a compile error (see [Unused Values](#unused-values)). A bug, such as an out-of-bounds index, is not reported with a `Result` (see [Runtime Checks](#runtime-checks)).
+
+## Memory and Concurrency
+
+### Memory Management
+
+Memory management is explicit: a program allocates and frees memory through allocators, and nothing else reclaims memory on its behalf.
+
+An allocator is an ordinary value of a type that implements the `Allocator` interface, and a function receives one as an ordinary parameter. The parameter's type is normally `dyn Allocator`, so that the function does not have to be generic. The language has no special rule for passing allocators.
+
+A general-purpose heap allocator is globally available. It is the [default value](#default-values) of the type `dyn Allocator`, so `default()` gives the heap wherever a `dyn Allocator` is expected. A function definition can also make it the default value of an allocator parameter (see [Default Parameter Values](#default-parameter-values)). A call that omits the argument then uses the heap. If the definition gives no default, the caller must pass an allocator.
+
+A program defines its own allocators, such as arenas and pools, by implementing `Allocator`.
+
+Allocated memory needs a starting value, as a variable does:
+
+```
+let a1 = a.create(Level { ... })      // the given value
+let a2 = a.create<Level>()            // the default value: Level must implement Default
+let a3 = a.create_uninit<Level>()     // no defined value, as with uninit
+```
+
+If an allocator cannot provide the memory that a program asks for, the program stops with an error message. An `unchecked` block does not change this. Code that expects to run out of memory, for example when it uses a pool of a fixed size, can call a version that returns a `Result` instead:
+
+```
+let level = a.create<Level>()              // stops the program on failure
+let level = a.try_create<Level>()?         // returns the failure to the caller
+```
+
+An implementation of `Allocator` must declare two functions:
+
+| Function | Effect |
+| --- | --- |
+| `alloc(size, align)` | allocates `size` bytes with the given alignment, or returns `.None` |
+| `free_bytes(ptr, size)` | frees memory that `alloc` returned |
+
+The interface provides the others:
+
+| Function | Effect |
+| --- | --- |
+| `create<T>()` | allocates a `T` with its default value |
+| `create(value)` | allocates a value |
+| `create_uninit<T>()` | allocates a `T` without a defined value |
+| `create_slice(count, value)` | allocates a slice of `count` copies of a value |
+| `free(ptr)` | frees one value |
+| `free_slice(slice)` | frees a slice |
+
+Each provided function that allocates has a version that starts with `try_`, such as `try_create`. It returns a `Result` with the error type `OutOfMemory`.
+
+`free` and `free_slice` work out the number of bytes from the type and the length. Memory from `create_slice` must therefore be freed with `free_slice`, and must be the whole slice that was allocated.
+
+The programmer is responsible for the validity of references. The compiler does not prove that a reference points to live memory, and it does not reject a program because a reference might outlive its memory.
+
+Debug builds detect use-after-free and memory leaks at runtime. Release builds do not perform these checks. A debug build stops the program when it detects a use-after-free, in the same way as a failed [runtime check](#runtime-checks), and reports memory leaks when the program ends. In a release build, the behavior of a program after a use-after-free is undefined.
+
+### Copying
+
+Assigning a value, passing it as an argument, or capturing it in a closure copies it. A copy of a struct copies its fields and does nothing else. No other code runs, and memory that the fields point to is not copied.
+
+Two copies of a value that contains a pointer therefore refer to the same memory. For example, two copies of a `List` share the same elements, and freeing both is a bug.
+
+### Temporary Storage
+
+Two conversions produce a reference to a value that has no variable of its own:
+
+- A value of type `T` converts to `dyn const I`, if `T` implements the interface `I`. The result refers to a copy of the value.
+- An array literal converts to a slice. The result refers to the array.
+
+The copy or the array is kept in temporary storage until the enclosing block ends. For a global variable, it is kept until the program ends. These conversions are automatic in only two places:
+
+- an argument of a function call
+- the starting value of a variable, local or global
+
+They also apply to the elements of an array literal that is itself converted in one of these places. Anywhere else, the conversion is a compile error, because the reference could outlive the storage:
+
+```
+draw(button)                      // allowed
+let w: dyn const Widget = button  // allowed
+let ids: []const i32 = [1, 2, 3]  // allowed, also outside a function
+
+self.current = button             // error: write &button
+return [1, 2, 3]                  // error, if the function returns a slice
+```
+
+Because the result refers to a copy, a later change to `button` does not affect `w`. To refer to `button` itself, write `&button`.
+
+The compiler checks only where the conversion is written. A function that stores a reference that it received as an argument can still leave it dangling.
+
+### Concurrency
+
+The language defines how threads share memory, and provides atomic operations. Threads, locks, and job systems are not part of the language. They are provided by a standard library or by the program.
+
+The programmer is responsible for making sure that threads share data safely. If two threads access the same memory at the same time, at least one of them writes to it, and the accesses are not atomic, the behavior of the program is undefined. The compiler does not check for this.
+
+Atomic operations are provided by the type `Atomic<T>`. By default they are sequentially consistent, which means that all threads see them in the same order. A program can ask for a weaker ordering, which can be faster.
+
+Coroutines and generators, which are functions that can pause and resume later, are not part of the language. They are a possible later addition. Until then, logic that runs over many frames can be written as a state machine with `enum` and `match`.
+
+## Declarations
+
+### Variables
+
+`let` declares a fixed variable, which cannot be reassigned. `var` declares a variable that can be reassigned.
+
+```
+let speed = 5.0
+var health = 100
+
+health -= 10  // allowed
+speed = 6.0   // error: speed is fixed
+```
+
+Function parameters are fixed.
+
+Every variable needs a starting value. To leave a variable or a field without one, write `uninit` as its value:
+
+```
+var a: [4096]u8           // error: no starting value
+var b: [4096]u8 = uninit  // allowed: the contents are not defined
+```
+
+If a program reads memory that is still `uninit`, its behavior is undefined. Debug builds fill such memory with a recognizable pattern, so that a mistake is easier to find.
+
+`let` fixes the whole value, including the fields of a struct. In terms of types, a `let` variable that holds a `T` has the type `const T` (see [Pointers and Constants](#pointers-and-constants)).
+
+```
+let player = Player { health: 100 }
+player.health = 50  // error: player is fixed
+```
+
+#### Shadowing
+
+A variable that is declared in a block can have the same name as a variable that is already visible, including one that is declared earlier in the same block. The new variable shadows the earlier one: from its declaration to the end of the block, the name refers to the new variable.
+
+```
+let input = read_line()
+let input = input.trim()                   // the starting value uses the earlier input
+
+if let target = target { attack(target) }  // the outer target is visible again after the block
+```
+
+Shadowing does not change the earlier variable. A closure or a deferred statement that was written before the new declaration still refers to the earlier one.
+
+Declarations outside a function cannot be shadowed by each other. Two global variables with the same name in the same module are a compile error:
+
+```
+let LIMIT = 8
+let LIMIT = 10  // error: LIMIT is already declared
+```
+
+A variable in a block can shadow a global variable.
+
+#### Destructuring
+
+`let`, `var`, and `for` accept a pattern in place of a name, and declare each name in the pattern:
+
+```
+let (low, high) = min_max(scores)
+let Enemy { position: p } = enemy
+for (i, e) in enemies.iter().enumerate() { ... }
+```
+
+The patterns are the same as in [`match`](#match). The pattern must match every value of the type. A pattern that can fail, such as `.Bow(b)`, is a compile error here, and needs `match` or `if let`.
+
+### Global Variables
+
+A variable that is declared outside a function is a global variable. A global variable that can change is declared with `global var`. A fixed global variable is declared with `let`, and needs no marker, because a value that never changes causes none of the usual problems of global state.
+
+```
+let MAX_ENEMIES = 256
+global var score = 0
+private global var spawn_timer = 0.0  // visible only in this module
+
+var lives = 3                         // error outside a function: needs global
+```
+
+The starting value of a global variable is computed during compilation. A starting value that cannot be computed then is a compile error.
+
+```
+global var frame_count = 0
+global var config = load_config("game.cfg")  // error: reads a file
+```
+
+No code runs before `main`. Every global variable has its starting value when the program starts, so the order of declarations and imports has no effect. If the starting values of two global variables depend on each other, neither can be computed, and the program does not compile.
+
+A global variable that needs a value from runtime can have an [option](#option) type, start as missing, and be assigned later.
+
+### Annotations
+
+An annotation tells the compiler how to compile a struct, a function, or an `extern` block. It is written as `@` and a name before the declaration, and can take arguments:
+
+```
+@inline
+fn dot(a: Vec3, b: Vec3) -> f32 { ... }
+
+@layout(c) @align(16)
+struct Vertex { ... }
+```
+
+| Annotation | Applies to | Effect |
+| --- | --- | --- |
+| `@inline` | functions | every call is inlined |
+| `@noinline` | functions | no call is inlined |
+| `@shared` | generic functions | one copy is shared by all type arguments (see [Generics](#generics)) |
+| `@layout(c)` | structs | the struct has the memory layout that C uses |
+| `@align(n)` | structs | the address of the struct is a multiple of `n` bytes |
+| `@link("name")` | `extern` blocks | the functions are in the library with this name |
+
+An annotation is a requirement. If the compiler cannot do what it asks, the program does not compile. For example, `@inline` on a function that calls itself is an error.
+
+An annotation does not change what the callers of a function or the users of a struct need to know. Anything that they need to know is part of the declaration itself, and is written with a keyword or a type.
+
+Only the annotations that this document defines are available. A program cannot define its own.
+
+### Compile-Time Evaluation
+
+Some values must be known during compilation, such as the starting value of a global variable and the length of an array. The expression for such a value can call any function, as long as everything that the call does is possible during compilation. A function needs no marker for this.
+
+```
+let TILE_COUNT = 64 * 64
+let sine_table: [360]f32 = build_sine_table()
+global var tiles: [TILE_COUNT]Tile = uninit
+```
+
+The following are not possible during compilation:
+
+- calling a C function
+- allocating or freeing memory
+- reading or changing a global variable that is declared with `global var`
+- an operation that fails a [runtime check](#runtime-checks)
+
+If an evaluation reaches one of these, it is a compile error. The error is reported at the expression that needs the value, and names the line that caused it.
+
+The compiler limits how long an evaluation can run, so that a loop that never ends does not stop compilation from finishing. The limit is a number of steps, and a compiler flag can raise it.
+
+### Function Overloading
+
+Several functions in the same scope can have the same name if their parameter lists differ in the number or types of parameters. Defining two functions with the same name and the same parameter types is a redefinition, which is a compile error. Return types and parameter names do not distinguish functions.
+
+A call uses the most specific function that accepts its arguments. Function A is more specific than function B if B accepts every argument list that A accepts, but A does not accept every argument list that B accepts. If no applicable function is more specific than all the others, the call is a compile error.
+
+```
+fn blend<T>(a: T, b: Color) { ... }
+fn blend<T>(a: Color, b: T) { ... }
+
+blend(red, blue)  // error: both apply, and neither is more specific
+```
+
+Defining `blend(a: Color, b: Color)` resolves the error, because it is more specific than both.
+
+When the name of an overloaded function is used as a value instead of being called, the type that the context expects selects the function. If that does not select exactly one, it is a compile error.
+
+### Default Parameter Values
+
+A function definition can give a parameter a default value. A call can omit the argument for that parameter, and the parameter then takes the default value. This rule applies to parameters of any type.
+
+```
+load_level(path: string, a: dyn Allocator = default())
+
+load_level("intro.lvl")                // uses the heap
+load_level("intro.lvl", &level_arena)  // uses level_arena
+```
+
+A definition with a default value is equivalent to two overloaded functions: one that takes the parameter, and one that supplies its value.
+
+```
+fn f(x: i32, a: i32 = 10) { ... }
+
+// is equivalent to
+fn f(x: i32, a: i32) { ... }
+fn f(x: i32) { f(x, 10) }
+```
+
+The other rules for default values follow from this equivalence:
+
+- The default value is evaluated on each call that omits the argument.
+- Defining both `f(x: i32, a: i32 = 10)` and `f(x: i32)` is a redefinition, and so a compile error, even if `f` is never called.
+
+Parameters with default values must come after those without.
+
+### Variable Numbers of Arguments
+
+The last parameter of a function can be declared with `params` before a slice type. A call can then list the elements of the slice as separate arguments:
+
+```
+fn largest(values: params []const i32) -> i32 { ... }
+
+largest(3, 9, 4)  // the same as largest([3, 9, 4])
+largest(scores)   // scores is already a []const i32
+```
+
+This is shorthand for passing an array literal, and does not allocate memory. The slice is valid only until the block that contains the call ends, so a function must not store it.
+
+A function with a fixed number of parameters is more specific than one with `params`, so it is selected if both accept a call.
+
+If the elements have a `dyn const` type, an argument can be a value, by the usual rule for [temporary storage](#temporary-storage):
+
+```
+fn log(format: string, args: params []dyn const Display) { ... }
+
+log("{} has {} lives", name, 9)  // refers to copies of name and 9
+log("{} is loaded", &level)      // refers to level itself, without a copy
+```
+
+This does not apply to elements with a `dyn` type that is not `const`. The function could then change only the copy, and the change would be lost. The caller must pass pointers instead.
+
+## Statements
+
+### Loops
+
+`for` runs its body once for each element of a sequence. `while` runs its body as long as a condition is true.
+
+```
+for e in enemies { total += e.health }
+while queue.has_items() { process(queue.next()) }
+```
+
+`break` ends the innermost loop. `continue` skips to its next step.
+
+The variable of a `for` loop is a fixed copy of the element. With `&` before its name, the variable is a pointer to the element instead:
+
+```
+for e in enemies { e.health -= 10 }   // error: e is fixed
+for &e in enemies { e.health -= 10 }  // e is a *Enemy, so this changes the element
+```
+
+The usual rules for [pointers and constants](#pointers-and-constants) apply. If the elements are constant, `&e` gives a `*const Enemy`.
+
+A loop can have a label, which `break` and `continue` can name to refer to an outer loop:
+
+```
+outer: for e in enemies {
+    for p in players {
+        if e.sees(p) { break outer }
+    }
+}
+```
+
+The value of a loop is `()`.
+
+#### Iterators
+
+An iterator is a value that implements `Iterator<T>`. Its function `next` returns the next element, or `.None` when there are no more:
+
+```
+interface Iterator<T> {
+    fn next(self: *Self) -> ?T
+}
+```
+
+A type works with `for` if it can provide an iterator. The two forms of the loop are shorthand for `while let`:
+
+```
+for e in enemies { ... }
+// is equivalent to
+var it = enemies.iter()
+while let e = it.next() { ... }
+
+for &e in enemies { ... }
+// is equivalent to
+var it = enemies.iter_ref()
+while let e = it.next() { ... }
+```
+
+`iter` provides the elements, and `iter_ref` provides pointers to them. A type that cannot provide pointers, for example because it computes its elements, does not implement `iter_ref`, and `for &e` is then a compile error. Arrays and slices implement both. Ranges implement only `iter`.
+
+`Iterator` can have [provided functions](#provided-functions), such as `filter` and `map`, that return another iterator and do not allocate memory.
+
+These interfaces declare the functions that `for` uses:
+
+```
+interface Iterable<T, I: Iterator<T>> {
+    fn iter(self: *const Self) -> I
+}
+interface IterableRef<T, I: Iterator<*T>> {
+    fn iter_ref(self: *Self) -> I
+}
+interface IterableConstRef<T, I: Iterator<*const T>> {
+    fn iter_const_ref(self: *const Self) -> I
+}
+```
+
+`for &e` uses `iter_ref` if the elements can be changed, and `iter_const_ref` if they cannot.
+
+### Defer
+
+A `defer` statement schedules a statement to run when control leaves the enclosing block. It lets cleanup code appear next to the code that makes it necessary.
+
+```
+for path in paths {
+    let file = open(path)
+    defer file.close()
+    process(file)
+}  // file is closed here, in every step of the loop
+```
+
+A deferred statement runs however control leaves the block: at its end, or through `return`, `break`, `continue`, or [error propagation](#error-propagation). A deferred statement does not run if control leaves the block before it reaches the `defer`.
+
+If a block has several deferred statements, they run in reverse order, so that the last one scheduled runs first.
+
+The value of the block is computed before its deferred statements run.
+
+A deferred statement cannot transfer control out of itself. A `return`, `break`, `continue`, or `?` that would do so is a compile error.
+
+### Errdefer
+
+An `errdefer` statement is a `defer` that runs only if control leaves the enclosing block because the function is returning a failure. It cleans up what the function would otherwise have passed to its caller.
+
+```
+fn load_level(path: string, a: dyn Allocator) -> Result<*Level, LoadError> {
+    let level = a.create<Level>()
+    errdefer a.free(level)
+
+    level.tiles = load_tiles(path, a)?  // on failure, level is freed
+    level.music = load_music(path, a)?  // on failure, level is freed
+    level                               // on success, the caller owns level
+}
+```
+
+A function returns a failure when it returns the failure variant of a `Result`, whether through error propagation, `return`, or the value of its body.
+
+`errdefer` and `defer` statements in the same block share one reverse order. If a block ends without the function returning, its `errdefer` statements do not run.
+
+## Expressions
+
+### Blocks
+
+A block is an expression. Its value is the value of the last expression in it. This rule applies to every block, including function bodies and the branches of `if` and `match`.
+
+```
+fn double(x: i32) -> i32 { x * 2 }
+```
+
+`return` leaves the enclosing function early with a value. It is not needed at the end of a function body.
+
+If the last thing in a block is a statement that has no useful value, such as an assignment or a loop, the value of the block is `()`. The value of an empty block is also `()`.
+
+The body of a loop, and the block of an `if` without an `else`, end with an implicit `()`. The last expression in such a block is therefore an ordinary statement, and the rule for [unused values](#unused-values) applies to it:
+
+```
+for p in paths { save(p) }      // error: the Result of save is not used
+for p in paths { _ = save(p) }  // allowed
+```
+
+### If
+
+`if` is an expression. Its value is the value of the branch that runs, and all branches must have compatible types. The value of an `if` without an `else` is `()`. Its block ends with an implicit `()` (see [Blocks](#blocks)).
+
+#### Braces After a Condition
+
+The condition of an `if` is written without parentheses. The first `{` after it that is not inside parentheses or brackets starts the block, not a struct value. A struct value in a condition must therefore be in parentheses:
+
+```
+if a == (Enemy { health: 0 }) { ... }
+if is_same(a, Enemy { health: 0 }) { ... }  // already inside parentheses
+```
+
+The same rule applies to the expression after `while`, `match`, and `in`, and to the value in `if let` and `while let`.
+
+```
+let speed = if sprinting { 10.0 } else { 5.0 }
+```
+
+### Match
+
+`match` compares a value with a series of patterns, and evaluates the arm whose pattern matches. It is an expression, and its value is the value of that arm. All arms must have compatible types.
+
+```
+let damage = match weapon {
+    case .Sword { sharpness: s } => s * 2
+    case .Bow(power) => power + arrow_bonus
+    default => 1
+}
+```
+
+Each arm starts with `case` and a pattern, or is a `default` arm.
+
+In a pattern, a variant is written with its type or with a leading `.`. A bare name is a new variable, which matches any value and holds it.
+
+A range is a pattern that matches every value in the range:
+
+```
+let grade: Grade = match score {
+    case 0..50 => .Fail
+    case 50..=100 => .Pass
+    default => .Invalid
+}
+```
+
+Patterns can be nested to any depth, so that one arm can test the contents of a variant as well as the variant itself:
+
+```
+match event {
+    case .KeyPressed(.Letter('w')) => move_forward()
+    case .KeyPressed(.Escape) => pause()
+    case .KeyPressed(_) => {}
+    case .MouseMoved(delta) => look(delta)
+}
+```
+
+A `match` must be exhaustive: every possible value must be handled by some arm, including the values nested inside variants. A `match` that is not exhaustive is a compile error. `default` matches any value. It is always a whole arm, and cannot be part of a pattern. Inside a pattern, `_` matches any value.
+
+Arms are tested from top to bottom, and the first arm that matches is used. An arm that can never be used, because the arms above it match every value that it matches, is a compile error.
+
+```
+match event {
+    case .KeyPressed(.Escape) => pause()
+    case .KeyPressed(key) => handle(key)  // every other key
+    default => {}
+}
+```
+
+If the first two arms were in the opposite order, the `.Escape` arm could never be used, and the `match` would not compile. For the same reason, a `default` arm is always the last arm.
+
+An arm can have an additional condition, written with `if` after the pattern. The arm is used only if the pattern matches and the condition is true:
+
+```
+match weapon {
+    case .Bow(power) if power > 10 => heavy_shot(power)
+    case .Bow(power) => shot(power)
+    default => {}
+}
+```
+
+An arm with a condition does not count toward covering every value, because the condition can be false.
+
+A pattern can also match the fields of a struct, and can list alternatives with `|`:
+
+```
+match enemy {
+    case Enemy { health: 0 } => remove(enemy)
+    default => update(enemy)
+}
+
+match direction {
+    case .North | .South => move_vertically()
+    case .East | .West => move_horizontally()
+}
+```
+
+A struct pattern does not have to list every field. A variant with named fields is matched in the same way, as in `.Sword { sharpness: s }`.
+
+### Unwrapping
+
+Four shorthands get the value out of an `Option` or a `Result`. Each is equivalent to a `match`.
+
+| Form | If there is a value (`Some` or `Ok`) | If there is no value (`None` or `Err`) |
+| --- | --- | --- |
+| `if let t = x { ... }` | runs the block, with the value in `t` | runs the `else` block, if there is one |
+| `x ?? y` | gives the value | gives `y` |
+| `x!` | gives the value | stops the program |
+| `x?` | gives the value | returns from the enclosing function (see [Error Propagation](#error-propagation)) |
+
+```
+let target = find_target(enemy)
+
+if let t = target { attack(t) }
+let a = target ?? default_target
+let b = target!
+```
+
+In `x ?? y`, `y` is evaluated only if it is needed. For example, `x ?? y` is equivalent to:
+
+```
+match x {
+    case .Some(t) => t
+    case .None => y
+}
+```
+
+`x!` is a [runtime check](#runtime-checks). It is performed in every build, and an `unchecked` block skips it.
+
+`if let` also accepts a pattern, and runs its block if the pattern matches. `while let` works in the same way, and runs its body for as long as there is a value or the pattern matches:
+
+```
+if let .Bow(b) = weapon { draw_string(b) }
+while let event = events.next() { handle(event) }
+```
+
+### Error Propagation
+
+The propagation operator `?` is written after an expression of type `Result` or `Option`. If there is a value, the operator yields it. Otherwise the enclosing function returns the failure, or `.None`, to its caller. Because this leaves the enclosing scope, deferred statements run as they do for any other return.
+
+```
+fn load_level(path: string, a: dyn Allocator = default()) -> Result<Level, LoadError> {
+    let bytes = read_file(path, a)?
+    defer a.free_slice(bytes)
+    parse_level(bytes, a)
+}
+```
+
+With a [type join](#type-joins), a function can propagate errors of several types:
+
+```
+fn read_level(path: string) -> Result<Level, IoError | ParseError> {
+    let bytes = read_file(path)?  // can fail with an IoError
+    parse(bytes)                  // can fail with a ParseError
+}
+```
+
+The operator is equivalent to a `match` that returns early:
+
+```
+// x? on an Option
+match x {
+    case .Some(t) => t
+    case .None => return .None
+}
+
+// x? on a Result
+match x {
+    case .Ok(t) => t
+    case .Err(e) => return .Err(e)
+}
+```
+
+The returned value converts to the return type of the function by the usual rules for automatic conversion. If it cannot convert, the expression is a compile error. No other rule limits where `?` can be used. For example, `?` on an `Option` works in a function that returns a `Result<?T, E>`, because `.None` is a `?T`, and a `?T` converts to a success:
+
+```
+fn target_health(e: *Enemy) -> Result<?i32, NetError> {
+    let target = find_target(e)?      // if missing, returns .Ok(.None)
+    let stats = fetch_stats(target)?  // on failure, returns the NetError
+    stats.health                      // returns .Ok(.Some(stats.health))
+}
+```
+
+In a function that returns a `Result<i32, NetError>`, the first line would be a compile error, because `.None` does not convert to an `i32`.
+
+Returning `.Ok(.None)` is a success, so it does not run [`errdefer`](#errdefer) statements.
+
+#### Inferred Errors
+
+If the return type of a function is not written, its error type is the join of every error type that the function can return. If there is only one, it is that type.
+
+```
+fn load(path: string) {
+    let bytes = read_file(path)?  // can fail with an IoError
+    let raw = unpack(bytes)?      // can fail with a ZipError
+    parse(raw)                    // Result<Level, ParseError>
+}
+// the return type is Result<Level, IoError | ZipError | ParseError>
+```
+
+If a function uses `?` on both an `Option` and a `Result`, its inferred return type is `Result<?T, E>`.
+
+### Casts
+
+A cast converts a value to a type that it does not convert to automatically. It has two forms:
+
+- `x as T` has the type `?T`. It is `.None` if the conversion is not possible.
+- `x as! T` has the type `T`. It is equivalent to `(x as T)!`, so a conversion that is not possible is a failed [runtime check](#runtime-checks).
+
+A type join after `as` must be in parentheses, because `|` is otherwise the bitwise operator.
+
+#### Casts to a More Specific Type
+
+A cast can get one type out of a [type join](#type-joins), or the original type out of a [`dyn` value](#interface-values):
+
+```
+target as Sword    // a ?Sword: .None if target holds another type
+widget as *Button  // a ?*Button: .None if widget does not refer to a Button
+```
+
+A join can also be cast to a smaller join. A `dyn const` value can be cast only to a `*const` pointer.
+
+Casts between numeric types are described in [Conversions](#conversions).
+
+#### Pointer Casts
+
+| Cast | `.None` if |
+| --- | --- |
+| from `*A` to `*B` | the address is not correctly aligned for a `B` |
+| from `usize` to `*T` | the address is 0, or is not correctly aligned for a `T` |
+| from `*const T` to `*T` | never |
+
+```
+let level = bytes as! *Level  // bytes is a *u8
+```
+
+A pointer cast checks only what the table shows. It cannot check that the memory holds a valid value of the new type, or that the memory may be changed. The programmer is responsible for both:
+
+- A program can read memory as a different type than the one that was written, if the bytes are a valid value of the new type. Otherwise the behavior is undefined.
+- If a program removes `const` and changes a value that was declared with `let`, the behavior is undefined.
+
+#### Working With Addresses
+
+| Function | Result |
+| --- | --- |
+| `p.offset(n)` | a pointer that is `n` elements after `p`, or before it if `n` is negative |
+| `p.address()` | the address as a `usize` |
+| `slice_from(p, count)` | a slice of `count` elements that starts at `p` |
+| `size_of<T>()` | the size of a `T` in bytes |
+| `align_of<T>()` | the alignment of a `T` in bytes |
+
+`offset` and `slice_from` are not checked. The arithmetic operators do not work on pointers.
+
+### Operators
+
+An arithmetic operator on a type that is not a built-in numeric type is shorthand for a method call. Each such operator has an interface, and a type supports the operator by implementing that interface. The interfaces are `Add` (`+`), `Sub` (`-`), `Mul` (`*`), `Div` (`/`), and `Rem` (`%`). The type parameters of each are the type of the other operand and the type of the result.
+
+```
+implement Add<Vec2, Vec2> for Vec2 {
+    fn add(self, other: Vec2) -> Vec2 { ... }
+}
+implement Mul<f32, Vec2> for Vec2 {
+    fn mul(self, factor: f32) -> Vec2 { ... }
+}
+
+let next = position + velocity * dt
+// is equivalent to
+let next = position.add(velocity.mul(dt))
+```
+
+A type can implement the interface of an operator several times, for different types of the other operand. The operand types select the implementation, as they do for any [overloaded function](#function-overloading).
+
+A program cannot define new operators, or change what an operator does for the built-in numeric types. The operators `&&`, `||`, `??`, and assignment have no interfaces, because they control what is evaluated or stored. `a += b` means `a = a + b`, and the other compound assignments follow the same pattern.
+
+#### Precedence
+
+Operators in a higher row of this table apply before operators in a lower row:
+
+| Operators | Meaning |
+| --- | --- |
+| `x.f` `x()` `x[]` `x?` `x!` | access, call, index, unwrapping |
+| `-x` `!x` `~x` `*x` `&x` | unary operators |
+| `as` `as!` | casts |
+| `*` `/` `%` `*%` | multiplication and division |
+| `+` `-` `+%` `-%` | addition and subtraction |
+| `<<` `>>` | bit shifts |
+| `&` | bitwise and |
+| `^` | bitwise exclusive or |
+| `\|` | bitwise or |
+| `==` `!=` `<` `<=` `>` `>=` | comparison |
+| `&&` | logical and |
+| `\|\|` | logical or |
+| `..` `..=` | ranges |
+| `??` | fallback value |
+
+Bitwise operators apply before comparisons, so `flags & MASK == 0` means `(flags & MASK) == 0`. This differs from C.
+
+#### Indexing
+
+A type supports indexing with `[]` by implementing the interface `Index`. Its function returns a pointer to the element, so `grid[x]` can be read and assigned.
+
+### Integer Overflow
+
+If the result of an integer operation does not fit in its type, the result wraps around. This applies to signed and unsigned integers, in every build.
+
+```
+var ammo: u8 = 0
+ammo -= 1  // ammo is 255
+```
+
+The compiler flag `--check-overflow` turns an overflow into a failed [runtime check](#runtime-checks). The flag is off by default.
+
+Code that wraps on purpose uses the operators `+%`, `-%`, and `*%`, which always wrap and are never checked. The function `wrap` is not checked either (see [Conversions](#conversions)).
+
+```
+hash = (hash ^ byte) *% PRIME
+let low = u8.wrap(hash)
+```
+
+### Runtime Checks
+
+Some operations are valid only for certain values. For example, an index must be within the bounds of the array. Using such an operation with an invalid value is a bug in the program, not a failure that a caller is expected to handle.
+
+These operations are checked at runtime in every build, including release builds. If a check fails, the program stops with an error message.
+
+Code inside an `unchecked` block skips these checks:
+
+```
+unchecked {
+    for i in 0..weights.len() { total += weights[i] }
+}
+```
+
+If an operation inside an `unchecked` block would have failed its check, the behavior of the program is undefined.
+
+`unchecked` covers only the code that is written inside the block. It does not affect the functions that the code calls.
+
+Use-after-free and memory leaks are detected only in debug builds (see [Memory Management](#memory-management)).
+
+The checked operations are:
+
+- an index or range that is outside the bounds of an array or slice
+- `x!` when there is no value, and `x as! T` when the conversion is not possible
+- integer division by zero
+- integer overflow, only if the program is compiled with `--check-overflow` (see [Integer Overflow](#integer-overflow))
+
+When a failed check stops the program, deferred statements do not run, because the state of the program can no longer be trusted.
+
+#### Stopping the Program
+
+`panic(message)` stops the program with an error message, in the same way as a failed check. Deferred statements do not run.
+
+`assert(condition, message)` stops the program in the same way if the condition is false. It runs in every build. `debug_assert` is the same, but runs only in debug builds.
+
+An `unchecked` block does not affect these functions.
+
+## Foreign Interfaces
+
+### The C Interface
+
+A program declares the C functions that it uses in an `extern "C"` block. The functions are then called like any others.
+
+```
+@link("SDL3")
+extern "C" {
+    fn SDL_Init(flags: u32) -> i32
+    fn SDL_GetError() -> ?*const u8
+}
+
+let status = SDL_Init(0)
+```
+
+A function in an `extern` block has no body, so it must state its return type if it returns a value. The compiler cannot check that a declaration matches the C function. If it does not match, the behavior of a call is undefined.
+
+A struct that is shared with C is declared with the [`@layout(c)` annotation](#annotations).
+
+A C pointer can be null, so a pointer that comes from C has the type `?*T`.
+
+The [`@link` annotation](#annotations) names the library that contains the functions.
+
+An `extern` declaration can end its parameter list with `...`, for a C function that takes a variable number of arguments. This is not possible in any other declaration. It differs from [`params`](#variable-numbers-of-arguments), which passes a slice, because C passes each argument separately and does not pass their number or types.
+
+```
+extern "C" { fn printf(format: *const u8, ...) -> c.int }
+```
+
+#### C Types
+
+The size of some C types depends on the platform. A standard module provides a name for each, such as `c.int`, `c.long`, and `c.size_t`.
+
+An `extern union` is a C union. All of its fields share the same memory, and the program can read any of them. The compiler does not check that the field was the last one written.
+
+```
+extern union Value { i: i32, f: f32 }
+```
+
+This is different from a discriminated union, which is declared with [`enum`](#discriminated-unions).
+
+#### C Strings
+
+C expects a string to end with a zero byte, but a `string` does not have to. A literal with the prefix `c` has the type `*const u8` and ends with a zero byte. Other strings must be copied, with an allocator:
+
+```
+load_texture(c"assets/cat.png")
+
+let c_path = path.to_c_string(a)  // a []u8 that includes the zero byte
+defer a.free_slice(c_path)
+load_texture(c_path.ptr())
+```
+
+#### Callbacks
+
+A function that is declared with `extern "C"` and has a body can be called from C. The type of a C function pointer is written in the same way, without a name:
+
+```
+extern "C" fn on_event(code: i32) -> i32 { ... }
+
+extern "C" { fn set_handler(handler: extern "C" fn(i32) -> i32) }
+
+set_handler(on_event)
+```
+
+A C function pointer is one address, with no place to store captures. A closure converts to one only if it captures nothing. Otherwise the conversion is a compile error. Many C libraries pass a pointer to data of the program's choice to the callback, which can be used in place of captures.
+
+#### Importing Headers
+
+Importing a C header directly is not part of the language. It is a possible later addition, defined as shorthand for generating the `extern` declarations of the header and importing them as a module. Until then, a separate tool can generate the declarations.
+
+## Style Guide
+
+### Tuples
+
+Use a tuple for two or three values whose meaning is clear from the context. Use a struct for more values, or when the type is part of a function that other modules use, because the fields of a struct have names.
+
+### Implementations in libraries
+
+In a library, implement an interface only for types that the library defines, or implement only interfaces that the library defines. This avoids conflicts with other libraries.
+
+### Method calls
+
+Use the dot form, as in `player.heal(10)`, unless the qualified form reads better. An operation that treats its arguments equally can read better in the qualified form, as in `Vector3.dot(a, b)`.
+
+### Operators
+
+Implement an operator only if its meaning is what a reader expects from arithmetic. Use a named method for anything else, and for an operation that is slow or allocates memory.
+
+### Return types of functions used by other modules
+
+Write the return type of a function that other modules use, particularly if the function can fail. An inferred error type changes when the body of the function changes, and the change can cause errors in other modules.
+
+### Loops over large structs
+
+Use `for &e in items` when the elements are large structs, even if the loop only reads them. Without the `&`, each step copies an element.
+
+## Rationale
+
+### No garbage collection
+
+CatLang omits garbage collection for two reasons:
+
+- **Performance.** Games must produce each frame within a fixed time budget, and garbage collection makes the time and cost of memory reclamation harder to control.
+- **Simplicity.** A garbage collector is a hidden mechanism whose behavior can be challenging to reason about. Explicit memory management makes that reasoning visible in the code.
+
+### No compile-time lifetime checking
+
+Proving at compile time that references are valid requires ownership and lifetime rules. Those rules would be the largest part of the language, and they would affect function signatures, data structures, and closures. They also make common game patterns, such as arenas and objects that refer to each other, harder to write.
+
+CatLang leaves reference validity to the programmer to keep the language small. The cost is that use-after-free and leaks are not compile errors. Runtime checks in debug builds reduce that cost.
+
+### Allocators as parameters
+
+An allocator passed as a parameter shows in the function's signature that the function may allocate, and it needs no language rule beyond ordinary parameter passing. An implicit context would make calls shorter, but it would be a hidden mechanism. The cost of the explicit form is that allocators are sometimes passed through several layers of calls.
+
+The global heap allocator exists so that a program does not have to set up an allocator before it can allocate. The author of a function chooses whether callers can omit the allocator, by giving the parameter a default value or not. This uses the general rule for default parameter values, not a special rule for allocators. The cost is that a call that omits the allocator does not show that it may allocate; only the signature does.
+
+A function can also use the global heap allocator directly, without taking a parameter. This is permitted, but it hides the allocation from callers.
+
+### Errors as values
+
+A function that can fail says so in its return type, and each point where a failure can end the function early is marked in the code. Exceptions would hide both. A result is also a value that can be stored, transformed, and passed to functions, which suits a functional style.
+
+The propagation operator keeps the common case short. The cost is that every function between a failure and the code that handles it must include the failure in its return type.
+
+`Result` is declared like any other type, because discriminated unions and generics are both useful features in their own right.
+
+### Declared interfaces
+
+Declared requirements let the compiler check generic code on its own, report a mismatch at the call instead of inside the generic code, and use the requirements for inference. An explicit implementation also means that a type never satisfies an interface by accident. The cost is that interfaces need more rules than unchecked substitution, and implementations must be written out.
+
+### Marked interface values
+
+A call through an interface value goes through a pointer, which is slower than a direct call and usually prevents inlining. The `dyn` marker keeps that cost visible. Generic code, which selects functions at compile time, is the default, and a programmer asks for runtime selection by name.
+
+### Closures as values
+
+Functional code relies on functions that use the variables around them. Storing captures in the closure value allows this without a hidden allocation. It also reuses the behavior of structs, interfaces, and `dyn`, instead of adding a separate mechanism. The cost is that storing closures for later use requires `dyn` and a decision about where each closure is stored.
+
+Capture by copy is the default because it is safe when a closure outlives the scope that created it. Capture by reference is useful but can leave a dangling reference, so it is available and must be written out.
+
+### Composition instead of inheritance
+
+Inheritance brings in subtyping, virtual methods, and either object slicing or hidden pointers. Subtyping also complicates type inference and overload selection. Composition avoids these, and keeps memory layout predictable, which matters for performance in games.
+
+Embedding removes the repetition of naming the inner struct at each access. It does not share named interfaces, because a type would then implement an interface that nobody declared for it. The short form for implementing an interface through an embedded field keeps the declaration without the repetition.
+
+Because embedding is only a shorthand, it adds no new relationship between types. Name conflicts are errors, so there is no precedence rule to remember. The cost is that adding a field to an embedded struct can cause a conflict in a struct that embeds it.
+
+### Specialization
+
+Specialization lets generic code use a faster implementation for particular types without the caller asking for it. "The most specific definition wins" is also the rule a programmer would expect from function overloading, so CatLang uses one rule for both. A tie is an error in both cases. Breaking ties by declaration order would let more programs compile, but moving code could then change what a program does.
+
+The cost is that reading a general implementation does not show whether a more specific one replaces it for a given type.
+
+### Default values as overloads
+
+Defining default values in terms of overloading means they need no rules of their own. For example, a conflict between a default value and another definition is an ordinary redefinition, reported where the functions are defined instead of where they are called.
+
+### Fixed variables by default
+
+Marking the variables that change shows a reader where state changes, and lets the compiler catch accidental reassignment. `let` and `var` are equally short because mutation is an ordinary part of CatLang, not something to penalize.
+
+Captured copies are fixed because assigning to one would change only the closure's copy. Forgetting to list a reference is therefore a compile error, not a change that is silently lost.
+
+### No null pointers
+
+If any pointer can be null, a forgotten check is a crash at runtime. Giving a possibly missing pointer a different type makes the forgotten check a compile error, without any lifetime rules. `Option` is an ordinary type, so the same mechanism works for values that are not pointers. The cost is that a struct that needs a pointer before its target exists must use `?*T` and check it at each use.
+
+### Writable pointers by default
+
+Changing a value is the typical reason to pass a pointer to it, so `*T` allows writing, and a read-only pointer is marked with `const`. Making `*` and `const` ordinary unary operators means that every combination can be read from left to right, with no special cases. The cost is that a function that only reads through a pointer, but omits `const`, cannot accept the address of a `let` variable.
+
+### Blocks as expressions
+
+One rule for the value of a block covers functions, `if`, and `match`. It also works well with `let`: a value can be computed through branches without declaring a variable that changes. The cost is that the last line of a block is significant, so adding a line at the end can change the block's value. Type checking catches most such mistakes.
+
+### Exhaustive matching
+
+Because a `match` must cover every value, adding a variant to a union produces a compile error at each `match` that needs to be updated. A `match` with a `default` arm does not have this benefit, because `default` also covers the new variant.
+
+### Methods belong to types
+
+Dot notation says that an operation belongs to a particular type or value. Only functions in an `implement` block can be called with it. `Vector3.lerp(a, b, t)` and `a.dot(b)` read differently, and the difference carries meaning: the first is an operation that the type provides, and the second is something done with `a`. If any function could be called with a dot, the notation would no longer say where the operation belongs. The cost is that methods and other functions are separate concepts.
+
+### Extension through interfaces
+
+Every method comes from an implementation of an interface, so there is only one way to add methods to a type, wherever the type is defined. Anonymous interfaces give this the convenience of an extension block without adding a separate feature.
+
+### Files as modules
+
+When each file is a module, every name can be traced to one file, and there is no separate module structure to declare or keep in sync. Circular imports are allowed because game types often refer to each other: a player refers to a weapon, and the weapon refers to its owner. An `index` file lets a module grow from one file into a folder without changing the code that imports it.
+
+### Public by default
+
+Most data in a game is shared between modules, so making declarations visible by default keeps ordinary code short. One rule covers every kind of declaration. The cost is that internal details are easy to expose by accident, and hard to make private once other modules use them.
+
+### Global values computed during compilation
+
+Running code before `main` would hide work that is hard to see, time, or handle errors from. Computing starting values on first use would hide a check in each access, and could cause a pause in the middle of a frame. With values computed during compilation, there is no startup order to reason about, even when modules import each other in a circle, and `main` shows how the program starts.
+
+### Inference stops at parameters
+
+Overloaded functions are selected by the types of their parameters, so the compiler must know those types before it can check a call. This is why parameter types are written and return types do not have to be. The cost of an inferred return type is that a change to a function's body can change its return type, and the resulting errors then appear in its callers.
+
+### Checks in release builds
+
+A failed check stops the program at the bug, instead of letting it corrupt memory and fail somewhere unrelated. The cost is a small amount of speed, mostly in tight loops. An `unchecked` block removes that cost where it matters, and marks the code that has taken on the risk.
+
+Use-after-free is treated differently because of its cost: a bounds check is a comparison, while detecting use-after-free requires tracking every allocation.
+
+### Wrapping integers
+
+Integer arithmetic is everywhere in a program, and checking all of it costs speed and can prevent the compiler from processing several values at once. Wrapping is fast, and it gives the same result in debug and release builds. The cost is that an accidental overflow is not reported, so a compiler flag is available to find such bugs.
+
+### Lossless conversions
+
+An automatic conversion that cannot change a value has no surprising result, so writing it out would add noise without adding safety. A conversion that might change the value is written explicitly, so that the possible loss is visible. If the value might not fit at all, the program must also say what happens then, so no conversion silently gives a different number. The rule also fits overload selection: `u8` is more specific than `i32`, because an `i32` parameter accepts every `u8`.
+
+### Statements end at the end of the line
+
+Continuation follows one rule: a statement continues when it could not have ended, or when the next line could not begin a new one. An alternative is to decide by the spacing around an operator, but then `- bonus` and `-bonus` would mean different things.
+
+A language with this rule can silently drop a line that starts with `-`, because the line is a valid statement on its own. Making unused values an error closes that trap in most cases. It remains when such a line is the last one in a block, because the line is then the block's value. Type checking catches many of those cases, but not all.
+
+### Angle brackets for type arguments
+
+Angle brackets are the most familiar notation for generics, but they are also comparison operators. Deciding by what follows the `>` means that type arguments are written the same way everywhere, and that a file can be parsed without looking up names in other files. The cost is that two comparisons side by side can be read as type arguments. This is rare, and it normally causes a compile error instead of a wrong result.
+
+### One enum feature
+
+`enum` covers both a plain list of names and variants that carry data, so there is no separate feature for each. The word `union` stays free for the unchecked unions of C. Type joins are convenient when the variants already exist as types, and `match` and exhaustiveness apply to them as they do to enums. A join is matched by type, because its variants are types and have no names of their own. A leading `.` therefore always means a variant that an `enum` declares.
+
+### Joins convert automatically
+
+A conversion to a larger join cannot lose information, so it is automatic, as it is for numbers. This lets a function call others that fail in different ways and combine their errors without conversion code. There are two costs. Joins are compared by their contents, while declared enums are compared by name. Converting a smaller join to a larger one can also take a small amount of work at runtime, because the stored variant can have a different number in the larger join.
+
+### Variants written with their type
+
+A leading `.` marks a name as a variant, so a pattern can always be read without knowing which variants exist. A misspelled variant is an error, not a new variable. The short form avoids repeating the name of the type in every arm.
+
+### Collections in a library
+
+A built-in growable list would mean that the language itself allocates memory, and it would then need a rule for which allocator to use. Keeping such types in a library preserves the rule that an allocator is an ordinary parameter. Slices are built in so that a function can work with arrays, lists, and parts of either without depending on a particular collection.
+
+### Deferred statements belong to a block
+
+A variable and its cleanup both end with the block that contains them. If cleanup waited for the end of the function, a loop would keep every resource until the function returned, and the program would need a hidden list of pending cleanup. Reverse order means that something created later, which can depend on earlier things, is cleaned up before them. The cost is that a `defer` inside an `if` runs when the `if` ends, so conditional cleanup for a whole function needs a different form.
+
+### A separate form for cleanup on failure
+
+Lifetimes are not checked by the compiler, so a leak on a failure path is hard to notice: such paths rarely run during testing. `errdefer` places that cleanup next to the code that makes it necessary, and covers every later point of failure. The alternative, a flag that the function sets when it succeeds, is easy to forget. The cost is that the language must know which variant of `Result` is a failure. Error propagation already requires this.
+
+### Automatic success
+
+A present value or a success is the ordinary case, and converting to it cannot lose information, so the conversion is automatic. A failure is always written out, so it stands out in the code. The cost is that `Option` and `Result` have a conversion that other enums do not have.
+
+### Inferred error types
+
+The errors that a function can return are already determined by its body, so the compiler can list them more accurately than a programmer. The cost is that a new `?` can widen the error type without a visible change to the signature. A caller that handles the errors with an exhaustive `match` then gets a compile error, which shows where the new error must be handled.
+
+### Shorthands for missing values
+
+Missing values and failures are common, so each frequent way to handle them has a short form, and `match` covers the rest. An alternative is for a check such as `target != .None` to change the type of `target`. That requires the compiler to track what is known at each point in a function, and it does not work for values that other code can change.
+
+### Starting values are required
+
+Requiring a starting value works for every type. The alternative of using zero does not: a pointer is never null, so it has no zero value, and a forgotten field would silently be zero. `uninit` avoids the cost of filling memory that is about to be overwritten, and makes the risk visible. The cost is that adding a field without a default value causes an error at each place that creates the struct, although each of those places needs a decision about the new field.
+
+### Operators as interfaces
+
+Vector math is a large part of game code, and it is hard to read as method calls. Defining operators as interfaces makes them available to every type, and lets generic code require them, without a new mechanism. The cost is that an operator can hide a function call, and that a type can give an operator an unexpected meaning.
+
+### C declarations before C headers
+
+`extern` declarations need few rules, and they show every C function that a program uses. Importing headers directly would require each CatLang compiler to include a C compiler, and this document to define how each feature of C, including macros, maps to CatLang. Because header imports can be defined in terms of `extern` declarations, they can be added later without changing anything that exists. The cost is that large C libraries need generated declarations.
+
+### Concurrency in libraries
+
+Most game engines have their own job system, so the language provides only what a library cannot: rules for shared memory, and atomic operations. Checking at compile time that threads share data safely would need rules like those for lifetimes, which CatLang leaves out for the same reasons. Coroutines suit scripted sequences, but they need rules for where their state is stored and how they interact with `defer`. They can be added later without changing existing programs.
+
+### Automatic implementations on request
+
+If every type had `==` automatically, the result would be wrong without warning for types where some fields should not count, such as a cached value. If every implementation were written by hand, it would be repetitive, and a new field would be easy to forget. A request takes one line, and it records the decision that comparing every field is correct for the type.
+
+The automatic `Comparable` and `Default` of an enum depend on the order of its variants. The cost is that moving a variant can change what a program does.
+
+### Compile-time evaluation without a marker
+
+A marker for functions that can run during compilation would spread to every function that they call. Without one, there is a single rule: a function can run during compilation if everything that it does is possible then. The cost is that a change to the body of a function can cause an error at a global variable that depends on it. CatLang does not use compile-time evaluation to work with types, because generics and interfaces already do that.
+
+### Running out of memory
+
+On most systems, running out of memory is rare, and a game can do little about it except stop. If every allocation returned a `Result`, that failure would be part of the error type of nearly every function that allocates. Stopping by default keeps ordinary code short, and `try_create` serves programs that work within a fixed amount of memory.
+
+### The dot works through pointers
+
+Whether a program has a value or a pointer to it seldom matters to a reader who looks at a field access or a method call, so both are written the same way. The cost is that `player.heal(10)` does not show that `player` can change. It can change only if it was declared with `var`, so the possibility is still marked in the code.
+
+### One name for unneeded values
+
+`_` has the same meaning in every place where a value can be named, so discarding a result needs no keyword of its own. A function cannot declare that its result may be ignored, because a call that ignores a value would then look the same as a call that has none.
+
+### A copy of generic code for each type
+
+Separate copies give the fastest code, and make the cost of generic code predictable. If the compiler chose between separate and shared copies on its own, performance would depend on a decision that is not visible in the code. The cost is larger programs and longer compile times, so a function can request a shared copy with an annotation.
+
+This differs from `dyn`, which allows values of different types to be used together. A shared copy still works with one type at a time.
+
+### Annotations and keywords
+
+One question decides whether something is an annotation: does the caller need to know about it? If so, it is part of the signature. If not, it is an annotation. A reader who wants to know what a program does can therefore ignore every annotation. Annotations are requirements because a programmer who depends on one, usually for performance, needs to know when it has no effect.
+
+### No structure-of-arrays layout
+
+Storing each field of an array's elements in its own array can be much faster, and it is tedious to write by hand. CatLang has no support for it, because a pointer to an element would then need more than one address. Either every pointer would become more complex, or pointers would come in several kinds. A pointer that is always one address is simpler to understand.
+
+### Data and functions are separate
+
+A struct definition lists only data, and `implement` blocks add functions to a type. Every method then comes from an implementation of an interface, which can be anonymous. This gives one rule for the methods of structs and enums, for extensions, and for interfaces. Methods with the same name can exist side by side, and only a call that is ambiguous is an error.
+
+### Implementations anywhere
+
+Connecting libraries is ordinary work in a game, so the program that uses two libraries can implement the interface of one for a type of the other. If each module could use a different implementation for the same type, the type would behave differently in different places. For example, a hash table that is filled in one module could fail to find its entries in another. The cost is that two libraries can both declare the same implementation, and the program then cannot use both without a change to one of them.
+
+### Pointers convert to interface values
+
+A `dyn` value is a pointer that also knows its functions, so converting a pointer to one loses nothing that the receiver asks for. The `dyn` in the signature already shows where runtime lookup begins. The `&` is still written, as in closures and loops, because the receiver gets a reference that must stay valid.
+
+### Function bodies in interfaces
+
+A new allocator needs to implement only the basic operations, and every allocator then has the same convenient functions. A type can replace a provided function when it can do the work faster. The cost is that a reader must check the implementation to know which version is used.
+
+### Unsigned indexes
+
+An index or a length can never be negative, so its type is unsigned and reflects the range of values that it can have. The cost is that subtracting from a length can wrap around to a very large number, and that a signed number must be converted before it is used as an index. `--check-overflow` finds the first kind of mistake.
+
+### 32-bit numbers by default
+
+Games mostly use `f32`, and an `f64` does not convert to an `f32` automatically. If literals were `f64` by default, ordinary code would need many type annotations. The cost is that code that needs more precision, such as a simulation that adds up time for hours, must ask for `f64`.
+
+### Formatted literals without allocation
+
+Producing a `string` from a formatted literal would need memory, and so an allocator. A formatted literal is instead a value that knows how to produce its text, so that printing one allocates nothing, and the allocation is visible when a program does need a `string`. The prefix shows that the literal has a different type.
+
+### Loops use iterators
+
+Because `for` is shorthand for calls to `next`, it works with lists, trees, hash tables, and sequences without an end, and `break` and `return` need no special treatment. The same interface supports chains of `filter` and `map`, and generators could use it if they are added.
+
+### Tuples for small groups
+
+A function that returns two values, or a loop that needs an index with each element, would otherwise need a struct for each combination. Tuples cover these cases, and unit is then the tuple with no elements instead of a special type. The cost is that the elements have no names, so a tuple can be used where a struct would be clearer.
+
+### Unit as an ordinary type
+
+If "no value" were a special case, generic code and types such as `Result` would each need a separate form for functions that return nothing. With `()`, the same rules cover them.
+
+### A default value for allocators
+
+`Default` is an ordinary interface, so the heap allocator needs no special name, and other types can use the same mechanism. A parameter that is declared with `= default()` says that the function has no particular requirement.
+
+### `params` as shorthand
+
+A variable number of arguments makes some calls easier to read, such as joining the parts of a path, and lets programs write their own formatting functions. As shorthand for an array literal, it needs no new way of passing arguments. The cost is that a call does not show that the function receives a slice of temporary storage.
+
+### Temporary storage in two places
+
+Writing `draw(button)` without `&` is convenient, and safe while the copy lasts as long as the reference. In an assignment to a field or in a `return`, the same conversion would leave a dangling reference with nothing in the code to suggest one. Limiting the conversion to arguments and the starting values of variables prevents this without any rules for lifetimes.
+
+### One root for imports
+
+A module has the same path in every file, so a reader always knows which file an import refers to, and moving a file does not change its own imports. Projects and packages change at a different pace from the language, so they belong in a separate specification.
+
+### Shadowing in blocks
+
+Shadowing lets a value keep one name while it goes through several steps, or while it is unwrapped from an `Option`, instead of needing a new name for each step. The cost is that one name can mean different things in different parts of a block. Declarations outside a function have no order, so a second one with the same name has no clear meaning and is an error.
+
+### Conditions without parentheses
+
+Parentheses around every condition would remove the need for a rule about braces, but they would add noise to every `if` and every loop. A struct value written directly in a condition is rare, so only that case needs parentheses.
+
+### One form for casts
+
+Every cast that can fail gives an option, so the usual ways to handle a missing value apply to it, and `as!` is short for the most common one. Pointer casts use the same form. The cost is that a pointer cast can succeed and still be wrong, because the program cannot check what the memory holds. Pointer arithmetic uses named functions, so that it does not look like ordinary arithmetic, and slices remain the easier choice.
+
+### Strings as views
+
+Strings follow the same division as slices and lists: the view is part of the language, and the types that allocate are in a library. `string` is a separate type from `[]const u8` so that a function can treat text differently from other bytes. Indexing is an error because its result would be part of a character for some text and a whole character for other text.
+
+### Ranges exclude the end by default
+
+Indexes start at 0, so the most common range is `0..count`, which gives exactly the valid indexes of a sequence of `count` elements. The shorter form is the common one. The cost is that a programmer must know the default, because other languages use `..` for a range that includes its end.
+
+### Loop variables are copies
+
+Closures and loops follow the same rule: a value is copied by default, and a reference is marked with `&`. A forgotten `&` is a compile error when the loop changes the element, because the copy is fixed. The cost is that a loop over large structs copies each one unless it uses `&`. The language accepts such a loop without a warning. A linter could report it.
+
+### Arrow closures
+
+`=>` has one meaning in closures and in `match` arms: it is followed by the result. Function types look like function declarations without the names. Because they are interfaces, closures follow the existing rules for generics and `dyn`.
+
+### Arms in order
+
+Overloads and interface implementations are selected by the most specific match, but `match` arms are selected by order. The difference is deliberate. Overloads can be declared in different places, where order has no meaning, while the arms of a `match` are together and are read from top to bottom. The error for unreachable arms catches arms that are in the wrong order, and most cases where the `.` before a variant is missing.
+
+### `case` before each arm
+
+Without a keyword, an arm that starts with `.` would continue the line above it. Starting each arm with `case` avoids an exception to the rule for statement endings, and makes arms easy to find when their bodies are long.
+
+### Not purely functional
+
+Functional syntax often makes code easier to read, but a purely functional language is too rigid when performance is critical. CatLang takes the syntax and first-class functions, and leaves out the purity requirement.
+
+### Permitting error-prone constructs
+
+Global variables are the model case. They are prone to errors, but they are also very useful for a single piece of state that lasts for the lifetime of the program. A global variable should not be a programmer's default tool, and the compiler should not prevent its use when the situation calls for it.
+
+CatLang requires the word `global` for a global variable that can change. It cannot be created by accident, it stands out to a reader, and every one in a program can be found with a search. Nothing else about its use is restricted.
