@@ -1,0 +1,3 @@
+struct Point { x: i32 }
+fn origin() -> Point { Point { x: 0 } }
+implement Point { fn moved(self) -> Point { Point { x: self.x + 1 } } }

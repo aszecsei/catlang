@@ -1,0 +1,26 @@
+// options: --lib geometry={dir}/geometry_library
+import std.{List, print}
+import std.list.{List}
+import shapes.{Circle, unit}
+import shapes.round
+import shapes.measures
+import geometry
+import geometry.{Point}
+import geometry.tools
+
+fn main() {
+    let c = Circle { radius: 2 }
+    print(c.area())                           //> 12
+    print(shapes_unit().area())               //> 3
+    print(round.unit().doubled())             //> 6
+    print(measures.PI)                        //> 3
+    print(geometry.origin().x)                //> 0
+    print(Point { x: 4 }.moved().x)           //> 5
+    print(tools.SIZE + geometry.tools.SIZE)   //> 20
+    var list = List<i32>.init()
+    defer list.free()
+    list.push(3)
+    print(list.len())                         //> 1
+}
+
+fn shapes_unit() -> Circle { unit() }

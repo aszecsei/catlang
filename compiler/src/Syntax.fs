@@ -191,7 +191,7 @@ type Item =
       Pos: Pos }
 
 and Declaration =
-    | Import of path: Name list * names: Name list option
+    | Import of path: Name list * names: Name list option * isExported: bool
     | Module of Name * Item list
     | FunctionItem of Function
     | Struct of Name * TypeParam list * Field list

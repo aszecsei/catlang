@@ -1,6 +1,6 @@
 # CatLang Standard Library
 
-The standard library is the library `std`. It is written in CatLang, and has no abilities that other libraries do not have. The [specification](spec.md) defines the language, and the types that are always in scope.
+The standard library is the library `std`. It is written in CatLang, and has no abilities that other libraries do not have. Its file `index` exports what the other files declare, so a program can import everything from `std`. The [specification](spec.md) defines the language, and the types that are always in scope.
 
 This document is a draft. Every part of it can still change. Functions are shown without their bodies.
 

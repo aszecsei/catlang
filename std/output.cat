@@ -1,0 +1,17 @@
+// Printing.
+
+private global var standard_output = core_Output { is_error: false }
+private global var error_output = core_Output { is_error: true }
+
+fn stdout() -> dyn Writer { &standard_output }
+fn stderr() -> dyn Writer { &error_output }
+
+fn print(value: dyn const Display) {
+    print_part(value)
+    standard_output.write("\n")
+}
+fn print_part(value: dyn const Display) { value.display(&standard_output) }
+fn print_error(value: dyn const Display) {
+    value.display(&error_output)
+    error_output.write("\n")
+}

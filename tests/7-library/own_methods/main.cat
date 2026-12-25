@@ -19,12 +19,12 @@ module inner {
     module deep {
         import std.{print}
         implement<I: Iterator> I { fn count(self) -> usize { 7 } }
-        fn show() { print((0..3).iter().count()) }  // warning: from the module `main` and the module `std`. This uses the one from the module `main.inner.deep`
+        fn show() { print((0..3).iter().count()) }  // warning: from the module `main` and the module `std.iterators`. This uses the one from the module `main.inner.deep`
     }
 }
 
 fn main() {
-    print((0..3).iter().count())              // warning: `count` could also be the one from the module `std`. This uses the one from the module `main`, which is nearer
+    print((0..3).iter().count())              // warning: `count` could also be the one from the module `std.iterators`. This uses the one from the module `main`, which is nearer
     print(" a ".trim())                       // warning: `trim` could also be
     print((0..3).iter().skip(5))
     print("abc".chars().enumerate())

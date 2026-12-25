@@ -1,0 +1,4 @@
+import shapes.{Circle}
+export import numbers
+export import numbers.{measures}
+implement Circle { fn doubled(self) -> i32 { self.area() * 2 } }

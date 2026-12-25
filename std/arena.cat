@@ -1,0 +1,25 @@
+struct Arena {
+    private memory: []u8
+    private used: usize
+    private backing: dyn Allocator
+}
+
+implement Arena {
+    fn init(size: usize, backing: dyn Allocator = default()) -> Arena {
+        Arena { memory: backing.create_slice_uninit<u8>(size), used: 0, backing }
+    }
+    fn reset(self: *Self) { self.used = 0 }
+    fn free_all(self: *Self) { self.backing.free_slice(self.memory) }
+}
+implement Allocator for Arena {
+    fn alloc(self: *Self, size: usize, align: usize) -> ?*u8 {
+        let address = self.memory.ptr().address() + self.used
+        let padding = (align - address % align) % align
+        let available = self.memory.len() - self.used
+        if padding > available || size > available - padding { return .None }
+        let place = self.used + padding
+        self.used = place + size
+        &self.memory[place]
+    }
+    fn free_bytes(self: *Self, ptr: *u8, size: usize) {}
+}

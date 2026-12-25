@@ -1,0 +1,178 @@
+import math.{max}
+
+// FNV-1a, with a last step that spreads the result over all bits.
+private struct KeyHasher { state: u64 }
+implement Hasher for KeyHasher {
+    fn write_bytes(self: *Self, bytes: []const u8) {
+        for b in bytes { self.state = (self.state ^ u64(b)) *% 0x100000001B3 }
+    }
+}
+private fn hash_of<K: Hash>(key: *const K) -> u64 {
+    var hasher = KeyHasher { state: 0xCBF29CE484222325 }
+    key.hash(&hasher)
+    var h = hasher.state
+    h = (h ^ h >> 33) *% 0xFF51AFD7ED558CCD
+    h ^ h >> 33
+}
+
+private struct MapSlot<K, V> { is_used: bool, hash: u64, key: K, value: V }
+
+// An entry is in the first free slot at or after the one that its hash selects. The number of slots is a power of two.
+struct HashMap<K: Hash + Equal, V> {
+    private slots: []MapSlot<K, V>
+    private count: usize
+    private allocator: dyn Allocator
+}
+
+implement<K: Hash + Equal, V> HashMap<K, V> {
+    fn init(a: dyn Allocator = default()) -> HashMap<K, V> {
+        HashMap { slots: a.create_slice_uninit<MapSlot<K, V>>(0), count: 0, allocator: a }
+    }
+    fn free(self: *Self) { self.allocator.free_slice(self.slots) }
+
+    fn len(self: *const Self) -> usize { self.count }
+    fn contains(self: *const Self, key: K) -> bool { self.position(key) != .None }
+    fn get_ref(self: *Self, key: K) -> ?*V { &self.slots[self.position(key)?].value }
+    fn get_ref(self: *const Self, key: K) -> ?*const V { &self.slots[self.position(key)?].value }
+
+    fn get_or_add(self: *Self, key: K, value: V) -> *V {
+        if let i = self.position(key) { return &self.slots[i].value }
+        if (self.count + 1) * 4 > self.slots.len() * 3 { self.grow() }
+        self.count += 1
+        let i = self.place(MapSlot { is_used: true, hash: hash_of(&key), key, value })
+        &self.slots[i].value
+    }
+    fn remove(self: *Self, key: K) -> ?V {
+        var gap = self.position(key)?
+        let removed = self.slots[gap].value
+        let mask = self.slots.len() - 1
+
+        // Later entries move back into the gap, so that a search never meets a slot that has become free.
+        var i = gap
+        while true {
+            i = (i + 1) & mask
+            let slot = self.slots[i]
+            if !slot.is_used { break }
+            let wanted = usize.wrap(slot.hash) & mask
+            if (i -% wanted) & mask >= (i -% gap) & mask {
+                self.slots[gap] = slot
+                gap = i
+            }
+        }
+        self.slots[gap].is_used = false
+        self.count -= 1
+        removed
+    }
+    fn clear(self: *Self) {
+        for &slot in self.slots { slot.is_used = false }
+        self.count = 0
+    }
+
+    fn entries(self: *Self) -> MapEntries<K, V> { MapEntries { slots: self.slots, index: 0 } }
+    fn entries(self: *const Self) -> MapConstEntries<K, V> { MapConstEntries { slots: self.slots, index: 0 } }
+
+    private fn position(self: *const Self, key: K) -> ?usize {
+        if self.count == 0 { return .None }
+        let hash = hash_of(&key)
+        let mask = self.slots.len() - 1
+        var i = usize.wrap(hash) & mask
+        while self.slots[i].is_used {
+            if self.slots[i].hash == hash && self.slots[i].key == key { return i }
+            i = (i + 1) & mask
+        }
+        return .None
+    }
+    private fn place(self: *Self, slot: MapSlot<K, V>) -> usize {
+        let mask = self.slots.len() - 1
+        var i = usize.wrap(slot.hash) & mask
+        while self.slots[i].is_used { i = (i + 1) & mask }
+        self.slots[i] = slot
+        i
+    }
+    private fn grow(self: *Self) {
+        let old = self.slots
+        self.slots = self.allocator.create_slice_uninit<MapSlot<K, V>>(max(old.len() * 2, 8))
+        for &slot in self.slots { slot.is_used = false }
+        for &slot in old {
+            if slot.is_used { _ = self.place(*slot) }
+        }
+        self.allocator.free_slice(old)
+    }
+}
+
+implement<K: Hash + Equal, V> Lookup<K> for HashMap<K, V> {
+    type Element = V
+    fn lookup(self: *const Self, key: K) -> ?V { self.slots[self.position(key)?].value }
+}
+implement<K: Hash + Equal, V> Store<K> for HashMap<K, V> {
+    type Element = V
+    fn set(self: *Self, key: K, value: V) { *self.get_or_add(key, value) = value }
+}
+
+struct MapIter<K, V> { private slots: []const MapSlot<K, V>, private index: usize }
+struct MapEntries<K, V> { private slots: []MapSlot<K, V>, private index: usize }
+struct MapConstEntries<K, V> { private slots: []const MapSlot<K, V>, private index: usize }
+
+implement<K, V> Iterator for MapIter<K, V> {
+    type Item = (K, V)
+    fn next(self: *Self) -> ?(K, V) {
+        while self.index < self.slots.len() {
+            let slot = &self.slots[self.index]
+            self.index += 1
+            if slot.is_used { return (slot.key, slot.value) }
+        }
+        return .None
+    }
+}
+implement<K, V> Iterator for MapEntries<K, V> {
+    type Item = (K, *V)
+    fn next(self: *Self) -> ?(K, *V) {
+        while self.index < self.slots.len() {
+            let slot = &self.slots[self.index]
+            self.index += 1
+            if slot.is_used { return (slot.key, &slot.value) }
+        }
+        return .None
+    }
+}
+implement<K, V> Iterator for MapConstEntries<K, V> {
+    type Item = (K, *const V)
+    fn next(self: *Self) -> ?(K, *const V) {
+        while self.index < self.slots.len() {
+            let slot = &self.slots[self.index]
+            self.index += 1
+            if slot.is_used { return (slot.key, &slot.value) }
+        }
+        return .None
+    }
+}
+implement<K: Hash + Equal, V> Iterable for HashMap<K, V> {
+    type Iter = MapIter<K, V>
+    fn iter(self: *const Self) -> MapIter<K, V> { MapIter { slots: self.slots, index: 0 } }
+}
+
+// --- HashSet ---
+
+struct HashSet<T: Hash + Equal> { private map: HashMap<T, ()> }
+struct SetIter<T> { private source: MapIter<T, ()> }
+
+implement<T: Hash + Equal> HashSet<T> {
+    fn init(a: dyn Allocator = default()) -> HashSet<T> { HashSet { map: HashMap<T, ()>.init(a) } }
+    fn free(self: *Self) { self.map.free() }
+    fn len(self: *const Self) -> usize { self.map.len() }
+    fn contains(self: *const Self, value: T) -> bool { self.map.contains(value) }
+    fn add(self: *Self, value: T) { _ = self.map.get_or_add(value, ()) }
+    fn remove(self: *Self, value: T) -> bool { self.map.remove(value) != .None }
+    fn clear(self: *Self) { self.map.clear() }
+}
+implement<T> Iterator for SetIter<T> {
+    type Item = T
+    fn next(self: *Self) -> ?T {
+        let (value, _) = self.source.next()?
+        value
+    }
+}
+implement<T: Hash + Equal> Iterable for HashSet<T> {
+    type Iter = SetIter<T>
+    fn iter(self: *const Self) -> SetIter<T> { SetIter { source: self.map.iter() } }
+}

@@ -1,0 +1,140 @@
+// The compiler adds the file runtime/system.c to a program that uses one of these.
+@link("cat_system")
+extern "C" {
+    private fn cat_sys_random() -> u64
+}
+
+// xoshiro256**. The numbers for a seed must never change, so neither can any of these functions.
+struct Random { private state: [4]u64 }
+
+/// A type of number that `Random.range` can give.
+interface RandomNumber {
+    fn between(rng: *Random, low: Self, high: Self, includes_end: bool) -> Self
+}
+
+implement Random {
+    fn from_seed(seed: u64) -> Random {
+        // splitmix64, because similar seeds should not give similar numbers
+        var rng = Random { state: default() }
+        var x = seed
+        for &part in rng.state {
+            x +%= 0x9E3779B97F4A7C15
+            var z = x
+            z = (z ^ z >> 30) *% 0xBF58476D1CE4E5B9
+            z = (z ^ z >> 27) *% 0x94D049BB133111EB
+            *part = z ^ z >> 31
+        }
+        rng
+    }
+
+    fn range<T: RandomNumber>(self: *Self, values: Range<T>) -> T {
+        T.between(self, values.start, values.end, values.includes_end)
+    }
+    fn float(self: *Self) -> f32 { (self.next() >> 40) as! f32 * 0.000000059604644775390625 }
+    fn chance(self: *Self, p: f32) -> bool { self.float() < p }
+    fn pick<T>(self: *Self, items: []const T) -> ?T {
+        if items.len() == 0 { return .None }
+        items[self.range(0..items.len())]
+    }
+    fn shuffle<T>(self: *Self, items: []T) {
+        var i = items.len()
+        while i > 1 {
+            i -= 1
+            let j = self.range(0..=i)
+            let old = items[i]
+            items[i] = items[j]
+            items[j] = old
+        }
+    }
+
+    private fn next(self: *Self) -> u64 {
+        let result = rotate(self.state[1] *% 5, 7) *% 9
+        let t = self.state[1] << 17
+        self.state[2] = self.state[2] ^ self.state[0]
+        self.state[3] = self.state[3] ^ self.state[1]
+        self.state[1] = self.state[1] ^ self.state[2]
+        self.state[0] = self.state[0] ^ self.state[3]
+        self.state[2] = self.state[2] ^ t
+        self.state[3] = rotate(self.state[3], 45)
+        result
+    }
+
+    // A number that is less than `count`, or any number if `count` is 0.
+    private fn below(self: *Self, count: u64) -> u64 {
+        if count == 0 { return self.next() }
+        // Without this, some numbers would be slightly more likely than others.
+        let unfair = (0 -% count) % count
+        while true {
+            let x = self.next()
+            if x >= unfair { return x % count }
+        }
+        0
+    }
+    private fn offset_between(self: *Self, low: u64, high: u64, includes_end: bool) -> u64 {
+        low +% self.below(high -% low +% if includes_end { 1 } else { 0 })
+    }
+}
+
+private fn rotate(x: u64, count: i32) -> u64 { x << count | x >> 64 - count }
+private fn check_range<T: Comparable>(low: T, high: T, includes_end: bool) {
+    if high < low || high <= low && !includes_end { panic("this range has no numbers") }
+}
+
+implement RandomNumber for i8 {
+    fn between(rng: *Random, low: i8, high: i8, includes_end: bool) -> i8 {
+        check_range(low, high, includes_end)
+        i8.wrap(rng.offset_between(u64.wrap(low), u64.wrap(high), includes_end))
+    }
+}
+implement RandomNumber for i16 {
+    fn between(rng: *Random, low: i16, high: i16, includes_end: bool) -> i16 {
+        check_range(low, high, includes_end)
+        i16.wrap(rng.offset_between(u64.wrap(low), u64.wrap(high), includes_end))
+    }
+}
+implement RandomNumber for i32 {
+    fn between(rng: *Random, low: i32, high: i32, includes_end: bool) -> i32 {
+        check_range(low, high, includes_end)
+        i32.wrap(rng.offset_between(u64.wrap(low), u64.wrap(high), includes_end))
+    }
+}
+implement RandomNumber for i64 {
+    fn between(rng: *Random, low: i64, high: i64, includes_end: bool) -> i64 {
+        check_range(low, high, includes_end)
+        i64.wrap(rng.offset_between(u64.wrap(low), u64.wrap(high), includes_end))
+    }
+}
+implement RandomNumber for u8 {
+    fn between(rng: *Random, low: u8, high: u8, includes_end: bool) -> u8 {
+        check_range(low, high, includes_end)
+        u8.wrap(rng.offset_between(u64.wrap(low), u64.wrap(high), includes_end))
+    }
+}
+implement RandomNumber for u16 {
+    fn between(rng: *Random, low: u16, high: u16, includes_end: bool) -> u16 {
+        check_range(low, high, includes_end)
+        u16.wrap(rng.offset_between(u64.wrap(low), u64.wrap(high), includes_end))
+    }
+}
+implement RandomNumber for u32 {
+    fn between(rng: *Random, low: u32, high: u32, includes_end: bool) -> u32 {
+        check_range(low, high, includes_end)
+        u32.wrap(rng.offset_between(u64.wrap(low), u64.wrap(high), includes_end))
+    }
+}
+implement RandomNumber for u64 {
+    fn between(rng: *Random, low: u64, high: u64, includes_end: bool) -> u64 {
+        check_range(low, high, includes_end)
+        u64.wrap(rng.offset_between(u64.wrap(low), u64.wrap(high), includes_end))
+    }
+}
+implement RandomNumber for usize {
+    fn between(rng: *Random, low: usize, high: usize, includes_end: bool) -> usize {
+        check_range(low, high, includes_end)
+        usize.wrap(rng.offset_between(u64.wrap(low), u64.wrap(high), includes_end))
+    }
+}
+
+implement Random {
+    fn from_system() -> Random { Random.from_seed(cat_sys_random()) }
+}

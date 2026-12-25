@@ -49,7 +49,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `runtime/core.cat` | the part of the language that is written in CatLang: `Option`, `Result`, the interfaces, the iterators of slices, conversion to text, and `Allocator` |
 | `runtime/runtime.c` | C code that is part of every program, including the heap |
 | `runtime/system.c` | files, time, arguments, and threads, for programs that use these parts of the standard library |
-| `../std/index.cat` | the standard library, which the build copies next to the compiler |
+| `../std/` | the standard library, which the build copies next to the compiler. `index.cat` exports what the other files declare |
 
 ## Tests
 

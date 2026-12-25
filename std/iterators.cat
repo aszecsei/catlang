@@ -1,0 +1,123 @@
+// Functions for every iterator.
+
+import list.{List}
+
+struct Filter<I: Iterator, F: fn(I.Item) -> bool> { private source: I, private keep: F }
+struct Map<I: Iterator, U, F: fn(I.Item) -> U> { private source: I, private change: F }
+struct Enumerate<I: Iterator> { private source: I, private index: usize }
+struct Zip<I: Iterator, J: Iterator> { private first: I, private second: J }
+struct Take<I: Iterator> { private source: I, private remaining: usize }
+struct Skip<I: Iterator> { private source: I, private remaining: usize }
+
+implement<I: Iterator, F: fn(I.Item) -> bool> Iterator for Filter<I, F> {
+    type Item = I.Item
+    fn next(self: *Self) -> ?I.Item {
+        while let item = self.source.next() {
+            if (self.keep)(item) { return item }
+        }
+        return .None
+    }
+}
+implement<I: Iterator, U, F: fn(I.Item) -> U> Iterator for Map<I, U, F> {
+    type Item = U
+    fn next(self: *Self) -> ?U {
+        let item = self.source.next()?
+        (self.change)(item)
+    }
+}
+implement<I: Iterator> Iterator for Enumerate<I> {
+    type Item = (usize, I.Item)
+    fn next(self: *Self) -> ?(usize, I.Item) {
+        let item = self.source.next()?
+        self.index += 1
+        (self.index - 1, item)
+    }
+}
+implement<I: Iterator, J: Iterator> Iterator for Zip<I, J> {
+    type Item = (I.Item, J.Item)
+    fn next(self: *Self) -> ?(I.Item, J.Item) {
+        let a = self.first.next()?
+        let b = self.second.next()?
+        (a, b)
+    }
+}
+implement<I: Iterator> Iterator for Take<I> {
+    type Item = I.Item
+    fn next(self: *Self) -> ?I.Item {
+        if self.remaining == 0 { return .None }
+        self.remaining -= 1
+        self.source.next()
+    }
+}
+implement<I: Iterator> Iterator for Skip<I> {
+    type Item = I.Item
+    fn next(self: *Self) -> ?I.Item {
+        while self.remaining > 0 {
+            self.remaining -= 1
+            _ = self.source.next()?
+        }
+        self.source.next()
+    }
+}
+
+implement<I: Iterator> I {
+    fn filter<F: fn(I.Item) -> bool>(self, keep: F) -> Filter<I, F> { Filter { source: self, keep } }
+    fn map<U, F: fn(I.Item) -> U>(self, change: F) -> Map<I, U, F> { Map { source: self, change } }
+    fn enumerate(self) -> Enumerate<I> { Enumerate { source: self, index: 0 } }
+    fn zip<J: Iterator>(self, other: J) -> Zip<I, J> { Zip { first: self, second: other } }
+    fn take(self, count: usize) -> Take<I> { Take { source: self, remaining: count } }
+    fn skip(self, count: usize) -> Skip<I> { Skip { source: self, remaining: count } }
+
+    fn fold<A, F: fn(A, I.Item) -> A>(self, start: A, combine: F) -> A {
+        var result = start
+        for item in self { result = combine(result, item) }
+        result
+    }
+    fn for_each<F: fn(I.Item)>(self, action: F) {
+        for item in self { action(item) }
+    }
+    fn find<F: fn(I.Item) -> bool>(self, matches: F) -> ?I.Item {
+        for item in self {
+            if matches(item) { return item }
+        }
+        return .None
+    }
+    fn any<F: fn(I.Item) -> bool>(self, matches: F) -> bool {
+        for item in self {
+            if matches(item) { return true }
+        }
+        false
+    }
+    fn all<F: fn(I.Item) -> bool>(self, matches: F) -> bool {
+        for item in self {
+            if !matches(item) { return false }
+        }
+        true
+    }
+    fn count(self) -> usize {
+        var result: usize = 0
+        for _ in self { result += 1 }
+        result
+    }
+    fn min_by<K: Comparable, F: fn(I.Item) -> K>(self, key: F) -> ?I.Item { best_by(self, key, .Less) }
+    fn max_by<K: Comparable, F: fn(I.Item) -> K>(self, key: F) -> ?I.Item { best_by(self, key, .Greater) }
+    fn to_list(self, a: dyn Allocator = default()) -> List<I.Item> {
+        var result = List<I.Item>.init(a)
+        for item in self { result.push(item) }
+        result
+    }
+}
+
+private fn best_by<I: Iterator, K: Comparable, F: fn(I.Item) -> K>(items: I, key: F, wanted: Ordering) -> ?I.Item {
+    var source = items
+    var best = source.next()?
+    var best_key = key(best)
+    while let item = source.next() {
+        let item_key = key(item)
+        if item_key.compare(best_key) == wanted {
+            best = item
+            best_key = item_key
+        }
+    }
+    best
+}

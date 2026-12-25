@@ -1,0 +1,14 @@
+export import shapes.inner.{hidden, Square}   // error: `hidden` is private to the module `shapes.inner`
+export import shapes.circle.{first}           // error: `first` is only exported in a circle, and no module declares it
+export import other                           // error: there are two modules `shapes.other`: this one and a file
+import shapes.inner.{lost}
+export import shapes.inner.{nothing}          // error: the module `shapes.inner` has no `nothing`
+private export import shapes.inner            // error: an import cannot be both private and exported
+
+struct Square {}
+module nested { private fn secret() {} }
+export import shapes.nested.{secret}          // error: `secret` is private to the module `shapes.nested`
+private fn own() {}
+module around {
+    export import shapes.{own}                // error: `own` is private, so it cannot be exported
+}

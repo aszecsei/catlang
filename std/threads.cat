@@ -1,0 +1,121 @@
+// The compiler adds the file runtime/system.c to a program that uses one of these.
+@link("cat_system")
+extern "C" {
+    private fn cat_sys_cpu_count() -> i32
+    private fn cat_sys_start_thread(body: extern "C" fn(*()), data: *()) -> bool
+    private fn cat_sys_wait(address: *Atomic<u32>, old: u32)
+    private fn cat_sys_wake_one(address: *Atomic<u32>)
+    private fn cat_sys_wake_all(address: *Atomic<u32>)
+    private fn cat_sys_mutex_is_mine(owner: *const u32) -> bool
+    private fn cat_sys_mutex_try_lock(state: *u32, owner: *u32) -> bool
+    private fn cat_sys_mutex_lock(state: *u32, owner: *u32)
+    private fn cat_sys_mutex_unlock(state: *u32, owner: *u32)
+}
+
+struct Mutex { private state: u32, private owner: u32 }
+
+implement Mutex {
+    fn init() -> Mutex { Mutex { state: 0, owner: 0 } }
+    fn lock(self: *Self) {
+        debug_assert(!cat_sys_mutex_is_mine(&self.owner), "this thread already holds the lock, so it would wait forever")
+        cat_sys_mutex_lock(&self.state, &self.owner)
+    }
+    fn try_lock(self: *Self) -> bool { cat_sys_mutex_try_lock(&self.state, &self.owner) }
+    fn unlock(self: *Self) {
+        debug_assert(cat_sys_mutex_is_mine(&self.owner), "this thread does not hold the lock")
+        cat_sys_mutex_unlock(&self.state, &self.owner)
+    }
+    fn with<R, F: fn() -> R>(self: *Self, body: F) -> R {
+        self.lock()
+        defer self.unlock()
+        body()
+    }
+}
+
+struct Condition { private wakes: Atomic<u32> }
+
+implement Condition {
+    fn init() -> Condition { Condition { wakes: Atomic<u32>.init(0) } }
+    fn wait(self: *Self, lock: *Mutex) {
+        let wakes = self.wakes.load()
+        lock.unlock()
+        cat_sys_wait(&self.wakes, wakes)
+        lock.lock()
+    }
+    fn wake_one(self: *Self) {
+        _ = self.wakes.add(1)
+        cat_sys_wake_one(&self.wakes)
+    }
+    fn wake_all(self: *Self) {
+        _ = self.wakes.add(1)
+        cat_sys_wake_all(&self.wakes)
+    }
+}
+
+struct ThreadError {}
+implement Display for ThreadError {
+    fn display(self: *const Self, out: dyn Writer) { out.write("the system could not start a thread") }
+}
+
+private let RUNNING: u32 = 0
+private let FINISHED: u32 = 1
+private let DETACHED: u32 = 2
+
+// What a thread shares with the rest of the program. It is in one allocation with the closure.
+private struct ThreadState<R> { result: R, phase: Atomic<u32>, memory: *u8, size: usize, allocator: dyn Allocator }
+private struct ThreadStart<R, F> { state: ThreadState<R>, body: F }
+
+implement<R> ThreadState<R> {
+    fn free(self: *Self) {
+        var a = self.allocator
+        a.free_bytes(self.memory, self.size)
+    }
+}
+
+struct Thread<R> { private state: *ThreadState<R> }
+
+implement<R> Thread<R> {
+    fn start<F: fn() -> R>(body: F, a: dyn Allocator = default()) -> Thread<R> {
+        match Thread<R>.try_start(body, a) {
+            case .Ok(thread) => thread
+            case .Err(_) => panic("the system could not start a thread")
+        }
+    }
+    fn try_start<F: fn() -> R>(body: F, a: dyn Allocator = default()) -> Result<Thread<R>, ThreadError> {
+        let start = a.create_uninit<ThreadStart<R, F>>()
+        start.body = body
+        start.state.phase = Atomic<u32>.init(RUNNING)
+        start.state.memory = start as! *u8
+        start.state.size = size_of<ThreadStart<R, F>>()
+        start.state.allocator = a
+
+        let run: extern "C" fn(*()) = data => {
+            let start = data as! *ThreadStart<R, F>
+            start.state.result = (start.body)()
+            if start.state.phase.swap(FINISHED) == DETACHED {
+                start.state.free()
+            } else {
+                // Another thread can free the memory now, but only its address is used.
+                cat_sys_wake_all(&start.state.phase)
+            }
+        }
+        if !cat_sys_start_thread(run, start as! *()) {
+            a.free(start)
+            return .Err(ThreadError {})
+        }
+        Thread { state: &start.state }
+    }
+
+    fn join(self) -> R {
+        while self.state.phase.load() == RUNNING { cat_sys_wait(&self.state.phase, RUNNING) }
+        let result = self.state.result
+        self.state.free()
+        result
+    }
+    fn detach(self) {
+        if self.state.phase.swap(DETACHED) == FINISHED { self.state.free() }
+    }
+    fn is_finished(self: *const Self) -> bool { self.state.phase.load() == FINISHED }
+}
+
+fn cpu_count() -> usize { cat_sys_cpu_count() as! usize }

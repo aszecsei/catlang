@@ -26,8 +26,8 @@ This document defines the language. It is written so that a programmer can learn
 The following words are reserved, and cannot be used as names:
 
 ```text
-as break case const continue defer dyn else embed enum errdefer extern
-false fn for global if implement import in interface let match module
+as break case const continue defer dyn else embed enum errdefer export
+extern false fn for global if implement import in interface let match module
 params private return self Self struct true type unchecked uninit union
 var via while
 ```
@@ -117,7 +117,25 @@ Modules can import each other in a circle.
 
 The methods that are declared in an anonymous block in the same module as their type are always available, wherever a value of the type is used. Importing a module also brings the methods that it adds to types of other modules into scope (see [Extending Types](#extending-types)). Implementations of named interfaces do not have to be imported, because they apply in the whole program. To call the function of a named interface with dot notation, a module must contain the interface or import something from the module that does. A function that a type parameter requires, or that belongs to the interface of a `dyn` value, can always be called.
 
-An import gives names only to the module that contains it. Other modules cannot reach them through that module, and must import them from where they are declared.
+An import gives names only to the module that contains it. Other modules cannot reach them through that module, unless it exports them.
+
+#### Exported Imports
+
+`export` before an import also makes the names part of the module, as if it declared them itself. The files of a library can then be arranged in any way, while its users import everything from one place:
+
+```
+// in the file index of the library physics
+export import shapes.{Circle, Box}
+export import units
+
+// in a program
+import physics.{Circle}
+let speed = 3.0 * physics.units.METER
+```
+
+An export also passes on the methods that the named module adds to types, so a module that imports `physics` can use the methods in `shapes`.
+
+An exported name is still the same declaration. A module can therefore import it through several paths without a conflict. A private declaration cannot be exported, and an export cannot be `private`.
 
 A module cannot import a name that it also declares, or import two different declarations with the same name. Either is a compile error, even if both are functions with different parameters. A program can import the module instead, and write its name before the dot.
 
@@ -465,7 +483,7 @@ import std.{print}
 
 implement<I: Iterator> I { fn count(self) -> usize { ... } }
 
-enemies.iter().count()  // warning: std has a method count too; this uses the one above
+enemies.iter().count()  // warning: std.iterators has a method count too; this uses the one above
 ```
 
 If all the methods are imported, the tie remains a compile error.
@@ -2468,6 +2486,10 @@ Dot notation says that an operation belongs to a particular type or value. Only 
 ### A module's own methods win
 
 A module brings the methods of every module that it imports into scope, and a library can gain a method in a later version. If that caused an error, adding a method to a library could stop programs that already have one with the same name. The nearer method wins, as a name in an inner module hides one in an outer module. The cost is that the same call can mean different things in two modules, so the compiler gives a warning. Giving the method another name removes it.
+
+### Exports are written
+
+If every import were passed on, a module would offer names that it only uses itself, and removing an import could break other modules. If nothing could be passed on, a library would have to be one file, or its users would depend on how its files are arranged. The word `export` shows which names are meant for others. The cost is a file that lists them.
 
 ### Extension through interfaces
 

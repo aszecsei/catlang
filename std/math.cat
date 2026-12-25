@@ -1,0 +1,126 @@
+fn min<T: Comparable>(a: T, b: T) -> T { if b < a { b } else { a } }
+fn max<T: Comparable>(a: T, b: T) -> T { if a < b { b } else { a } }
+fn clamp<T: Comparable>(value: T, low: T, high: T) -> T {
+    if value < low { low } else if high < value { high } else { value }
+}
+
+// --- Functions of C ---
+
+extern "C" {
+    private fn sqrtf(x: f32) -> f32
+    private fn cbrtf(x: f32) -> f32
+    private fn sinf(x: f32) -> f32
+    private fn cosf(x: f32) -> f32
+    private fn tanf(x: f32) -> f32
+    private fn asinf(x: f32) -> f32
+    private fn acosf(x: f32) -> f32
+    private fn atanf(x: f32) -> f32
+    private fn expf(x: f32) -> f32
+    private fn logf(x: f32) -> f32
+    private fn log2f(x: f32) -> f32
+    private fn log10f(x: f32) -> f32
+    private fn floorf(x: f32) -> f32
+    private fn ceilf(x: f32) -> f32
+    private fn roundf(x: f32) -> f32
+    private fn truncf(x: f32) -> f32
+    private fn fabsf(x: f32) -> f32
+    private fn powf(x: f32, y: f32) -> f32
+    private fn atan2f(x: f32, y: f32) -> f32
+    private fn sqrt(x: f64) -> f64
+    private fn cbrt(x: f64) -> f64
+    private fn sin(x: f64) -> f64
+    private fn cos(x: f64) -> f64
+    private fn tan(x: f64) -> f64
+    private fn asin(x: f64) -> f64
+    private fn acos(x: f64) -> f64
+    private fn atan(x: f64) -> f64
+    private fn exp(x: f64) -> f64
+    private fn log(x: f64) -> f64
+    private fn log2(x: f64) -> f64
+    private fn log10(x: f64) -> f64
+    private fn floor(x: f64) -> f64
+    private fn ceil(x: f64) -> f64
+    private fn round(x: f64) -> f64
+    private fn trunc(x: f64) -> f64
+    private fn fabs(x: f64) -> f64
+    private fn pow(x: f64, y: f64) -> f64
+    private fn atan2(x: f64, y: f64) -> f64
+}
+
+implement f32 {
+    fn sqrt(self) -> f32 { sqrtf(self) }
+    fn cbrt(self) -> f32 { cbrtf(self) }
+    fn sin(self) -> f32 { sinf(self) }
+    fn cos(self) -> f32 { cosf(self) }
+    fn tan(self) -> f32 { tanf(self) }
+    fn asin(self) -> f32 { asinf(self) }
+    fn acos(self) -> f32 { acosf(self) }
+    fn atan(self) -> f32 { atanf(self) }
+    fn exp(self) -> f32 { expf(self) }
+    fn ln(self) -> f32 { logf(self) }
+    fn log2(self) -> f32 { log2f(self) }
+    fn log10(self) -> f32 { log10f(self) }
+    fn floor(self) -> f32 { floorf(self) }
+    fn ceil(self) -> f32 { ceilf(self) }
+    fn round(self) -> f32 { roundf(self) }
+    fn trunc(self) -> f32 { truncf(self) }
+    fn abs(self) -> f32 { fabsf(self) }
+    fn pow(self, exponent: f32) -> f32 { powf(self, exponent) }
+    /// The angle of the point (x, self).
+    fn atan2(self, x: f32) -> f32 { atan2f(self, x) }
+    fn to_radians(self) -> f32 { self * (f32.PI / 180.0) }
+    fn to_degrees(self) -> f32 { self * (180.0 / f32.PI) }
+}
+implement f64 {
+    fn sqrt(self) -> f64 { sqrt(self) }
+    fn cbrt(self) -> f64 { cbrt(self) }
+    fn sin(self) -> f64 { sin(self) }
+    fn cos(self) -> f64 { cos(self) }
+    fn tan(self) -> f64 { tan(self) }
+    fn asin(self) -> f64 { asin(self) }
+    fn acos(self) -> f64 { acos(self) }
+    fn atan(self) -> f64 { atan(self) }
+    fn exp(self) -> f64 { exp(self) }
+    fn ln(self) -> f64 { log(self) }
+    fn log2(self) -> f64 { log2(self) }
+    fn log10(self) -> f64 { log10(self) }
+    fn floor(self) -> f64 { floor(self) }
+    fn ceil(self) -> f64 { ceil(self) }
+    fn round(self) -> f64 { round(self) }
+    fn trunc(self) -> f64 { trunc(self) }
+    fn abs(self) -> f64 { fabs(self) }
+    fn pow(self, exponent: f64) -> f64 { pow(self, exponent) }
+    /// The angle of the point (x, self).
+    fn atan2(self, x: f64) -> f64 { atan2(self, x) }
+    fn to_radians(self) -> f64 { self * (f64.PI / 180.0) }
+    fn to_degrees(self) -> f64 { self * (180.0 / f64.PI) }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 { a * (1.0 - t) + b * t }
+fn lerp(a: f64, b: f64, t: f64) -> f64 { a * (1.0 - t) + b * t }
+
+// --- OrderedFloat ---
+
+struct OrderedFloat<T> { value: T }
+
+implement Comparable for OrderedFloat<f32> { fn compare(self, other: Self) -> Ordering { self.value.compare(other.value) } }
+implement Equal for OrderedFloat<f32> { fn equal(self, other: Self) -> bool { self.value.compare(other.value) == .Equal } }
+implement Hash for OrderedFloat<f32> {
+    fn hash(self: *const Self, hasher: dyn Hasher) {
+        // Values that are equal need the same hash: both zeros, and every NaN.
+        let value: f32 = if self.value == 0.0 { 0.0 } else if self.value == self.value { self.value } else { f32.INFINITY }
+        (*(&value as! *const u32)).hash(hasher)
+    }
+}
+implement Comparable for OrderedFloat<f64> { fn compare(self, other: Self) -> Ordering { self.value.compare(other.value) } }
+implement Equal for OrderedFloat<f64> { fn equal(self, other: Self) -> bool { self.value.compare(other.value) == .Equal } }
+implement Hash for OrderedFloat<f64> {
+    fn hash(self: *const Self, hasher: dyn Hasher) {
+        // Values that are equal need the same hash: both zeros, and every NaN.
+        let value: f64 = if self.value == 0.0 { 0.0 } else if self.value == self.value { self.value } else { f64.INFINITY }
+        (*(&value as! *const u64)).hash(hasher)
+    }
+}
+implement<T: Display> Display for OrderedFloat<T> {
+    fn display(self: *const Self, out: dyn Writer) { self.value.display(out) }
+}

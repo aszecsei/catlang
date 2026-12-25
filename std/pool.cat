@@ -1,0 +1,157 @@
+import list.{List}
+
+// `uses` counts how often the slot was filled or emptied, so it is odd while the slot holds an object.
+private struct PoolSlot<T> { uses: u32, next_free: u32, value: T }
+private let BLOCK: usize = 64
+private let NO_SLOT: u32 = 0xFFFFFFFF
+
+// Objects never move, because the pool grows by adding a block.
+struct Pool<T> {
+    private blocks: List<[]PoolSlot<T>>
+    private count: usize
+    private free_slot: u32
+    private allocator: dyn Allocator
+}
+struct Handle<T> { private index: u32, private uses: u32 }
+
+implement<T> Equal for Handle<T>
+implement<T> Hash for Handle<T>
+
+implement<T> Pool<T> {
+    fn init(a: dyn Allocator = default()) -> Pool<T> {
+        Pool { blocks: List<[]PoolSlot<T>>.init(a), count: 0, free_slot: NO_SLOT, allocator: a }
+    }
+    fn free(self: *Self) {
+        for block in self.blocks { self.allocator.free_slice(block) }
+        self.blocks.free()
+    }
+
+    fn len(self: *const Self) -> usize { self.count }
+    fn contains(self: *const Self, handle: Handle<T>) -> bool { self.find(handle) != .None }
+    fn get_ref(self: *Self, handle: Handle<T>) -> ?*T { &self.find(handle)?.value }
+    fn get_ref(self: *const Self, handle: Handle<T>) -> ?*const T { &self.find(handle)?.value }
+
+    fn add(self: *Self, value: T) -> Handle<T> {
+        if self.free_slot == NO_SLOT { self.grow() }
+        let index = self.free_slot
+        let slot = slot_at(self.blocks.items(), index)
+        self.free_slot = slot.next_free
+        slot.uses +%= 1
+        slot.value = value
+        self.count += 1
+        Handle { index, uses: slot.uses }
+    }
+    fn remove(self: *Self, handle: Handle<T>) -> ?T {
+        let slot = self.find(handle)?
+        self.empty(slot, handle.index)
+        slot.value
+    }
+    fn clear(self: *Self) {
+        for index in 0..self.blocks.len() * BLOCK {
+            let slot = slot_at(self.blocks.items(), index as! u32)
+            if slot.uses % 2 == 1 { self.empty(slot, index as! u32) }
+        }
+    }
+
+    fn entries(self: *Self) -> PoolEntries<T> { PoolEntries { blocks: self.blocks.items(), index: 0 } }
+    fn entries(self: *const Self) -> PoolConstEntries<T> { PoolConstEntries { blocks: self.blocks.items(), index: 0 } }
+
+    private fn find(self: *const Self, handle: Handle<T>) -> ?*PoolSlot<T> {
+        if usize(handle.index) >= self.blocks.len() * BLOCK { return .None }
+        let slot = slot_at(self.blocks.items(), handle.index)
+        if slot.uses != handle.uses { return .None }
+        slot
+    }
+    private fn empty(self: *Self, slot: *PoolSlot<T>, index: u32) {
+        slot.uses +%= 1
+        slot.next_free = self.free_slot
+        self.free_slot = index
+        self.count -= 1
+    }
+    private fn grow(self: *Self) {
+        let first = (self.blocks.len() * BLOCK) as! u32
+        let block = self.allocator.create_slice_uninit<PoolSlot<T>>(BLOCK)
+        self.blocks.push(block)
+        var i = BLOCK
+        while i > 0 {
+            i -= 1
+            block[i].uses = 0
+            block[i].next_free = self.free_slot
+            self.free_slot = first + i as! u32
+        }
+    }
+}
+
+private fn slot_at<T>(blocks: []const []PoolSlot<T>, index: u32) -> *PoolSlot<T> {
+    &blocks[usize(index) / BLOCK][usize(index) % BLOCK]
+}
+// The next slot that holds an object, at or after an index.
+private fn next_used<T>(blocks: []const []PoolSlot<T>, index: *u32) -> ?(Handle<T>, *PoolSlot<T>) {
+    while usize(*index) < blocks.len() * BLOCK {
+        let slot = slot_at(blocks, *index)
+        *index += 1
+        if slot.uses % 2 == 1 { return (Handle<T> { index: *index - 1, uses: slot.uses }, slot) }
+    }
+    return .None
+}
+
+implement<T> Lookup<Handle<T>> for Pool<T> {
+    type Element = T
+    fn lookup(self: *const Self, key: Handle<T>) -> ?T { self.find(key)?.value }
+}
+
+struct PoolIter<T> { private blocks: []const []PoolSlot<T>, private index: u32 }
+struct PoolRefIter<T> { private blocks: []const []PoolSlot<T>, private index: u32 }
+struct PoolConstRefIter<T> { private blocks: []const []PoolSlot<T>, private index: u32 }
+struct PoolEntries<T> { private blocks: []const []PoolSlot<T>, private index: u32 }
+struct PoolConstEntries<T> { private blocks: []const []PoolSlot<T>, private index: u32 }
+
+implement<T> Iterator for PoolIter<T> {
+    type Item = T
+    fn next(self: *Self) -> ?T {
+        let (_, slot) = next_used(self.blocks, &self.index)?
+        slot.value
+    }
+}
+implement<T> Iterator for PoolRefIter<T> {
+    type Item = *T
+    fn next(self: *Self) -> ?*T {
+        let (_, slot) = next_used(self.blocks, &self.index)?
+        &slot.value
+    }
+}
+implement<T> Iterator for PoolConstRefIter<T> {
+    type Item = *const T
+    fn next(self: *Self) -> ?*const T {
+        let (_, slot) = next_used(self.blocks, &self.index)?
+        &slot.value
+    }
+}
+implement<T> Iterator for PoolEntries<T> {
+    type Item = (Handle<T>, *T)
+    fn next(self: *Self) -> ?(Handle<T>, *T) {
+        let (handle, slot) = next_used(self.blocks, &self.index)?
+        (handle, &slot.value)
+    }
+}
+implement<T> Iterator for PoolConstEntries<T> {
+    type Item = (Handle<T>, *const T)
+    fn next(self: *Self) -> ?(Handle<T>, *const T) {
+        let (handle, slot) = next_used(self.blocks, &self.index)?
+        (handle, &slot.value)
+    }
+}
+implement<T> Iterable for Pool<T> {
+    type Iter = PoolIter<T>
+    fn iter(self: *const Self) -> PoolIter<T> { PoolIter { blocks: self.blocks.items(), index: 0 } }
+}
+implement<T> IterableRef for Pool<T> {
+    type RefIter = PoolRefIter<T>
+    fn iter_ref(self: *Self) -> PoolRefIter<T> { PoolRefIter { blocks: self.blocks.items(), index: 0 } }
+}
+implement<T> IterableConstRef for Pool<T> {
+    type ConstRefIter = PoolConstRefIter<T>
+    fn iter_const_ref(self: *const Self) -> PoolConstRefIter<T> {
+        PoolConstRefIter { blocks: self.blocks.items(), index: 0 }
+    }
+}

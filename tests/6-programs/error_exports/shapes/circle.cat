@@ -1,0 +1,1 @@
+export import shapes.{first}                  // error: `first` is only exported in a circle, and no module declares it

@@ -1,0 +1,96 @@
+import math.{max}
+
+struct List<T> {
+    private storage: []T
+    private count: usize
+    private allocator: dyn Allocator
+}
+
+implement<T> List<T> {
+    fn init(a: dyn Allocator = default()) -> List<T> {
+        List { storage: a.create_slice_uninit<T>(0), count: 0, allocator: a }
+    }
+    fn free(self: *Self) { self.allocator.free_slice(self.storage) }
+
+    fn len(self: *const Self) -> usize { self.count }
+    fn items(self: *Self) -> []T { self.storage[..self.count] }
+    fn items(self: *const Self) -> []const T { self.storage[..self.count] }
+
+    fn push(self: *Self, value: T) {
+        if self.count == self.storage.len() { self.grow(self.count + 1) }
+        self.storage[self.count] = value
+        self.count += 1
+    }
+    fn pop(self: *Self) -> ?T {
+        if self.count == 0 { return .None }
+        self.count -= 1
+        self.storage[self.count]
+    }
+    fn insert(self: *Self, index: usize, value: T) {
+        if index > self.count { panic("the index to insert at is larger than the length of the list") }
+        self.push(value)
+        var i = self.count - 1
+        while i > index {
+            self.storage[i] = self.storage[i - 1]
+            i -= 1
+        }
+        self.storage[index] = value
+    }
+    fn remove(self: *Self, index: usize) -> T {
+        let items = self.items()
+        let removed = items[index]
+        for i in index + 1..items.len() { items[i - 1] = items[i] }
+        self.count -= 1
+        removed
+    }
+    fn swap_remove(self: *Self, index: usize) -> T {
+        let items = self.items()
+        let removed = items[index]
+        items[index] = items[items.len() - 1]
+        self.count -= 1
+        removed
+    }
+    fn keep_if<F: fn(T) -> bool>(self: *Self, keep: F) {
+        let items = self.items()
+        var kept: usize = 0
+        for item in items {
+            if keep(item) {
+                items[kept] = item
+                kept += 1
+            }
+        }
+        self.count = kept
+    }
+    fn clear(self: *Self) { self.count = 0 }
+
+    private fn grow(self: *Self, needed: usize) {
+        let larger = self.allocator.create_slice_uninit<T>(max(max(needed, 8), self.storage.len() * 2))
+        for i in 0..self.count { larger[i] = self.storage[i] }
+        self.allocator.free_slice(self.storage)
+        self.storage = larger
+    }
+}
+
+implement<T> Index<usize> for List<T> {
+    type Element = T
+    fn index(self: *Self, key: usize) -> *T { &self.items()[key] }
+}
+implement<T> IndexConst<usize> for List<T> {
+    type Element = T
+    fn index_const(self: *const Self, key: usize) -> *const T { &self.items()[key] }
+}
+implement<T> Iterable for List<T> {
+    type Iter = core_Items<T>
+    fn iter(self: *const Self) -> Self.Iter { self.items().iter() }
+}
+implement<T> IterableRef for List<T> {
+    type RefIter = core_Pointers<T>
+    fn iter_ref(self: *Self) -> Self.RefIter {
+        var items = self.items()
+        items.iter_ref()
+    }
+}
+implement<T> IterableConstRef for List<T> {
+    type ConstRefIter = core_ConstPointers<T>
+    fn iter_const_ref(self: *const Self) -> Self.ConstRefIter { self.items().iter_const_ref() }
+}

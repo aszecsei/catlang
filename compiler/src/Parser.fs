@@ -1202,10 +1202,11 @@ let private importDeclaration: Parser<Declaration> =
         }
 
     parser {
+        let! isExported = isPresent (keyword "export")
         do! keyword "import"
         let! path = path
         let! names = optional names
-        return Import(path, names)
+        return Import(path, names, isExported)
     }
 
 let rec private item c p : Reply<Item> =

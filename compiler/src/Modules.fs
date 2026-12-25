@@ -74,6 +74,8 @@ type private Module =
       Names: Dictionary<string, Entry>
       Imports: Dictionary<string, Found>
       Uses: HashSet<string>
+      /// The paths of the modules that it exports something from.
+      Exports: HashSet<string>
       mutable Items: Item list }
 
 and private Found =
@@ -147,6 +149,8 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
     let loaded = ResizeArray<Module>()
     /// The positions of each module. A nested module comes after the one around it.
     let spans = ResizeArray<Pos * Pos * string>()
+    /// The names whose exports are being followed, to notice a circle.
+    let exporting = HashSet<string * string>()
     /// The modules in the root folder of the program itself, one of which has the function `main`.
     let top = HashSet<Module>()
     let mutable nextStart = 0
@@ -179,6 +183,7 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
               Names = Dictionary()
               Imports = Dictionary()
               Uses = HashSet()
+              Exports = HashSet()
               Items = [] }
 
         modules[path] <- Some m
@@ -251,7 +256,6 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
         let stop = file.Start + file.Text.Length + 1
         spans.Add((file.Start, stop, modulePath))
         this.Declare m items stop
-        if modulePath = "std" then m.Names["c"] <- { Found = InModule modules["std.c"].Value; IsPrivate = false }
         m
 
     /// Finds a module by its path from the root folder, and loads its file if that has not happened yet.
@@ -308,16 +312,20 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
             fail name.Pos $"`{name.Text}` is private to the module `{m.Path}`"
         | true, entry -> entry.Found
         | _ ->
+
+        match this.Exported m name.Text with
+        | Some found -> found
+        | None ->
             let isImported =
                 m.Items
                 |> List.exists (fun item ->
                     match item.Declaration with
-                    | Import(_, Some names) -> names |> List.exists (fun n -> n.Text = name.Text)
-                    | Import(path, None) -> (List.last path).Text = name.Text
+                    | Import(_, Some names, _) -> names |> List.exists (fun n -> n.Text = name.Text)
+                    | Import(path, None, _) -> (List.last path).Text = name.Text
                     | _ -> false)
 
             let hint =
-                if isImported then ". It only imports it, so import it from the module that declares it" else ""
+                if isImported then ". It only imports it, so import it from the module that declares it, or write `export import` there" else ""
 
             fail name.Pos $"the module `{m.Path}` has no `{name.Text}`{hint}"
 
@@ -327,7 +335,43 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
         | _, (true, found) -> Some found
         | _ -> m.Parent |> Option.bind (fun parent -> this.Lookup parent name)
 
-    member private this.Import (m: Module) (path: Name list) (names: Name list option) =
+    /// Finds a module by its path, or by the name under which another module exports it.
+    member private this.Resolve (user: Module) (root: Root) (names: string list) : Module option =
+        match this.Find root names with
+        | None when names.Length > 1 || (names.Length = 1 && root.Library.IsSome) ->
+            let last = names.Length - 1
+
+            match this.Resolve user root (List.truncate last names) with
+            | Some parent when not (parent.Names.ContainsKey names[last]) ->
+                match this.Exported parent names[last] with
+                | Some(InModule found) -> Some found
+                | _ -> None
+            | _ -> None
+        | found -> found
+
+    /// What a module exports under a name that it does not declare itself.
+    member private this.Exported (m: Module) (name: string) : Found option =
+        m.Items
+        |> List.tryPick (fun item ->
+            match item.Declaration with
+            | Import(path, None, true) when (List.last path).Text = name -> Some(path, None)
+            | Import(path, Some names, true) ->
+                names |> List.tryFind (fun n -> n.Text = name) |> Option.map (fun n -> path, Some n)
+            | _ -> None)
+        |> Option.map (fun (path, wanted) ->
+            let last = List.last path
+
+            if not (exporting.Add(m.Path, name)) then
+                fail last.Pos $"`{name}` is only exported in a circle, and no module declares it"
+
+            try
+                match wanted with
+                | None -> InModule(this.Target m path None)
+                | Some wanted -> this.Member m (this.Target m path (Some [ wanted ])) wanted
+            finally
+                exporting.Remove(m.Path, name) |> ignore)
+
+    member private this.Target (m: Module) (path: Name list) (names: Name list option) : Module =
         let first = path.Head
         let last = List.last path
 
@@ -339,26 +383,29 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
         let all = rest |> List.map _.Text
         let name = path |> List.map _.Text |> String.concat "."
 
-        let target =
-                match this.Find root all with
-                | Some found -> found
-                | None ->
-                    let isFolder = Directory.Exists(Path.Combine(Array.ofList (root.Folder :: all)))
+        match this.Resolve m root all with
+        | Some found -> found
+        | None ->
+            let isFolder = Directory.Exists(Path.Combine(Array.ofList (root.Folder :: all)))
 
-                    let hint =
-                        match List.rev path with
-                        | _ when isFolder -> $". The folder `{name}` has no file `index.cat`, so only the modules in it can be imported"
-                        | item :: (_ :: _ as before) when names.IsNone ->
-                            let before = List.rev before
+            let hint =
+                match List.rev path with
+                | _ when isFolder -> $". The folder `{name}` has no file `index.cat`, so only the modules in it can be imported"
+                | item :: (_ :: _ as before) when names.IsNone ->
+                    let before = List.rev before
 
-                            match this.Find root (before |> List.map _.Text |> List.skip (path.Length - rest.Length)) with
-                            | Some parent when parent.Names.ContainsKey item.Text ->
-                                let written = before |> List.map _.Text |> String.concat "."
-                                $". Write `import {written}.{{{item.Text}}}` to import a name from a module"
-                            | _ -> ""
-                        | _ -> ""
+                    match this.Find root (before |> List.map _.Text |> List.skip (path.Length - rest.Length)) with
+                    | Some parent when parent.Names.ContainsKey item.Text ->
+                        let written = before |> List.map _.Text |> String.concat "."
+                        $". Write `import {written}.{{{item.Text}}}` to import a name from a module"
+                    | _ -> ""
+                | _ -> ""
 
-                    fail last.Pos $"there is no module `{name}`{hint}"
+            fail last.Pos $"there is no module `{name}`{hint}"
+
+    member private this.Import (m: Module) (path: Name list) (names: Name list option) isExported =
+        let last = List.last path
+        let target = this.Target m path names
 
         // A private module cannot be imported from outside.
         let rec checkPrivate (inner: Module) =
@@ -373,16 +420,42 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
         checkPrivate target
         m.Uses.Add target.Path |> ignore
 
+        if isExported then
+            m.Exports.Add target.Path |> ignore
+
+            // Otherwise the same path would mean two modules.
+            if names.IsNone && m.Parent.IsNone then
+                let own = if m.Root.Library.IsSome then List.tail (List.ofArray (m.Path.Split '.')) else List.ofArray (m.Path.Split '.')
+
+                match this.Find m.Root (own @ [ last.Text ]) with
+                | Some other when other <> target ->
+                    fail last.Pos $"there are two modules `{m.Path}.{last.Text}`: this one and a file"
+                | _ -> ()
+
         let add (name: Name) found =
             if m.Names.ContainsKey name.Text then
                 fail name.Pos $"`{name.Text}` is already declared in this module"
 
-            if not (m.Imports.TryAdd(name.Text, found)) then
+            let isSame (other: Found) =
+                match other, found with
+                | Declared a, Declared b -> a = b
+                | InModule a, InModule b -> a.Path = b.Path
+                | _ -> false
+
+            // Two paths can lead to the same declaration, because modules can export it.
+            if not (m.Imports.TryAdd(name.Text, found)) && not (isSame m.Imports[name.Text]) then
                 fail name.Pos $"`{name.Text}` is already imported"
 
         match names with
         | None -> add last (InModule target)
-        | Some names -> for name in names do attempt (fun () -> add name (this.Member m target name))
+        | Some names ->
+            for name in names do
+                attempt (fun () ->
+                    let found = this.Member m target name
+
+                    match target.Names.TryGetValue name.Text with
+                    | true, entry when isExported && entry.IsPrivate -> fail name.Pos $"`{name.Text}` is private, so it cannot be exported"
+                    | _ -> add name found)
 
     /// Imports can load more modules, so this also goes through the ones that it adds.
     member this.ImportAll() =
@@ -393,7 +466,8 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
 
             for item in m.Items do
                 match item.Declaration with
-                | Import(path, names) -> attempt (fun () -> this.Import m path names)
+                | Import(path, _, true) when item.IsPrivate -> errors.Add { Pos = item.Pos; Message = "an import cannot be both private and exported" }
+                | Import(path, names, isExported) -> attempt (fun () -> this.Import m path names isExported)
                 | _ -> ()
 
             next <- next + 1
@@ -757,7 +831,17 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
                     match modules.TryGetValue path with
                     | true, Some m ->
                         let around = match m.Parent with Some parent -> find parent.Path | None -> Set.empty
-                        Set.union around (set m.Uses) |> Set.add path
+                        let seen = HashSet<string>()
+
+                        // An export also passes on the methods of the module that it names.
+                        let rec add path =
+                            if seen.Add path then
+                                match modules.TryGetValue path with
+                                | true, Some used -> Seq.iter add used.Exports
+                                | _ -> ()
+
+                        Seq.iter add m.Uses
+                        Set.union around (set seen) |> Set.add path
                     | _ -> Set.empty
 
                 visible[path] <- found

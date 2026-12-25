@@ -1,0 +1,5 @@
+import shapes.{hidden, Square, first, lost}   // error: the module `shapes` has no `lost`. It only imports it, so import it from the module that declares it, or write `export import` there
+import shapes.Square                          // error: there is no module `shapes.Square`. Write `import shapes.{Square}` to import a name from a module
+export fn wrong() {}                          // error: unexpected fn, expected import
+
+fn main() {}

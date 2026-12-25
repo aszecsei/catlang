@@ -1,0 +1,100 @@
+// Sorting a slice in place.
+
+implement<T: Comparable> []T {
+    fn sort(self) { self.sort_by(e => e) }
+}
+implement<T> []T {
+    fn sort_by<K: Comparable, F: fn(T) -> K>(self, key: F) {
+        // Quicksort takes at most about 2 log2(n) steps, unless the order of the elements is very unlucky.
+        var steps = 0
+        var n = self.len()
+        while n > 0 {
+            n /= 2
+            steps += 2
+        }
+        quick_sort(self, &key, steps)
+    }
+}
+
+private fn swap<T>(items: []T, i: usize, j: usize) {
+    let old = items[i]
+    items[i] = items[j]
+    items[j] = old
+}
+
+private fn quick_sort<T, K: Comparable, F: fn(T) -> K>(all: []T, key: *const F, steps: i32) -> () {
+    var items = all
+    var remaining = steps
+    while items.len() > 16 {
+        if remaining == 0 { return heap_sort(items, key) }
+        remaining -= 1
+
+        // The pivot is the middle one of three elements. It ends up at the start.
+        let last = items.len() - 1
+        let middle = last / 2
+        if (*key)(items[middle]) < (*key)(items[0]) { swap(items, middle, 0) }
+        if (*key)(items[last]) < (*key)(items[0]) { swap(items, last, 0) }
+        if (*key)(items[last]) < (*key)(items[middle]) { swap(items, last, middle) }
+        swap(items, 0, middle)
+        let pivot = (*key)(items[0])
+
+        var i: usize = 1
+        var j = last
+        while true {
+            while i <= j && (*key)(items[i]) < pivot { i += 1 }
+            while i <= j && pivot < (*key)(items[j]) { j -= 1 }
+            if i >= j { break }
+            swap(items, i, j)
+            i += 1
+            j -= 1
+        }
+        swap(items, 0, j)
+
+        // The smaller part is sorted first, so that the calls do not become deep.
+        let before = items[..j]
+        let after = items[j + 1..]
+        if before.len() < after.len() {
+            quick_sort(before, key, remaining)
+            items = after
+        } else {
+            quick_sort(after, key, remaining)
+            items = before
+        }
+    }
+
+    for i in 1..items.len() {
+        let item = items[i]
+        let item_key = (*key)(item)
+        var j = i
+        while j > 0 && item_key < (*key)(items[j - 1]) {
+            items[j] = items[j - 1]
+            j -= 1
+        }
+        items[j] = item
+    }
+}
+
+private fn heap_sort<T, K: Comparable, F: fn(T) -> K>(items: []T, key: *const F) {
+    var i = items.len() / 2
+    while i > 0 {
+        i -= 1
+        sift_down(items, i, key)
+    }
+    var end = items.len()
+    while end > 1 {
+        end -= 1
+        swap(items, 0, end)
+        sift_down(items[..end], 0, key)
+    }
+}
+
+private fn sift_down<T, K: Comparable, F: fn(T) -> K>(items: []T, start: usize, key: *const F) {
+    var parent = start
+    while parent * 2 + 1 < items.len() {
+        var child = parent * 2 + 1
+        if child + 1 < items.len() && (*key)(items[child]) < (*key)(items[child + 1]) { child += 1 }
+        if !((*key)(items[parent]) < (*key)(items[child])) { return }
+        swap(items, parent, child)
+        parent = child
+    }
+}

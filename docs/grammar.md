@@ -64,7 +64,7 @@ declaration = import / module / function / struct / enum / type-alias / interfac
 annotation = '@' NAME ('(' annotation-arg (',' annotation-arg)* ')')? NL?
 annotation-arg = NAME / INT / STRING
 
-import = 'import' path ('.' '{' NL* NAME (comma-or-nl NAME)* comma-or-nl? '}')?
+import = 'export'? 'import' path ('.' '{' NL* NAME (comma-or-nl NAME)* comma-or-nl? '}')?
 module = 'module' NAME '{' seps? (item (seps item)*)? seps? '}'
 path = NAME ('.' NAME)*
 comma-or-nl = ',' NL* / NL+

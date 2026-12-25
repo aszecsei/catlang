@@ -1,0 +1,224 @@
+import list.{List}
+import math.{min}
+
+// A string has the same parts as a slice of bytes. The caller knows that the bytes are valid UTF-8.
+private fn text_from(bytes: []const u8) -> string { *(&bytes as! *const string) }
+
+private fn is_space(b: u8) -> bool { b == 32 || b >= 9 && b <= 13 }
+
+implement string {
+    fn from_utf8(bytes: []const u8) -> ?string {
+        var i: usize = 0
+        while i < bytes.len() {
+            let first = u32(bytes[i])
+            i += 1
+            if first < 0x80 { continue }
+
+            // How many bytes follow, and the smallest code point that needs so many.
+            let (count, smallest, start) = match first {
+                case 0xC2..=0xDF => (1, u32(0x80), first & 0x1F)
+                case 0xE0..=0xEF => (2, u32(0x800), first & 0x0F)
+                case 0xF0..=0xF4 => (3, u32(0x10000), first & 0x07)
+                default => return .None
+            }
+            var code = start
+            for _ in 0..count {
+                if i == bytes.len() || bytes[i] & 0xC0 != 0x80 { return .None }
+                code = code << 6 | u32(bytes[i]) & 0x3F
+                i += 1
+            }
+            if code < smallest || code > 0x10FFFF || code >= 0xD800 && code <= 0xDFFF { return .None }
+        }
+        text_from(bytes)
+    }
+
+    fn trim(self) -> string {
+        let bytes = self.bytes()
+        var start: usize = 0
+        var end = bytes.len()
+        while start < end && is_space(bytes[start]) { start += 1 }
+        while end > start && is_space(bytes[end - 1]) { end -= 1 }
+        text_from(bytes[start..end])
+    }
+
+    fn lines(self) -> Lines { Lines { rest: self.bytes() } }
+
+    fn split(self, separator: char) -> Split {
+        var split = Split { rest: self.bytes(), separator: default(), length: 0, is_done: false }
+        var writer = BufferWriter { buffer: split.separator[..], used: 0 }
+        separator.display(&writer)
+        split.length = writer.used
+        split
+    }
+
+    /// The text and a zero byte. The caller frees the slice.
+    fn to_c_string(self, a: dyn Allocator = default()) -> []u8 {
+        let bytes = self.bytes()
+        let copy = a.create_slice_uninit<u8>(bytes.len() + 1)
+        for i in 0..bytes.len() { copy[i] = bytes[i] }
+        copy[bytes.len()] = 0
+        copy
+    }
+}
+
+struct Lines { private rest: []const u8 }
+struct Split { private rest: []const u8, private separator: [4]u8, private length: usize, private is_done: bool }
+
+implement Iterator for Lines {
+    type Item = string
+    fn next(self: *Self) -> ?string {
+        let bytes = self.rest
+        if bytes.len() == 0 { return .None }
+        var end: usize = 0
+        while end < bytes.len() && bytes[end] != 10 { end += 1 }
+        self.rest = bytes[min(end + 1, bytes.len())..]
+
+        // Windows ends a line with two characters, the first of which is a carriage return.
+        if end < bytes.len() && end > 0 && bytes[end - 1] == 13 { end -= 1 }
+        text_from(bytes[..end])
+    }
+}
+implement Iterator for Split {
+    type Item = string
+    fn next(self: *Self) -> ?string {
+        if self.is_done { return .None }
+        let bytes = self.rest
+        let separator: []const u8 = self.separator[..self.length]
+        var end: usize = 0
+        while end + self.length <= bytes.len() {
+            if bytes[end..end + self.length] == separator {
+                self.rest = bytes[end + self.length..]
+                return text_from(bytes[..end])
+            }
+            end += 1
+        }
+        self.is_done = true
+        text_from(bytes)
+    }
+}
+
+private struct BufferWriter { buffer: []u8, used: usize }
+implement Writer for BufferWriter {
+    fn write(self: *Self, text: string) {
+        for b in text.bytes() {
+            self.buffer[self.used] = b
+            self.used += 1
+        }
+    }
+}
+private struct LengthWriter { length: usize }
+implement Writer for LengthWriter {
+    fn write(self: *Self, text: string) { self.length += text.bytes().len() }
+}
+
+implement<T: Display> T {
+    /// The text of a value, in memory of its own. The caller frees `text.bytes()`.
+    fn to_string(self: *const Self, a: dyn Allocator = default()) -> string {
+        var counter = LengthWriter { length: 0 }
+        self.display(&counter)
+        var writer = BufferWriter { buffer: a.create_slice_uninit<u8>(counter.length), used: 0 }
+        self.display(&writer)
+        text_from(writer.buffer)
+    }
+}
+
+// The bytes always end with a zero byte, unless nothing was written yet.
+struct StringBuilder { private bytes: List<u8> }
+
+implement StringBuilder {
+    fn init(a: dyn Allocator = default()) -> StringBuilder { StringBuilder { bytes: List<u8>.init(a) } }
+    fn free(self: *Self) { self.bytes.free() }
+    fn len(self: *const Self) -> usize { if self.bytes.len() == 0 { 0 } else { self.bytes.len() - 1 } }
+    fn text(self: *const Self) -> string { text_from(self.bytes.items()[..self.len()]) }
+    fn c_text(self: *const Self) -> *const u8 { if self.len() == 0 { c"" } else { self.bytes.items().ptr() } }
+    fn clear(self: *Self) { self.bytes.clear() }
+}
+implement Writer for StringBuilder {
+    fn write(self: *Self, text: string) {
+        _ = self.bytes.pop()
+        for b in text.bytes() { self.bytes.push(b) }
+        self.bytes.push(0)
+    }
+}
+
+// --- Parsing ---
+
+extern "C" {
+    private fn strtof(text: *const u8, end: ?*()) -> f32
+    private fn strtod(text: *const u8, end: ?*()) -> f64
+}
+
+private fn parse_digits(digits: []const u8) -> ?u64 {
+    if digits.len() == 0 { return .None }
+    var result: u64 = 0
+    for b in digits {
+        if b < 48 || b > 57 { return .None }
+        let digit = u64(b - 48)
+        if result > (~u64(0) - digit) / 10 { return .None }
+        result = result * 10 + digit
+    }
+    result
+}
+private fn parse_unsigned(text: string) -> ?u64 { parse_digits(text.bytes()) }
+private fn parse_signed(text: string) -> ?i64 {
+    let bytes = text.bytes()
+    if bytes.len() == 0 || bytes[0] != 45 { return parse_digits(bytes)? as i64 }
+    let size = parse_digits(bytes[1..])?
+    if size > u64(1) << 63 { return .None }
+    i64.wrap(0 -% size)
+}
+
+implement i8 { fn parse(text: string) -> ?i8 { parse_signed(text)? as i8 } }
+implement i16 { fn parse(text: string) -> ?i16 { parse_signed(text)? as i16 } }
+implement i32 { fn parse(text: string) -> ?i32 { parse_signed(text)? as i32 } }
+implement i64 { fn parse(text: string) -> ?i64 { parse_signed(text)? as i64 } }
+implement u8 { fn parse(text: string) -> ?u8 { parse_unsigned(text)? as u8 } }
+implement u16 { fn parse(text: string) -> ?u16 { parse_unsigned(text)? as u16 } }
+implement u32 { fn parse(text: string) -> ?u32 { parse_unsigned(text)? as u32 } }
+implement u64 { fn parse(text: string) -> ?u64 { parse_unsigned(text)? as u64 } }
+implement usize { fn parse(text: string) -> ?usize { parse_unsigned(text)? as usize } }
+
+implement f32 { fn parse(text: string) -> ?f32 { with_c_number(text, strtof) } }
+implement f64 { fn parse(text: string) -> ?f64 { with_c_number(text, strtod) } }
+
+private fn count_digits(bytes: []const u8) -> usize {
+    var count: usize = 0
+    while count < bytes.len() && bytes[count] >= 48 && bytes[count] <= 57 { count += 1 }
+    count
+}
+
+// C accepts more than CatLang, such as spaces and hexadecimal digits.
+private fn is_number(text: string) -> bool {
+    var rest = text.bytes()
+    if rest.len() > 0 && rest[0] == 45 { rest = rest[1..] }
+    let whole = count_digits(rest)
+    if whole == 0 { return false }
+    rest = rest[whole..]
+    if rest.len() > 0 && rest[0] == 46 {
+        let decimals = count_digits(rest[1..])
+        if decimals == 0 { return false }
+        rest = rest[1 + decimals..]
+    }
+    if rest.len() > 0 && (rest[0] == 101 || rest[0] == 69) {
+        rest = rest[1..]
+        if rest.len() > 0 && (rest[0] == 43 || rest[0] == 45) { rest = rest[1..] }
+        let digits = count_digits(rest)
+        if digits == 0 { return false }
+        rest = rest[digits..]
+    }
+    rest.len() == 0
+}
+
+private fn with_c_number<T>(text: string, convert: extern "C" fn(*const u8, ?*()) -> T) -> ?T {
+    if !is_number(text) { return .None }
+    let bytes = text.bytes()
+    var buffer: [64]u8 = default()
+    if bytes.len() < buffer.len() {
+        for i in 0..bytes.len() { buffer[i] = bytes[i] }
+        return convert(&buffer[0], .None)
+    }
+    let a: dyn Allocator = default()
+    let copy = text.to_c_string(a)
+    defer a.free_slice(copy)
+    convert(copy.ptr(), .None)
+}
