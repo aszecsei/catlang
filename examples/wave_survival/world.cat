@@ -1,0 +1,134 @@
+import std.{Handle, HashMap, List, Pool, Random}
+import entities.{Enemy, EnemyKind, HEIGHT, Missile, Player, WIDTH}
+import vec2.{Vec2}
+import waves.{Wave}
+
+let RELOAD_TIME = 0.35
+
+struct World {
+    player: Player
+    enemies: Pool<Enemy>
+    missiles: Pool<Missile>
+    kills: HashMap<EnemyKind, i32>
+    score: u32 = 0
+
+    waves: List<Wave>
+    wave: usize = 0
+    private spawned: usize = 0
+    private spawn_timer: f32 = 0.0
+    private rng: Random
+}
+
+implement World {
+    /// The world owns `waves` from here on, and frees them.
+    fn init(waves: List<Wave>, rng: Random) -> World {
+        World {
+            player: Player.at(Vec2 { x: f32(WIDTH) / 2.0, y: f32(HEIGHT) / 2.0 })
+            enemies: Pool<Enemy>.init()
+            missiles: Pool<Missile>.init()
+            kills: HashMap<EnemyKind, i32>.init()
+            waves
+            rng
+        }
+    }
+
+    fn free(self: *Self) {
+        self.enemies.free()
+        self.missiles.free()
+        self.kills.free()
+        self.waves.free()
+    }
+
+    fn is_over(self: *const Self) -> bool {
+        self.player.health <= 0 || self.wave >= self.waves.len()
+    }
+
+    fn update(self: *Self, dt: f32) {
+        self.player.steer(dt)
+        self.spawn_enemies(dt)
+        self.fire(dt)
+        self.update_missiles(dt)
+        self.update_enemies(dt)
+    }
+
+    private fn spawn_enemies(self: *Self, dt: f32) {
+        if self.is_over() { return }
+        let wave = self.waves[self.wave]
+
+        if self.spawned == wave.count {
+            // the next wave starts when every enemy of this one is gone
+            if self.enemies.len() == 0 {
+                self.wave += 1
+                self.spawned = 0
+            }
+            return
+        }
+
+        self.spawn_timer -= dt
+        if self.spawn_timer <= 0.0 {
+            _ = self.enemies.add(Enemy.spawn(wave.kind, random_edge(&self.rng)))
+            self.spawned += 1
+            self.spawn_timer = wave.delay
+        }
+    }
+
+    private fn fire(self: *Self, dt: f32) {
+        self.player.reload -= dt
+        if self.player.reload > 0.0 { return }
+
+        if let target = self.nearest_enemy(self.player.position) {
+            _ = self.missiles.add(Missile.at(self.player.position, target))
+            self.player.reload = RELOAD_TIME
+        }
+    }
+
+    private fn update_missiles(self: *Self, dt: f32) {
+        for (h, missile) in self.missiles.entries() {
+            if let enemy = self.enemies.get_ref(missile.target) {
+                missile.move(enemy.position - missile.position, dt)
+                if missile.touches(&enemy.body) {
+                    enemy.health -= 1
+                    if enemy.health <= 0 { self.kill(missile.target) }
+                    _ = self.missiles.remove(h)
+                }
+            } else if let target = self.nearest_enemy(missile.position) {
+                missile.target = target
+            } else {
+                _ = self.missiles.remove(h)
+            }
+        }
+    }
+
+    private fn update_enemies(self: *Self, dt: f32) {
+        for (h, enemy) in self.enemies.entries() {
+            enemy.move(self.player.position - enemy.position, dt)
+            if enemy.touches(&self.player.body) {
+                self.player.health -= 1
+                _ = self.enemies.remove(h)
+            }
+        }
+    }
+
+    private fn kill(self: *Self, target: Handle<Enemy>) {
+        let enemy = self.enemies.remove(target)!
+        self.score += enemy.kind.points()
+        *self.kills.get_or_add(enemy.kind, 0) += 1
+    }
+
+    private fn nearest_enemy(self: *const Self, from: Vec2) -> ?Handle<Enemy> {
+        let (nearest, _) = self.enemies.entries()
+            .min_by(((_, enemy)) => (enemy.position - from).length())?
+        nearest
+    }
+}
+
+private fn random_edge(rng: *Random) -> Vec2 {
+    let x = rng.float() * f32(WIDTH)
+    let y = rng.float() * f32(HEIGHT)
+    match rng.range(0..4) {
+        case 0 => Vec2 { x, y: 0.0 }
+        case 1 => Vec2 { x, y: f32(HEIGHT) }
+        case 2 => Vec2 { x: 0.0, y }
+        default => Vec2 { x: f32(WIDTH), y }
+    }
+}

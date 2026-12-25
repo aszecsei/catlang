@@ -1,0 +1,79 @@
+import std.{Instant, IoError, Random, StringBuilder, Thread, args, print}
+import entities.{HEIGHT, WIDTH}
+import raylib
+import raylib.{Color}
+import waves.{Progress, WaveError, load_waves}
+import world.{World}
+
+let INK = Color { r: 230, g: 230, b: 235 }
+let NIGHT = Color { r: 20, g: 22, b: 35 }
+
+/// Usage: `wave_survival [seed]`. The same seed gives the same enemies.
+fn main() -> Result<(), IoError | WaveError> {
+    let rng = if let seed = seed_argument() { Random.from_seed(seed) } else { Random.from_system() }
+
+    var hud = StringBuilder.init()
+    defer hud.free()
+
+    raylib.InitWindow(WIDTH, HEIGHT, c"Wave Survival")
+    defer raylib.CloseWindow()
+    raylib.SetTargetFPS(60)
+
+    var progress = Progress {}
+    let loader = Thread.start([&progress] () => load_waves("waves/night.txt", &progress))
+    while !loader.is_finished() { draw_loading_screen(progress.waves_so_far(), &hud) }
+    let waves = loader.join()?
+
+    var world = World.init(waves, rng)
+    defer world.free()
+
+    let start = Instant.now()
+    while !raylib.WindowShouldClose() && !world.is_over() {
+        world.update(raylib.GetFrameTime())
+        draw(&world, &hud)
+    }
+
+    let time = (Instant.now() - start).seconds()
+    print(f"Score {world.score} in {time:.1} seconds")
+
+    // the kind that was destroyed most often comes first
+    var kills = world.kills.iter().to_list()
+    defer kills.free()
+    kills.items().sort_by(((_, count)) => -count)
+    for (kind, count) in kills { print(f"{kind:<8} {count}") }
+}
+
+private fn seed_argument() -> ?u64 {
+    var words = args()
+    u64.parse(words.next()?)
+}
+
+private fn draw_loading_screen(waves: usize, hud: *StringBuilder) {
+    raylib.BeginDrawing()
+    defer raylib.EndDrawing()
+
+    raylib.ClearBackground(NIGHT)
+    hud.clear()
+    f"Loading: {waves} waves".display(hud)
+    draw_hud(hud)
+}
+
+private fn draw(world: *const World, hud: *StringBuilder) {
+    raylib.BeginDrawing()
+    defer raylib.EndDrawing()
+
+    raylib.ClearBackground(NIGHT)
+    world.player.draw(Color { r: 120, g: 200, b: 255 })
+    for &enemy in world.enemies { enemy.draw(Color { r: 230, g: 90, b: 90 }) }
+    for &missile in world.missiles { missile.draw(Color { r: 255, g: 220, b: 120 }) }
+
+    hud.clear()
+    f"Wave {world.wave + 1}/{world.waves.len()}  Score {world.score}".display(hud)
+    f"  Health {world.player.health}".display(hud)
+    if world.enemies.len() == 0 { hud.write("  Get ready!") }
+    draw_hud(hud)
+}
+
+private fn draw_hud(hud: *const StringBuilder) {
+    raylib.DrawText(hud.c_text(), 10, 10, 20, INK)
+}

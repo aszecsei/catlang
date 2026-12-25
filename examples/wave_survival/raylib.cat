@@ -1,0 +1,26 @@
+import std.c
+import vec2.{Vec2}
+
+@layout(c)
+struct Color { r: u8, g: u8, b: u8, a: u8 = 255 }
+
+let KEY_RIGHT: c.int = 262
+let KEY_LEFT: c.int = 263
+let KEY_DOWN: c.int = 264
+let KEY_UP: c.int = 265
+
+@link("raylib")
+extern "C" {
+    fn InitWindow(width: c.int, height: c.int, title: *const u8)
+    fn CloseWindow()
+    fn WindowShouldClose() -> bool
+    fn SetTargetFPS(fps: c.int)
+    fn GetFrameTime() -> f32
+    fn IsKeyDown(key: c.int) -> bool
+    fn GetRandomValue(min: c.int, max: c.int) -> c.int
+    fn BeginDrawing()
+    fn EndDrawing()
+    fn ClearBackground(color: Color)
+    fn DrawCircleV(center: Vec2, radius: f32, color: Color)
+    fn DrawText(text: *const u8, x: c.int, y: c.int, size: c.int, color: Color)
+}

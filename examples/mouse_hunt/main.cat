@@ -1,4 +1,4 @@
-import std.{Arena, IoError}
+import std.{Arena, IoError, print}
 import entities.{Drawable, WIDTH, HEIGHT, draw_all}
 import level.{Level, LevelError, load_level}
 import raylib

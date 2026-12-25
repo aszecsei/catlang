@@ -394,6 +394,7 @@ The value before a `.` is converted between a value and a pointer as needed:
 
 - If a method expects a pointer and `x` is a variable that holds a value, `x.f()` means `(&x).f()`.
 - If `p` is a pointer, `p.field` and `p.f()` use the value that `p` points to.
+- If a method expects a `*const Self` and `x` is a value that has no variable of its own, the method receives a pointer to a copy in [temporary storage](#temporary-storage).
 
 ```
 var player = Player { health: 50 }
@@ -401,6 +402,15 @@ let p = &player
 
 player.heal(10)  // heal takes a *Self, so this means (&player).heal(10)
 p.health         // the health field of player
+```
+
+The last rule allows a call such as `f"line {n}".display(out)`. It does not apply to a method that expects a `*Self`, because the change would be lost with the temporary copy. Such a value needs a variable first:
+
+```
+args().next()       // error: next changes the iterator
+
+var words = args()
+words.next()        // allowed
 ```
 
 The rules for `const` still apply. If `player` is declared with `let`, its address is a `*const Player`, and calling a method that expects a `*Player` is a compile error.
@@ -851,7 +861,7 @@ implement Equal for Entity {  // written by hand
 | `Equal` | `==` and `!=` | every field is equal |
 | `Comparable` | `<`, `<=`, `>`, `>=` | compares the fields in the order in which they are declared |
 | `Hash` | hashing | combines the hashes of every field |
-| `Display` | conversion to text | the name of the type and every field |
+| `Display` | conversion to text | the name of the type and every field; for an enum, the name of the variant and its contents, if it has any |
 | `Default` | `default()` | the default value of each field, or the `Default` of its type if the field has none |
 
 The type of every field must implement the interface, except that `Default` does not require this of a field that has a default value. Otherwise the request is a compile error. For an enum, the automatic `Default` is the first variant that is declared. If that variant carries data, the type of each value in it must implement `Default`, or have a default value if it is a named field. For an enum, two values are equal if they hold the same variant and its contents are equal. A variant that is declared earlier is ordered before one that is declared later.
@@ -1011,6 +1021,13 @@ e => e.is_alive()
 () => { score_changed() }
 ```
 
+A parameter can be a pattern, as in a [declaration](#destructuring). A tuple pattern has its own parentheses, inside those of the parameter list:
+
+```
+(a, b) => a + b     // two parameters
+((a, b)) => a + b   // one parameter, which is a tuple
+```
+
 A closure stores its captures in the closure value itself, in the same way that a struct stores its fields. Creating a closure does not allocate memory.
 
 Each closure has its own type, because different closures store different captures. Code that accepts a closure uses the same two mechanisms as for any interface:
@@ -1128,7 +1145,7 @@ Two conversions produce a reference to a value that has no variable of its own:
 - A value of type `T` converts to `dyn const I`, if `T` implements the interface `I`. The result refers to a copy of the value.
 - An array literal converts to a slice. The result refers to the array.
 
-The copy or the array is kept in temporary storage until the enclosing block ends. For a global variable, it is kept until the program ends. These conversions are automatic in only two places:
+The copy or the array is kept in temporary storage until the enclosing block ends. For a global variable, it is kept until the program ends. A method call on a value without a variable uses the same storage (see [Pointers and the Dot](#pointers-and-the-dot)). The two conversions are automatic in only two places:
 
 - an argument of a function call
 - the starting value of a variable, local or global
@@ -2321,6 +2338,14 @@ Because `for` is shorthand for calls to `next`, it works with lists, trees, hash
 ### Tuples for small groups
 
 A function that returns two values, or a loop that needs an index with each element, would otherwise need a struct for each combination. Tuples cover these cases, and unit is then the tuple with no elements instead of a special type. The cost is that the elements have no names, so a tuple can be used where a struct would be clearer.
+
+### Method calls on temporary values
+
+A formatted literal is often displayed at once, and a variable for it would only add a line. A method that takes a `*const Self` cannot change the value, so it makes no difference that it receives a copy. A method that takes a `*Self` could change it, and the change would be lost without warning, so that call is an error. The cost is that a method can return a pointer into the temporary copy, which dangles after the block ends.
+
+### Tuples are not split into parameters
+
+`(a, b) => ...` always has two parameters, and `((a, b)) => ...` always has one. If a tuple were split automatically, the meaning of a closure would depend on the function that it is passed to. The cost is a second pair of parentheses.
 
 ### Unit as an ordinary type
 

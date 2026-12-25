@@ -1,0 +1,93 @@
+import std.{Handle, clamp}
+import raylib
+import raylib.{Color}
+import vec2.{Vec2}
+
+let WIDTH = 800
+let HEIGHT = 600
+
+/// What every moving thing has. Other types embed it.
+struct Body { position: Vec2, radius: f32, speed: f32 }
+
+implement Body {
+    fn move(self: *Self, direction: Vec2, dt: f32) {
+        let next = self.position + direction.normalized() * self.speed * dt
+        self.position = Vec2 {
+            x: clamp(next.x, 0.0, f32(WIDTH))
+            y: clamp(next.y, 0.0, f32(HEIGHT))
+        }
+    }
+
+    fn touches(self: *const Self, other: *const Body) -> bool {
+        (self.position - other.position).length() < self.radius + other.radius
+    }
+
+    fn draw(self: *const Self, color: Color) {
+        raylib.DrawCircleV(self.position, self.radius, color)
+    }
+}
+
+struct Player { embed body: Body, health: i32 = 5, reload: f32 = 0.0 }
+
+implement Player {
+    fn at(position: Vec2) -> Player {
+        Player { body: Body { position, radius: 14.0, speed: 220.0 } }
+    }
+
+    fn steer(self: *Self, dt: f32) {
+        var direction = Vec2 {}
+        if raylib.IsKeyDown(raylib.KEY_RIGHT) { direction.x += 1.0 }
+        if raylib.IsKeyDown(raylib.KEY_LEFT) { direction.x -= 1.0 }
+        if raylib.IsKeyDown(raylib.KEY_DOWN) { direction.y += 1.0 }
+        if raylib.IsKeyDown(raylib.KEY_UP) { direction.y -= 1.0 }
+        self.move(direction, dt)
+    }
+}
+
+enum EnemyKind { Grunt, Runner, Tank }
+
+implement Equal for EnemyKind
+implement Hash for EnemyKind
+
+implement Display for EnemyKind
+
+implement EnemyKind {
+    fn parse(text: string) -> ?EnemyKind {
+        match text {
+            case "grunt" => EnemyKind.Grunt
+            case "runner" => EnemyKind.Runner
+            case "tank" => EnemyKind.Tank
+            default => .None
+        }
+    }
+
+    fn points(self) -> u32 {
+        match self {
+            case .Grunt => 10
+            case .Runner => 15
+            case .Tank => 50
+        }
+    }
+}
+
+struct Enemy { embed body: Body, kind: EnemyKind, health: i32 }
+
+implement Enemy {
+    fn spawn(kind: EnemyKind, position: Vec2) -> Enemy {
+        let (radius, speed, health) = match kind {
+            case .Grunt => (10.0, 60.0, 2)
+            case .Runner => (7.0, 120.0, 1)
+            case .Tank => (18.0, 35.0, 8)
+        }
+        Enemy { body: Body { position, radius, speed }, kind, health }
+    }
+}
+
+/// Follows its target, which can be removed while the missile is in flight.
+struct Missile { embed body: Body, target: Handle<Enemy> }
+
+implement Missile {
+    fn at(position: Vec2, target: Handle<Enemy>) -> Missile {
+        Missile { body: Body { position, radius: 3.0, speed: 320.0 }, target }
+    }
+}

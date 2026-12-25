@@ -50,11 +50,19 @@ implement<I: Iterator> I {
     fn any<F: fn(I.Item) -> bool>(self, matches: F) -> bool
     fn all<F: fn(I.Item) -> bool>(self, matches: F) -> bool
     fn count(self) -> usize
+    fn min_by<K: Comparable, F: fn(I.Item) -> K>(self, key: F) -> ?I.Item
+    fn max_by<K: Comparable, F: fn(I.Item) -> K>(self, key: F) -> ?I.Item
     fn to_list(self, a: dyn Allocator = default()) -> List<I.Item>
 }
 ```
 
 Only `to_list` allocates. The functions in the first group do no work until an element is requested. `enumerate` gives pairs of an index and an element, and `zip` gives pairs of elements until one of the two iterators ends.
+
+`min_by` gives the element for which `key` gives the smallest value, and `max_by` the one for which it gives the largest. If several are equal, the first is used. If there are no elements, the result is `.None`:
+
+```
+let nearest = enemies.iter().min_by(e => distance(e, player))
+```
 
 Each function in the first group returns a struct that holds the original iterator. For example, `filter` is implemented like this:
 
@@ -74,6 +82,24 @@ implement<I: Iterator, F: fn(I.Item) -> bool> Iterator for Filter<I, F> {
 ```
 
 ## Collections
+
+### Sorting
+
+```
+implement<T: Comparable> []T {
+    fn sort(self)
+}
+implement<T> []T {
+    fn sort_by<K: Comparable, F: fn(T) -> K>(self, key: F)
+}
+```
+
+`sort` puts the elements in order, from the smallest to the largest. `sort_by` orders them by a value that `key` gives for each one. Neither allocates memory. The order of elements that are equal is not defined.
+
+```
+enemies.items().sort_by(e => e.health)      // lowest health first
+enemies.items().sort_by(e => -e.health)     // highest health first
+```
 
 ### List
 
@@ -151,6 +177,9 @@ implement<K: Hash + Equal, V> HashMap<K, V> {
     fn get_or_add(self: *Self, key: K, value: V) -> *V
     fn remove(self: *Self, key: K) -> ?V
     fn clear(self: *Self)
+
+    fn entries(self: *Self) -> MapEntries<K, V>              // pairs (K, *V)
+    fn entries(self: *const Self) -> MapConstEntries<K, V>   // pairs (K, *const V)
 }
 
 implement<K: Hash + Equal, V> Lookup<K> for HashMap<K, V> {
@@ -176,7 +205,11 @@ print(scores["Tom"] ?? 0)          // 4
 
 Adding a key can move every value, and pointers to them then dangle. A key that is a `string` or a slice is not copied, so its text must stay alive as long as the key is in the map.
 
-`for (key, value) in scores` goes through the entries. Their order is not defined.
+`for (key, value) in scores` goes through copies of the entries. `entries` gives a pointer to each value instead, so that the loop can change it. The order is not defined.
+
+```
+for (name, score) in scores.entries() { *score += 10 }
+```
 
 ### HashSet
 
@@ -230,7 +263,8 @@ implement<T> Pool<T> {
     fn remove(self: *Self, handle: Handle<T>) -> ?T
     fn clear(self: *Self)
 
-    fn handles(self: *const Self) -> PoolHandles<T>
+    fn entries(self: *Self) -> PoolEntries<T>              // pairs (Handle<T>, *T)
+    fn entries(self: *const Self) -> PoolConstEntries<T>   // pairs (Handle<T>, *const T)
 }
 
 implement<T> Lookup<Handle<T>> for Pool<T> {
@@ -255,11 +289,11 @@ A handle holds the number of a slot, and a count of how often that slot has been
 
 A pool grows when it is full, but an object does not move while it is in the pool. A pointer from `get_ref` therefore stays valid until that object is removed, or the pool is cleared or freed.
 
-`for e in enemies` and `for &e in enemies` go through the objects. Their order is not defined. `handles` goes through the handles, and the loop can remove the object of the current handle:
+`for e in enemies` and `for &e in enemies` go through the objects. Their order is not defined. `entries` gives the handle of each object and a pointer to it, and the loop can remove the current object:
 
 ```
-for h in enemies.handles() {
-    if enemies.get_ref(h)!.health <= 0 { _ = enemies.remove(h) }
+for (h, enemy) in enemies.entries() {
+    if enemy.health <= 0 { _ = enemies.remove(h) }
 }
 ```
 
@@ -296,6 +330,7 @@ implement StringBuilder {
 
     fn len(self: *const Self) -> usize
     fn text(self: *const Self) -> string
+    fn c_text(self: *const Self) -> *const u8
     fn clear(self: *Self)
 }
 
@@ -315,7 +350,7 @@ f"{score}, lives: {lives}".display(&line)
 draw_text(line.text())
 ```
 
-`len` is the length in bytes. `text` does not copy: the `string` that it returns dangles when more text is written, or when the builder is cleared or freed. `clear` removes the text and keeps the memory, so one builder can be used again in every frame.
+`len` is the length in bytes, without the zero byte that `c_text` uses. `text` gives the text as a `string`, and `c_text` gives it as a C string that ends with a zero byte. Neither copies the text. Their results dangle when more text is written, or when the builder is cleared or freed. `clear` removes the text and keeps the memory, so one builder can be used again in every frame.
 
 Functions take a `string`, and not a `StringBuilder`. There is no automatic conversion between them, so `text()` shows where a reference to the builder's memory is made.
 
@@ -500,6 +535,7 @@ implement<R> Thread<R> {
     fn try_start<F: fn() -> R>(body: F, a: dyn Allocator = default()) -> Result<Thread<R>, ThreadError>
     fn join(self) -> R
     fn detach(self)
+    fn is_finished(self: *const Self) -> bool
 }
 
 fn cpu_count() -> usize
@@ -514,6 +550,8 @@ let loader = Thread.start(() => load_level(path))
 draw_loading_screen()
 let level = loader.join()?
 ```
+
+`is_finished` does not wait. After it returns `true`, `join` returns at once.
 
 `detach` lets the thread run without anything waiting for it. A program must call either `join` or `detach` once for each thread. Debug builds report a thread for which it called neither.
 

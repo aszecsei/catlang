@@ -1,0 +1,70 @@
+import std.{IoError, List, Mutex, read_file}
+import entities.{EnemyKind}
+
+struct Wave { kind: EnemyKind, count: usize, delay: f32 }
+
+enum WaveError {
+    NotText
+    BadLine(usize)
+}
+
+implement Display for WaveError {
+    fn display(self: *const Self, out: dyn Writer) {
+        match *self {
+            case .NotText => out.write("the wave file is not a text file")
+            case .BadLine(n) => f"line {n} is not valid".display(out)
+        }
+    }
+}
+
+/// How far the loading thread has got. The main thread reads it to draw the loading screen.
+struct Progress {
+    private lock: Mutex = Mutex.init()
+    private waves: usize = 0
+}
+
+implement Progress {
+    fn waves_so_far(self: *Self) -> usize {
+        self.lock.with(() => self.waves)
+    }
+
+    private fn add_wave(self: *Self) {
+        self.lock.with(() => { self.waves += 1 })
+    }
+}
+
+/// Reads a wave file. Each line has the form `runner 12 0.5`: a kind of enemy,
+/// how many there are, and the seconds between them.
+fn load_waves(
+    path: string,
+    progress: *Progress,
+    a: dyn Allocator = default()
+) -> Result<List<Wave>, IoError | WaveError> {
+    let bytes = read_file(path, a)?
+    defer a.free_slice(bytes)
+
+    let text = match string.from_utf8(bytes) {
+        case .Some(t) => t
+        case .None => return .Err(WaveError.NotText)
+    }
+
+    var waves = List<Wave>.init(a)
+    errdefer waves.free()
+
+    for (i, line) in text.lines().enumerate() {
+        match parse_line(line) {
+            case .Some(wave) => waves.push(wave)
+            case .None => return .Err(WaveError.BadLine(i + 1))
+        }
+        progress.add_wave()
+    }
+    waves
+}
+
+private fn parse_line(line: string) -> ?Wave {
+    var words = line.split(' ')
+    let kind = EnemyKind.parse(words.next()?)?
+    let count = usize.parse(words.next()?)?
+    let delay = f32.parse(words.next()?)?
+    Wave { kind, count, delay }
+}

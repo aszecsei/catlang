@@ -306,6 +306,7 @@ ACCEPT = [
     "if x! != y { }",
     "let s = items[..8]; let t = items[8..]; let u = items[..=n]",
     "fn inner() { }",
+    "let a = xs.min_by(((_, e)) => e.health)?",
 ]
 REJECT = [
     "match x { case .A => y = 1 }",
