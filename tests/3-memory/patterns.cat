@@ -1,0 +1,36 @@
+import std.{print}
+
+enum Shape { Circle { radius: i32 }, Box(i32, i32), Empty }
+
+implement Shape {
+    fn grow(self: *Self) {
+        match *self {
+            case .Circle { radius: &r } => { *r += 1 }
+            case .Box(&w, h) => { *w += h }
+            case .Empty => {}
+        }
+    }
+    fn size(self: *const Self) -> i32 {
+        match *self {
+            case .Circle { radius } => radius
+            case .Box(w, h) => w * h
+            case .Empty => 0
+        }
+    }
+}
+
+fn main() {
+    var shapes: [3]Shape = [.Circle { radius: 1 }, .Box(2, 3), .Empty]
+    for &s in shapes { s.grow() }
+    for s in shapes { print(s.size()) }
+    //> 2
+    //> 15
+    //> 0
+
+    if let .Box(_, &h) = shapes[1] { *h = 100 }
+    print(shapes[1].size())      //> 500
+
+    var pair = (1, 2)
+    match pair { case (&a, b) => { *a = b } }
+    print(pair.0)                //> 2
+}

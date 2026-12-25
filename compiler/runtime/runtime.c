@@ -41,6 +41,23 @@ _Noreturn static void cat_fail(int line, const char *message) {
     cat_panic(line, (cat_string){(const uint8_t *)message, strlen(message)});
 }
 
+_Noreturn static void cat_fail_index(int line, size_t index, size_t length) {
+    char text[100];
+    snprintf(text, sizeof text, "index %llu is out of bounds for the length %llu", (unsigned long long)index,
+             (unsigned long long)length);
+    cat_fail(line, text);
+}
+
+_Noreturn static void cat_fail_range(int line, size_t start, size_t stop, size_t length) {
+    char text[140];
+    snprintf(text, sizeof text, "the range from %llu to %llu is out of bounds for the length %llu",
+             (unsigned long long)start, (unsigned long long)stop, (unsigned long long)length);
+    cat_fail(line, text);
+}
+
+/* The address of every value of type (), which has no memory of its own. */
+static char cat_nothing;
+
 static bool cat_string_equal(cat_string a, cat_string b) {
     return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
 }

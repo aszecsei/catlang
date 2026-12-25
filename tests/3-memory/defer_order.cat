@@ -1,0 +1,56 @@
+import std.{print}
+
+struct Log { text: [8]i32 = uninit, used: usize = 0 }
+implement Log {
+    fn add(self: *Self, n: i32) { self.text[self.used] = n; self.used += 1 }
+}
+
+fn work(log: *Log, how: i32) -> i32 {
+    defer log.add(1)
+    var i = 0
+    while true {
+        defer log.add(2)
+        i += 1
+        match how {
+            case 0 => { defer log.add(3); break }
+            case 1 => { defer log.add(4); return i * 100 }
+            default => { if i < 2 { continue }; break }
+        }
+    }
+    defer { log.add(5) }
+    i
+}
+
+// The same code runs during compilation.
+fn trace(how: i32) -> ([8]i32, usize, i32) {
+    var log = Log {}
+    for &n in log.text { *n = 0 }
+    let result = work(&log, how)
+    (log.text, log.used, result)
+}
+
+let ZERO = trace(0)
+let ONE = trace(1)
+let TWO = trace(2)
+
+fn show(t: ([8]i32, usize, i32)) {
+    var number = 0
+    for i in 0..t.1 { number = number * 10 + t.0[i] }
+    print(number)
+    print(t.2)
+}
+
+fn main() {
+    show(trace(0))
+    //> 3251
+    //> 1
+    show(trace(1))
+    //> 421
+    //> 100
+    show(trace(2))
+    //> 2251
+    //> 2
+    print(trace(0) == ZERO)  //> true
+    print(trace(1) == ONE)   //> true
+    print(trace(2) == TWO)   //> true
+}

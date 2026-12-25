@@ -477,6 +477,26 @@ The operators combine without further rules:
 | `const *Player` | constant pointer to a `Player` | no | yes |
 | `const *const Player` | constant pointer to a constant `Player` | no | no |
 
+`const` can appear anywhere in a type. A field, an element of an array, or a part of a tuple with a `const` type is fixed, even in a variable that can change:
+
+```
+struct Enemy { id: const i32, health: i32 }
+
+var e = Enemy { id: 1, health: 100 }
+e.health = 50                     // allowed
+e.id = 2                          // error: id is const
+let p = &e.id                     // p is a *const i32
+e = Enemy { id: 2, health: 100 }  // allowed: replaces the whole value
+
+var row: [3]const i32 = [1, 2, 3]
+row[0] = 5                        // error: the elements are const
+row = [4, 5, 6]                   // allowed
+```
+
+A constant part prevents only a change of that part. The value that contains it can still be replaced, as long as that value is not constant itself.
+
+A copy of a `const T` is an ordinary `T`, so the outer `const` of a type has no effect on a value that is only passed on. After `var n = e.id`, `n` can change. For the same reason, a function that returns a `const i32` returns an `i32`, and `f(x: i32)` and `f(x: const i32)` have the same parameter types, so declaring both is a [redefinition](#function-overloading).
+
 A constant pointer does not make the value it points to constant. A function parameter `p: *Player` is fixed, so the function cannot make `p` point elsewhere, but it can change the `Player`.
 
 The `&` operator takes the address of a variable. If the variable has type `T`, the result has type `*T`. A `let` variable has a `const` type, so its address is a pointer to a constant:
@@ -499,7 +519,7 @@ let copy = *p                // reads the whole Player
 *p = Player { health: 100 }  // replaces the whole Player
 ```
 
-Fields and methods do not need `*`, because the `.` already works through a pointer (see [Pointers and the Dot](#pointers-and-the-dot)). `*p.target` follows the pointer in the field `target`.
+Fields and methods do not need `*`, because the `.` already works through a pointer (see [Pointers and the Dot](#pointers-and-the-dot)). Nothing else does, so indexing and loops need it: `(*p)[i]` and `for e in *p`. `*p.target` follows the pointer in the field `target`.
 
 A `*T` can be used where a `*const T` is expected. The reverse is an error.
 
@@ -527,7 +547,7 @@ for i in 0..count { ... }  // 0, 1, ..., count - 1
 for i in 1..=5 { ... }     // 1, 2, 3, 4, 5
 ```
 
-When a range takes a part of an array or a slice, either end can be left out. `items[..8]` is the first eight elements, and `items[8..]` is every element after them.
+When a range takes a part of an array or a slice, either end can be left out. `items[..8]` is the first eight elements, and `items[8..]` is every element after them. If both are left out, the result is the whole sequence, so `items[..]` turns an array into a slice.
 
 `[N]` and `[]` are unary type operators, and combine with `*`, `const`, and `?` in the same way. For example, `[]const Enemy` is a slice of enemies that cannot be changed through the slice, and `[]*Enemy` is a slice of pointers to enemies.
 
@@ -1161,12 +1181,13 @@ The copy or the array is kept in temporary storage until the enclosing block end
 - an argument of a function call
 - the starting value of a variable, local or global
 
-They also apply to the elements of an array literal that is itself converted in one of these places. Anywhere else, the conversion is a compile error, because the reference could outlive the storage:
+They also apply inside a literal that is itself in one of these places: to the elements of an array literal that is converted, and to the fields of a struct value. Anywhere else, the conversion is a compile error, because the reference could outlive the storage:
 
 ```
 draw(button)                      // allowed
 let w: dyn const Widget = button  // allowed
 let ids: []const i32 = [1, 2, 3]  // allowed, also outside a function
+let bag = Bag { items: [] }       // allowed
 
 self.current = button             // error: write &button
 return [1, 2, 3]                  // error, if the function returns a slice
@@ -1318,7 +1339,7 @@ The following are not possible during compilation:
 
 - calling a C function
 - allocating or freeing memory
-- reading or changing a global variable that is declared with `global var`
+- reading or changing a global variable that is declared with `global var` (its address is known, so `let p = &score` is allowed)
 - an operation that fails a [runtime check](#runtime-checks)
 
 If an evaluation reaches one of these, it is a compile error. The error is reported at the expression that needs the value, and names the line that caused it.
@@ -1350,6 +1371,16 @@ fn set_volume(x: bool) { ... }
 
 show(1)        // the i32 version
 set_volume(1)  // the u8 version
+```
+
+An array literal can be an array or, as an argument, a slice. A function that takes an array accepts only literals of that length, so it is more specific than one that takes a slice of the same elements:
+
+```
+fn sum(values: [2]f32) -> f32 { ... }
+fn sum(values: []const f32) -> f32 { ... }
+
+sum([1.5, 2.5])       // the [2]f32 version
+sum([1.5, 2.5, 3.5])  // the []const f32 version
 ```
 
 When the name of an overloaded function is used as a value instead of being called, the type that the context expects selects the function. If that does not select exactly one, it is a compile error.
@@ -1864,6 +1895,12 @@ draw(next_id(), next_id())  // the first argument gets the first id
 
 `&&`, `||`, and `??` evaluate their right operand only if it is needed.
 
+An assignment follows the same order: it finds the place that it changes first, and then evaluates the value. A compound assignment finds the place only once:
+
+```
+scores[next_id()] += bonus()  // next_id runs once, before bonus
+```
+
 ### Operators
 
 An arithmetic operator on a type that is not a built-in numeric type is shorthand for a method call. Each such operator has an interface, and a type supports the operator by implementing that interface. The interfaces are `Add` (`+`), `Sub` (`-`), `Mul` (`*`), `Div` (`/`), and `Rem` (`%`). The type parameter of each is the type of the other operand, and its member type `Result` is the type of the result.
@@ -1885,7 +1922,7 @@ let next = position.add(velocity.mul(dt))
 
 A type can implement the interface of an operator several times, for different types of the other operand. The operand types select the implementation, as they do for any [overloaded function](#function-overloading).
 
-A program cannot define new operators, or change what an operator does for the built-in numeric types. The operators `&&`, `||`, `??`, and assignment have no interfaces, because they control what is evaluated or stored. The one exception is assignment to an element, such as `x[key] = value` (see [Indexing](#indexing)). `a += b` means `a = a + b`, and the other compound assignments follow the same pattern.
+A program cannot define new operators, or change what an operator does for the built-in numeric types. The operators `&&`, `||`, `??`, and assignment have no interfaces, because they control what is evaluated or stored. The one exception is assignment to an element, such as `x[key] = value` (see [Indexing](#indexing)). `a += b` means `a = a + b`, except that `a` is evaluated only once (see [Evaluation Order](#evaluation-order)). The other compound assignments follow the same pattern.
 
 #### Negation and Shifts
 
@@ -2483,6 +2520,14 @@ A failure that `main` returns is an ordinary result, and a failed check is a bug
 ### Literals in overloaded calls
 
 A `u8` is more specific than an `i32`, so the rule for overloaded functions alone would choose the `u8` version for `show(1)` and the `i32` version for `show(300)`. The value of a literal would then select the function. Because a literal keeps its usual type where possible, both calls use the same function.
+
+### Constant parts can be replaced
+
+`const` in a field states that nothing changes that field on its own, such as an id that stays the same after the value is created. If it also prevented the replacement of the whole value, an array of such structs could not be sorted, and a pool could not reuse a slot. One constant field would pass that limit on to every type that contains it, as it does in C. The cost is that a constant field can still change along with the rest of its value.
+
+### Only the dot works through a pointer
+
+`p.health` could not mean anything else, because a pointer has no fields. Indexing a pointer means something different in C, where it is unchecked pointer arithmetic. Writing `(*p)[i]` keeps the two apart. The cost is a longer form for a pointer to an array, which is rare because a slice usually takes its place.
 
 ### Strings as views
 

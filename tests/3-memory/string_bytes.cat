@@ -1,0 +1,12 @@
+import std.{print}
+
+fn main() {
+    let text = "héy"
+    let bytes = text.bytes()
+    print(bytes.len())           //> 4
+    print(bytes[0])              //> 104
+    print(bytes[1])              //> 195
+    var sum = 0
+    for b in "ab".bytes() { sum += b }
+    print(sum)                   //> 195
+}

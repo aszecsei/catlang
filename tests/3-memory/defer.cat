@@ -1,0 +1,64 @@
+import std.{print}
+
+fn say(text: string) -> i32 { print(text); 1 }
+
+fn early(stop: bool) -> i32 {
+    defer print("first")
+    if stop { return say("result") }
+    defer print("second")
+    say("end")
+}
+
+fn value() -> i32 {
+    var x = 1
+    defer x = 5
+    x
+}
+
+fn count(n: *i32) { *n += 1 }
+
+fn main() {
+    _ = early(true)
+    //> result
+    //> first
+    _ = early(false)
+    //> end
+    //> second
+    //> first
+    print(value())                 //> 1
+
+    for i in 0..3 {
+        defer print("cleanup")
+        if i == 0 { continue }
+        if i == 1 { break }
+        print("never")
+    }
+    //> cleanup
+    //> cleanup
+
+    let block = {
+        defer print("block")
+        say("inside")
+    }
+    //> inside
+    //> block
+    print(block)                   //> 1
+
+    var calls = 0
+    {
+        defer count(&calls)
+        defer calls *= 10
+        calls = 3
+    }
+    print(calls)                   //> 31
+
+    outer: for _ in 0..2 {
+        defer print("outer")
+        for _ in 0..2 {
+            defer print("inner")
+            break outer
+        }
+    }
+    //> inner
+    //> outer
+}

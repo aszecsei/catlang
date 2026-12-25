@@ -1,0 +1,61 @@
+import std.{print}
+
+struct Player { health: i32, position: (i32, i32) = (1, 2) }
+struct Node { value: i32, next: *const Node }
+
+fn heal(p: *Player) { p.health += 10 }
+fn health_of(p: *const Player) -> i32 { p.health }
+fn swap(a: *i32, b: *i32) {
+    let old = *a
+    *a = *b
+    *b = old
+}
+
+fn main() {
+    var a = Player { health: 100 }
+    heal(&a)
+    print(a.health)          //> 110
+    print(health_of(&a))     //> 110
+
+    let p = &a
+    let copy = *p
+    *p = Player { health: 5 }
+    print(a.health)          //> 5
+    print(copy.health)       //> 110
+    p.position.1 = 9
+    print(a.position.1)      //> 9
+
+    var x = 1
+    var y = 2
+    swap(&x, &y)
+    print(x)                 //> 2
+    print(y)                 //> 1
+
+    let first = Player { health: 1 }
+    let q: *const Player = &first
+    print(q.health)          //> 1
+    print(q == &first)       //> true
+    print(q == &a)           //> false
+
+    var target = &x
+    *target += 5
+    target = &y
+    *target += 5
+    print(x)                 //> 7
+    print(y)                 //> 6
+
+    let pp = &target
+    **pp = 40
+    print(y)                 //> 40
+    print((*pp) == &y)       //> true
+
+    let health = &a.health
+    *health = 77
+    print(a.health)          //> 77
+
+    var last: Node = uninit
+    last = Node { value: 3, next: &last }
+    let head = Node { value: 1, next: &last }
+    print(head.next.value)        //> 3
+    print(head.next.next.value)   //> 3
+}

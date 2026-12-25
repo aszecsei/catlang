@@ -157,7 +157,7 @@ closure-params = NAME / '(' (closure-param (',' closure-param)* ','?)? ')'
 closure-param = binding (':' type)?
 
 fallback = range ('??' fallback)?
-range = ('..=' / '..') logical-or
+range = '..=' logical-or / '..' logical-or?
       / logical-or (('..=' / '..') logical-or?)?
 logical-or = logical-and ('||' logical-and)*
 logical-and = comparison ('&&' comparison)*
@@ -213,7 +213,7 @@ match x {
 
 `shift-right` is `>` `>`, and `shift-right-assign` is `>` `>=`, with nothing between the tokens. `END` is the end of the file.
 
-A range can leave out its start or its end only as the whole expression inside `[` and `]`.
+A range can leave out its start, its end, or both only as the whole expression inside `[` and `]`.
 
 ## Patterns
 

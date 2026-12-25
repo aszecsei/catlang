@@ -1,0 +1,4 @@
+struct A { items: [SIZE]i32 }  // error: depend on themselves
+let SIZE: usize = make().items.len()
+fn make() -> A { A { items: uninit } }
+fn main() {}

@@ -1,0 +1,3 @@
+struct A { items: [2]A }  // error: contain
+struct B { next: *B, others: []B }
+fn main() {}

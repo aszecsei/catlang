@@ -1,0 +1,25 @@
+fn take(values: []const i32) { _ = values }
+fn give() -> []const i32 { [1, 2] }  // error: becomes a slice only
+fn size() -> usize { 3 }
+global var changing: usize = 3
+
+fn main() {
+    let a: [3]i32 = [1, 2]  // error: expected 3 elements
+    let b = []              // error: empty array
+    let c = [1, "a"]        // error: this element is string
+    let d = [1, 2]
+    take(d)                 // error: Add `[..]`
+    _ = d[-1]               // error: usize
+    let i = 1
+    _ = d[i]                // error: usize
+    _ = [1, 2][0..]          // error: has no variable
+    let n = size()
+    let e: [n]i32 = uninit  // error: `n` is a local variable
+    let f = uninit          // error: needs a type
+    _ = "abc"[0]            // error: bytes()
+    _ = i[0]                // error: has no elements
+    var g: []const i32 = [1]
+    g = [1, 2]              // error: becomes a slice only
+}
+struct Held { items: []const i32 = [1] }  // error: becomes a slice only
+fn build() -> Held { Held { items: [1] } }  // error: becomes a slice only

@@ -17,15 +17,15 @@ The compiler grows in stages. Each one ends with programs that run. The parser a
 | --- | --- | --- |
 | 1. Basics (done) | functions, numbers, `bool`, `string` literals, `let` and `var`, blocks, `if`, `while`, `for` over ranges, conversions, runtime checks, `print` | small programs that compute and print run |
 | 2. Data (done) | structs, tuples, enums, `match`, `if let`, `char`, automatic `Equal`, overloading, default values of parameters, global variables, evaluation during compilation | a program can model a game's state |
-| 3. Memory | pointers, `const`, methods, embedding, arrays, slices, the functions of `string`, `defer`, `uninit` | a program can change data in place |
-| 4. Generics | type parameters, `Option`, `Result`, `?` `!` `??`, `errdefer`, `as`, type joins | errors work as specified |
-| 5. Interfaces | named interfaces, operators, the other automatic implementations, functions inside functions, closures, iterators, `dyn`, formatted literals, specialization | `for` works over any type |
+| 3. Memory (done) | pointers, `const`, methods, embedding, arrays, slices, `bytes()`, `defer`, `uninit` | a program can change data in place |
+| 4. Generics | type parameters, `Option`, `Result`, `?` `!` `??`, `errdefer`, `as`, casts of pointers, `offset`, `slice_from`, `size_of`, `params`, type joins | errors work as specified |
+| 5. Interfaces | named interfaces, operators, the other automatic implementations, functions inside functions, closures, iterators, `chars()`, `dyn`, formatted literals, specialization | `for` works over any type |
 | 6. Whole programs | modules, `private`, libraries, `extern "C"`, annotations, allocators | a program can open a raylib window |
 | 7. Standard library | `std`, written in CatLang | both programs in `examples/` run |
 
 ## Source files
 
-They are listed in the order in which they run.
+They are listed in the order in which they are compiled, so each one uses only the ones above it.
 
 | File | Purpose |
 | --- | --- |
@@ -34,9 +34,9 @@ They are listed in the order in which they run.
 | `Combinators.fs` | parser combinators that work on tokens, and recovery after a mistake |
 | `Parser.fs` | tokens to the syntax tree, with the rules of [grammar.md](../docs/grammar.md) |
 | `Typed.fs` | the checked program |
-| `Checker.fs` | the syntax tree to the checked program |
 | `Coverage.fs` | whether the arms of a `match` cover every value, which the checker uses |
-| `Evaluate.fs` | runs parts of the checked program to compute global variables |
+| `Evaluate.fs` | runs parts of the checked program to compute global variables, and the lengths of arrays for the checker |
+| `Checker.fs` | the syntax tree to the checked program |
 | `EmitC.fs` | the checked program to C |
 | `Program.fs` | the command line |
 | `runtime/runtime.c` | C code that is part of every program |

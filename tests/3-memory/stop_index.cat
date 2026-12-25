@@ -1,0 +1,10 @@
+import std.{print}
+
+fn at(values: []const i32, i: usize) -> i32 {
+    values[i]  // stops: index 2 is out of bounds for the length 2
+}
+
+fn main() {
+    print(at([1, 2], 1))  //> 2
+    print(at([1, 2], 2))
+}

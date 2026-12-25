@@ -1,11 +1,21 @@
-/// Runs parts of a checked program during compilation, to compute the starting values of global variables.
+/// Runs parts of a checked program during compilation, to compute the starting values of global variables and the lengths
+/// of arrays.
 module CatLang.Evaluate
 
 open System.Collections.Generic
 open CatLang.Syntax
 open CatLang.Typed
 
-type Value =
+/// A piece of memory. A pointer refers to a cell, and a value with parts has a cell for each of them.
+[<AllowNullLiteral>]
+type Cell(value: Value) =
+    member val Value = value with get, set
+
+    /// The name of the changing global variable that this memory belongs to, if any. Its address is known during
+    /// compilation, but its contents are not.
+    member val Owner: string = null with get, set
+
+and [<NoEquality; NoComparison>] Value =
     | IntegerResult of bigint
     /// An f32 is stored as the f64 with the same value.
     | FloatResult of float
@@ -13,8 +23,13 @@ type Value =
     | CharResult of int
     | StringResult of string
     | UnitResult
-    | Parts of Value list
-    | VariantResult of int * Value list
+    /// A tuple, a struct, or an array.
+    | Parts of Cell[]
+    | VariantResult of int * Cell[]
+    | PointerResult of Cell
+    | SliceResult of Cell[] * start: int * length: int
+    /// Memory that is still `uninit`.
+    | NotSet
 
 /// Where control goes if it leaves an expression early.
 type private Leaving =
@@ -23,17 +38,50 @@ type private Leaving =
     | ToNextOf of LoopId
     | ToCaller of Value
 
-/// The position is the one of the operation that is not possible.
+/// The position is the one of the operation that is not possible. The reason is empty if the operation needs something
+/// that has a mistake, which the checker has reported already.
 exception private Impossible of Pos * string
 
 let private maxDepth = 5000
 
-type private Evaluator(program: TypedProgram, maxSteps: int64) =
-    let functions = program.Functions |> List.map (fun f -> f.Id, f) |> Map.ofList
-    let globals = program.Globals |> List.map (fun g -> g.Variable.Id, g) |> Map.ofList
-    let results = Dictionary<int, Value>()
+/// Copies a value, so that a change to the original does not affect the copy.
+let rec private copy value =
+    let copyAll (cells: Cell[]) = cells |> Array.map (fun c -> Cell(copy c.Value))
+
+    match value with
+    | Parts cells -> Parts(copyAll cells)
+    | VariantResult(i, cells) -> VariantResult(i, copyAll cells)
+    | _ -> value
+
+/// Changes the memory of a cell. Pointers to its parts stay valid.
+let rec private assign (cell: Cell) value =
+    match cell.Value, value with
+    | Parts old, Parts changed when old.Length = changed.Length ->
+        Array.iter2 (fun (a: Cell) (b: Cell) -> assign a b.Value) old changed
+    | _ -> cell.Value <- value
+
+let rec private setOwner name (cell: Cell) =
+    cell.Owner <- name
+
+    match cell.Value with
+    | Parts cells | VariantResult(_, cells) -> Array.iter (setOwner name) cells
+    | _ -> ()
+
+let private isTrue value =
+    match value with
+    | BoolResult b -> b
+    | _ -> failwith "a condition must be a bool"
+
+/// What the evaluator needs to know about the program. A function or a global variable is missing if it has mistakes.
+type Source =
+    { Layouts: Layouts
+      Function: int -> TypedFunction option
+      Global: Variable -> TypedGlobal option }
+
+type Evaluator(source: Source, maxSteps: int64) =
+    let results = Dictionary<int, Cell>()
     let inProgress = HashSet<int>()
-    let mutable variables = Dictionary<int, Value>()
+    let mutable variables = Dictionary<int, Cell>()
     let mutable leaving = Staying
     let mutable steps = 0L
     let mutable depth = 0
@@ -75,21 +123,52 @@ type private Evaluator(program: TypedProgram, maxSteps: int64) =
         | Greater -> order > 0
         | _ -> order >= 0
 
-    /// Equality of values follows the types: floating-point numbers inside a tuple compare as numbers do.
+    /// Floating-point numbers inside a tuple compare as numbers do.
     let rec equal a b =
-        match a, b with
-        | FloatResult a, FloatResult b -> a = b
-        | Parts a, Parts b -> List.forall2 equal a b
-        | VariantResult(i, a), VariantResult(j, b) -> i = j && List.forall2 equal a b
-        | _ -> a = b
+        let all (a: Cell[]) (b: Cell[]) = Array.forall2 (fun (a: Cell) (b: Cell) -> equal a.Value b.Value) a b
 
-    let inOrder count (parts: (int * Value) list) =
-        let parts = Map.ofList parts
-        List.init count (fun i -> parts[i])
+        match a, b with
+        | IntegerResult a, IntegerResult b -> a = b
+        | FloatResult a, FloatResult b -> a = b
+        | BoolResult a, BoolResult b -> a = b
+        | CharResult a, CharResult b -> a = b
+        | StringResult a, StringResult b -> a = b
+        | UnitResult, UnitResult -> true
+        | Parts a, Parts b -> all a b
+        | VariantResult(i, a), VariantResult(j, b) -> i = j && all a b
+        | PointerResult a, PointerResult b -> obj.ReferenceEquals(a, b)
+        | SliceResult(a, i, n), SliceResult(b, j, m) -> n = m && all (Array.sub a i n) (Array.sub b j m)
+        | _ -> false
+
+    let rec uninitialized t =
+        let cells types = types |> List.map (fun t -> Cell(uninitialized t)) |> List.toArray |> Parts
+
+        match t with
+        | Const t -> uninitialized t
+        | ArrayOf(t, length) -> Parts(Array.init length (fun _ -> Cell(uninitialized t)))
+        | TupleOf types -> cells types
+        | NamedStruct id -> cells (source.Layouts.Struct id.Id |> List.map _.Type)
+        | UnitType -> UnitResult
+        | _ -> NotSet
+
+    let cellsOf value =
+        match value with
+        | Parts cells -> cells
+        | _ -> failwith "this value has no parts"
+
+    let numberOf value =
+        match value with
+        | IntegerResult n -> n
+        | _ -> failwith "this value is not an integer"
+
+    let inOrder (parts: (int * TypedExpr) list) (values: Value list) =
+        let cells = Array.create<Cell> parts.Length null
+        List.iter2 (fun (i, _) value -> cells[i] <- Cell value) parts values
+        cells
 
     member private this.Then (e: TypedExpr) (next: Value -> Value) : Value =
         let value = this.Eval e
-        if leaving = Staying then next value else UnitResult
+        if leaving.IsStaying then next value else UnitResult
 
     member private this.All (values: TypedExpr list) (next: Value list -> Value) : Value =
         let rec loop values results =
@@ -113,48 +192,103 @@ type private Evaluator(program: TypedProgram, maxSteps: int64) =
             false
         | _ -> false
 
-    member private this.Global pos (v: Variable) =
-        if v.CanChange then impossible pos $"it uses `{v.Name}`, which can change while the program runs"
-
+    member private this.Global pos (v: Variable) : Cell =
         match results.TryGetValue v.Id with
         | true, value -> value
-        | _ -> this.Start globals[v.Id]
+        | _ ->
+            match source.Global v with
+            | Some g -> this.Start g
+            | None -> impossible pos ""
 
-    member this.Start(g: TypedGlobal) : Value =
-        if not (inProgress.Add g.Variable.Id) then
-            impossible g.Start.Pos $"the starting value of `{g.Variable.Name}` depends on itself"
+    member this.Start(g: TypedGlobal) : Cell =
+        match results.TryGetValue g.Variable.Id with
+        | true, value -> value
+        | _ ->
+            if not (inProgress.Add g.Variable.Id) then
+                impossible g.Start.Pos $"the starting value of `{g.Variable.Name}` depends on itself"
 
-        let outer = variables
-        variables <- Dictionary()
-        let value = this.Eval g.Start
-        variables <- outer
-        results[g.Variable.Id] <- value
-        inProgress.Remove g.Variable.Id |> ignore
-        value
+            let outer = variables
+            variables <- Dictionary()
+            let value = Cell(this.Eval g.Start)
+            variables <- outer
+            if g.Variable.CanChange then setOwner g.Variable.Name value
+            results[g.Variable.Id] <- value
+            inProgress.Remove g.Variable.Id |> ignore
+            value
 
-    member private this.Store (target: TypedExpr) (value: Value) =
-        match target.Kind with
-        | Read v when v.IsGlobal -> impossible target.Pos $"it changes `{v.Name}`, which is a global variable"
-        | Read v -> variables[v.Id] <- value
+    /// Finds the memory that a place names, to read or change it.
+    member private this.Contents(e: TypedExpr) : Cell =
+        let cell = this.Place e
+
+        if leaving.IsStaying && not (isNull cell.Owner) then
+            impossible e.Pos $"it uses `{cell.Owner}`, which can change while the program runs"
+
+        cell
+
+    /// Finds the memory that a place names. The result means nothing if control left the expression.
+    member private this.Place(e: TypedExpr) : Cell =
+        let nowhere = Cell NotSet
+
+        match e.Kind with
+        | Read v when v.IsGlobal -> this.Global e.Pos v
+        | Read v -> variables[v.Id]
         | Part(inner, index) ->
-            match this.Eval inner with
-            | Parts parts -> this.Store inner (Parts(List.updateAt index value parts))
-            | _ -> failwith "only a tuple or a struct has parts"
-        | _ -> failwith "this cannot be assigned to"
+            let whole = this.Place inner
+            if leaving.IsStaying then (cellsOf whole.Value)[index] else nowhere
+        | Contents(inner, _, index) ->
+            match (this.Place inner).Value with
+            | VariantResult(_, cells) -> cells[index]
+            | _ -> nowhere
+        | Constant inner -> this.Place inner
+        | Follow pointer ->
+            match this.Eval pointer with
+            | PointerResult cell -> cell
+            | _ -> nowhere
+        | Element(whole, index, _) ->
+            let cells, start, length =
+                match whole.Type with
+                | SliceOf _ ->
+                    match this.Eval whole with
+                    | SliceResult(cells, start, length) -> cells, start, length
+                    | _ -> [||], 0, 0
+                | _ ->
+                    let cell = this.Place whole
+                    if not leaving.IsStaying then [||], 0, 0
+                    else
+                        let cells = cellsOf cell.Value
+                        cells, 0, cells.Length
+
+            if not leaving.IsStaying then nowhere
+            else
+                let index = this.Eval index
+
+                if not leaving.IsStaying then nowhere
+                else
+                    let index = numberOf index
+                    if index >= bigint length then
+                        impossible e.Pos $"index {index} is out of bounds for the length {length}"
+                    cells[start + int index]
+        // A value without a variable gets memory of its own.
+        | Temporary value -> Cell(this.Eval value)
+        | _ -> Cell(this.Eval e)
 
     member private this.Statement statement =
         match statement with
         | Evaluate e -> this.Eval e |> ignore
         | Declare(v, start) ->
             this.Then start (fun value ->
-                variables[v.Id] <- value
+                variables[v.Id] <- Cell value
                 UnitResult)
             |> ignore
         | Store(target, value) ->
-            this.Then value (fun value ->
-                this.Store target value
-                UnitResult)
-            |> ignore
+            let cell = this.Contents target
+
+            if leaving.IsStaying then
+                this.Then value (fun value ->
+                    assign cell value
+                    UnitResult)
+                |> ignore
+        | Deferred _ -> failwith "the enclosing sequence runs deferred statements"
 
     member private this.Eval(e: TypedExpr) : Value =
         steps <- steps + 1L
@@ -174,24 +308,71 @@ type private Evaluator(program: TypedProgram, maxSteps: int64) =
         | StringValue text -> StringResult text
         | CharValue value -> CharResult value
         | UnitValue -> UnitResult
-        | Read v -> if v.IsGlobal then this.Global e.Pos v else variables[v.Id]
-        | Part(value, index) ->
-            this.Then value (function
-                | Parts parts -> parts[index]
-                | _ -> failwith "only a tuple or a struct has parts")
-        | Contents(value, _, index) ->
-            this.Then value (function
-                | VariantResult(_, parts) -> parts[index]
-                | _ -> failwith "only an enum has variants")
+        | Read _ | Constant _ | Follow _ | Element _ | Temporary _ | Part _ | Contents _ ->
+            let cell = this.Contents e
+
+            if not leaving.IsStaying then
+                UnitResult
+            else
+                match cell.Value with
+                | NotSet -> impossible e.Pos "it reads memory that has no defined value"
+                | value -> copy value
+        | AddressOf place ->
+            let cell = this.Place place
+            if leaving.IsStaying then PointerResult cell else UnitResult
+        | Uninitialized -> uninitialized e.Type
+        | BuildArray values -> this.All values (fun values -> values |> List.map Cell |> List.toArray |> Parts)
+        | TakeSlice(whole, start, stop, inclusive, _) ->
+            let bound e next =
+                match e with
+                | Some e -> this.Then e (fun value -> next (Some(numberOf value)))
+                | None -> next None
+
+            let take (cells: Cell[], offset: int, length: int) =
+                bound start (fun first ->
+                    bound stop (fun last ->
+                        let first = defaultArg first 0I
+                        let last = match last with Some n -> (if inclusive then n + 1I else n) | None -> bigint length
+
+                        if first > last || last > bigint length then
+                            impossible e.Pos $"the range {first}..{last} is out of bounds for the length {length}"
+
+                        SliceResult(cells, offset + int first, int (last - first))))
+
+            match whole.Type with
+            | SliceOf _ ->
+                this.Then whole (function
+                    | SliceResult(cells, start, length) -> take (cells, start, length)
+                    | _ -> failwith "this is not a slice")
+            | _ ->
+                let cell = this.Place whole
+                if not leaving.IsStaying then UnitResult
+                else
+                    let cells = cellsOf cell.Value
+                    take (cells, 0, cells.Length)
+        | Length slice ->
+            this.Then slice (function
+                | SliceResult(_, _, length) -> IntegerResult(bigint length)
+                | _ -> failwith "this is not a slice")
+        | FirstElement slice ->
+            this.Then slice (function
+                | SliceResult(cells, start, length) when length > 0 -> PointerResult cells[start]
+                | _ -> impossible e.Pos "it takes the pointer of an empty slice")
+        | BytesOf text ->
+            this.Then text (function
+                | StringResult text ->
+                    let bytes = System.Text.Encoding.UTF8.GetBytes text |> Array.map (fun b -> Cell(IntegerResult(bigint (int b))))
+                    SliceResult(bytes, 0, bytes.Length)
+                | _ -> failwith "this is not a string")
         | HoldsVariant(value, variant) ->
-            this.Then value (function
-                | VariantResult(i, _) -> BoolResult((i = variant))
-                | _ -> failwith "only an enum has variants")
+            match (this.Contents value).Value with
+            | VariantResult(i, _) -> BoolResult((i = variant))
+            | NotSet when leaving.IsStaying -> impossible e.Pos "it reads memory that has no defined value"
+            | _ -> UnitResult
         | Build parts ->
-            this.All (List.map snd parts) (fun values -> Parts(inOrder parts.Length (List.zip (List.map fst parts) values)))
+            this.All (List.map snd parts) (fun values -> Parts(inOrder parts values))
         | BuildVariant(variant, parts) ->
-            this.All (List.map snd parts) (fun values ->
-                VariantResult(variant, inOrder parts.Length (List.zip (List.map fst parts) values)))
+            this.All (List.map snd parts) (fun values -> VariantResult(variant, inOrder parts values))
         | NegateValue(value, overflow) ->
             this.Then value (function
                 | IntegerResult n ->
@@ -237,7 +418,7 @@ type private Evaluator(program: TypedProgram, maxSteps: int64) =
                     | FloatResult a, FloatResult b -> BoolResult(compare op (if a = b then 0 else a.CompareTo b))
                     | _ -> BoolResult(equal a b = (op = Equal))))
         | ShortCircuit(isAnd, left, right) ->
-            this.Then left (fun a -> if a = BoolResult isAnd then this.Eval right else a)
+            this.Then left (fun a -> if isTrue a = isAnd then this.Eval right else a)
         | Convert value ->
             this.Then value (fun value ->
                 match value, e.Type with
@@ -267,11 +448,15 @@ type private Evaluator(program: TypedProgram, maxSteps: int64) =
                 | _ -> failwith "a cast needs a number")
         | CallFunction(id, args) ->
             this.All args (fun values ->
-                let f = functions[id]
+                let f =
+                    match source.Function id with
+                    | Some f -> f
+                    | None -> impossible e.Pos ""
+
                 if depth >= maxDepth then impossible e.Pos $"`{f.Name}` calls itself too deeply"
                 let outer = variables
                 variables <- Dictionary()
-                List.iter2 (fun (p: Variable) value -> variables[p.Id] <- value) f.Parameters values
+                List.iter2 (fun (p: Variable) value -> variables[p.Id] <- Cell value) f.Parameters values
                 depth <- depth + 1
                 let value = this.Eval f.Body
                 depth <- depth - 1
@@ -294,31 +479,46 @@ type private Evaluator(program: TypedProgram, maxSteps: int64) =
                     | BoolResult false, StringResult text -> impossible e.Pos $"it stops with \"{text}\""
                     | _ -> UnitResult))
         | Sequence(statements, value) ->
+            let deferred = Stack<TypedStatement>()
+
             let rec loop statements =
                 match statements with
                 | [] -> this.Eval value
+                | Deferred statement :: rest ->
+                    deferred.Push statement
+                    loop rest
                 | statement :: rest ->
                     this.Statement statement
-                    if leaving = Staying then loop rest else UnitResult
+                    if leaving.IsStaying then loop rest else UnitResult
 
-            loop statements
+            let result = loop statements
+
+            // They run however control leaves, and do not change where it goes.
+            let target = leaving
+            leaving <- Staying
+
+            for statement in deferred do
+                this.Statement statement
+
+            leaving <- target
+            result
         | Choose(condition, first, second) ->
-            this.Then condition (fun holds -> this.Eval(if holds = BoolResult true then first else second))
+            this.Then condition (fun holds -> this.Eval(if isTrue holds then first else second))
         | Select arms ->
             let rec tryArms arms =
                 match arms with
                 | [] -> failwith "some arm must match"
                 | arm :: rest ->
-                    let test e = this.Then e id = BoolResult true
+                    let test e = (match this.Eval e with BoolResult true -> true | _ -> false)
 
                     if not (arm.Test |> Option.forall test) then
                         tryArms rest
                     else
                         for v, value in arm.Bindings do
-                            variables[v.Id] <- this.Eval value
+                            variables[v.Id] <- Cell(this.Eval value)
 
                         let holds = arm.Guard |> Option.forall test
-                        if leaving <> Staying then UnitResult
+                        if not leaving.IsStaying then UnitResult
                         elif holds then this.Eval arm.Body
                         else tryArms rest
 
@@ -328,7 +528,7 @@ type private Evaluator(program: TypedProgram, maxSteps: int64) =
 
             while go do
                 let holds = this.Eval condition
-                go <- leaving = Staying && holds = BoolResult true && this.Repeat id body
+                go <- leaving.IsStaying && isTrue holds && this.Repeat id body
 
             UnitResult
         | RangeLoop(id, variable, start, stop, inclusive, body) ->
@@ -341,7 +541,7 @@ type private Evaluator(program: TypedProgram, maxSteps: int64) =
                         let mutable go = true
 
                         while go && n <= last do
-                            variables[variable.Id] <- IntegerResult n
+                            variables[variable.Id] <- Cell(IntegerResult n)
                             go <- this.Repeat id body
                             n <- n + 1I
 
@@ -358,29 +558,49 @@ type private Evaluator(program: TypedProgram, maxSteps: int64) =
             leaving <- ToNextOf id
             UnitResult
 
-    member _.Reset() =
+    member private _.Reset() =
         steps <- 0L
         depth <- 0
         leaving <- Staying
         inProgress.Clear()
 
-    member this.Run(lineOf: Pos -> int) : Result<(Variable * Value) list, Diagnostic list> =
+    /// Computes something, or gives the position and the reason why it is not possible.
+    member private this.Try(compute: unit -> 'a) : Result<'a, Pos * string> =
+        // A computation can start while another one is running, if that one needs the length of an array.
+        let outer = variables, leaving, steps, depth
+
+        try
+            try
+                Ok(compute ())
+            with Impossible(pos, reason) ->
+                Error(pos, reason)
+        finally
+            let v, l, s, d = outer
+            variables <- v
+            leaving <- l
+            steps <- s
+            depth <- d
+
+    /// Computes the length of an array.
+    member this.Number(e: TypedExpr) : Result<bigint, Pos * string> =
+        this.Try(fun () ->
+            variables <- Dictionary()
+            leaving <- Staying
+            numberOf (this.Eval e))
+
+    /// Computes the starting value of every global variable.
+    member this.Globals (globals: TypedGlobal list) (lineOf: Pos -> int) : Result<(Variable * Cell) list, Diagnostic list> =
         let errors = ResizeArray<Diagnostic>()
 
         let values =
-            [ for g in program.Globals do
+            [ for g in globals do
                   this.Reset()
 
-                  try
-                      match results.TryGetValue g.Variable.Id with
-                      | true, value -> g.Variable, value
-                      | _ -> g.Variable, this.Start g
-                  with Impossible(pos, reason) ->
+                  match this.Try(fun () -> this.Start g) with
+                  | Ok value -> g.Variable, value
+                  | Error(pos, reason) ->
                       errors.Add
                           { Pos = g.Start.Pos
                             Message = $"this value cannot be computed during compilation: {reason} (line {lineOf pos})" } ]
 
         if errors.Count = 0 then Ok values else Error(List.ofSeq errors)
-
-/// Computes the starting value of every global variable.
-let globals (maxSteps: int64) lineOf (program: TypedProgram) = Evaluator(program, maxSteps).Run lineOf

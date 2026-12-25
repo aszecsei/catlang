@@ -1,0 +1,3 @@
+fn f(x: i32) {}
+fn f(x: const i32) {}  // error: two functions `f(i32)`
+fn main() {}

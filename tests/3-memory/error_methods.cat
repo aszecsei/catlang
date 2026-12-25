@@ -1,0 +1,22 @@
+struct A { x: i32, embed b: B, embed c: C }
+struct B { y: i32 }
+struct C { z: i32 }
+implement B {
+    fn run(self) {}
+    fn only(self) {}
+}
+implement C { fn run(self) {} }
+implement A {
+    fn make() -> A { A { x: 1, b: B { y: 1 }, c: C { z: 1 } } }
+}
+fn free() -> i32 { self.x }  // error: `self` is only allowed
+
+fn main() {
+    let a = A.make()
+    a.run()                 // error: none is more specific
+    a.only()
+    a.make()                // error: Call it as
+    a.missing()             // error: no method `missing`
+    A.missing()             // error: no function `missing`
+    a.only(1)               // error: takes 0 arguments
+}

@@ -29,9 +29,16 @@ type Type =
     | CharType
     | StringType
     | TupleOf of Type list
+    | PointerTo of Type * isConst: bool
+    /// `[]T`, or `[]const T`
+    | SliceOf of Type * isConst: bool
+    | ArrayOf of Type * length: int
     | NamedStruct of TypeId
     | NamedEnum of TypeId
     | UnitType
+    /// `const T`, for a part of a value that is fixed even if the value is not. An expression never has this type, because
+    /// a copy can change again, and neither does the target of a `PointerTo` or a `SliceOf`, which have their own flag.
+    | Const of Type
     /// The type of an expression that never finishes.
     | NeverType
 
@@ -73,10 +80,20 @@ let rec typeName t =
     | TupleOf types ->
         let names = types |> List.map typeName |> String.concat ", "
         $"({names})"
+    | PointerTo(t, isConst) -> (if isConst then "*const " else "*") + typeName t
+    | SliceOf(t, isConst) -> (if isConst then "[]const " else "[]") + typeName t
+    | ArrayOf(t, length) -> $"[{length}]{typeName t}"
     | NamedStruct id | NamedEnum id -> id.Name
     | StringType -> "string"
     | UnitType -> "()"
     | NeverType -> "Never"
+    | Const t -> "const " + typeName t
+
+/// The type of a copy.
+let withoutConst t =
+    match t with
+    | Const t -> t
+    | _ -> t
 
 type FieldLayout = { Name: string; Type: Type }
 
@@ -86,10 +103,20 @@ type VariantLayout =
       /// `Sword { sharpness: i32 }`, as opposed to `Bow(i32)`
       HasNames: bool }
 
-/// What the declared types contain, by the id of the type.
-type Layouts() =
-    member val Structs = Dictionary<int, FieldLayout list>()
-    member val Enums = Dictionary<int, VariantLayout list>()
+/// What the declared types contain, by the id of the type. `load` is called for a type that is not known yet.
+type Layouts(load: int -> unit) =
+    let structs = Dictionary<int, FieldLayout list>()
+    let enums = Dictionary<int, VariantLayout list>()
+
+    let find (table: Dictionary<int, 'a>) id =
+        if not (table.ContainsKey id) then load id
+        table[id]
+
+    member _.IsKnown id = structs.ContainsKey id || enums.ContainsKey id
+    member _.SetStruct(id, fields) = structs[id] <- fields
+    member _.SetEnum(id, variants) = enums[id] <- variants
+    member _.Struct id : FieldLayout list = find structs id
+    member _.Enum id : VariantLayout list = find enums id
 
 type Variable =
     { Id: int
@@ -121,6 +148,26 @@ and TypedKind =
     /// A part of the contents of a variant. The value must hold that variant.
     | Contents of TypedExpr * variant: int * index: int
     | HoldsVariant of TypedExpr * int
+    /// `*p`
+    | Follow of TypedExpr
+    /// A place that is fixed because its own type is `const`.
+    | Constant of TypedExpr
+    /// An element of an array or a slice.
+    | Element of TypedExpr * index: TypedExpr * isChecked: bool
+    /// `&x`. The operand is a place.
+    | AddressOf of TypedExpr
+    /// Storage for a value that has no variable. It lasts until the enclosing block ends.
+    | Temporary of TypedExpr
+    /// A part of a slice, or of an array that is a place.
+    | TakeSlice of TypedExpr * start: TypedExpr option * stop: TypedExpr option * inclusive: bool * isChecked: bool
+    /// The length of a slice.
+    | Length of TypedExpr
+    /// The pointer to the first element of a slice.
+    | FirstElement of TypedExpr
+    /// The bytes of a string, as a slice.
+    | BytesOf of TypedExpr
+    | Uninitialized
+    | BuildArray of TypedExpr list
     /// A tuple or a struct. The parts are in the order in which they are evaluated.
     | Build of (int * TypedExpr) list
     | BuildVariant of int * (int * TypedExpr) list
@@ -164,6 +211,8 @@ and TypedStatement =
     /// The target is a variable, or a part of one.
     | Store of target: TypedExpr * value: TypedExpr
     | Evaluate of TypedExpr
+    /// Runs when control leaves the enclosing sequence.
+    | Deferred of TypedStatement
 
 type TypedFunction =
     { Id: int
@@ -180,9 +229,32 @@ type TypedProgram =
       Layouts: Layouts
       Main: int }
 
-/// The variable that a place such as `player.position.x` is a part of.
-let rec rootOf (e: TypedExpr) =
+/// Whether an expression names memory, so that it can have an address.
+let rec isPlace (e: TypedExpr) =
     match e.Kind with
-    | Read v -> Some v
-    | Part(inner, _) | Contents(inner, _, _) -> rootOf inner
-    | _ -> None
+    | Read _ | Follow _ | Temporary _ -> true
+    | Part(inner, _) | Contents(inner, _, _) | Constant inner -> isPlace inner
+    | Element({ Type = SliceOf _ }, _, _) -> true
+    | Element(inner, _, _) -> isPlace inner
+    | _ -> false
+
+/// Whether a place can be changed, and otherwise what keeps it from being changed.
+type Permission =
+    | CanBeChanged
+    | FixedVariable of Variable
+    | BehindConst of Type
+    | ConstantPart of Type
+
+let rec permission (e: TypedExpr) =
+    match e.Kind with
+    | Read v when v.CanChange -> CanBeChanged
+    | Read v -> FixedVariable v
+    | Constant inner -> ConstantPart inner.Type
+    | Part(inner, _) | Contents(inner, _, _) -> permission inner
+    | Follow pointer ->
+        match pointer.Type with
+        | PointerTo(_, true) -> BehindConst pointer.Type
+        | _ -> CanBeChanged
+    | Element({ Type = SliceOf(_, isConst) } as slice, _, _) -> if isConst then BehindConst slice.Type else CanBeChanged
+    | Element(inner, _, _) -> permission inner
+    | _ -> CanBeChanged

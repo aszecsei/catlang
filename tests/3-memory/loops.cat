@@ -1,0 +1,53 @@
+import std.{print}
+
+struct Enemy { health: i32, name: string }
+
+fn numbers() -> [3]i32 {
+    print("numbers")
+    [1, 2, 3]
+}
+
+fn main() {
+    var enemies = [Enemy { health: 30, name: "a" }, Enemy { health: 50, name: "b" }]
+    for &e in enemies { e.health -= 10 }
+    for e in enemies { print(e.health) }
+    //> 20
+    //> 40
+    for &e in enemies[1..] { e.health = 0 }
+    print(enemies[1].health)     //> 0
+
+    // The array is evaluated once.
+    for n in numbers() { print(n) }
+    //> numbers
+    //> 1
+    //> 2
+    //> 3
+
+    let pairs = [(1, "one"), (2, "two")]
+    for (n, name) in pairs {
+        if n == 1 { continue }
+        print(name)              //> two
+    }
+
+    var found = 0
+    outer: for a in [1, 2, 3] {
+        for b in [2, 3] {
+            if a == b { found = a; break outer }
+        }
+    }
+    print(found)                 //> 2
+
+    let fixed = [1, 2]
+    for &n in fixed { print(*n) }
+    //> 1
+    //> 2
+
+    // The loop works with the variable itself, so it sees a change.
+    var values = [1, 1, 1]
+    var sum = 0
+    for v in values {
+        values[2] = 5
+        sum += v
+    }
+    print(sum)                   //> 7
+}

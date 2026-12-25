@@ -21,10 +21,23 @@ let private simpleType t =
     | StringType -> "cat_string"
     | CharType -> "uint32_t"
     | UnitType | NeverType -> "void"
-    | TupleOf _ | NamedStruct _ | NamedEnum _ -> failwith "this type needs a definition"
+    | _ -> failwith "this type needs a definition"
 
 /// Whether values of the type exist when the program runs.
-let private hasValue t = t <> UnitType && t <> NeverType
+let private hasValue t =
+    match t with
+    | UnitType | NeverType | Const(UnitType | NeverType) -> false
+    | _ -> true
+
+/// The type without `const`, which makes no difference in C.
+let rec private plain t =
+    match t with
+    | Const t -> plain t
+    | PointerTo(t, _) -> PointerTo(plain t, false)
+    | SliceOf(t, _) -> SliceOf(plain t, false)
+    | ArrayOf(t, length) -> ArrayOf(plain t, length)
+    | TupleOf types -> TupleOf(List.map plain types)
+    | _ -> t
 
 /// The unsigned type in which integer arithmetic is done, because a signed overflow is undefined in C.
 let private wide t = if bits t = 64 then "uint64_t" else "uint32_t"
@@ -81,33 +94,56 @@ let private operatorText op =
     | And -> "&&"
     | Or -> "||"
 
-type private Emitter(program: TypedProgram, globals: (Variable * Value) list, lineOf: Pos -> int) =
+type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lineOf: Pos -> int, isRelease: bool) =
     let out = StringBuilder()
     let mutable depth = 0
     let mutable temporaries = 0
 
     let functions = program.Functions |> List.map (fun f -> f.Id, f) |> Map.ofList
 
-    /// The C definitions of tuples, structs, and enums, in the order in which they need each other.
+    /// The names of tuples, structs, enums, arrays, and slices. A pointer needs only the name of the type.
+    let declarations = StringBuilder()
+    /// Their definitions, in the order in which they need each other.
     let definitions = StringBuilder()
+    let equalityFunctions = StringBuilder()
     let typeNames = Dictionary<Type, string>()
+    let defined = HashSet<Type>()
+    let undefined = Queue<Type>()
     let equalities = Dictionary<Type, string>()
 
-    let rec cType t =
-        match t with
-        | TupleOf _ | NamedStruct _ | NamedEnum _ ->
+    /// The name of a type, which might not be defined yet.
+    let rec nameOf t =
+        match plain t with
+        | UnitType | NeverType -> "char"
+        | PointerTo(t, _) -> $"{nameOf t} *"
+        | TupleOf _ | SliceOf _ | ArrayOf _ | NamedStruct _ | NamedEnum _ as t ->
             match typeNames.TryGetValue t with
             | true, name -> name
             | _ ->
+                let number = typeNames.Count + 1
+
                 let name =
                     match t with
                     | NamedStruct id | NamedEnum id -> cName "s" id.Id id.Name
-                    | _ -> $"tuple{typeNames.Count + 1}"
+                    | TupleOf _ -> $"tuple{number}"
+                    | SliceOf _ -> $"slice{number}"
+                    | _ -> $"array{number}"
 
                 typeNames.Add(t, name)
-                define t name
+                undefined.Enqueue t
+                declarations.Append($"typedef struct {name} {name};\n") |> ignore
                 name
-        | _ -> simpleType t
+        | t -> simpleType t
+
+    /// The name of a type whose definition is needed.
+    let rec cType t =
+        match plain t with
+        | UnitType | NeverType -> "void"
+        | TupleOf _ | SliceOf _ | ArrayOf _ | NamedStruct _ | NamedEnum _ as t ->
+            let name = nameOf t
+            if defined.Add t then define t name
+            name
+        | t -> nameOf t
 
     and fields (types: Type list) =
         let list =
@@ -123,9 +159,12 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
         let body =
             match t with
             | TupleOf types -> fields types
-            | NamedStruct id -> fields (program.Layouts.Structs[id.Id] |> List.map _.Type)
+            | SliceOf(t, _) -> $"{nameOf t} *ptr; size_t len;"
+            | ArrayOf(t, length) when hasValue t -> $"{cType t} e[{max length 1}];"
+            | ArrayOf _ -> fields []
+            | NamedStruct id -> fields ((program.Layouts.Struct id.Id) |> List.map _.Type)
             | NamedEnum id ->
-                let variants = program.Layouts.Enums[id.Id]
+                let variants = (program.Layouts.Enum id.Id)
                 let tag = if variants.Length <= 256 then "uint8_t tag;" else "uint32_t tag;"
 
                 let contents =
@@ -138,14 +177,14 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
                 else $"""{tag} union {{ {String.concat " " contents} }} as;"""
             | _ -> failwith "this type needs no definition"
 
-        definitions.Append($"typedef struct {{ {body} }} {name};\n") |> ignore
+        definitions.Append($"struct {name} {{ {body} }};\n") |> ignore
 
     /// A C expression for whether two values are equal.
     let rec equal t a b =
-        match t with
+        match plain t with
         | UnitType | NeverType -> "true"
         | StringType -> $"cat_string_equal({a}, {b})"
-        | TupleOf _ | NamedStruct _ | NamedEnum _ ->
+        | TupleOf _ | SliceOf _ | ArrayOf _ | NamedStruct _ | NamedEnum _ as t ->
             let name =
                 match equalities.TryGetValue t with
                 | true, name -> name
@@ -153,7 +192,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
                     let name = $"equal_{cType t}"
                     equalities.Add(t, name)
                     let body = equalityBody t
-                    definitions.Append($"static bool {name}({cType t} a, {cType t} b) {{ {body} }}\n") |> ignore
+                    equalityFunctions.Append($"static bool {name}({cType t} a, {cType t} b) {{ {body} }}\n") |> ignore
                     name
 
             $"{name}({a}, {b})"
@@ -167,12 +206,22 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
             |> List.map (fun (i, t) -> $"""({equal t $"a{path}.f{i}" $"b{path}.f{i}"})""")
             |> fun parts -> if parts.IsEmpty then "true" else String.concat " && " parts
 
+        let elements length t = $"for (size_t i = 0; i < {length}; i++) {t}"
+
         match t with
+        | SliceOf(t, _) | ArrayOf(t, _) when not (hasValue t) ->
+            (match t with SliceOf _ -> "return a.len == b.len;" | _ -> "return true;")
+        | SliceOf(t, _) ->
+            let test = equal t "a.ptr[i]" "b.ptr[i]"
+            $"""if (a.len != b.len) return false; {elements "a.len" $"if (!({test})) return false;"} return true;"""
+        | ArrayOf(t, length) ->
+            let test = equal t "a.e[i]" "b.e[i]"
+            $"""{elements (string length) $"if (!({test})) return false;"} return true;"""
         | TupleOf types -> $"""return {all "" types};"""
-        | NamedStruct id -> $"""return {all "" (program.Layouts.Structs[id.Id] |> List.map _.Type)};"""
+        | NamedStruct id -> $"""return {all "" ((program.Layouts.Struct id.Id) |> List.map _.Type)};"""
         | NamedEnum id ->
             let cases =
-                program.Layouts.Enums[id.Id]
+                (program.Layouts.Enum id.Id)
                 |> List.indexed
                 |> List.filter (fun (_, v) -> v.Fields |> List.exists (fun f -> hasValue f.Type))
                 |> List.map (fun (i, v) -> $"""case {i}: return {all $".as.v{i}" (v.Fields |> List.map _.Type)};""")
@@ -181,16 +230,47 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
             $"if (a.tag != b.tag) return false; switch (a.tag) {{ {cases} default: return true; }}"
         | _ -> failwith "this type is compared directly"
 
+    /// Memory that computed values refer to, and that belongs to no global variable.
+    let constants = StringBuilder()
+    let constantNames = Dictionary<Cell[], string>(HashIdentity.Reference)
+    let singleNames = Dictionary<Cell, string>(HashIdentity.Reference)
+
+    /// The C expression for a cell or for the elements of an array, if it is in a global variable.
+    let findInGlobals (isWanted: Type -> Cell -> string -> string option) =
+        let rec search t (cell: Cell) path =
+            match isWanted t cell path with
+            | Some found -> Some found
+            | None ->
+                let inside types (cells: Cell[]) path =
+                    types |> List.indexed |> List.tryPick (fun (i, t) -> search t cells[i] $"{path}.f{i}")
+
+                match cell.Value, withoutConst t with
+                | Parts cells, ArrayOf(t, _) ->
+                    cells |> Seq.indexed |> Seq.tryPick (fun (i, cell) -> search t cell $"{path}.e[{i}]")
+                | Parts cells, TupleOf types -> inside types cells path
+                | Parts cells, NamedStruct id -> inside ((program.Layouts.Struct id.Id) |> List.map _.Type) cells path
+                | VariantResult(i, cells), NamedEnum id ->
+                    inside ((List.item i (program.Layouts.Enum id.Id)).Fields |> List.map _.Type) cells $"{path}.as.v{i}"
+                | _ -> None
+
+        globals |> List.tryPick (fun (v, cell) -> search v.Type cell (variableName v))
+
     /// A computed value, in the form that C accepts for the starting value of a global variable.
     let rec initializer t value =
-        let parts types values =
-            List.zip types values
+        let parts types (cells: Cell[]) =
+            types
             |> List.indexed
-            |> List.filter (fun (_, (t, _)) -> hasValue t)
-            |> List.map (fun (i, (t, value)) -> $".f{i} = {initializer t value}")
+            |> List.filter (fun (_, t) -> hasValue t)
+            |> List.map (fun (i, t) -> $".f{i} = {initializer t cells[i].Value}")
             |> fun parts -> if parts.IsEmpty then "0" else String.concat ", " parts
 
-        match value, t with
+        let elements t (cells: Cell[]) =
+            let isNotSet (cell: Cell) = (match cell.Value with NotSet -> true | _ -> false)
+
+            if not (hasValue t) || Array.forall isNotSet cells then "0"
+            else cells |> Array.map (fun c -> initializer t c.Value) |> String.concat ", "
+
+        match value, withoutConst t with
         | IntegerResult n, IntegerType t -> integerConstant t n
         | FloatResult n, _ when System.Double.IsNaN n -> "NAN"
         | FloatResult n, _ when System.Double.IsInfinity n -> if n > 0.0 then "INFINITY" else "-INFINITY"
@@ -198,13 +278,56 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
         | BoolResult b, _ -> if b then "true" else "false"
         | CharResult c, _ -> string c
         | StringResult text, _ -> stringConstant text
-        | Parts values, TupleOf types -> $"{{ {parts types values} }}"
-        | Parts values, NamedStruct id -> $"{{ {parts (program.Layouts.Structs[id.Id] |> List.map _.Type) values} }}"
-        | VariantResult(i, values), NamedEnum id ->
-            let types = (List.item i program.Layouts.Enums[id.Id]).Fields |> List.map _.Type
-            let contents = if List.exists hasValue types then $", .as.v{i} = {{ {parts types values} }}" else ""
+        | Parts cells, ArrayOf(t, _) -> $"{{ {{ {elements t cells} }} }}"
+        | Parts cells, TupleOf types -> $"{{ {parts types cells} }}"
+        | Parts cells, NamedStruct id -> $"{{ {parts ((program.Layouts.Struct id.Id) |> List.map _.Type) cells} }}"
+        | VariantResult(i, cells), NamedEnum id ->
+            let types = (List.item i (program.Layouts.Enum id.Id)).Fields |> List.map _.Type
+            let contents = if List.exists hasValue types then $", .as.v{i} = {{ {parts types cells} }}" else ""
             $"{{ .tag = {i}{contents} }}"
+        | PointerResult cell, PointerTo(t, _) ->
+            match findInGlobals (fun _ other path -> if obj.ReferenceEquals(other, cell) then Some path else None) with
+            | Some path -> $"&{path}"
+            | None ->
+                match singleNames.TryGetValue cell with
+                | true, name -> $"&{name}"
+                | _ ->
+                    let name = $"constant{constantNames.Count + singleNames.Count + 1}"
+                    singleNames.Add(cell, name)
+                    let content = if hasValue t then initializer t cell.Value else "0"
+                    let c = if hasValue t then cType t else "char"
+                    constants.Append($"static {c} {name} = {content};\n") |> ignore
+                    $"&{name}"
+        | SliceResult(cells, start, length), SliceOf(t, _) ->
+            let isElements t (cell: Cell) path =
+                match cell.Value, t with
+                | Parts other, ArrayOf _ when obj.ReferenceEquals(other, cells) -> Some $"{path}.e"
+                | _ -> None
+
+            let elementsPath =
+                if cells.Length = 0 || not (hasValue t) then "0"
+                else
+                    match findInGlobals isElements with
+                    | Some path -> $"{path} + {start}"
+                    | None ->
+                        match constantNames.TryGetValue cells with
+                        | true, name -> $"{name} + {start}"
+                        | _ ->
+                            let name = $"constant{constantNames.Count + singleNames.Count + 1}"
+                            constantNames.Add(cells, name)
+                            let content = elements t cells
+                            constants.Append($"static {cType t} {name}[{cells.Length}] = {{ {content} }};\n") |> ignore
+                            $"{name} + {start}"
+
+            $"{{ {elementsPath}, {length} }}"
+        | NotSet, (TupleOf _ | NamedStruct _ | NamedEnum _ | ArrayOf _ | SliceOf _ | StringType) -> "{0}"
+        | NotSet, _ -> "0"
         | _ -> failwith "the value does not have its type"
+
+    /// The statements that wait for control to leave each enclosing sequence, from the innermost one outwards.
+    let mutable waiting: TypedStatement list list = []
+    /// The C labels of a loop, and how many sequences were open around it.
+    let loops = Dictionary<LoopId, string * int>()
 
     let line (text: string) = out.Append(' ', depth * 4).Append(text).Append('\n') |> ignore
 
@@ -236,16 +359,15 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
 
     let zero t =
         match t with
-        | StringType | TupleOf _ | NamedStruct _ | NamedEnum _ -> $"(({cType t}){{0}})"
+        | StringType | TupleOf _ | SliceOf _ | ArrayOf _ | NamedStruct _ | NamedEnum _ -> $"(({cType t}){{0}})"
         | _ -> "0"
 
-    /// The C expression for a variable or a part of one, which can also be assigned to.
-    let rec place (e: TypedExpr) =
+    /// Whether the C expression for a place gives the same value whenever it is used.
+    let rec isStable (e: TypedExpr) =
         match e.Kind with
-        | Read v -> variableName v
-        | Part(inner, i) -> $"{place inner}.f{i}"
-        | Contents(inner, variant, i) -> $"{place inner}.as.v{variant}.f{i}"
-        | _ -> failwith "this is not a place"
+        | Read v -> not v.CanChange
+        | Part(inner, _) | Contents(inner, _, _) -> isStable inner
+        | _ -> false
 
     let integerArithmetic pos op t a b overflow checkZero =
         let c = cType (IntegerType t)
@@ -323,18 +445,72 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
         | StringValue text -> $"((cat_string){stringConstant text})"
         | CharValue value -> $"((uint32_t){value})"
         | UnitValue -> ""
-        | Read _ | Part _ | Contents _ ->
-            match rootOf e with
-            | Some _ when not (hasValue e.Type) -> ""
-            | Some v when v.CanChange -> hold e.Type (place e)
-            | Some _ -> place e
-            | None ->
-                match e.Kind with
-                | Part(value, i) ->
-                    let value = this.Expr value
-                    if hasValue e.Type then $"{value}.f{i}" else ""
-                | _ -> failwith "the contents of a variant are only read from a variable"
-        | HoldsVariant(value, variant) -> hold BoolType $"{this.Expr value}.tag == {variant}"
+        | Read _ | Constant _ | Part _ | Contents _ | Follow _ | Element _ | Temporary _ ->
+            let place = this.Place e
+
+            if not (hasValue e.Type) then ""
+            elif isStable e then place
+            else hold e.Type place
+        | AddressOf place ->
+            let address = this.Place place
+            // A value of type () has no memory, but a pointer to it still needs an address.
+            if hasValue place.Type then hold e.Type $"&{address}" else "((char *)&cat_nothing)"
+        | Uninitialized when not (hasValue e.Type) -> ""
+        | Uninitialized ->
+            let name = newTemporary ()
+            line $"{cType e.Type} {name};"
+            // A recognizable pattern makes it easier to notice in a debugger.
+            if not isRelease then line $"memset(&{name}, 0xAA, sizeof {name});"
+            name
+        | BuildArray values ->
+            let elements = values |> List.map this.Expr
+
+            match e.Type with
+            | ArrayOf(t, length) when hasValue t && length > 0 ->
+                let elements = String.concat ", " elements
+                hold e.Type $"({cType e.Type}){{ {{ {elements} }} }}"
+            | _ -> hold e.Type (zero e.Type)
+        | TakeSlice(whole, start, stop, inclusive, isChecked) ->
+            let first, length =
+                match whole.Type with
+                | SliceOf _ ->
+                    let slice = this.Expr whole
+                    $"{slice}.ptr", $"{slice}.len"
+                | ArrayOf(t, length) ->
+                    let place = this.Place whole
+                    (if hasValue t then $"{place}.e" else "(char *)&cat_nothing"), $"((size_t){length})"
+                | _ -> failwith "only an array or a slice has a part"
+
+            let start = start |> Option.map this.Expr |> Option.defaultValue "((size_t)0)"
+            let stop = stop |> Option.map this.Expr
+
+            match stop with
+            | Some stop when isChecked && inclusive ->
+                line $"if ({stop} >= {length} || {start} > {stop} + 1) cat_fail_range({lineOf e.Pos}, {start}, {stop}, {length});"
+            | Some stop when isChecked ->
+                line $"if ({stop} > {length} || {start} > {stop}) cat_fail_range({lineOf e.Pos}, {start}, {stop}, {length});"
+            | None when isChecked ->
+                line $"if ({start} > {length}) cat_fail_range({lineOf e.Pos}, {start}, {length}, {length});"
+            | _ -> ()
+
+            let stop =
+                match stop with
+                | Some stop when inclusive -> $"{stop} + 1"
+                | Some stop -> stop
+                | None -> length
+
+            let moved =
+                match whole.Type with
+                | SliceOf(t, _) | ArrayOf(t, _) when hasValue t -> $"{first} + {start}"
+                | _ -> first
+
+            hold e.Type $"({cType e.Type}){{ {moved}, {stop} - {start} }}"
+        | Length slice -> $"{this.Expr slice}.len"
+        | FirstElement slice -> $"{this.Expr slice}.ptr"
+        | BytesOf text ->
+            let text = this.Expr text
+            hold e.Type $"({cType e.Type}){{ (uint8_t *){text}.ptr, {text}.len }}"
+        | HoldsVariant(value, variant) -> hold BoolType $"{this.Place value}.tag == {variant}"
         | Build parts -> hold e.Type $"({cType e.Type}){{ {this.Parts parts} }}"
         | BuildVariant(variant, parts) ->
             let contents = this.Parts parts
@@ -363,7 +539,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
             let b = this.Expr right
 
             match left.Type, op with
-            | (IntegerType _ | FloatingType _ | CharType | BoolType), _ -> hold BoolType $"{a} {operatorText op} {b}"
+            | (IntegerType _ | FloatingType _ | CharType | BoolType | PointerTo _), _ -> hold BoolType $"{a} {operatorText op} {b}"
             | t, Equal -> hold BoolType (equal t a b)
             | t, _ -> hold BoolType $"!({equal t a b})"
         | ShortCircuit(isAnd, left, right) ->
@@ -417,10 +593,18 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
             line $"if (!{holds}) cat_panic({lineOf e.Pos}, {text});"
             ""
         | Sequence(statements, value) ->
-            for statement in statements do
-                this.Statement statement
+            waiting <- [] :: waiting
 
-            this.Expr value
+            for statement in statements do
+                match statement with
+                | Deferred statement -> waiting <- (statement :: waiting.Head) :: waiting.Tail
+                | _ -> this.Statement statement
+
+            // The value is computed before the deferred statements run.
+            let result = this.Expr value
+            if e.Type <> NeverType then this.RunDeferred(waiting.Length - 1)
+            waiting <- waiting.Tail
+            result
         | Choose(condition, first, second) ->
             let result = if hasValue e.Type then newTemporary () else ""
             let condition = this.Expr condition
@@ -472,17 +656,19 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
             line $"matched_{id}:;"
             result
         | WhileLoop(id, condition, body) ->
+            let label = this.StartLoop id
             line "for (;;) {"
 
             nested (fun () ->
                 line $"if (!{this.Expr condition}) break;"
                 this.Expr body |> ignore
-                line $"continue_{id}:;")
+                line $"continue_{label}:;")
 
             line "}"
-            line $"break_{id}:;"
+            line $"break_{label}:;"
             ""
         | RangeLoop(id, variable, start, stop, inclusive, body) ->
+            let label = this.StartLoop id
             let c = cType variable.Type
             let counter = newTemporary ()
             line $"{c} {counter} = {this.Expr start};"
@@ -492,7 +678,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
             nested (fun () ->
                 line $"{c} {variableName variable} = {counter};"
                 this.Expr body |> ignore
-                line $"continue_{id}:;"
+                line $"continue_{label}:;"
 
                 // The last number of an inclusive range can be the largest of its type, so it is never passed.
                 if inclusive then
@@ -502,18 +688,71 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
                     line $"if (++{counter} == {last}) break;")
 
             line "}"
-            line $"break_{id}:;"
+            line $"break_{label}:;"
             ""
         | ReturnValue value ->
             let v = this.Expr value
+            this.RunDeferred 0
             line (if v = "" then "return;" else $"return {v};")
             ""
         | BreakLoop id ->
-            line $"goto break_{id};"
+            let label, around = loops[id]
+            this.RunDeferred around
+            line $"goto break_{label};"
             ""
         | ContinueLoop id ->
-            line $"goto continue_{id};"
+            let label, around = loops[id]
+            this.RunDeferred around
+            line $"goto continue_{label};"
             ""
+
+    /// Gives a loop labels of its own. The code of a deferred statement can be written several times, and a C function
+    /// cannot contain the same label twice.
+    member private _.StartLoop id =
+        let label = newTemporary ()
+        loops[id] <- (label, waiting.Length)
+        label
+
+    /// Writes the deferred statements of every open sequence except the outermost `remaining` ones.
+    member private this.RunDeferred(remaining: int) =
+        let before = waiting
+
+        while waiting.Length > remaining do
+            let statements = waiting.Head
+            waiting <- waiting.Tail
+
+            for statement in statements do
+                line "{"
+                nested (fun () -> this.Statement statement)
+                line "}"
+
+        waiting <- before
+
+    /// Writes the statements that find a place, and gives the C expression for it, which can be assigned to.
+    member private this.Place(e: TypedExpr) : string =
+        match e.Kind with
+        | Read v -> variableName v
+        | Part(inner, i) -> $"{this.Place inner}.f{i}"
+        | Contents(inner, variant, i) -> $"{this.Place inner}.as.v{variant}.f{i}"
+        | Follow pointer -> $"(*{this.Expr pointer})"
+        | Element(whole, index, isChecked) ->
+            let elements, length =
+                match whole.Type with
+                | SliceOf _ ->
+                    let slice = this.Expr whole
+                    $"{slice}.ptr", $"{slice}.len"
+                | ArrayOf(_, length) -> $"{this.Place whole}.e", $"((size_t){length})"
+                | _ -> failwith "only an array or a slice has elements"
+
+            let index = this.Expr index
+            if isChecked then line $"if ({index} >= {length}) cat_fail_index({lineOf e.Pos}, {index}, {length});"
+            $"{elements}[{index}]"
+        | Constant inner -> this.Place inner
+        | Temporary value ->
+            let v = this.Expr value
+            // The storage must be a variable of its own, because the program can change it through a pointer.
+            if hasValue value.Type then hold value.Type v else ""
+        | _ -> this.Expr e
 
     member private this.Statement(statement: TypedStatement) =
         match statement with
@@ -522,8 +761,10 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
             let value = this.Expr start
             if hasValue v.Type then line $"{cType v.Type} {variableName v} = {value};"
         | Store(target, value) ->
+            let place = this.Place target
             let value = this.Expr value
-            if hasValue target.Type then line $"{place target} = {value};"
+            if hasValue target.Type then line $"{place} = {value};"
+        | Deferred _ -> failwith "the enclosing sequence writes deferred statements"
 
     /// The parts of a new value, computed in the order in which they are given.
     member private this.Parts(parts: (int * TypedExpr) list) : string =
@@ -533,15 +774,14 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
         |> fun parts -> if parts.IsEmpty then "0" else String.concat ", " parts
 
     member this.Run() : string =
-        for v, value in globals do
-            if hasValue v.Type then line $"static {cType v.Type} {variableName v} = {initializer v.Type value};"
-
         for f in program.Functions do
             line $"{signature f};"
 
         for f in program.Functions do
             line ""
             line $"{signature f} {{"
+
+            waiting <- []
 
             nested (fun () ->
                 let value = this.Expr f.Body
@@ -558,9 +798,22 @@ type private Emitter(program: TypedProgram, globals: (Variable * Value) list, li
             line "return 0;")
 
         line "}"
-        $"{definitions}{out}"
+
+        let variables = globals |> List.filter (fun (v, _) -> hasValue v.Type)
+        // The variables can refer to each other, so all of them are declared first.
+        let announced = variables |> List.map (fun (v, _) -> $"static {cType v.Type} {variableName v};\n") |> String.concat ""
+
+        let started =
+            variables
+            |> List.map (fun (v, cell) -> $"static {cType v.Type} {variableName v} = {initializer v.Type cell.Value};\n")
+            |> String.concat ""
+
+        while undefined.Count > 0 do
+            cType (undefined.Dequeue()) |> ignore
+
+        $"{declarations}{definitions}{equalityFunctions}{announced}{constants}{started}{out}"
 
 /// `lineOf` gives the line of a position, for the messages of runtime checks.
-let emit (fileName: string) (lineOf: Pos -> int) (runtime: string) (program: TypedProgram) globals : string =
+let emit (fileName: string) (lineOf: Pos -> int) (runtime: string) (isRelease: bool) (program: TypedProgram) globals : string =
     let file = fileName.Replace("\\", "/").Replace("\"", "\\\"")
-    $"#define CAT_FILE \"{file}\"\n{runtime}\n{Emitter(program, globals, lineOf).Run()}"
+    $"#define CAT_FILE \"{file}\"\n{runtime}\n{Emitter(program, globals, lineOf, isRelease).Run()}"

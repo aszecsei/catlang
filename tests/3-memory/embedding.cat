@@ -1,0 +1,31 @@
+import std.{print}
+
+struct Entity { position: (i32, i32) = (0, 0), health: i32 }
+
+implement Entity {
+    fn heal(self: *Self, amount: i32) { self.health += amount }
+    fn is_alive(self) -> bool { self.health > 0 }
+}
+
+struct Named { embed entity: Entity, name: string }
+implement Named { fn hello(self) -> string { self.name } }
+
+struct Player { embed named: Named, score: i32 }
+
+fn health(e: *const Entity) -> i32 { e.health }
+
+fn main() {
+    var player = Player { named: Named { entity: Entity { health: 50 }, name: "Tom" }, score: 1 }
+    player.heal(10)
+    print(player.health)               //> 60
+    print(player.named.entity.health)  //> 60
+    player.health = 5
+    print(health(&player.entity))      //> 5
+    print(player.is_alive())           //> true
+    print(player.hello())              //> Tom
+    let p = &player
+    p.position.0 = 3
+    p.heal(1)
+    print(player.position.0)           //> 3
+    print(player.health)               //> 6
+}

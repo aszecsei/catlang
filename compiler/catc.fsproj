@@ -19,8 +19,8 @@
     <Compile Include="src/Parser.fs" />
     <Compile Include="src/Typed.fs" />
     <Compile Include="src/Coverage.fs" />
-    <Compile Include="src/Checker.fs" />
     <Compile Include="src/Evaluate.fs" />
+    <Compile Include="src/Checker.fs" />
     <Compile Include="src/EmitC.fs" />
     <Compile Include="src/Program.fs" />
     <EmbeddedResource Include="runtime/runtime.c" LogicalName="runtime.c" />

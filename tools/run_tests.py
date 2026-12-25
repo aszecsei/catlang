@@ -12,6 +12,7 @@ in a release build.
 
 Usage: python tools/run_tests.py [part of a path ...]
 """
+import os
 import re
 import subprocess
 import sys
@@ -100,7 +101,7 @@ def main():
 
     tests = [p for p in sorted((ROOT / "tests").rglob("*.cat"))
              if not filters or any(f in p.relative_to(ROOT).as_posix() for f in filters)]
-    with ThreadPoolExecutor(8) as pool:
+    with ThreadPoolExecutor(max(2, (os.cpu_count() or 2) // 2)) as pool:
         for path, problems in zip(tests, pool.map(test, tests)):
             if problems:
                 failures += 1

@@ -1,0 +1,26 @@
+import std.{print}
+
+let WIDTH = 4
+let HEIGHT: usize = 3
+global var tiles: [area(4, HEIGHT)]i32 = uninit
+let table: [HEIGHT]i32 = [10, 20, 30]
+
+struct Buffer { bytes: [2 * SIZE]u8 }
+let SIZE: usize = 8
+
+fn area(w: usize, h: usize) -> usize {
+    var total: usize = 0
+    for _ in 0..h { total += w }
+    total
+}
+
+fn sum(values: [HEIGHT]i32) -> i32 { values[0] + values[1] + values[2] }
+
+fn main() {
+    print(tiles.len())    //> 12
+    tiles[11] = WIDTH
+    print(tiles[11])      //> 4
+    print(sum(table))     //> 60
+    let b = Buffer { bytes: uninit }
+    print(b.bytes.len())  //> 16
+}

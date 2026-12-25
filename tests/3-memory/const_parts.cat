@@ -1,0 +1,52 @@
+import std.{print}
+
+struct Id { number: const i32, name: string }
+struct Enemy { embed id: Id, health: i32 }
+struct Table { rows: [2]const i32, target: const *i32 }
+enum Item { Potion(const i32), Key { id: const i32 } }
+
+implement Id { fn read(self: *const Self) -> i32 { self.number } }
+
+let NUMBERS: [2]const i32 = [5, 6]
+let ITEM = Enemy { id: Id { number: 9, name: "g" }, health: 1 }
+
+fn twice(x: const i32) -> const i32 { x * 2 }
+fn show(p: *const i32) { print(*p) }
+
+fn main() {
+    var e = Enemy { id: Id { number: 1, name: "a" }, health: 100 }
+    e.health = 50
+    e.name = "b"
+    show(&e.number)                 //> 1
+    e = Enemy { id: Id { number: 2, name: "c" }, health: 7 }
+    print(e.number)                 //> 2
+    print(e.read())                 //> 2
+
+    var n = e.number
+    n += 1
+    print(n)                        //> 3
+    var doubled = twice(n)
+    doubled += 1
+    print(doubled)                  //> 7
+
+    var row: [3]const i32 = [1, 2, 3]
+    row = [4, 5, 6]
+    var sum = 0
+    for v in row { sum += v }
+    for &v in row { sum += *v }
+    print(sum)                      //> 30
+    let part: []const i32 = row[1..]
+    print(part[0])                  //> 5
+
+    // A constant pointer can still change what it points to.
+    let table = Table { rows: [1, 2], target: &n }
+    *table.target = 40
+    print(n)                        //> 40
+    print(table.rows == [1, 2])     //> true
+
+    let pair: (const i32, i32) = (1, 2)
+    print(pair.0 + NUMBERS[1] + ITEM.number)  //> 16
+
+    let item = Item.Potion(4)
+    print(match item { case .Potion(x) => x; case .Key { id } => id })  //> 4
+}

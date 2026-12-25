@@ -1,0 +1,5 @@
+struct Inner { x: i32 }
+struct Middle { embed inner: Inner, y: i32 }
+struct Outer { x: i32, embed middle: Middle }          // error: two fields `x`
+struct Twice { embed a: Inner, embed b: Middle }       // error: two fields `x`
+fn main() {}

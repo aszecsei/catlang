@@ -1,0 +1,9 @@
+let a = [1, 2]
+let b = a[index()]   // error: out of bounds
+let c = read()       // error: no defined value
+fn index() -> usize { 2 }
+fn read() -> i32 {
+    var x: i32 = uninit
+    x
+}
+fn main() {}

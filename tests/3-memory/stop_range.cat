@@ -1,0 +1,9 @@
+import std.{print}
+
+fn main() {
+    let a = [1, 2, 3]
+    var end: usize = 3
+    print(a[1..end].len())  //> 2
+    end = 4
+    print(a[1..end].len())  // stops: out of bounds for the length 3
+}

@@ -1,0 +1,22 @@
+struct Player { health: i32 }
+fn heal(p: *Player) { p.health += 1 }
+fn number() -> i32 { 1 }
+
+fn main() {
+    var a = Player { health: 1 }
+    heal(a)              // error: Add `&`
+    let p = &a
+    let h: Player = p    // error: Add `*`
+    let x = &number()    // error: has no address
+    let y = *a           // error: needs a pointer
+    let pp = &p
+    pp.health = 1        // error: no field `health`
+    let values = [1, 2]
+    let v = &values
+    _ = v[0]             // error: (*p)[i]
+    for e in v { _ = e } // error: Add `*`
+    match p {
+        case Player { health: 1 } => {}  // error: pointer
+        default => {}
+    }
+}

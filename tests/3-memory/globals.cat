@@ -1,0 +1,40 @@
+import std.{print}
+
+struct Config { sizes: []const i32, name: string = "x" }
+implement Config { fn first(self) -> i32 { self.sizes[0] } }
+
+let ids: []const i32 = [4, 5, 6]
+let nested: []const []const i32 = [[1], [2, 3]]
+global var counter = 5
+let pointer = &counter
+let config = Config { sizes: ids }
+let first = config.first()
+let sorted = sort([3, 1, 2])
+let part = ids[1..]
+
+fn sort(values: [3]i32) -> [3]i32 {
+    var a = values
+    for i in 0..a.len() {
+        for j in 0..a.len() - 1 {
+            if a[j] > a[j + 1] {
+                let old = a[j]
+                a[j] = a[j + 1]
+                a[j + 1] = old
+            }
+        }
+        _ = i
+    }
+    a
+}
+
+fn main() {
+    print(ids[2])            //> 6
+    print(nested[1][1])      //> 3
+    *pointer += 1
+    print(counter)           //> 6
+    print(first)             //> 4
+    print(sorted[0])         //> 1
+    print(sorted[2])         //> 3
+    print(part.len())        //> 2
+    print(part[0])           //> 5
+}

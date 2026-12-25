@@ -1,0 +1,23 @@
+struct Id { number: const i32 }
+implement Id { fn change(self: *Self) {} }
+struct Enemy { id: const Id, place: (const i32, i32) }
+enum Item { Potion(const i32) }
+
+fn main() {
+    var e = Enemy { id: Id { number: 1 }, place: (1, 2) }
+    e.id.number = 2          // error: has the type const i32
+    e.id = Id { number: 2 }  // error: has the type const Id
+    e.id.change()            // error: has the type const Id
+    e.place.0 += 1           // error: has the type const i32
+    e.place.1 += 1
+    let p: *i32 = &e.id.number  // error: expected *i32, but this is *const i32
+    var row: [2]const i32 = [1, 2]
+    row[0] = 2               // error: has the type const i32
+    let s: []i32 = row[..]   // error: expected []i32
+    var x: const i32 = 1
+    x = 2                    // error: has the type const i32
+    var item = Item.Potion(1)
+    match item {
+        case .Potion(&n) => { *n = 1 }  // error: behind a *const i32
+    }
+}

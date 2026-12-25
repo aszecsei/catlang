@@ -1,0 +1,74 @@
+import std.{print}
+
+struct Vec { x: i32, y: i32 }
+
+implement Vec {
+    fn dot(self, other: Vec) -> i32 { self.x * other.x + self.y * other.y }
+    fn scale(self: *Self, factor: i32) { self.x *= factor; self.y *= factor }
+    fn sum(self: *const Self) -> i32 { self.x + self.y }
+    fn new(x: i32, y: i32 = 7) -> Self { Self { x, y } }
+    fn plus(self, other: Self) -> Self { Self.new(self.x + other.x, self.y + other.y) }
+    fn plus(self, n: i32) -> Self { Self { x: self.x + n, y: self.y + n } }
+}
+
+enum Light { Red, Green }
+
+implement Equal for Light
+implement Light {
+    fn next(self) -> Light {
+        match self { case .Red => .Green; case .Green => .Red }
+    }
+    fn toggle(self: *Self) { *self = self.next() }
+    fn first() -> Self { .Red }
+}
+
+implement i32 {
+    fn double(self) -> i32 { self * 2 }
+}
+
+implement []const i32 {
+    fn total(self) -> i32 {
+        var sum = 0
+        for v in self { sum += v }
+        sum
+    }
+}
+
+fn main() {
+    var a = Vec.new(1)
+    let b = Vec { x: 3, y: 4 }
+    print(a.dot(b))                 //> 31
+    a.scale(2)
+    print(a.y)                      //> 14
+    print(b.sum())                  //> 7
+    print(a.plus(b).sum())          //> 23
+    print(a.plus(1).plus(1).sum())  //> 20
+    print(Vec.dot(a, b))            //> 62
+    print(Vec.sum(&b))              //> 7
+    Vec.scale(&a, 10)
+    print(a.x)                      //> 20
+
+    let p = &a
+    p.scale(2)
+    print(p.sum())                  //> 320
+    print(p.dot(b))                 //> 1240
+
+    var light = Light.first()
+    light.toggle()
+    print(light == .Green)          //> true
+    print(light.next() == .Red)     //> true
+    print(Light.Red.next() == .Green)  //> true
+
+    print(4.double())               //> 8
+    let n = 21
+    print(n.double())               //> 42
+
+    let values: []const i32 = [1, 2, 3]
+    print(values.total())           //> 6
+
+    var many = [Vec.new(1, 1), Vec.new(2, 2)]
+    many[1].scale(3)
+    print(many[1].sum())            //> 12
+    for &v in many { v.scale(0) }
+    print(many[0].sum())            //> 0
+}

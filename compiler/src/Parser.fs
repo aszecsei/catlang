@@ -458,8 +458,9 @@ and private range c p : Reply<Expr> =
         [ parser {
               let! pos = position
               let! inclusive = rangeOperator
-              let! stop = binaryLevel 0
-              return ({ Kind = Range(None, Some stop, inclusive); Pos = pos }: Expr)
+              // `..` alone is the whole sequence. `..=` needs an end that it can include.
+              let! stop = if inclusive then binaryLevel 0 |> map Some else optional (binaryLevel 0)
+              return ({ Kind = Range(None, stop, inclusive); Pos = pos }: Expr)
           }
           parser {
               let! start = binaryLevel 0

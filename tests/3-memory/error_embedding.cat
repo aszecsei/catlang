@@ -1,0 +1,3 @@
+struct Number { embed n: i32 }          // error: only a struct can be embedded
+enum Choice { One { embed n: Number } } // error: only allowed in a struct
+fn main() {}

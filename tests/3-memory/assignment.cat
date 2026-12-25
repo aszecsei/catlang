@@ -1,0 +1,31 @@
+import std.{print}
+
+global var calls = 0
+
+fn next() -> usize {
+    calls += 1
+    print("index")
+    0
+}
+fn value() -> i32 { print("value"); 7 }
+
+struct Box { items: [2]i32 }
+fn find(b: *Box) -> *Box { print("find"); b }
+
+fn main() {
+    var a = [10, 20]
+    // The place is found once, before the value.
+    a[next()] += value()
+    //> index
+    //> value
+    print(a[0])        //> 17
+    a[next()] = value()
+    //> index
+    //> value
+    print(calls)       //> 2
+
+    var b = Box { items: [1, 2] }
+    find(&b).items[1] *= 4
+    //> find
+    print(b.items[1])  //> 8
+}

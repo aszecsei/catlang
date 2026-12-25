@@ -1,0 +1,27 @@
+struct Player { health: i32 }
+implement Player {
+    fn heal(self: *Self) { self.health += 1 }
+    fn look(self: *const Self) { self.health = 1 }  // error: *const Player
+}
+fn heal(p: *Player) { p.health += 1 }
+fn make() -> Player { Player { health: 1 } }
+
+fn main() {
+    let b = Player { health: 100 }
+    heal(&b)             // error: *Player
+    b.heal()             // error: Declare it with `var`
+    make().heal()        // error: has no variable
+    b.health = 5         // error: Declare it with `var`
+    let p = &b
+    p.health = 5         // error: *const Player
+    let a = [1, 2]
+    a[0] = 5             // error: Declare it with `var`
+    a[0..][0] = 5         // error: []const i32
+    for e in a { e = 1 } // error: `e` is fixed
+    for &e in a { *e = 1 } // error: *const i32
+    "a".bytes()[0] = 1   // error: []const u8
+    var c = Player { health: 1 }
+    let q = &c
+    q = &c               // error: Declare it with `var`
+    make().health = 1    // error: has no variable
+}

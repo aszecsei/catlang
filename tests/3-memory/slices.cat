@@ -1,0 +1,56 @@
+import std.{print}
+
+struct Bag { items: []i32 }
+
+fn largest(values: []const i32) -> i32 {
+    var best = values[0]
+    for v in values { if v > best { best = v } }
+    best
+}
+
+fn fill(values: []i32, value: i32) {
+    for i in 0..values.len() { values[i] = value }
+}
+
+fn total(groups: []const []const i32) -> i32 {
+    var sum = 0
+    for group in groups { for v in group { sum += v } }
+    sum
+}
+
+fn main() {
+    var a = [1, 2, 3, 4, 5]
+    let middle = a[1..4]
+    print(middle.len())            //> 3
+    middle[0] = 20
+    print(a[1])                    //> 20
+    print(largest(a[0..]))          //> 20
+    print(largest(a[2..]))         //> 5
+    print(largest(a[..1]))         //> 1
+    print(largest(a[0..=2]))       //> 20
+    print(a[5..].len())            //> 0
+    print(middle[1..][0])          //> 3
+
+    fill(a[3..], 0)
+    print(a[4])                    //> 0
+
+    print(largest([4, 9, 2]))      //> 9
+    print(total([[1, 2], [3], []])) //> 6
+
+    let ids: []const i32 = [1, 2, 3]
+    print(ids[2])                  //> 3
+    var writable: []i32 = [1, 2, 3]
+    writable[0] = 8
+    print(writable[0])             //> 8
+    writable = a[..2]
+    print(writable.len())          //> 2
+
+    let bag = Bag { items: a[0..] }
+    bag.items[0] = 50
+    print(a[0])                    //> 50
+    print(*a[0..].ptr())            //> 50
+
+    let same = [50, 20]
+    print(a[..2] == same[0..])      //> true
+    print(a[..3] == same[0..])      //> false
+}

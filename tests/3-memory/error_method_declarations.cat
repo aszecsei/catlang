@@ -1,0 +1,14 @@
+struct A { x: i32 }
+enum Color { Red, Green }
+implement A {
+    fn twice(self) {}
+    fn twice(self) {}       // error: two functions `twice(A)`
+    fn wrong(self: i32) {}  // error: `self` must be
+}
+implement Color {
+    fn Red() {}             // error: already has a variant `Red`
+}
+fn free(self) {}            // error: only allowed inside an `implement` block
+fn other() -> Self { 1 }    // error: only allowed inside an `implement` block
+
+fn main() {}

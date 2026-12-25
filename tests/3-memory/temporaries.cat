@@ -1,0 +1,40 @@
+import std.{print}
+
+struct Counter { n: i32 }
+implement Counter {
+    fn get(self: *const Self) -> i32 { self.n }
+    fn me(self: *const Self) -> *const Self { self }
+}
+
+fn first(values: []const i32) -> i32 { values[0] }
+fn same(values: []const i32) -> []const i32 { values }
+fn make(n: i32) -> Counter { Counter { n } }
+
+fn main() {
+    // Temporary storage is kept until the enclosing block ends.
+    let kept = same([1, 2, 3])
+    let other = same([4, 5, 6])
+    print(kept[1])                  //> 2
+    print(other[1])                 //> 5
+    let p = make(3).me()
+    let q = make(4).me()
+    print(p.get() + q.n)            //> 7
+
+    // Each step of a loop has its own.
+    var sum = 0
+    for i in 0..3 {
+        let s = same([i, i * 10])
+        sum += s[0] + s[1]
+    }
+    print(sum)                      //> 33
+    print(if first([1]) == 1 { first([8, 9]) } else { 0 })  //> 8
+    var n = 0
+    while first([n]) < 3 { n += 1 }
+    print(n)                        //> 3
+
+    let units = [(), ()]
+    print(units.len())              //> 2
+    for u in units { print(u == ()) }
+    //> true
+    //> true
+}

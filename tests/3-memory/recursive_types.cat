@@ -1,0 +1,30 @@
+import std.{print}
+
+struct Tree { value: i32, children: []const Tree }
+struct Owner { items: []Item }
+struct Item { owner: *Owner, id: i32, tags: [2]Tag }
+struct Tag { name: string }
+
+implement Tree {
+    fn sum(self: *const Self) -> i32 {
+        var total = self.value
+        for &child in self.children { total += child.sum() }
+        total
+    }
+}
+
+let NONE: []const Tree = []
+let LEAVES: []const Tree = [Tree { value: 4, children: NONE }]
+let BRANCHES: []const Tree = [Tree { value: 2, children: NONE }, Tree { value: 3, children: LEAVES }]
+let TREE = Tree { value: 1, children: BRANCHES }
+let SUM = TREE.sum()
+
+fn main() {
+    print(TREE.sum())                       //> 10
+    print(SUM)                              //> 10
+    var owner = Owner { items: uninit }
+    var items = [Item { owner: &owner, id: 7, tags: [Tag { name: "a" }, Tag { name: "b" }] }]
+    owner.items = items[0..]
+    print(items[0].owner.items[0].owner.items[0].id)  //> 7
+    print(owner.items[0].tags[1].name)      //> b
+}

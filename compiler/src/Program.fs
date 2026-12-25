@@ -83,7 +83,7 @@ let private compileC (isRelease: bool) (code: string) (output: string) =
         let clang = Environment.GetEnvironmentVariable "CATC_CLANG" |> Option.ofObj |> Option.defaultValue "clang"
         let libraries = if OperatingSystem.IsWindows() then [] else [ "-lm" ]
         // -ffp-contract=off: a result must not depend on whether Clang joins two operations into one.
-        let options = [ "-std=c17"; "-w"; "-ffp-contract=off"; (if isRelease then "-O2" else "-O0") ]
+        let options = [ "-std=c17"; "-w"; "-ffp-contract=off"; "-fno-strict-aliasing"; (if isRelease then "-O2" else "-O0") ]
 
         try
             startProcess clang (options @ [ source; "-o"; output ] @ libraries)
@@ -101,9 +101,17 @@ let private compile command (path: string) (output: string option) (options: Che
         if not syntaxErrors.IsEmpty then
             Error syntaxErrors
         else
-            Checker.check options items
+            Checker.check options (lineOf src) items
             |> Result.bind (fun program ->
-                Evaluate.globals options.EvaluationSteps (lineOf src) program
+                let find id = program.Functions |> List.tryFind (fun f -> f.Id = id)
+                let global' (v: Typed.Variable) = program.Globals |> List.tryFind (fun g -> g.Variable.Id = v.Id)
+
+                let source: Evaluate.Source =
+                    { Layouts = program.Layouts
+                      Function = find
+                      Global = global' }
+
+                Evaluate.Evaluator(source, options.EvaluationSteps).Globals program.Globals (lineOf src)
                 |> Result.map (fun globals -> program, globals))
 
     match result with
@@ -111,7 +119,7 @@ let private compile command (path: string) (output: string option) (options: Che
         report path src diagnostics
         1
     | Ok(program, globals) ->
-        let code () = EmitC.emit (Path.GetFileName path) (lineOf src) runtime.Value program globals
+        let code () = EmitC.emit (Path.GetFileName path) (lineOf src) runtime.Value options.IsRelease program globals
         let extension = if OperatingSystem.IsWindows() then ".exe" else ""
 
         match command with

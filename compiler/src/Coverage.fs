@@ -28,8 +28,8 @@ type Shape =
 let private partsOf (layouts: Layouts) t constructor =
     match t, constructor with
     | TupleOf types, _ -> types
-    | NamedStruct id, _ -> layouts.Structs[id.Id] |> List.map _.Type
-    | NamedEnum id, OfVariant i -> (List.item i layouts.Enums[id.Id]).Fields |> List.map _.Type
+    | NamedStruct id, _ -> (layouts.Struct id.Id) |> List.map _.Type
+    | NamedEnum id, OfVariant i -> (List.item i (layouts.Enum id.Id)).Fields |> List.map _.Type
     | _ -> []
 
 /// The constructors at the start of a pattern.
@@ -55,12 +55,13 @@ let private constructors (layouts: Layouts) t (used: Constructor list) =
 
     match t with
     | BoolType -> [ Truth true; Truth false ]
-    | NamedEnum id -> layouts.Enums[id.Id] |> List.mapi (fun i _ -> OfVariant i)
+    | NamedEnum id -> (layouts.Enum id.Id) |> List.mapi (fun i _ -> OfVariant i)
     | IntegerType t -> numbers (minValue t) (maxValue t)
     | CharType -> numbers 0I (bigint 0xD7FF) @ numbers (bigint 0xE000) (bigint 0x10FFFF)
-    | StringType | FloatingType _ -> (used |> List.distinct) @ [ Unnamed ]
+    | StringType | FloatingType _ | PointerTo _ | SliceOf _ | ArrayOf _ -> (used |> List.distinct) @ [ Unnamed ]
     | TupleOf _ | NamedStruct _ | UnitType -> [ Whole ]
     | NeverType -> []
+    | Const _ -> failwith "`const` was removed before"
 
 let private includes outer inner =
     match outer, inner with
@@ -78,6 +79,7 @@ let rec private specialize c count (row: Shape list) : Shape list list =
 /// Finds values that `row` matches and that none of `rows` does.
 let rec private findUncovered (layouts: Layouts) (types: Type list) (rows: Shape list list) (row: Shape list) : Shape list option =
     match types with
+    | Const t :: otherTypes -> findUncovered layouts (t :: otherTypes) rows row
     | [] -> if rows.IsEmpty then Some [] else None
     | t :: otherTypes ->
         let used = row :: rows |> List.collect (List.head >> heads)
@@ -109,6 +111,8 @@ let isUseful layouts t (earlier: Shape list) shape =
 
 /// Writes an example as a pattern.
 let rec describe (layouts: Layouts) t shape : string =
+    let t = withoutConst t
+
     let number (n: bigint) =
         if t <> CharType then string n
         elif n >= 32I && n < 127I then $"'{char (int n)}'"
@@ -126,13 +130,13 @@ let rec describe (layouts: Layouts) t shape : string =
 
     match shape, t with
     | Built(OfVariant i, parts), NamedEnum id ->
-        let variant = List.item i layouts.Enums[id.Id]
+        let variant = List.item i (layouts.Enum id.Id)
 
         if variant.Fields.IsEmpty then $".{variant.Name}"
         elif variant.HasNames then $".{variant.Name} {{ {named variant.Fields parts} }}"
         else $".{variant.Name}({positional (variant.Fields |> List.map _.Type) parts})"
     | Built(Whole, parts), TupleOf types -> $"({positional types parts})"
-    | Built(Whole, parts), NamedStruct id -> $"{id.Name} {{ {named layouts.Structs[id.Id] parts} }}"
+    | Built(Whole, parts), NamedStruct id -> $"{id.Name} {{ {named (layouts.Struct id.Id) parts} }}"
     | Built(Truth value, _), _ -> if value then "true" else "false"
     | Built(Numbers(a, b), _), _ -> if a = b then number a else $"{number a}..={number b}"
     | Built(Literal text, _), _ -> text

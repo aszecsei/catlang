@@ -1,0 +1,8 @@
+fn main() {
+    defer { return }                 // error: cannot leave itself
+    for _ in 0..2 {
+        defer { break }              // error: cannot leave itself
+        defer { continue }           // error: cannot leave itself
+        defer { for _ in 0..1 { break } }
+    }
+}
