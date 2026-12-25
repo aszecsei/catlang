@@ -1,0 +1,24 @@
+import std.{print}
+
+enum Color { Red, Blue }
+
+fn show(x: i32) { print("i32") }
+fn show(x: i64) { print("i64") }
+fn show(x: f64) { print("f64") }
+fn show(x: string) { print("string") }
+fn show(x: Color) { print("color") }
+fn show(x: i32, y: i32) { print("two") }
+
+fn only(x: u8) { print("u8") }
+fn only(x: bool) { print("bool") }
+
+fn main() {
+    show(1)             //> i32
+    show("a")           //> string
+    show(1.5)           //> f64
+    show(1, 2)          //> two
+    show(.Red)          //> color
+    let small: u8 = 1
+    show(small)         //> i32
+    only(5)             //> u8
+}

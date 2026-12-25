@@ -1,0 +1,8 @@
+enum Weapon { Sword { sharpness: i32 }, Unarmed }
+
+fn main() {
+    let Weapon.Sword { sharpness } = Weapon.Unarmed  // error: this pattern does not match every value
+    _ = sharpness
+    let (a, b, c) = (1, 2)               // error: a pattern for a tuple of 3 elements cannot match (i32, i32)
+    _ = a + b + c
+}

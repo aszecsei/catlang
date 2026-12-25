@@ -1,0 +1,20 @@
+import std.{print}
+
+enum Weapon { Bow(i32), Unarmed }
+
+fn main() {
+    var weapon = Weapon.Bow(3)
+
+    while let .Bow(arrows) = weapon {
+        print(arrows)
+        weapon = if arrows > 1 { .Bow(arrows - 1) } else { .Unarmed }
+    }
+    //> 3
+    //> 2
+    //> 1
+
+    if let .Bow(_) = weapon { print("bow") } else { print("unarmed") }   //> unarmed
+    let n = if let (1, x) = (1, 41) { x + 1 } else { 0 }
+    print(n)                 //> 42
+    if let (2, _) = (1, 0) { print("not reached") }
+}

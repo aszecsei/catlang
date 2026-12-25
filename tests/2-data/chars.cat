@@ -1,0 +1,11 @@
+import std.{print}
+
+fn main() {
+    let c = 'w'
+    print(c)              //> w
+    print(c == 'w')       //> true
+    print(c < 'z')        //> true
+    print('é')            //> é
+    print('\u{1F431}')    //> 🐱
+    print('\'')           //> '
+}

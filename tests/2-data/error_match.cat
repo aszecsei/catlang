@@ -1,0 +1,41 @@
+enum Key { Letter(char), Escape, Enter }
+
+fn main() {
+    let key = Key.Escape
+    let n: u8 = 5
+
+    match key {                          // error: for example `.Enter`
+        case .Letter(_) => {}
+        case .Escape => {}
+    }
+    match key {                          // error: for example `.Letter('b')`
+        case .Letter('\u{0}'..='a') | .Letter('c'..='z') => {}
+        case .Escape | .Enter => {}
+    }
+    match n {                            // error: for example `101..=255`
+        case 0..=100 => {}
+    }
+    match (true, key) {                  // error: for example `(false, .Escape)`
+        case (true, _) => {}
+        case (false, .Letter(_) | .Enter) => {}
+    }
+    match n {                            // error: for example `_`
+        case x if x > 5 => {}
+    }
+    match n {
+        default => {}
+        case 5 => {}                     // error: this arm can never be used
+    }
+    match n {
+        case 0..10 => {}
+        case 5 => {}                     // error: this arm can never be used
+        default => {}
+    }
+    match n {
+        case Escape => {}
+        case 7 => {}                     // error: this arm can never be used
+    }
+    match "a" {                          // error: for example `_`
+        case "a" => {}
+    }
+}

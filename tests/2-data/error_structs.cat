@@ -1,0 +1,2 @@
+struct Vec2 { x: f32, y: f32 }
+struct Pair { a: i32, a: i32 }          // error: there are two fields `a`

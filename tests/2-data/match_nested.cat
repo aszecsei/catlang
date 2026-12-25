@@ -1,0 +1,44 @@
+import std.{print}
+
+enum Key { Letter(char), Escape }
+enum Event {
+    Pressed(Key)
+    Moved { x: i32, y: i32 }
+    Resized((i32, i32))
+}
+
+fn describe(e: Event) -> i32 {
+    match e {
+        case .Pressed(.Letter('w')) => 1
+        case .Pressed(.Letter(_)) => 2
+        case .Pressed(.Escape) => 3
+        case .Moved { x: 0, y } => y
+        case .Moved { x } if x < 0 => -1
+        case .Moved { } => 4
+        case .Resized((w, h)) => w * h
+    }
+}
+
+fn main() {
+    print(describe(.Pressed(.Letter('w'))))    //> 1
+    print(describe(.Pressed(.Letter('x'))))    //> 2
+    print(describe(.Pressed(.Escape)))         //> 3
+    print(describe(.Moved { x: 0, y: 50 }))    //> 50
+    print(describe(.Moved { x: -5, y: 50 }))   //> -1
+    print(describe(.Moved { x: 5, y: 50 }))    //> 4
+    print(describe(.Resized((6, 7))))          //> 42
+
+    var event = Event.Moved { x: 1, y: 2 }
+    // the arms leave the loop, the function, or the match
+    for i in 0..5 {
+        match i {
+            case 0 => { event = .Resized((i, 9)); continue }
+            case 3 => break
+            default => {}
+        }
+        print(i)
+    }
+    //> 1
+    //> 2
+    print(describe(event))                     //> 0
+}

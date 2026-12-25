@@ -1,0 +1,13 @@
+fn f(a: i32, b: i64) { }
+fn f(a: i64, b: i32) { }
+
+fn g(x: i64) { }
+fn g(x: f64) { }
+
+fn main() {
+    let size: u32 = 1
+    g(size)                              // error: several functions `g` accept (u32)
+    f(1, 2)                              // error: several functions `f` accept (i32, i32)
+    f("a", 2)                            // error: no function `f` accepts (string, i32)
+    f(1)                                 // error: `f` takes 2 arguments
+}

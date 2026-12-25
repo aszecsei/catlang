@@ -1,0 +1,17 @@
+import std.{print}
+
+struct Vec2 { x: f32, y: f32 }
+
+fn main() {
+    var v = Vec2 { x: 1.0 }              // error: this `Vec2` has no value for `y`
+    v = Vec2 { x: 1.0, y: 2.0, z: 3.0 }  // error: `Vec2` has no field `z`
+    v = Vec2 { x: 1.0, x: 1.0, y: 2.0 }  // error: the field `x` has two values
+    let fixed = Vec2 { x: 1.0, y: "a" }  // error: expected f32, but this is string
+    let w = Vec2 { x: 1.0, y: 2.0 }
+    w.x = 5.0                            // error: `w` is fixed
+    print(w.z)                           // error: `Vec2` has no field `z`
+    print(w == w)                        // error: it does not implement `Equal`
+    print(w.x.y)                         // error: f32 has no field `y`
+    print((1, 2).2)                      // error: (i32, i32) has no element 2
+    let q = Vec3 {}                      // error: there is no struct `Vec3`
+}

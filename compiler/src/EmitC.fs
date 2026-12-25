@@ -4,12 +4,14 @@
 /// arguments, and CatLang does: from left to right. Clang removes the extra variables again.
 module CatLang.EmitC
 
+open System.Collections.Generic
 open System.Globalization
 open System.Text
 open CatLang.Syntax
 open CatLang.Typed
+open CatLang.Evaluate
 
-let private cType t =
+let private simpleType t =
     match t with
     | IntegerType USize -> "size_t"
     | IntegerType t -> $"""{if isSigned t then "int" else "uint"}{bits t}_t"""
@@ -17,7 +19,9 @@ let private cType t =
     | FloatingType F64 -> "double"
     | BoolType -> "bool"
     | StringType -> "cat_string"
+    | CharType -> "uint32_t"
     | UnitType | NeverType -> "void"
+    | TupleOf _ | NamedStruct _ | NamedEnum _ -> failwith "this type needs a definition"
 
 /// Whether values of the type exist when the program runs.
 let private hasValue t = t <> UnitType && t <> NeverType
@@ -27,7 +31,7 @@ let private wide t = if bits t = 64 then "uint64_t" else "uint32_t"
 
 let private integerConstant t (value: bigint) =
     let number = if value < 0I then $"(-{-value - 1I}LL - 1)" else $"{value}ULL"
-    $"(({cType (IntegerType t)}){number})"
+    $"(({simpleType (IntegerType t)}){number})"
 
 let private floatConstant t (digits: string) =
     let text =
@@ -37,6 +41,7 @@ let private floatConstant t (digits: string) =
 
     text
 
+/// The text between the braces of a `cat_string`.
 let private stringConstant (text: string) =
     let bytes = Encoding.UTF8.GetBytes text
 
@@ -46,7 +51,7 @@ let private stringConstant (text: string) =
         else "\\" + System.Convert.ToString(int b, 8).PadLeft(3, '0')
 
     let content = bytes |> Array.map escape |> System.String.Concat
-    $"((cat_string){{(const uint8_t *)\"{content}\", {bytes.Length}}})"
+    $"{{(const uint8_t *)\"{content}\", {bytes.Length}}}"
 
 let private cName prefix id (name: string) =
     let readable = name |> String.filter (fun c -> System.Char.IsAsciiLetterOrDigit c || c = '_')
@@ -76,12 +81,130 @@ let private operatorText op =
     | And -> "&&"
     | Or -> "||"
 
-type private Emitter(program: TypedProgram, lineOf: Pos -> int) =
+type private Emitter(program: TypedProgram, globals: (Variable * Value) list, lineOf: Pos -> int) =
     let out = StringBuilder()
     let mutable depth = 0
     let mutable temporaries = 0
 
     let functions = program.Functions |> List.map (fun f -> f.Id, f) |> Map.ofList
+
+    /// The C definitions of tuples, structs, and enums, in the order in which they need each other.
+    let definitions = StringBuilder()
+    let typeNames = Dictionary<Type, string>()
+    let equalities = Dictionary<Type, string>()
+
+    let rec cType t =
+        match t with
+        | TupleOf _ | NamedStruct _ | NamedEnum _ ->
+            match typeNames.TryGetValue t with
+            | true, name -> name
+            | _ ->
+                let name =
+                    match t with
+                    | NamedStruct id | NamedEnum id -> cName "s" id.Id id.Name
+                    | _ -> $"tuple{typeNames.Count + 1}"
+
+                typeNames.Add(t, name)
+                define t name
+                name
+        | _ -> simpleType t
+
+    and fields (types: Type list) =
+        let list =
+            types
+            |> List.indexed
+            |> List.filter (fun (_, t) -> hasValue t)
+            |> List.map (fun (i, t) -> $"{cType t} f{i};")
+
+        // An empty struct is not allowed in C.
+        if list.IsEmpty then "char empty;" else String.concat " " list
+
+    and define t name =
+        let body =
+            match t with
+            | TupleOf types -> fields types
+            | NamedStruct id -> fields (program.Layouts.Structs[id.Id] |> List.map _.Type)
+            | NamedEnum id ->
+                let variants = program.Layouts.Enums[id.Id]
+                let tag = if variants.Length <= 256 then "uint8_t tag;" else "uint32_t tag;"
+
+                let contents =
+                    variants
+                    |> List.indexed
+                    |> List.filter (fun (_, v) -> v.Fields |> List.exists (fun f -> hasValue f.Type))
+                    |> List.map (fun (i, v) -> $"struct {{ {fields (v.Fields |> List.map _.Type)} }} v{i};")
+
+                if contents.IsEmpty then tag
+                else $"""{tag} union {{ {String.concat " " contents} }} as;"""
+            | _ -> failwith "this type needs no definition"
+
+        definitions.Append($"typedef struct {{ {body} }} {name};\n") |> ignore
+
+    /// A C expression for whether two values are equal.
+    let rec equal t a b =
+        match t with
+        | UnitType | NeverType -> "true"
+        | StringType -> $"cat_string_equal({a}, {b})"
+        | TupleOf _ | NamedStruct _ | NamedEnum _ ->
+            let name =
+                match equalities.TryGetValue t with
+                | true, name -> name
+                | _ ->
+                    let name = $"equal_{cType t}"
+                    equalities.Add(t, name)
+                    let body = equalityBody t
+                    definitions.Append($"static bool {name}({cType t} a, {cType t} b) {{ {body} }}\n") |> ignore
+                    name
+
+            $"{name}({a}, {b})"
+        | _ -> $"{a} == {b}"
+
+    and equalityBody t =
+        let all path (types: Type list) =
+            types
+            |> List.indexed
+            |> List.filter (fun (_, t) -> hasValue t)
+            |> List.map (fun (i, t) -> $"""({equal t $"a{path}.f{i}" $"b{path}.f{i}"})""")
+            |> fun parts -> if parts.IsEmpty then "true" else String.concat " && " parts
+
+        match t with
+        | TupleOf types -> $"""return {all "" types};"""
+        | NamedStruct id -> $"""return {all "" (program.Layouts.Structs[id.Id] |> List.map _.Type)};"""
+        | NamedEnum id ->
+            let cases =
+                program.Layouts.Enums[id.Id]
+                |> List.indexed
+                |> List.filter (fun (_, v) -> v.Fields |> List.exists (fun f -> hasValue f.Type))
+                |> List.map (fun (i, v) -> $"""case {i}: return {all $".as.v{i}" (v.Fields |> List.map _.Type)};""")
+                |> String.concat " "
+
+            $"if (a.tag != b.tag) return false; switch (a.tag) {{ {cases} default: return true; }}"
+        | _ -> failwith "this type is compared directly"
+
+    /// A computed value, in the form that C accepts for the starting value of a global variable.
+    let rec initializer t value =
+        let parts types values =
+            List.zip types values
+            |> List.indexed
+            |> List.filter (fun (_, (t, _)) -> hasValue t)
+            |> List.map (fun (i, (t, value)) -> $".f{i} = {initializer t value}")
+            |> fun parts -> if parts.IsEmpty then "0" else String.concat ", " parts
+
+        match value, t with
+        | IntegerResult n, IntegerType t -> integerConstant t n
+        | FloatResult n, _ when System.Double.IsNaN n -> "NAN"
+        | FloatResult n, _ when System.Double.IsInfinity n -> if n > 0.0 then "INFINITY" else "-INFINITY"
+        | FloatResult n, FloatingType t -> floatConstant t (n.ToString("E16", CultureInfo.InvariantCulture))
+        | BoolResult b, _ -> if b then "true" else "false"
+        | CharResult c, _ -> string c
+        | StringResult text, _ -> stringConstant text
+        | Parts values, TupleOf types -> $"{{ {parts types values} }}"
+        | Parts values, NamedStruct id -> $"{{ {parts (program.Layouts.Structs[id.Id] |> List.map _.Type) values} }}"
+        | VariantResult(i, values), NamedEnum id ->
+            let types = (List.item i program.Layouts.Enums[id.Id]).Fields |> List.map _.Type
+            let contents = if List.exists hasValue types then $", .as.v{i} = {{ {parts types values} }}" else ""
+            $"{{ .tag = {i}{contents} }}"
+        | _ -> failwith "the value does not have its type"
 
     let line (text: string) = out.Append(' ', depth * 4).Append(text).Append('\n') |> ignore
 
@@ -111,7 +234,18 @@ type private Emitter(program: TypedProgram, lineOf: Pos -> int) =
         let parameters = if parameters.IsEmpty then "void" else String.concat ", " parameters
         $"static {cType f.Result} {functionName f}({parameters})"
 
-    let zero t = if t = StringType then "((cat_string){0})" else "0"
+    let zero t =
+        match t with
+        | StringType | TupleOf _ | NamedStruct _ | NamedEnum _ -> $"(({cType t}){{0}})"
+        | _ -> "0"
+
+    /// The C expression for a variable or a part of one, which can also be assigned to.
+    let rec place (e: TypedExpr) =
+        match e.Kind with
+        | Read v -> variableName v
+        | Part(inner, i) -> $"{place inner}.f{i}"
+        | Contents(inner, variant, i) -> $"{place inner}.as.v{variant}.f{i}"
+        | _ -> failwith "this is not a place"
 
     let integerArithmetic pos op t a b overflow checkZero =
         let c = cType (IntegerType t)
@@ -186,12 +320,26 @@ type private Emitter(program: TypedProgram, lineOf: Pos -> int) =
             | FloatingType t -> floatConstant t digits
             | _ -> failwith "a floating-point constant must have a floating-point type"
         | BoolValue value -> if value then "true" else "false"
-        | StringValue text -> stringConstant text
+        | StringValue text -> $"((cat_string){stringConstant text})"
+        | CharValue value -> $"((uint32_t){value})"
         | UnitValue -> ""
-        | Read v ->
-            if not (hasValue v.Type) then ""
-            elif v.CanChange then hold v.Type (variableName v)
-            else variableName v
+        | Read _ | Part _ | Contents _ ->
+            match rootOf e with
+            | Some _ when not (hasValue e.Type) -> ""
+            | Some v when v.CanChange -> hold e.Type (place e)
+            | Some _ -> place e
+            | None ->
+                match e.Kind with
+                | Part(value, i) ->
+                    let value = this.Expr value
+                    if hasValue e.Type then $"{value}.f{i}" else ""
+                | _ -> failwith "the contents of a variant are only read from a variable"
+        | HoldsVariant(value, variant) -> hold BoolType $"{this.Expr value}.tag == {variant}"
+        | Build parts -> hold e.Type $"({cType e.Type}){{ {this.Parts parts} }}"
+        | BuildVariant(variant, parts) ->
+            let contents = this.Parts parts
+            let contents = if contents = "0" then "" else $", .as.v{variant} = {{ {contents} }}"
+            hold e.Type $"({cType e.Type}){{ .tag = {variant}{contents} }}"
         | NegateValue(value, overflow) ->
             let v = this.Expr value
 
@@ -214,10 +362,10 @@ type private Emitter(program: TypedProgram, lineOf: Pos -> int) =
             let a = this.Expr left
             let b = this.Expr right
 
-            match left.Type with
-            | UnitType -> if op = Equal then "true" else "false"
-            | StringType -> hold BoolType $"""{if op = Equal then "" else "!"}cat_string_equal({a}, {b})"""
-            | _ -> hold BoolType $"{a} {operatorText op} {b}"
+            match left.Type, op with
+            | (IntegerType _ | FloatingType _ | CharType | BoolType), _ -> hold BoolType $"{a} {operatorText op} {b}"
+            | t, Equal -> hold BoolType (equal t a b)
+            | t, _ -> hold BoolType $"!({equal t a b})"
         | ShortCircuit(isAnd, left, right) ->
             let result = newTemporary ()
             line $"bool {result} = {this.Expr left};"
@@ -254,6 +402,7 @@ type private Emitter(program: TypedProgram, lineOf: Pos -> int) =
                 | FloatingType F32 -> "f32"
                 | FloatingType F64 -> "f64"
                 | BoolType -> "bool"
+                | CharType -> "char"
                 | _ -> "string"
 
             line $"cat_write_{kind}({stream}, {v});"
@@ -290,6 +439,37 @@ type private Emitter(program: TypedProgram, lineOf: Pos -> int) =
                 branch second
 
             line "}"
+            result
+        | Select arms ->
+            let result = if hasValue e.Type then newTemporary () else ""
+            let id = temporaries <- temporaries + 1; temporaries
+            if result <> "" then line $"{cType e.Type} {result};"
+
+            for arm in arms do
+                match arm.Test with
+                | Some test -> line $"if ({this.Expr test}) {{"
+                | None -> line "{"
+
+                nested (fun () ->
+                    for v, value in arm.Bindings do
+                        this.Statement(Declare(v, value))
+
+                    let body () =
+                        let value = this.Expr arm.Body
+                        if result <> "" then line $"{result} = {value};"
+                        line $"goto matched_{id};"
+
+                    match arm.Guard with
+                    | Some guard ->
+                        line $"if ({this.Expr guard}) {{"
+                        nested body
+                        line "}"
+                    | None -> body ())
+
+                line "}"
+
+            line "__builtin_unreachable();"
+            line $"matched_{id}:;"
             result
         | WhileLoop(id, condition, body) ->
             line "for (;;) {"
@@ -341,11 +521,21 @@ type private Emitter(program: TypedProgram, lineOf: Pos -> int) =
         | Declare(v, start) ->
             let value = this.Expr start
             if hasValue v.Type then line $"{cType v.Type} {variableName v} = {value};"
-        | Store(v, value) ->
+        | Store(target, value) ->
             let value = this.Expr value
-            if hasValue v.Type then line $"{variableName v} = {value};"
+            if hasValue target.Type then line $"{place target} = {value};"
+
+    /// The parts of a new value, computed in the order in which they are given.
+    member private this.Parts(parts: (int * TypedExpr) list) : string =
+        [ for i, part in parts do
+              let value = this.Expr part
+              if hasValue part.Type then $".f{i} = {value}" ]
+        |> fun parts -> if parts.IsEmpty then "0" else String.concat ", " parts
 
     member this.Run() : string =
+        for v, value in globals do
+            if hasValue v.Type then line $"static {cType v.Type} {variableName v} = {initializer v.Type value};"
+
         for f in program.Functions do
             line $"{signature f};"
 
@@ -368,9 +558,9 @@ type private Emitter(program: TypedProgram, lineOf: Pos -> int) =
             line "return 0;")
 
         line "}"
-        out.ToString()
+        $"{definitions}{out}"
 
 /// `lineOf` gives the line of a position, for the messages of runtime checks.
-let emit (fileName: string) (lineOf: Pos -> int) (runtime: string) (program: TypedProgram) : string =
+let emit (fileName: string) (lineOf: Pos -> int) (runtime: string) (program: TypedProgram) globals : string =
     let file = fileName.Replace("\\", "/").Replace("\"", "\\\"")
-    $"#define CAT_FILE \"{file}\"\n{runtime}\n{Emitter(program, lineOf).Run()}"
+    $"#define CAT_FILE \"{file}\"\n{runtime}\n{Emitter(program, globals, lineOf).Run()}"

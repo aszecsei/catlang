@@ -1,0 +1,20 @@
+import std.{print}
+
+fn area(width: i32, height: i32 = width, scale: i32 = 1 + 1) -> i32 { width * height * scale }
+
+fn noisy() -> i32 {
+    print("evaluated")
+    1
+}
+
+fn next(n: i32, step: i32 = noisy()) -> i32 { n + step }
+
+fn main() {
+    print(area(3))           //> 18
+    print(area(3, 4))        //> 24
+    print(area(3, 4, 1))     //> 12
+    print(next(1, 5))        //> 6
+    print(next(1))
+    //> evaluated
+    //> 2
+}

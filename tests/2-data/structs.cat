@@ -1,0 +1,35 @@
+import std.{print}
+
+struct Vec2 { x: f32 = 0.0, y: f32 = 0.0 }
+
+struct Enemy {
+    position: Vec2
+    health: i32 = 100
+    name: string = "mouse"
+}
+
+fn hurt(e: Enemy, amount: i32) -> Enemy {
+    var copy = e
+    copy.health -= amount
+    copy
+}
+
+fn main() {
+    let position = Vec2 { x: 3 }
+    var a = Enemy { position }
+    print(a.health)              //> 100
+    print(a.position.x)          //> 3.0
+    print(a.position.y)          //> 0.0
+
+    // a struct is copied, so changing one does not change the other
+    let b = hurt(a, 30)
+    print(a.health)              //> 100
+    print(b.health)              //> 70
+
+    a.position.y = 7.5
+    a.position.x += 1.0
+    print(a.position.x + a.position.y)  //> 11.5
+    print(position.y)            //> 0.0
+    print(hurt(a, 1).position.y) //> 7.5
+    print(Enemy { name: "cat", position: Vec2 {} }.name)  //> cat
+}

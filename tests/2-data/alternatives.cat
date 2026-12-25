@@ -1,0 +1,20 @@
+import std.{print}
+
+enum Weapon { Sword(i32), Mace { weight: i32 }, Bow((i32, i32)), Unarmed }
+
+fn weight(w: Weapon) -> i32 {
+    match w {
+        case .Sword(n) | .Mace { weight: n } | .Bow((_, n)) if n > 5 => n
+        case .Sword(n) | .Mace { weight: n } => -n
+        default => 0
+    }
+}
+
+fn main() {
+    print(weight(.Sword(7)))              //> 7
+    print(weight(.Mace { weight: 8 }))    //> 8
+    print(weight(.Bow((1, 9))))           //> 9
+    print(weight(.Mace { weight: 2 }))    //> -2
+    print(weight(.Bow((1, 2))))           //> 0
+    print(match (3, 4) { case (1, x) | (x, 4) => x; default => 0 })  //> 3
+}

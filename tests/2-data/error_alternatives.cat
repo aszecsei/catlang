@@ -1,0 +1,7 @@
+enum Weapon { Sword(i32), Bow(f32), Unarmed }
+
+fn main() {
+    let w = Weapon.Unarmed
+    if let .Sword(n) | .Unarmed = w { }   // error: every alternative must declare the same names
+    if let .Sword(n) | .Bow(n) = w { }    // error: `n` is f32 here, but i32 in another alternative
+}

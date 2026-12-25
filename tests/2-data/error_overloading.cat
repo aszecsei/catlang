@@ -1,0 +1,6 @@
+fn f(x: i32) { }
+fn f(y: i32) -> bool { true }            // error: there are two functions `f(i32)`
+fn g(x: i32, a: i32 = 10) { }
+fn g(x: i32) { }                         // error: there are two functions `g(i32)`
+fn h(a: i32 = 1, b: i32) { }             // error: `b` needs a default value
+fn main() { }

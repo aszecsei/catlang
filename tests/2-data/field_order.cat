@@ -1,0 +1,17 @@
+import std.{print}
+
+struct Three { a: i32, b: i32 = say(3), c: i32 }
+
+fn say(n: i32) -> i32 {
+    print(n)
+    n
+}
+
+fn main() {
+    // the values that are written come first, in the order in which they are written
+    let t = Three { c: say(1), a: say(2) }
+    //> 1
+    //> 2
+    //> 3
+    print(t.a * 100 + t.b * 10 + t.c)   //> 231
+}

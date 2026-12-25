@@ -1,0 +1,4 @@
+struct Cat { }
+fn Cat() { }                   // error: `Cat` is already declared
+let Cat = 5                    // error: `Cat` is already declared
+fn main() { }

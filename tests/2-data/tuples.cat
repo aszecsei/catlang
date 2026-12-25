@@ -1,0 +1,32 @@
+import std.{print}
+
+struct Point { x: i32, y: i32 }
+
+fn min_max(a: i32, b: i32) -> (i32, i32) { if a < b { (a, b) } else { (b, a) } }
+
+fn main() {
+    let range = min_max(9, 4)
+    print(range.0)                 //> 4
+    let (low, high) = min_max(20, 10)
+    print(high - low)              //> 10
+
+    let nested = ((1, 2), ("a", true))
+    print(nested.0.1)              //> 2
+    print(nested.1.0)              //> a
+
+    var (n, (_, text)) = (5, (0, "text"))
+    n += 1
+    text = "other"
+    print(n)                       //> 6
+    print(text)                    //> other
+
+    var pair: (u8, f64) = (200, 1)
+    pair.0 += 100
+    print(pair.0)                  //> 44
+    print(pair.1)                  //> 1.0
+
+    let Point { x, y: down } = Point { x: 1, y: 2 }
+    print(x + down)                //> 3
+    print((1, "a") == (1, "a"))    //> true
+    print((1, 0.5) != (1, 0.5))    //> false
+}

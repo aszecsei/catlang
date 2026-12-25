@@ -1,0 +1,11 @@
+import std.{print}
+
+let A = B
+let B = A                                // error: the type of `A` depends on itself
+global var c: u8 = 300                   // error: 300 does not fit in u8
+
+fn main() {
+    A = 5
+    LATE = 1                             // error: `LATE` is fixed. Declare it with `global var`
+}
+let LATE = 5

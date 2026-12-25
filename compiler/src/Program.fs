@@ -21,7 +21,9 @@ commands:
 options:
   -o <file>          where `build` puts the program
   --release          optimize the program, and leave out debug_assert
-  --check-overflow   stop the program if an integer operation overflows"""
+  --check-overflow   stop the program if an integer operation overflows
+  --evaluation-steps <n>
+                     how long the computation of a global variable can run (default 10000000)"""
 
 /// Source text with line ends as `\n`, so that positions are the same on every platform.
 let private readSource (path: string) = File.ReadAllText(path).Replace("\r\n", "\n")
@@ -94,14 +96,22 @@ let private compileC (isRelease: bool) (code: string) (output: string) =
 let private compile command (path: string) (output: string option) (options: Checker.Options) =
     let src = readSource path
     let items, syntaxErrors = Parser.parseFile src
-    let result = if syntaxErrors.IsEmpty then Checker.check options items else Error syntaxErrors
+
+    let result =
+        if not syntaxErrors.IsEmpty then
+            Error syntaxErrors
+        else
+            Checker.check options items
+            |> Result.bind (fun program ->
+                Evaluate.globals options.EvaluationSteps (lineOf src) program
+                |> Result.map (fun globals -> program, globals))
 
     match result with
     | Error diagnostics ->
         report path src diagnostics
         1
-    | Ok program ->
-        let code () = EmitC.emit (Path.GetFileName path) (lineOf src) runtime.Value program
+    | Ok(program, globals) ->
+        let code () = EmitC.emit (Path.GetFileName path) (lineOf src) runtime.Value program globals
         let extension = if OperatingSystem.IsWindows() then ".exe" else ""
 
         match command with
@@ -122,14 +132,19 @@ let private compile command (path: string) (output: string option) (options: Che
             finally
                 File.Delete program
 
-[<EntryPoint>]
-let main args =
+let private (|Number|_|) (text: string) =
+    match Int64.TryParse text with
+    | true, n when n > 0L -> Some n
+    | _ -> None
+
+let private run (args: string[]) : int =
     let rec read files output (options: Checker.Options) args =
         match args with
         | [] -> Ok(List.rev files, output, options)
         | "-o" :: file :: rest -> read files (Some file) options rest
         | "--release" :: rest -> read files output { options with IsRelease = true } rest
         | "--check-overflow" :: rest -> read files output { options with CheckOverflow = true } rest
+        | "--evaluation-steps" :: Number steps :: rest -> read files output { options with EvaluationSteps = steps } rest
         | option :: _ when option.StartsWith '-' -> Error $"unknown option {option}"
         | file :: rest -> read (file :: files) output options rest
 
@@ -139,7 +154,7 @@ let main args =
 
     match List.ofArray args with
     | command :: rest ->
-        match command, read [] None { CheckOverflow = false; IsRelease = false } rest with
+        match command, read [] None { CheckOverflow = false; IsRelease = false; EvaluationSteps = 10_000_000L } rest with
         | _, Error message -> fail message
         | _, Ok(files, _, _) when files |> List.exists (File.Exists >> not) ->
             fail $"there is no file {files |> List.find (File.Exists >> not)}"
@@ -147,3 +162,12 @@ let main args =
         | ("run" | "build" | "check" | "emit-c"), Ok([ file ], output, options) -> compile command file output options
         | _ -> fail usage
     | [] -> fail usage
+
+[<EntryPoint>]
+let main args =
+    // Deeply nested programs need deep recursion, so the compiler runs with a larger stack than usual.
+    let result = ref 0
+    let thread = Threading.Thread((fun () -> result.Value <- run args), 512 * 1024 * 1024)
+    thread.Start()
+    thread.Join()
+    result.Value

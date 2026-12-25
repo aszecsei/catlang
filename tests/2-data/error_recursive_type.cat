@@ -1,0 +1,5 @@
+struct Node { value: i32, next: Tree }   // error: `Node` contains itself
+enum Tree { Leaf, Branch(Node, i32) }    // error: `Tree` contains itself
+struct Fine { tree: (Tree, i32) }
+
+fn main() { }

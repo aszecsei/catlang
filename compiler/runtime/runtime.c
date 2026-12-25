@@ -46,6 +46,24 @@ static bool cat_string_equal(cat_string a, cat_string b) {
 }
 
 static void cat_write_string(FILE *out, cat_string s) { fwrite(s.ptr, 1, s.len, out); }
+static void cat_write_char(FILE *out, uint32_t c) {
+    if (c < 0x80) {
+        fputc(c, out);
+    } else if (c < 0x800) {
+        fputc(0xC0 | c >> 6, out);
+        fputc(0x80 | (c & 0x3F), out);
+    } else if (c < 0x10000) {
+        fputc(0xE0 | c >> 12, out);
+        fputc(0x80 | (c >> 6 & 0x3F), out);
+        fputc(0x80 | (c & 0x3F), out);
+    } else {
+        fputc(0xF0 | c >> 18, out);
+        fputc(0x80 | (c >> 12 & 0x3F), out);
+        fputc(0x80 | (c >> 6 & 0x3F), out);
+        fputc(0x80 | (c & 0x3F), out);
+    }
+}
+
 static void cat_write_bool(FILE *out, bool b) { fputs(b ? "true" : "false", out); }
 static void cat_write_int(FILE *out, int64_t n) { fprintf(out, "%lld", (long long)n); }
 static void cat_write_uint(FILE *out, uint64_t n) { fprintf(out, "%llu", (unsigned long long)n); }

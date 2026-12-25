@@ -1,0 +1,14 @@
+enum Weapon { Sword { sharpness: i32 }, Bow(i32), Unarmed }
+
+fn use(w: Weapon) { }
+
+fn main() {
+    use(.Axe)                            // error: `Weapon` has no variant `Axe`
+    use(.Bow)                            // error: `Weapon.Bow` needs 1 value
+    use(.Bow(1, 2))                      // error: `Weapon.Bow` needs 1 value
+    use(.Sword)                          // error: `Weapon.Sword` needs its fields
+    use(.Sword(1))                       // error: `Weapon.Sword` has no unnamed values
+    use(.Unarmed(1))                     // error: `Weapon.Unarmed` has no unnamed values
+    let w = .Unarmed                     // error: the type of `.Unarmed` is not known here
+    use(5)                               // error: expected Weapon, but this is i32
+}

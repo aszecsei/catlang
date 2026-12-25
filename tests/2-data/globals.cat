@@ -1,0 +1,58 @@
+import std.{print}
+
+struct Settings { volume: f32 = 0.5, name: string = "default" }
+enum Mode { Easy, Hard { enemies: i32 }, Custom((i32, string)) }
+
+let SIZE = 8 * TILE
+let TILE = 64
+let PRIMES = count_primes(100)
+let SETTINGS = Settings { name: "quiet" }
+let BIG: u64 = 1 << 40
+let THIRD = 1.0 / 3.0
+let ENDLESS = 1.0 / 0.0
+let INITIAL: char = 'c'
+global var mode: Mode = .Hard { enemies: 2 * 3 }
+global var custom = Mode.Custom((4, "four"))
+global var score = 0
+global var total: u8 = 250
+
+// evaluated during compilation, because a global variable needs it
+fn count_primes(limit: i32) -> i32 {
+    var count = 0
+    outer: for n in 2..limit {
+        for d in 2..n {
+            if d * d > n { break }
+            if n % d == 0 { continue outer }
+        }
+        count += 1
+    }
+    count
+}
+
+fn add(points: i32) { score += points }
+
+fn main() {
+    print(SIZE)             //> 512
+    print(PRIMES)           //> 25
+    print(count_primes(100)) //> 25
+    print(SETTINGS.name)    //> quiet
+    print(SETTINGS.volume)  //> 0.5
+    print(BIG)              //> 1099511627776
+    print(THIRD)            //> 0.33333334
+    print(ENDLESS)          //> inf
+    print(INITIAL)          //> c
+    if let .Hard { enemies } = mode { print(enemies) }     //> 6
+    if let .Custom((n, text)) = custom { print(text); print(n) }
+    //> four
+    //> 4
+    mode = .Easy
+    if let .Easy = mode { print("easy") }                  //> easy
+
+    add(5)
+    add(6)
+    print(score)            //> 11
+    let score = "local"
+    print(score)            //> local
+    total += 10
+    print(total)            //> 4
+}

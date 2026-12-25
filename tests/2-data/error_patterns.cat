@@ -1,0 +1,16 @@
+enum Weapon { Sword { sharpness: i32 }, Bow(i32), Unarmed }
+
+fn main() {
+    let w = Weapon.Unarmed
+    match w {
+        case .Bow => {}                  // error: `.Bow` carries data. Match it as `.Bow(_)`
+        default => {}
+    }
+    if let .Sword(s) = w { }             // error: `.Sword` has no unnamed values
+    if let .Sword { size } = w { }       // error: `Sword` has no field `size`
+    if let 5 = w { }                     // error: expected Weapon, but this is i32
+    if let (a, b) = w { }                // error: a pattern for a tuple of 2 elements cannot match Weapon
+    if let (a, a) = (1, 2) { }           // error: this pattern declares `a` more than once
+    if let x = 5 { }                     // error: this pattern always matches
+    if let 5..5 = 5 { }                  // error: this range is empty
+}

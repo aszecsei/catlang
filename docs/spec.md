@@ -334,7 +334,9 @@ The fields of a struct definition, the variants of an enum, and the fields of a 
 
 If a variable has the same name as the field, the value can be left out: `Enemy { position }` means `Enemy { position: position }`. The same short form works in a [pattern](#match), where it declares a variable with the name of the field.
 
-The default value of a field is evaluated each time a struct value is created without that field.
+The default value of a field is evaluated each time a struct value is created without that field. The values that are written are evaluated first, in the order in which they are written, and then the default values, in the order in which the fields are declared.
+
+A struct or an enum cannot contain itself, directly or through other types, because it would have no fixed size. It can contain a pointer to a value of its own type.
 
 #### Embedding
 
@@ -1236,6 +1238,8 @@ let LIMIT = 8
 let LIMIT = 10  // error: LIMIT is already declared
 ```
 
+The types, interfaces, functions, global variables, and nested modules of a module share one set of names. A struct and a function, for example, cannot have the same name. Several functions can (see [Function Overloading](#function-overloading)).
+
 A variable in a block can shadow a global variable.
 
 #### Destructuring
@@ -1335,6 +1339,18 @@ blend(red, blue)  // error: both apply, and neither is more specific
 ```
 
 Defining `blend(a: Color, b: Color)` resolves the error, because it is more specific than both.
+
+A literal has its usual type, `i32` or `f32`, if some function accepts that. It takes another type only if no function does:
+
+```
+fn show(x: i32) { ... }
+fn show(x: u8) { ... }
+fn set_volume(x: u8) { ... }
+fn set_volume(x: bool) { ... }
+
+show(1)        // the i32 version
+set_volume(1)  // the u8 version
+```
 
 When the name of an overloaded function is used as a value instead of being called, the type that the context expects selects the function. If that does not select exactly one, it is a compile error.
 
@@ -1670,6 +1686,17 @@ match direction {
     case .East | .West => move_horizontally()
 }
 ```
+
+If an alternative declares names, every alternative must declare the same names, with the same types:
+
+```
+match weapon {
+    case .Sword(weight) | .Mace(weight) => swing(weight)
+    default => {}
+}
+```
+
+A pattern for a variant that carries data must have a part for the data, even if the data is not needed, as in `.Bow(_)`. The pattern `.Bow` is then a compile error.
 
 A struct pattern does not have to list every field. A variant with named fields is matched in the same way, as in `.Sword { sharpness: s }`.
 
@@ -2452,6 +2479,10 @@ Processors disagree about a shift by more bits than the type has, and C leaves i
 ### An exit code for stopped programs
 
 A failure that `main` returns is an ordinary result, and a failed check is a bug. The exit codes 1 and 2 let a script tell them apart.
+
+### Literals in overloaded calls
+
+A `u8` is more specific than an `i32`, so the rule for overloaded functions alone would choose the `u8` version for `show(1)` and the `i32` version for `show(300)`. The value of a literal would then select the function. Because a literal keeps its usual type where possible, both calls use the same function.
 
 ### Strings as views
 

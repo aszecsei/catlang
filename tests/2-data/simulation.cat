@@ -1,0 +1,68 @@
+// a small game that uses most of what stage 2 adds
+import std.{print, print_part}
+
+struct Position { x: i32, y: i32 }
+implement Equal for Position
+
+enum MouseState {
+    Wandering { steps: i32 }
+    Fleeing(Position)
+    Caught
+}
+
+struct Mouse { position: Position, state: MouseState = .Wandering { steps: 0 } }
+struct Game { cat: Position, mouse: Mouse, turn: i32 = 0 }
+
+let SIZE = 8
+let START = Game { cat: Position { x: 0, y: 0 }, mouse: Mouse { position: Position { x: 5, y: 3 } } }
+
+fn abs(n: i32) -> i32 { if n < 0 { -n } else { n } }
+fn sign(n: i32) -> i32 { if n > 0 { 1 } else if n < 0 { -1 } else { 0 } }
+fn clamp(n: i32, low: i32 = 0, high: i32 = SIZE - 1) -> i32 { if n < low { low } else if n > high { high } else { n } }
+fn distance(a: Position, b: Position) -> i32 { abs(a.x - b.x) + abs(a.y - b.y) }
+
+fn towards(from: Position, to: Position) -> Position {
+    let (dx, dy) = (to.x - from.x, to.y - from.y)
+    if abs(dx) >= abs(dy) { Position { x: from.x + sign(dx), y: from.y } }
+    else { Position { x: from.x, y: from.y + sign(dy) } }
+}
+
+fn move_mouse(mouse: Mouse, cat: Position) -> Mouse {
+    var mouse = mouse
+    mouse.state = match mouse.state {
+        case .Caught => .Caught
+        case _ if mouse.position == cat => .Caught
+        case _ if distance(mouse.position, cat) < 4 => .Fleeing(cat)
+        case .Wandering { steps } => .Wandering { steps: steps + 1 }
+        case .Fleeing(_) => .Wandering { steps: 0 }
+    }
+    if let .Fleeing(from) = mouse.state {
+        mouse.position.x = clamp(mouse.position.x + sign(mouse.position.x - from.x))
+    }
+    mouse
+}
+
+fn play(start: Game) -> Game {
+    var game = start
+    while true {
+        if let .Caught = game.mouse.state { return game }
+        game.turn += 1
+        game.cat = towards(game.cat, game.mouse.position)
+        game.mouse = move_mouse(game.mouse, game.cat)
+        assert(game.turn < 100, "the cat should win")
+    }
+    game
+}
+
+// the whole game also runs during compilation
+let RESULT = play(START)
+
+fn main() {
+    let game = play(START)
+    print_part(game.turn)
+    print_part(" ")
+    print_part(game.mouse.position.x)
+    print_part(" ")
+    print(game.mouse.position.y)     //> 10 7 3
+    print(game.turn == RESULT.turn && game.mouse.position == RESULT.mouse.position)  //> true
+}

@@ -1,0 +1,20 @@
+import std.{print}
+
+let ZERO = 0
+let A = 1 / ZERO                         // error: it divides an integer by zero (line 4)
+let B = loud(3)                          // error: it prints (line 13)
+let C = COUNT + 1                        // error: it uses `COUNT`, which can change while the program runs (line 6)
+global var COUNT = 1
+let D = forever()                        // error: it takes more than 10000000 steps
+let E: i32 = F                           // error: the starting value of `E` depends on itself
+let F: i32 = E                           // error: the starting value of `F` depends on itself
+let G = checked(-1)                      // error: it stops with "negative" (line 16)
+
+fn loud(n: i32) -> i32 { print(n); n }
+fn forever() -> i32 { while true { }; 0 }
+fn checked(n: i32) -> i32 {
+    assert(n >= 0, "negative")
+    n
+}
+
+fn main() { }

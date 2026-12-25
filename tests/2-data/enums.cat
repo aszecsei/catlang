@@ -1,0 +1,45 @@
+import std.{print}
+
+enum Direction { North, South, East, West }
+
+enum Weapon {
+    Sword { sharpness: i32, length: f32 = 1.0 }
+    Bow(i32)
+    Unarmed
+}
+
+fn turn(d: Direction) -> Direction {
+    match d {
+        case .North => Direction.East
+        case .East => Direction.South
+        case .South => Direction.West
+        case .West => Direction.North
+    }
+}
+
+fn name(d: Direction) -> string {
+    match d {
+        case .North => "north"
+        case Direction.South => "south"
+        case .East | .West => "sideways"
+    }
+}
+
+fn damage(w: Weapon, bonus: i32) -> i32 {
+    match w {
+        case .Sword { sharpness: s, length } if length > 1.5 => s * 3
+        case .Sword { sharpness } => sharpness * 2
+        case .Bow(power) => power + bonus
+        default => 1
+    }
+}
+
+fn main() {
+    print(name(turn(.North)))                               //> sideways
+    print(name(turn(turn(Direction.North))))                //> south
+    print(damage(.Sword { sharpness: 5 }, 0))               //> 10
+    print(damage(.Sword { sharpness: 5, length: 2.0 }, 0))  //> 15
+    print(damage(Weapon.Bow(7), 3))                         //> 10
+    let w: Weapon = .Unarmed
+    print(damage(w, 9))                                     //> 1
+}

@@ -1,0 +1,32 @@
+// The compiler computes the global variables, and the program computes the same values when it runs.
+import std.{print}
+
+struct State { seed: u32, sum: i64, scale: f32, flags: u8 }
+
+implement Equal for State
+
+fn step(s: State, i: i32) -> State {
+    var s = s
+    s.seed = (s.seed ^ (s.seed << 13)) *% 2654435761
+    s.seed ^= s.seed >> 17
+    s.sum += i32.wrap(s.seed) / (i + 1) - i32.wrap(s.seed) % 7
+    s.scale = s.scale * 1.1 + f32(s.sum) / 3.0
+    if s.scale > 1.0e6 || s.scale < -1.0e6 { s.scale = s.scale % 1000.0 }
+    s.flags = ~s.flags +% u8.wrap(s.seed)
+    s.sum -= (s.scale * 0.5) as! i64
+    s
+}
+
+fn simulate(count: i32) -> State {
+    var s = State { seed: 1, sum: 0, scale: 0.1, flags: 0 }
+    for i in 0..count { s = step(s, i) }
+    s
+}
+
+let RESULT = simulate(1000)
+
+fn main() {
+    let now = simulate(1000)
+    print(now == RESULT)          //> true
+    print(now.seed == RESULT.seed && now.scale == RESULT.scale)  //> true
+}

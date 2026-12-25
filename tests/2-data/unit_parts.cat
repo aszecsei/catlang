@@ -1,0 +1,15 @@
+// parts of type () and Never take no memory
+import std.{print}
+struct Big { a: bool, b: bool, c: bool, d: bool, e: bool, f: bool, g: bool, h: bool, i: bool, j: bool, k: bool, l: bool, m: bool, n: bool, o: bool, p: bool, q: bool, r: bool, s: bool, t: bool, u: bool, v: bool }
+enum E { A(()), B { u: (), n: i32 }, C(Never) }
+fn f(x: E) -> i32 { match x { case .A(_) => 1; case .B { n } => n } }
+fn g(b: Big) -> i32 { match b { case Big { a: true, v: true } => 1; case Big { v: false } => 2; case _ => 3 } }
+fn main() {
+    print(f(.A(())))  //> 1
+    print(f(.B { u: (), n: 8 }))  //> 8
+    let t = ((), 5, ())
+    print(t.1)  //> 5
+    print(t == ((), 5, ()))  //> true
+    let x = match f(.A(())) { case 1 => { return }; default => 5 }
+    print(x)
+}

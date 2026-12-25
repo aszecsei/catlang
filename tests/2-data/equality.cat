@@ -1,0 +1,23 @@
+import std.{print}
+
+enum State { Idle, Walking { speed: f32 }, Talking(string, i32) }
+struct Cat { state: State, lives: i32 }
+struct Empty {}
+
+implement Equal for State
+implement Equal for Cat
+implement Equal for Empty
+
+fn main() {
+    let a = Cat { state: .Walking { speed: 2.0 }, lives: 9 }
+    var b = a
+    print(a == b)                                      //> true
+    b.state = .Walking { speed: 3.0 }
+    print(a == b)                                      //> false
+    print(b.state != .Idle)                            //> true
+    print(.Idle == State.Idle)                         //> true
+    print(State.Talking("hi", 1) == .Talking("hi", 1)) //> true
+    print(State.Talking("hi", 1) == .Talking("hi", 2)) //> false
+    print((a, 1) == (a, 1))                            //> true
+    print(Empty {} == Empty {})                        //> true
+}
