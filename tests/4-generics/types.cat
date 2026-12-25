@@ -1,0 +1,82 @@
+import std.{print}
+
+struct Pair<A, B> { first: A, second: B }
+struct Stack<T> { items: [4]T, used: usize = 0 }
+enum Tree<T> { Leaf(T), Node { left: *const Tree<T>, right: *const Tree<T> } }
+
+implement<A, B> Pair<A, B> {
+    fn swapped(self) -> Pair<B, A> { Pair { first: self.second, second: self.first } }
+    fn with<C>(self, third: C) -> Pair<Self, C> { Pair { first: self, second: third } }
+}
+
+implement<T> Stack<T> {
+    fn new() -> Self { Self { items: uninit } }
+    fn push(self: *Self, item: T) {
+        self.items[self.used] = item
+        self.used += 1
+    }
+    fn pop(self: *Self) -> ?T {
+        if self.used == 0 { return .None }
+        self.used -= 1
+        self.items[self.used]
+    }
+    fn map<U>(self: *const Self, start: U) -> Stack<U> {
+        var result = Stack<U>.new()
+        for _ in 0..self.used { result.push(start) }
+        result
+    }
+}
+
+implement Stack<i32> {
+    fn sum(self: *const Self) -> i32 {
+        var total = 0
+        for i in 0..self.used { total += self.items[i] }
+        total
+    }
+}
+
+implement<T: Equal, U: Equal> Equal for Pair<T, U>
+
+type Point = Pair<f32, f32>
+type Named<T> = Pair<string, T>
+
+fn depth<T>(tree: *const Tree<T>) -> i32 {
+    match *tree {
+        case .Leaf(_) => 1
+        case .Node { left, right } => {
+            let a = depth(left)
+            let b = depth(right)
+            1 + (if a > b { a } else { b })
+        }
+    }
+}
+
+let ORIGIN = Point { first: 0, second: 0 }
+
+fn main() {
+    let p = Pair { first: 1, second: "one" }
+    print(p.swapped().first)               //> one
+    print(p.with(2.5).second)              //> 2.5
+    print(p.with(true).first.second)       //> one
+    print(p == Pair { first: 1, second: "one" })  //> true
+
+    var s = Stack<i32>.new()
+    s.push(4)
+    s.push(5)
+    print(s.sum())                         //> 9
+    print(s.pop() ?? 0)                    //> 5
+    print(s.map("x").items[0])             //> x
+    var words: Stack<string> = Stack.new()
+    words.push("w")
+    print(words.pop() ?? "none")           //> w
+    print(words.pop() ?? "none")           //> none
+
+    print(ORIGIN.first)                    //> 0.0
+    let n: Named<i32> = Pair { first: "n", second: 3 }
+    print(n.second)                        //> 3
+
+    let leaf = Tree.Leaf(1)
+    let node = Tree.Node { left: &leaf, right: &leaf }
+    let root: Tree<i32> = .Node { left: &node, right: &leaf }
+    print(depth(&root))                    //> 3
+}

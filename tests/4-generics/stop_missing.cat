@@ -1,0 +1,7 @@
+import std.{print}
+
+fn main() {
+    let x: ?i32 = .None
+    print("before")  //> before
+    print(x!)        // stops: the value is missing
+}

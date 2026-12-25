@@ -1,0 +1,74 @@
+import std.{print}
+
+struct Player { health: i32, target: ?*Player = .None }
+enum Color { Red, Green }
+
+fn find(items: []const i32, wanted: i32) -> ?usize {
+    for i in 0..items.len() { if items[i] == wanted { return i } }
+    return .None
+}
+fn half(n: i32) -> ?i32 { if n % 2 == 0 { n / 2 } else { .None } }
+fn quarter(n: i32) -> ?i32 { half(half(n)?) }
+fn inferred(n: i32) { half(n)? + 1 }
+fn color(red: bool) -> ?Color { if red { .Red } else { .None } }
+fn default_value() -> i32 { print("default"); 9 }
+
+let KNOWN: ?i32 = 5
+let MISSING: ?i32 = .None
+global var chosen: ?*const i32 = &NUMBER
+let NUMBER = 77
+
+fn main() {
+    let items = [4, 5, 6]
+    if let i = find(items[..], 5) { print(i) }     //> 1
+    if let i = find(items[..], 7) { print(i) } else { print("missing") }  //> missing
+    print(half(8) ?? default_value())              //> 4
+    print(half(7) ?? default_value())
+    //> default
+    //> 9
+    print(half(8)!)                                //> 4
+    print(quarter(12) ?? 0)                        //> 3
+    print(quarter(6) ?? 0)                         //> 0
+    print(inferred(4)!)                            //> 3
+    print(inferred(3) == .None)                    //> true
+
+    var a = Player { health: 1 }
+    var b = Player { health: 2, target: &a }
+    b.target!.health = 50
+    print(a.health)                                //> 50
+    if let t = b.target { t.health += 1 }
+    print(a.health)                                //> 51
+    print(a.target == .None)                       //> true
+    print(size_of<?*Player>())                     //> 8
+    a.target = &b
+    print(a.target!.health)                        //> 2
+    print(a.target == b.target)                    //> false
+
+    print(match color(true) {                      //> red
+        case .Some(.Red) => "red"
+        case .Some(.Green) => "green"
+        case .None => "none"
+    })
+    print(KNOWN! + (MISSING ?? 1))                 //> 6
+    print(*chosen!)                                //> 77
+    chosen = .None
+    print(chosen == .None)                         //> true
+
+    let nested: ??i32 = .Some(.None)
+    print(match nested { case .Some(.Some(_)) => 2; case .Some(.None) => 1; case .None => 0 })  //> 1
+
+    var count = half(16)
+    while let n = count {
+        print(n)
+        count = half(n)
+    }
+    //> 8
+    //> 4
+    //> 2
+    //> 1
+    var changing: ?i32 = 1
+    if let &n = changing { *n = 10 }
+    print(changing!)                               //> 10
+    let first = half(3) ?? half(4)
+    print(first!)                                  //> 2
+}

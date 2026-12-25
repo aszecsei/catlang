@@ -19,10 +19,10 @@ type FloatType =
     | F32
     | F64
 
-/// Identifies a declared struct or enum. Two types with the same name in different places are different types.
-type TypeId = { Id: int; Name: string }
+/// A declared struct or enum with its type arguments. Two types with the same name in different places have different ids.
+type TypeId = { Id: int; Name: string; Args: Type list }
 
-type Type =
+and Type =
     | IntegerType of IntType
     | FloatingType of FloatType
     | BoolType
@@ -36,6 +36,10 @@ type Type =
     | NamedStruct of TypeId
     | NamedEnum of TypeId
     | UnitType
+    /// `A | B`, made by `joinOf`.
+    | JoinOf of Type list
+    /// A type parameter, in a generic definition. The program has none after `Instances` has copied the definition.
+    | Parameter of int * name: string
     /// `const T`, for a part of a value that is fixed even if the value is not. An expression never has this type, because
     /// a copy can change again, and neither does the target of a `PointerTo` or a `SliceOf`, which have their own flag.
     | Const of Type
@@ -70,7 +74,30 @@ let isSigned t =
 let minValue t = if isSigned t then -(bigint.Pow(2I, bits t - 1)) else 0I
 let maxValue t = bigint.Pow(2I, (if isSigned t then bits t - 1 else bits t)) - 1I
 
+/// `Option` and `Result` are ordinary enums that every program contains. Only the compiler gives them these ids.
+let optionId = -1
+let resultId = -2
+
+let optionOf t = NamedEnum { Id = optionId; Name = "Option"; Args = [ t ] }
+let resultOf t error = NamedEnum { Id = resultId; Name = "Result"; Args = [ t; error ] }
+
+let (|Optional|_|) t =
+    match t with
+    | NamedEnum { Id = id; Args = [ t ] } when id = optionId -> Some t
+    | _ -> None
+
+let (|Outcome|_|) t =
+    match t with
+    | NamedEnum { Id = id; Args = [ t; error ] } when id = resultId -> Some(t, error)
+    | _ -> None
+
 let rec typeName t =
+    /// A join after a unary operator needs parentheses.
+    let operand t =
+        match t with
+        | JoinOf _ -> $"({typeName t})"
+        | _ -> typeName t
+
     match t with
     | IntegerType t -> intName t
     | FloatingType F32 -> "f32"
@@ -80,20 +107,66 @@ let rec typeName t =
     | TupleOf types ->
         let names = types |> List.map typeName |> String.concat ", "
         $"({names})"
-    | PointerTo(t, isConst) -> (if isConst then "*const " else "*") + typeName t
-    | SliceOf(t, isConst) -> (if isConst then "[]const " else "[]") + typeName t
-    | ArrayOf(t, length) -> $"[{length}]{typeName t}"
-    | NamedStruct id | NamedEnum id -> id.Name
+    | PointerTo(t, isConst) -> (if isConst then "*const " else "*") + operand t
+    | SliceOf(t, isConst) -> (if isConst then "[]const " else "[]") + operand t
+    | ArrayOf(t, length) -> $"[{length}]{operand t}"
+    | Optional t -> "?" + operand t
+    | NamedStruct { Name = name; Args = [] } | NamedEnum { Name = name; Args = [] } -> name
+    | NamedStruct id | NamedEnum id ->
+        let args = id.Args |> List.map typeName |> String.concat ", "
+        $"{id.Name}<{args}>"
+    | JoinOf types -> types |> List.map typeName |> String.concat " | "
+    | Parameter(_, name) -> name
     | StringType -> "string"
     | UnitType -> "()"
     | NeverType -> "Never"
-    | Const t -> "const " + typeName t
+    | Const t -> "const " + operand t
 
 /// The type of a copy.
 let withoutConst t =
     match t with
     | Const t -> t
     | _ -> t
+
+/// A join does not depend on the order in which its types are written, and contains each of them once. A copy of a value
+/// has no `const`, so the types in a join have none either.
+let joinOf types =
+    let types =
+        types
+        |> List.collect (function
+            | JoinOf types -> types
+            | t -> [ withoutConst t ])
+        |> List.distinct
+        |> List.sortBy (fun t -> typeName t, t)
+
+    match types with
+    | [ t ] -> t
+    | _ -> JoinOf types
+
+/// The types that a value of a type can hold.
+let membersOf t =
+    match t with
+    | JoinOf types -> types
+    | _ -> [ t ]
+
+/// Replaces type parameters.
+let rec substitute (args: Map<int, Type>) t =
+    let inside = substitute args
+
+    if args.IsEmpty then
+        t
+    else
+        match t with
+        | Parameter(id, _) -> args.TryFind id |> Option.defaultValue t
+        | TupleOf types -> TupleOf(List.map inside types)
+        | PointerTo(t, isConst) -> PointerTo(inside t, isConst)
+        | SliceOf(t, isConst) -> SliceOf(inside t, isConst)
+        | ArrayOf(t, length) -> ArrayOf(inside t, length)
+        | NamedStruct id -> NamedStruct { id with Args = List.map inside id.Args }
+        | NamedEnum id -> NamedEnum { id with Args = List.map inside id.Args }
+        | JoinOf types -> joinOf (List.map inside types)
+        | Const t -> Const(inside t)
+        | _ -> t
 
 type FieldLayout = { Name: string; Type: Type }
 
@@ -103,20 +176,86 @@ type VariantLayout =
       /// `Sword { sharpness: i32 }`, as opposed to `Bow(i32)`
       HasNames: bool }
 
-/// What the declared types contain, by the id of the type. `load` is called for a type that is not known yet.
+/// What the declared types contain. `load` is called with the id of a type that is not known yet.
 type Layouts(load: int -> unit) =
-    let structs = Dictionary<int, FieldLayout list>()
-    let enums = Dictionary<int, VariantLayout list>()
+    let structs = Dictionary<int, int list * FieldLayout list>()
+    let enums = Dictionary<int, int list * VariantLayout list>()
+    let structCopies = Dictionary<TypeId, FieldLayout list>()
+    let enumCopies = Dictionary<TypeId, VariantLayout list>()
 
-    let find (table: Dictionary<int, 'a>) id =
-        if not (table.ContainsKey id) then load id
-        table[id]
+    /// The contents of a type with its own type arguments.
+    let find (table: Dictionary<int, int list * 'a>) (copies: Dictionary<TypeId, 'a>) replace (t: TypeId) =
+        if not (table.ContainsKey t.Id) then load t.Id
+        let parameters, contents = table[t.Id]
+
+        if t.Args.IsEmpty then
+            contents
+        else
+            match copies.TryGetValue t with
+            | true, copy -> copy
+            | _ ->
+                let copy = replace (List.zip parameters t.Args |> Map.ofList) contents
+                copies[t] <- copy
+                copy
+
+    let replaceFields args (fields: FieldLayout list) =
+        fields |> List.map (fun f -> { f with Type = substitute args f.Type })
+
+    let replaceVariants args (variants: VariantLayout list) =
+        variants |> List.map (fun v -> { v with Fields = replaceFields args v.Fields })
 
     member _.IsKnown id = structs.ContainsKey id || enums.ContainsKey id
-    member _.SetStruct(id, fields) = structs[id] <- fields
-    member _.SetEnum(id, variants) = enums[id] <- variants
-    member _.Struct id : FieldLayout list = find structs id
-    member _.Enum id : VariantLayout list = find enums id
+    /// `parameters` are the ids of the type parameters.
+    member _.SetStruct(id, parameters, fields) = structs[id] <- (parameters, fields)
+    member _.SetEnum(id, parameters, variants) = enums[id] <- (parameters, variants)
+    member _.Struct(t: TypeId) : FieldLayout list = find structs structCopies replaceFields t
+    member _.Enum(t: TypeId) : VariantLayout list = find enums enumCopies replaceVariants t
+
+/// The size and the alignment of a type. The generated C checks that Clang agrees.
+let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
+    let roundUp size alignment = (size + alignment - 1L) / alignment * alignment
+
+    let together types =
+        let size, alignment =
+            types
+            |> List.map (sizeAndAlignment layouts)
+            |> List.filter (fun (_, alignment) -> alignment > 0L)
+            |> List.fold (fun (size, most) (s, a) -> roundUp size a + s, max most a) (0L, 0L)
+
+        // An empty struct contains one byte in C.
+        if alignment = 0L then 1L, 1L else roundUp size alignment, alignment
+
+    let tagged (variants: Type list list) =
+        let tag = if variants.Length <= 256 then 1L else 4L
+        let hasContents types = types |> List.exists (fun t -> snd (sizeAndAlignment layouts t) > 0L)
+        let contents = variants |> List.filter hasContents |> List.map together
+
+        if contents.IsEmpty then
+            tag, tag
+        else
+            let alignment = contents |> List.map snd |> List.max
+            let size = roundUp (contents |> List.map fst |> List.max) alignment
+            let whole = max tag alignment
+            roundUp (roundUp tag alignment + size) whole, whole
+
+    match t with
+    | IntegerType t -> int64 (bits t / 8), int64 (bits t / 8)
+    | FloatingType F32 | CharType -> 4L, 4L
+    | FloatingType F64 | PointerTo _ | Optional(PointerTo _) -> 8L, 8L
+    | BoolType -> 1L, 1L
+    | StringType | SliceOf _ -> 16L, 8L
+    // A value of these types takes no memory.
+    | UnitType | NeverType -> 0L, 0L
+    | Const t -> sizeAndAlignment layouts t
+    | TupleOf types -> together types
+    | NamedStruct id -> layouts.Struct id |> List.map _.Type |> together
+    | NamedEnum id -> layouts.Enum id |> List.map (fun v -> v.Fields |> List.map _.Type) |> tagged
+    | JoinOf types -> types |> List.map List.singleton |> tagged
+    | ArrayOf(t, length) ->
+        match sizeAndAlignment layouts t with
+        | _, 0L -> 1L, 1L
+        | size, alignment -> size * int64 (max length 1), alignment
+    | Parameter _ -> failwith "the size of a type parameter is not known"
 
 type Variable =
     { Id: int
@@ -148,6 +287,12 @@ and TypedKind =
     /// A part of the contents of a variant. The value must hold that variant.
     | Contents of TypedExpr * variant: int * index: int
     | HoldsVariant of TypedExpr * int
+    /// Converts a value to a join that includes its type, or all of its types.
+    | IntoJoin of TypedExpr
+    /// Whether a join holds one of the types of another type.
+    | HoldsType of TypedExpr * Type
+    /// The value in a join, which must hold the type of the expression.
+    | FromJoin of TypedExpr
     /// `*p`
     | Follow of TypedExpr
     /// A place that is fixed because its own type is `const`.
@@ -181,11 +326,23 @@ and TypedKind =
     | ShortCircuit of isAnd: bool * TypedExpr * TypedExpr
     /// A conversion that cannot fail. It can round a number to a floating-point type.
     | Convert of TypedExpr
+    /// Whether a number has a value in another numeric type.
+    | Fits of TypedExpr * Type
+    /// A cast of an address: from a pointer or a `usize`, to a pointer or a `usize`.
+    | CastAddress of TypedExpr
+    /// Whether an address is not 0 and is aligned for a value of the type.
+    | PointsTo of TypedExpr * Type
+    /// `p.offset(n)`
+    | Offset of TypedExpr * TypedExpr
+    /// `slice_from(p, count)`
+    | SliceFrom of TypedExpr * TypedExpr
+    | SizeOf of Type
+    | AlignmentOf of Type
     /// `T.wrap(x)`
     | Wrap of TypedExpr
     /// `x as! T`. It stops the program if the value does not fit, unless the code is unchecked.
     | CheckedCast of TypedExpr * isChecked: bool
-    | CallFunction of int * TypedExpr list
+    | CallFunction of int * typeArgs: Type list * TypedExpr list
     | Print of TypedExpr * toError: bool * endLine: bool
     | Panic of TypedExpr
     | Assert of condition: TypedExpr * message: TypedExpr
@@ -212,11 +369,21 @@ and TypedStatement =
     | Store of target: TypedExpr * value: TypedExpr
     | Evaluate of TypedExpr
     /// Runs when control leaves the enclosing sequence.
-    | Deferred of TypedStatement
+    | Deferred of TypedStatement * DeferKind
+
+and DeferKind =
+    | Always
+    /// `errdefer`: only if the function returns a failure from inside the sequence.
+    | OnFailure
+    /// `errdefer` in a sequence whose value is the value of the function, so that the value can be the failure.
+    | OnFailureOrValue
 
 type TypedFunction =
     { Id: int
       Name: string
+      Pos: Pos
+      /// The ids of its type parameters.
+      TypeParameters: int list
       Parameters: Variable list
       Result: Type
       Body: TypedExpr }
@@ -234,6 +401,7 @@ let rec isPlace (e: TypedExpr) =
     match e.Kind with
     | Read _ | Follow _ | Temporary _ -> true
     | Part(inner, _) | Contents(inner, _, _) | Constant inner -> isPlace inner
+    | FromJoin inner -> isPlace inner && (match e.Type with JoinOf _ -> false | _ -> true)
     | Element({ Type = SliceOf _ }, _, _) -> true
     | Element(inner, _, _) -> isPlace inner
     | _ -> false
@@ -250,7 +418,7 @@ let rec permission (e: TypedExpr) =
     | Read v when v.CanChange -> CanBeChanged
     | Read v -> FixedVariable v
     | Constant inner -> ConstantPart inner.Type
-    | Part(inner, _) | Contents(inner, _, _) -> permission inner
+    | Part(inner, _) | Contents(inner, _, _) | FromJoin inner -> permission inner
     | Follow pointer ->
         match pointer.Type with
         | PointerTo(_, true) -> BehindConst pointer.Type

@@ -1,0 +1,102 @@
+import std.{print}
+
+enum Color { Red, Green }
+implement Equal for Color
+struct Entity<T> { data: T, id: i32 }
+struct Player { embed entity: Entity<string>, color: ?Color = .Red }
+struct Node<T> { value: T, next: ?*Node<T> = .None }
+struct List<T> { head: ?*Node<T> = .None, len: usize = 0 }
+
+implement<T> Entity<T> {
+    fn get(self: *const Self) -> T { self.data }
+    fn set(self: *Self, data: T) { self.data = data }
+}
+implement<T> List<T> {
+    fn push(self: *Self, node: *Node<T>) {
+        node.next = self.head
+        self.head = node
+        self.len += 1
+    }
+    fn find(self: *const Self, wanted: T, same: T) -> ?*const T {
+        var next = self.head
+        while let node = next {
+            if self.len > 100 { return .None }
+            next = node.next
+            if next == .None { return &node.value }
+        }
+        return .None
+    }
+}
+
+fn first_or<T>(items: []const T, fallback: T) -> T {
+    defer print("leaving")
+    if items.len() == 0 { return fallback }
+    items[0]
+}
+fn positive(n: ?i32) -> i32 {
+    let value = n ?? return -1
+    if value < 0 { return -2 }
+    value
+}
+fn try_all<T, E>(items: []const Result<T, E>) -> Result<i32, E> {
+    var n = 0
+    for item in items { _ = item?; n += 1 }
+    n
+}
+fn choose(x: i32) -> string { "plain" }
+fn choose(x: ?i32) -> string { "option" }
+fn widen(x: i32) -> ?i64 { x }
+fn pairs() -> ?(i32, string) { (1, "one") }
+
+fn main() {
+    var p = Player { entity: Entity { data: "a", id: 1 } }
+    p.set("b")
+    print(p.get())                       //> b
+    p.color = .Green
+    print(p.color == .Green)             //> true
+
+    var a = Node { value: 1 }
+    var b = Node { value: 2 }
+    var list = List<i32> {}
+    list.push(&a)
+    list.push(&b)
+    print(list.head!.next!.value)        //> 1
+    print(*list.find(0, 0)!)             //> 1
+
+    print(first_or([], 4))
+    //> leaving
+    //> 4
+    print(first_or([7], 4))
+    //> leaving
+    //> 7
+    print(positive(.None))               //> -1
+    print(positive(-5))                  //> -2
+    print(positive(5))                   //> 5
+
+    let items: [3]?i32 = [1, .None, 3]
+    var sum = 0
+    for item in items { sum += item ?? 10 }
+    print(sum)                           //> 14
+    let slice: []const ?string = ["x", .None]
+    print(slice[1] ?? "y")               //> y
+
+    let good: Result<i32, string> = 5
+    let bad: Result<i32, string> = .Err("bad")
+    print(try_all([good, good])!)        //> 2
+    print(match try_all([good, bad]) { case .Ok(_) => "ok"; case .Err(e) => e })  //> bad
+
+    print(choose(1))                     //> plain
+    print(choose(.None))                 //> option
+    print(widen(3)! + 5000000000)        //> 5000000003
+    if let (n, text) = pairs() { print(text) }  //> one
+    let negative: ?i32 = -5
+    print(negative!)                     //> -5
+    let unit: ?() = ()
+    print(unit == .None)                 //> false
+    let deep: Result<?*const i32, string> = &a.value
+    print(*deep!!)                       //> 1
+    var join: ?(i32 | string) = 5
+    join = "five"
+    print(join! as! string)              //> five
+    unchecked { print(negative!) }       //> -5
+}

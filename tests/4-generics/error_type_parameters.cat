@@ -1,0 +1,2 @@
+struct Twice<T, T> { x: T }       // error: two type parameters `T`
+fn main() {}

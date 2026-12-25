@@ -1,0 +1,4 @@
+struct Endless<T> { inner: Endless<?T> }  // error: contains itself
+struct Safe<T> { inner: ?*Safe<T> }
+struct Held<T> { x: ?Held<T> }            // error: contains itself
+fn main() {}

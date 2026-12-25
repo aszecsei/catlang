@@ -1,0 +1,40 @@
+import std.{print}
+
+struct Bad { n: i32 }
+fn step(n: i32) -> Result<i32, Bad | string> {
+    if n == 0 { return .Err("zero") }
+    if n < 0 { return .Err(Bad { n }) }
+    n * 2
+}
+fn run(n: i32) -> Result<?i32, Bad | string> {
+    let a = step(n)?
+    let small = (a as u8)?
+    small
+}
+fn text(r: Result<?i32, Bad | string>) -> string {
+    match r {
+        case .Ok(.Some(_)) => "value"
+        case .Ok(.None) => "none"
+        case .Err(s: string) => s
+        case .Err(_: Bad) => "bad"
+    }
+}
+fn grow<T>(x: T) -> [2]T { [x, x] }
+
+let A = run(5)
+let B = run(500)
+let C = run(0)
+let D = run(-1)
+let SIZE = size_of<(u8, i64, ?i32)>()
+let GROWN = grow(grow(7))
+global var buffer: [size_of<Bad>()]u8 = uninit
+
+fn main() {
+    print(text(A))          //> value
+    print(text(B))          //> none
+    print(text(C))          //> zero
+    print(text(D))          //> bad
+    print(SIZE == size_of<(u8, i64, ?i32)>())  //> true
+    print(GROWN[1][0])      //> 7
+    print(buffer.len())     //> 4
+}

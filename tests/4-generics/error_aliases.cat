@@ -1,0 +1,5 @@
+type Loop = ?Loop         // error: refers to itself
+type Unknown = Missing    // error: no type `Missing`
+type A = (A2, i32)        // error: refers to itself
+type A2 = [2]A            // error: refers to itself
+fn main() {}

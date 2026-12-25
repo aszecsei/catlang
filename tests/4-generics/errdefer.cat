@@ -1,0 +1,64 @@
+import std.{print}
+
+enum Problem { Bad }
+
+fn step(ok: bool) -> Result<i32, Problem> { if ok { 1 } else { .Err(.Bad) } }
+
+fn propagated(first: bool, second: bool) -> Result<i32, Problem> {
+    defer print("always")
+    errdefer print("undo 1")
+    let a = step(first)?
+    errdefer print("undo 2")
+    let b = step(second)?
+    a + b
+}
+fn returned(ok: bool) -> Result<i32, Problem> {
+    errdefer print("undo")
+    if ok { return 1 }
+    return .Err(.Bad)
+}
+fn body(ok: bool) -> Result<i32, Problem> {
+    errdefer print("undo body")
+    step(ok)
+}
+fn nested(ok: bool) -> Result<i32, Problem> {
+    for i in 0..2 {
+        errdefer print("undo loop")
+        if i == 1 { break }
+    }
+    if true {
+        errdefer print("undo inner")
+        step(ok)
+    } else {
+        2
+    }
+}
+fn missing() -> Result<?i32, Problem> {
+    errdefer print("never")
+    let none: ?i32 = .None
+    none?
+}
+
+fn main() {
+    _ = propagated(true, true)
+    //> always
+    _ = propagated(true, false)
+    //> undo 2
+    //> undo 1
+    //> always
+    _ = propagated(false, true)
+    //> undo 1
+    //> always
+    _ = returned(true)
+    _ = returned(false)
+    //> undo
+    _ = body(true)
+    _ = body(false)
+    //> undo body
+    _ = nested(true)
+    _ = nested(false)
+    //> undo inner
+    _ = missing()
+    print("end")
+    //> end
+}

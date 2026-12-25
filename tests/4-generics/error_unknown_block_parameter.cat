@@ -1,0 +1,5 @@
+struct Box<T> { x: T }
+implement<T, U> Box<T> { fn get(self) -> T { self.x } }  // error: `U` does not appear in
+implement<T> Box<T> { fn put(self) {} }
+implement<U> Box<U> { fn put(self) {} }  // error: two functions `put(Box<U>)`
+fn main() {}

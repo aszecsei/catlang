@@ -1,0 +1,30 @@
+enum E { Bad }
+struct F { x: i32 }
+fn half(n: i32) -> ?i32 { n }
+fn fails() -> Result<i32, E> { 1 }
+fn number() -> i32 {
+    half(1)?       // error: this function returns i32
+}
+fn other() -> Result<i32, F> {
+    fails()?       // error: can return the error E, but this function returns Result<i32, F>
+}
+fn plain() -> Result<i32, E> {
+    half(1)?       // error: this function returns Result<i32, E>
+}
+
+fn main() {
+    let a: i32 = half(2)    // error: Handle the missing value
+    let b: i32 = fails()    // error: Handle the failure
+    fails()                 // error: not used
+    let c = 5!              // error: needs an option or a result
+    let d = 5 ?? 6          // error: needs an option or a result
+    let e = half(2) + 1     // error: does not apply to ?i32
+    let f = .None           // error: not known here
+    if let x = 5 {}         // error: always matches
+    match half(1) {         // error: `.None`
+        case .Some(x) => {}
+    }
+    let g: ?i32 = "a"       // error: expected ?i32
+    defer half(1)?          // error: cannot leave itself with `?`
+}
+let G = half(1)?            // error: only allowed inside a function

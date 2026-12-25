@@ -1,0 +1,6 @@
+fn a(values: params []const i32) {}
+fn e(first: i32, values: params []const i32) {}
+fn main() {
+    a(1, "x")   // error: expected i32, but this is string
+    e()         // error: at least 1 argument
+}

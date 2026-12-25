@@ -1,0 +1,4 @@
+fn main() {
+    let x: i32 | string = "a"
+    _ = x as! i32  // stops: does not hold a i32
+}

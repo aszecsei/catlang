@@ -1,0 +1,24 @@
+struct Pair<A, B> { first: A, second: B }
+struct Plain { x: i32 }
+
+fn make<T>() -> ?T { .None }
+fn same<T: Equal>(a: T, b: T) -> bool { a == b }
+fn compare<T>(a: T, b: T) -> bool { a == b }  // error: does not implement `Equal`
+fn write<T>(items: []T, value: T) { items[0] = value }
+fn method<T>(x: T) { x.run() }                // error: no method `run`
+fn wrong<T>(x: T) -> T { 5 }                  // error: expected T, but this is i32
+
+fn main() {
+    let a = make()                            // error: the type `T` of `make` is not known here
+    let b: ?i32 = make()
+    _ = same(Plain { x: 1 }, Plain { x: 2 })  // error: implements `Equal`, but Plain does not
+    _ = same(1, "a")                          // error: expected string, but this is i32
+    let c: Pair<i32> = Pair { first: 1 }      // error: `Pair` needs 2 type arguments, but this has 1
+    let d: Plain<i32> = Plain { x: 1 }        // error: `Plain` has no type parameters
+    let e = Pair { first: 1 }                 // error: as in `Pair<i32, i32>`
+    _ = make<i32, u8>()                       // error: needs 1 type argument, but this call has 2
+    let fixed: []const i32 = [1]
+    write(fixed, 2)                           // error: expected []i32, but this is []const i32
+    let f: ?const i32 = 1                     // error: cannot be `const`
+    let g = Pair<const i32, u8> { first: 1, second: 2 }  // error: cannot be `const`
+}

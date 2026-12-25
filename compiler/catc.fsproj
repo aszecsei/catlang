@@ -18,6 +18,7 @@
     <Compile Include="src/Combinators.fs" />
     <Compile Include="src/Parser.fs" />
     <Compile Include="src/Typed.fs" />
+    <Compile Include="src/Instances.fs" />
     <Compile Include="src/Coverage.fs" />
     <Compile Include="src/Evaluate.fs" />
     <Compile Include="src/Checker.fs" />

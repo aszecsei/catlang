@@ -1,0 +1,34 @@
+struct A { x: i32 }
+struct B { x: i32 }
+struct C { x: i32 }
+enum One { Same, Other }
+enum Two { Same }
+
+fn take(x: A | B) {}
+
+fn main() {
+    let x: A | B | C = A { x: 1 }
+    take(x)                    // error: expected A | B, but this is A | B | C
+    take(C { x: 1 })           // error: expected A | B
+    match x {                  // error: `_: C`
+        case a: A => {}
+        case b: B => {}
+    }
+    match x {
+        case a: i32 => {}      // error: does not include i32
+        default => {}
+    }
+    let y: One | Two = One.Other
+    match y {
+        case .Same => {}       // error: several types
+        default => {}
+    }
+    match y {                  // error: `_: Two`
+        case .Other => {}
+        case One.Same => {}
+    }
+    let z: One | Two = .Same   // error: several types
+    let w: A = x               // error: Write `as! A`
+    let v = x as! i32          // error: cannot be cast to i32
+    match 5 { case n: i32 => {} }  // error: is for a join of types
+}

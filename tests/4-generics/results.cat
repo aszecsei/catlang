@@ -1,0 +1,63 @@
+import std.{print}
+
+enum IoError { Missing, Denied(i32) }
+struct ParseError { line: i32 }
+struct NetError { code: i32 }
+
+fn read(ok: bool) -> Result<i32, IoError> {
+    if !ok { return .Err(.Denied(13)) }
+    5
+}
+fn parse(n: i32) -> Result<string, ParseError> {
+    if n > 5 { .Err(ParseError { line: n }) } else { "parsed" }
+}
+fn load(ok: bool, extra: i32) -> Result<string, IoError | ParseError> {
+    let n = read(ok)?
+    parse(n + extra)
+}
+fn inferred(ok: bool, extra: i32) {
+    let n = read(ok)?
+    parse(n + extra)
+}
+fn describe(r: Result<string, IoError | ParseError>) -> string {
+    match r {
+        case .Ok(text) => text
+        case .Err(.Missing) => "missing"
+        case .Err(.Denied(_)) => "denied"
+        case .Err(e: ParseError) => if e.line > 7 { "far" } else { "near" }
+    }
+}
+fn find(n: i32) -> ?i32 { if n > 0 { n } else { .None } }
+fn both(n: i32, ok: bool) -> Result<?i32, IoError> {
+    let found = find(n)?
+    let value = read(ok)?
+    found + value
+}
+fn both_inferred(n: i32, ok: bool) {
+    let found = find(n)?
+    let value = read(ok)?
+    found + value
+}
+fn save(ok: bool) -> Result<(), IoError> {
+    _ = read(ok)?
+}
+fn show(r: Result<?i32, IoError>) -> string {
+    match r { case .Ok(.Some(_)) => "value"; case .Ok(.None) => "none"; case .Err(_) => "error" }
+}
+
+fn main() {
+    print(describe(load(true, 0)))      //> parsed
+    print(describe(load(true, 1)))      //> near
+    print(describe(load(true, 9)))      //> far
+    print(describe(load(false, 0)))     //> denied
+    print(describe(inferred(true, 9)))  //> far
+    print(show(both(1, true)))          //> value
+    print(show(both(0, true)))          //> none
+    print(show(both(1, false)))         //> error
+    print(show(both_inferred(0, false)))  //> none
+    print(read(true)!)                  //> 5
+    print(read(false) ?? -1)            //> -1
+    if let n = read(true) { print(n) }  //> 5
+    print(match save(false) { case .Ok(_) => "saved"; case .Err(_) => "failed" })  //> failed
+    print(match save(true) { case .Ok(_) => "saved"; case .Err(_) => "failed" })    //> saved
+}

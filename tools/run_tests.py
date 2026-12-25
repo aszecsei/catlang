@@ -5,6 +5,7 @@ Comments in a program say what must happen:
     //> text             the program prints this line; they are compared in order
     // error: text       the compiler reports a mistake on this line that contains the text
     // stops: text       the program stops at this line, with a message that contains the text
+    // fails: text       `main` returns this failure
     // options: --x      extra options for the compiler; must be the first line
 
 A program with an `error` comment must have exactly those mistakes. Every other program runs twice: in a debug build and
@@ -47,7 +48,7 @@ def check_errors(path, options, errors):
     return problems
 
 
-def check_run(path, options, printed, stops):
+def check_run(path, options, printed, stops, fails):
     code, stdout, stderr = run("dotnet", CATC, "run", path, *options)
     problems = []
     if stdout != "".join(text + "\n" for _, text in printed):
@@ -56,6 +57,9 @@ def check_run(path, options, printed, stops):
         line, text = stops[0]
         if code != 2 or f"{path.name}:{line}: stopped: " not in stderr or text not in stderr:
             problems.append(f"should stop at line {line} with {text!r}, but ended with {code}: {stderr.strip()[:300]}")
+    elif fails:
+        if code != 1 or stderr.strip() != fails[0][1]:
+            problems.append(f"should fail with {fails[0][1]!r}, but ended with {code}: {stderr.strip()[:300]}")
     elif code != 0 or stderr:
         problems.append(f"ended with {code}: {stderr.strip()[:600]}")
     return problems
@@ -69,10 +73,10 @@ def test(path):
     try:
         if errors:
             return check_errors(path, options, errors)
-        printed, stops = marked(lines, ">"), marked(lines, "stops:")
+        printed, stops, fails = marked(lines, ">"), marked(lines, "stops:"), marked(lines, "fails:")
         return [f"{name} build: {problem}"
                 for name, extra in (("debug", []), ("release", ["--release"]))
-                for problem in check_run(path, options + extra, printed, stops)]
+                for problem in check_run(path, options + extra, printed, stops, fails)]
     except subprocess.TimeoutExpired:
         return [f"took longer than {SECONDS} seconds"]
 

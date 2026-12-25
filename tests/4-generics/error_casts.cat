@@ -1,0 +1,10 @@
+struct P { x: i32 }
+fn main() {
+    let p = P { x: 1 }
+    let q = &p
+    _ = q as! *i32       // error: would also remove `const`
+    _ = p as! i32        // error: P cannot be cast to i32
+    _ = q as! i32        // error: cannot be cast
+    let r = q.offset("a")  // error: needs an integer
+    let n = 1 as! P      // error: cannot be cast to P
+}

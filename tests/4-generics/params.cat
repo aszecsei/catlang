@@ -1,0 +1,23 @@
+import std.{print}
+
+fn largest(values: params []const i32) -> i32 {
+    var best = 0
+    for v in values { if v > best { best = v } }
+    best
+}
+fn count<T>(first: string, rest: params []const T) -> usize { rest.len() }
+fn pick(a: i32, b: i32) -> string { "two" }
+fn pick(values: params []const i32) -> string { "many" }
+
+fn main() {
+    print(largest(3, 9, 4))       //> 9
+    let scores: []const i32 = [1, 2]
+    print(largest(scores))        //> 2
+    print(largest([5, 6]))        //> 6
+    print(largest())              //> 0
+    print(largest(8))             //> 8
+    print(count("a", 1.5, 2.5))   //> 2
+    print(count<i32>("a"))        //> 0
+    print(pick(1, 2))             //> two
+    print(pick(1, 2, 3))          //> many
+}

@@ -31,12 +31,18 @@ and [<NoEquality; NoComparison>] Value =
     /// Memory that is still `uninit`.
     | NotSet
 
+/// Whether a function that returns this value reports a failure.
+let private isFailure t value =
+    match t, value with
+    | Outcome _, VariantResult(1, _) -> true
+    | _ -> false
+
 /// Where control goes if it leaves an expression early.
 type private Leaving =
     | Staying
     | ToEndOf of LoopId
     | ToNextOf of LoopId
-    | ToCaller of Value
+    | ToCaller of Value * isFailure: bool
 
 /// The position is the one of the operation that is not possible. The reason is empty if the operation needs something
 /// that has a mistake, which the checker has reported already.
@@ -147,7 +153,7 @@ type Evaluator(source: Source, maxSteps: int64) =
         | Const t -> uninitialized t
         | ArrayOf(t, length) -> Parts(Array.init length (fun _ -> Cell(uninitialized t)))
         | TupleOf types -> cells types
-        | NamedStruct id -> cells (source.Layouts.Struct id.Id |> List.map _.Type)
+        | NamedStruct id -> cells (source.Layouts.Struct id |> List.map _.Type)
         | UnitType -> UnitResult
         | _ -> NotSet
 
@@ -268,6 +274,14 @@ type Evaluator(source: Source, maxSteps: int64) =
                     if index >= bigint length then
                         impossible e.Pos $"index {index} is out of bounds for the length {length}"
                     cells[start + int index]
+        | FromJoin inner ->
+            match inner.Type, e.Type with
+            | JoinOf _, JoinOf _ -> Cell(this.Eval e)
+            | JoinOf _, _ ->
+                match (this.Place inner).Value with
+                | VariantResult(_, cells) -> cells[0]
+                | _ -> nowhere
+            | _ -> this.Place inner
         // A value without a variable gets memory of its own.
         | Temporary value -> Cell(this.Eval value)
         | _ -> Cell(this.Eval e)
@@ -290,6 +304,16 @@ type Evaluator(source: Source, maxSteps: int64) =
                 |> ignore
         | Deferred _ -> failwith "the enclosing sequence runs deferred statements"
 
+    member private this.ReadPlace(e: TypedExpr) : Value =
+        let cell = this.Contents e
+
+        if not leaving.IsStaying then
+            UnitResult
+        else
+            match cell.Value with
+            | NotSet -> impossible e.Pos "it reads memory that has no defined value"
+            | value -> copy value
+
     member private this.Eval(e: TypedExpr) : Value =
         steps <- steps + 1L
         if steps > maxSteps then
@@ -308,15 +332,9 @@ type Evaluator(source: Source, maxSteps: int64) =
         | StringValue text -> StringResult text
         | CharValue value -> CharResult value
         | UnitValue -> UnitResult
+        | FromJoin _ when (match e.Type with JoinOf _ -> false | _ -> true) -> this.ReadPlace e
         | Read _ | Constant _ | Follow _ | Element _ | Temporary _ | Part _ | Contents _ ->
-            let cell = this.Contents e
-
-            if not leaving.IsStaying then
-                UnitResult
-            else
-                match cell.Value with
-                | NotSet -> impossible e.Pos "it reads memory that has no defined value"
-                | value -> copy value
+            this.ReadPlace e
         | AddressOf place ->
             let cell = this.Place place
             if leaving.IsStaying then PointerResult cell else UnitResult
@@ -369,6 +387,25 @@ type Evaluator(source: Source, maxSteps: int64) =
             | VariantResult(i, _) -> BoolResult((i = variant))
             | NotSet when leaving.IsStaying -> impossible e.Pos "it reads memory that has no defined value"
             | _ -> UnitResult
+        | IntoJoin value | FromJoin value ->
+            this.Then value (fun result ->
+                match value.Type, result, e.Type with
+                | _, _, JoinOf types ->
+                    let held, cells =
+                        match value.Type, result with
+                        | JoinOf from, VariantResult(i, cells) -> from[i], cells
+                        | t, _ -> t, [| Cell result |]
+
+                    VariantResult(List.findIndex ((=) held) types, cells)
+                | _ -> result)
+        | HoldsType(value, t) ->
+            match value.Type with
+            | JoinOf types ->
+                match (this.Contents value).Value with
+                | VariantResult(i, _) -> BoolResult(List.contains types[i] (membersOf t))
+                | NotSet when leaving.IsStaying -> impossible e.Pos "it reads memory that has no defined value"
+                | _ -> UnitResult
+            | _ -> this.Then value (fun _ -> BoolResult true)
         | Build parts ->
             this.All (List.map snd parts) (fun values -> Parts(inOrder parts values))
         | BuildVariant(variant, parts) ->
@@ -426,6 +463,16 @@ type Evaluator(source: Source, maxSteps: int64) =
                 | IntegerResult n, FloatingType F64 -> FloatResult(float n)
                 | FloatResult n, t -> FloatResult(round t n)
                 | _ -> value)
+        | Fits(value, target) ->
+            this.Then value (fun value ->
+                match value, target with
+                | IntegerResult n, IntegerType t -> BoolResult(n >= minValue t && n <= maxValue t)
+                | FloatResult n, IntegerType t ->
+                    BoolResult(System.Double.IsFinite n && bigint (truncate n) >= minValue t && bigint (truncate n) <= maxValue t)
+                | _ -> BoolResult true)
+        | CastAddress _ | PointsTo _ | Offset _ | SliceFrom _ -> impossible e.Pos "it works with an address"
+        | SizeOf t -> IntegerResult(bigint (fst (sizeAndAlignment source.Layouts t)))
+        | AlignmentOf t -> IntegerResult(bigint (max 1L (snd (sizeAndAlignment source.Layouts t))))
         | Wrap value ->
             this.Then value (fun value ->
                 match value, e.Type with
@@ -446,7 +493,7 @@ type Evaluator(source: Source, maxSteps: int64) =
                     fits t (bigint (truncate n))
                 | FloatResult n, t -> FloatResult(round t n)
                 | _ -> failwith "a cast needs a number")
-        | CallFunction(id, args) ->
+        | CallFunction(id, _, args) ->
             this.All args (fun values ->
                 let f =
                     match source.Function id with
@@ -463,7 +510,7 @@ type Evaluator(source: Source, maxSteps: int64) =
                 variables <- outer
 
                 match leaving with
-                | ToCaller value ->
+                | ToCaller(value, _) ->
                     leaving <- Staying
                     value
                 | _ -> value)
@@ -479,13 +526,13 @@ type Evaluator(source: Source, maxSteps: int64) =
                     | BoolResult false, StringResult text -> impossible e.Pos $"it stops with \"{text}\""
                     | _ -> UnitResult))
         | Sequence(statements, value) ->
-            let deferred = Stack<TypedStatement>()
+            let deferred = Stack<TypedStatement * DeferKind>()
 
             let rec loop statements =
                 match statements with
                 | [] -> this.Eval value
-                | Deferred statement :: rest ->
-                    deferred.Push statement
+                | Deferred(statement, kind) :: rest ->
+                    deferred.Push((statement, kind))
                     loop rest
                 | statement :: rest ->
                     this.Statement statement
@@ -497,8 +544,15 @@ type Evaluator(source: Source, maxSteps: int64) =
             let target = leaving
             leaving <- Staying
 
-            for statement in deferred do
-                this.Statement statement
+            for statement, kind in deferred do
+                let runs =
+                    match kind, target with
+                    | Always, _ -> true
+                    | _, ToCaller(_, isFailure) -> isFailure
+                    | OnFailureOrValue, Staying -> isFailure e.Type result
+                    | _ -> false
+
+                if runs then this.Statement statement
 
             leaving <- target
             result
@@ -547,9 +601,9 @@ type Evaluator(source: Source, maxSteps: int64) =
 
                         UnitResult
                     | _ -> failwith "a range needs integers"))
-        | ReturnValue value ->
-            this.Then value (fun value ->
-                leaving <- ToCaller value
+        | ReturnValue returned ->
+            this.Then returned (fun value ->
+                leaving <- ToCaller(value, isFailure returned.Type value)
                 UnitResult)
         | BreakLoop id ->
             leaving <- ToEndOf id

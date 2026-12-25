@@ -1,0 +1,61 @@
+import std.{print}
+
+struct Sword { sharpness: i32 }
+struct Bow { power: i32 }
+struct Staff { name: string }
+enum Hand { Left, Right(i32) }
+
+type Loadout = Sword | Bow
+
+implement Equal for Sword
+implement Equal for Bow
+
+fn strength(w: Loadout) -> i32 {
+    match w {
+        case s: Sword => s.sharpness
+        case b: Bow => b.power * 10
+    }
+}
+fn any(x: Bow | Staff | Sword | Hand) -> string {
+    match x {
+        case _: (Sword | Bow) => "weapon"
+        case Staff { name } => name
+        case .Left => "left"
+        case .Right(_) => "right"
+    }
+}
+fn hold<A, B>(a: A, b: B, first: bool) -> A | B { if first { a } else { b } }
+
+let START: Loadout = Bow { power: 3 }
+
+fn main() {
+    print(strength(Sword { sharpness: 4 }))   //> 4
+    print(strength(START))                    //> 30
+    let w: Sword | Bow = Bow { power: 1 }
+    let x: Staff | Bow | Sword = w
+    print(any(w))                             //> weapon
+    print(any(x))                             //> weapon
+    print(any(Staff { name: "oak" }))         //> oak
+    print(any(Hand.Left))                     //> left
+    print(any(Hand.Right(1)))                 //> right
+    let same: Bow | Sword = w
+    print(w == same)                          //> true
+
+    print((x as Bow)!.power)                  //> 1
+    print((x as Sword) == .None)              //> true
+    print((x as! Bow).power)                  //> 1
+    print(strength(x as! (Sword | Bow)))      //> 10
+
+    var changing: i32 | string = "text"
+    if let _: string = changing { print("string") }   //> string
+    changing = 5
+    match changing {
+        case &n: i32 => { *n += 1 }
+        case _: string => {}
+    }
+    print(changing as! i32)                   //> 6
+
+    print(hold(1, "a", false) as! string)     //> a
+    // With equal type arguments, the join is just that type.
+    print(hold(1, 2, false))                  //> 2
+}

@@ -1,0 +1,8 @@
+fn a(values: params []const i32) {}
+fn b(values: params i32) {}                        // error: needs a slice type
+fn c(values: params []const i32, x: i32) {}        // error: only the last parameter
+fn d(x: i32 = 1, values: params []const i32) {}    // error: a call could mean either one
+fn e(first: i32, values: params []const i32) {}
+
+fn main() {
+}

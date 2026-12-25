@@ -1,0 +1,13 @@
+import std.{print}
+
+fn load(ok: bool) -> Result<i32, string> { if ok { 1 } else { .Err("broken") } }
+
+fn main() -> Result<(), string> {
+    defer print("closed")
+    errdefer print("undone")
+    print(load(true)?)   //> 1
+    _ = load(false)?     // fails: broken
+    print("never")
+    //> undone
+    //> closed
+}

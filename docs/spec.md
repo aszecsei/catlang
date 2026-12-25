@@ -477,7 +477,7 @@ The operators combine without further rules:
 | `const *Player` | constant pointer to a `Player` | no | yes |
 | `const *const Player` | constant pointer to a constant `Player` | no | no |
 
-`const` can appear anywhere in a type. A field, an element of an array, or a part of a tuple with a `const` type is fixed, even in a variable that can change:
+`const` can appear anywhere in a type, except as a [type argument](#generics). A field, an element of an array, or a part of a tuple with a `const` type is fixed, even in a variable that can change:
 
 ```
 struct Enemy { id: const i32, health: i32 }
@@ -521,7 +521,7 @@ let copy = *p                // reads the whole Player
 
 Fields and methods do not need `*`, because the `.` already works through a pointer (see [Pointers and the Dot](#pointers-and-the-dot)). Nothing else does, so indexing and loops need it: `(*p)[i]` and `for e in *p`. `*p.target` follows the pointer in the field `target`.
 
-A `*T` can be used where a `*const T` is expected. The reverse is an error.
+A `*T` can be used where a `*const T` is expected, and a `?*T` where a `?*const T` is expected. The same applies to `[]T` and `[]const T`. The reverse is an error.
 
 A [cast](#casts) can remove `const` from a pointer.
 
@@ -725,6 +725,21 @@ A call to a generic function can omit the type arguments if the compiler can inf
 sort(enemies)         // T is inferred from enemies
 sort<Enemy>(enemies)  // T is stated
 ```
+
+The compiler infers type arguments in this order:
+
+1. from the arguments whose type does not depend on the context, such as variables and calls
+2. from the type that the context expects
+3. from the other arguments, such as literals
+
+```
+let x: f64 = max(1, 2)  // T is f64
+let y = max(1, 2)       // T is i32
+```
+
+If a type parameter is the whole type of several parameters, it becomes the type that all of their arguments convert to, as for the [branches](#conversion-of-branches) of an `if`. With an `i32` in `a` and an `i64` in `b`, both `max(a, b)` and `max(b, a)` use `i64`.
+
+A type argument cannot be `const`, so `List<const i32>` is a compile error. A generic definition can write `const T` itself, as in `[]const T`.
 
 In an expression, `<` can start a list of type arguments or be a comparison operator. It starts a list of type arguments if both of these are true:
 
@@ -1031,6 +1046,8 @@ A `T` converts to a `?T` automatically, and becomes the value that `Some` carrie
 var target: ?*Player = player  // the same as .Some(player)
 target = .None
 ```
+
+The short form of a variant can also name a variant of the `T`, as in `let color: ?Color = .Red`. This works wherever a value would convert automatically: for an `Option`, for the success of a `Result`, and for an enum in a [type join](#type-joins). If several types in a join have the variant, the name of the enum must be written.
 
 `?*T` has the same size as `*T`. The missing case is represented as a null pointer.
 
@@ -1571,7 +1588,19 @@ fn load_level(path: string, a: dyn Allocator) -> Result<*Level, LoadError> {
 }
 ```
 
-A function returns a failure when it returns the failure variant of a `Result`, whether through error propagation, `return`, or the value of its body.
+A function returns a failure when it returns the failure variant of a `Result`, whether through error propagation, `return`, or the value of its body. This includes a block inside the body whose value is the value of the function:
+
+```
+fn load(path: string, a: dyn Allocator) -> Result<*Level, LoadError> {
+    if is_packed(path) {
+        let level = a.create<Level>()
+        errdefer a.free(level)
+        unpack(path, level)  // on failure, level is freed
+    } else {
+        load_level(path, a)
+    }
+}
+```
 
 `errdefer` and `defer` statements in the same block share one reverse order. If a block ends without the function returning, its `errdefer` statements do not run.
 
@@ -1761,7 +1790,7 @@ match x {
 
 `x!` is a [runtime check](#runtime-checks). It is performed in every build, and an `unchecked` block skips it.
 
-`if let` also accepts a pattern, and runs its block if the pattern matches. `while let` works in the same way, and runs its body for as long as there is a value or the pattern matches:
+`if let` also accepts a pattern, and runs its block if the pattern matches. If `x` is an `Option` or a `Result`, a name or a pattern for a tuple applies to the value in it, so `if let (a, b) = x` is short for `if let .Some((a, b)) = x`. `while let` works in the same way, and runs its body for as long as there is a value or the pattern matches:
 
 ```
 if let .Bow(b) = weapon { draw_string(b) }
@@ -1882,6 +1911,8 @@ A pointer cast checks only what the table shows. It cannot check that the memory
 | `slice_from(p, count)` | a slice of `count` elements that starts at `p` |
 | `size_of<T>()` | the size of a `T` in bytes |
 | `align_of<T>()` | the alignment of a `T` in bytes |
+
+`offset` accepts any integer type. If the type that `p` points to has a method `offset` or `address` of its own, `p.offset(n)` could mean either one, and is a compile error. `(*p).offset(n)` calls the method.
 
 `offset` and `slice_from` are not checked. The arithmetic operators do not work on pointers.
 
@@ -2524,6 +2555,10 @@ A `u8` is more specific than an `i32`, so the rule for overloaded functions alon
 ### Constant parts can be replaced
 
 `const` in a field states that nothing changes that field on its own, such as an id that stays the same after the value is created. If it also prevented the replacement of the whole value, an array of such structs could not be sorted, and a pool could not reuse a slot. One constant field would pass that limit on to every type that contains it, as it does in C. The cost is that a constant field can still change along with the rest of its value.
+
+### Type arguments without `const`
+
+A generic definition is checked once, without knowing its type arguments. If `T` could be `const i32`, a definition that assigns to a `T` would be correct for some arguments and wrong for others, and the mistake would appear only where the definition is used. The cost is an exception to the rule that `const` can appear anywhere, and a function that should accept constant elements must say so with `[]const T`.
 
 ### Only the dot works through a pointer
 

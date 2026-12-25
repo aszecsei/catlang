@@ -1,0 +1,5 @@
+fn fails() -> Result<i32, string> { .Err("no") }
+
+fn main() {
+    _ = fails()!  // stops: the result is a failure
+}

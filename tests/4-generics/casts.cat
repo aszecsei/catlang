@@ -1,0 +1,33 @@
+import std.{print}
+
+struct Level { id: i32, size: i32 }
+
+fn main() {
+    let n = 300
+    print((n as u8) ?? 1)               //> 1
+    print((n as u16) ?? 1)              //> 300
+    print((2.9 as i32)!)                //> 2
+    print((-1.0 as u8) == .None)        //> true
+
+    var level = Level { id: 7, size: 9 }
+    let p = &level
+    let bytes = p as! *u8
+    print((bytes as! *Level).size)      //> 9
+    print((bytes.offset(1) as *Level) == .None)  //> true
+    let numbers = p as! *i32
+    print(*numbers.offset(1))           //> 9
+    print(*numbers.offset(1).offset(-1))  //> 7
+    let address = p.address()
+    print((address as! *Level) == p)    //> true
+    print((address as! *Level).id)      //> 7
+    let none: usize = 0
+    print((none as *Level) == .None)    //> true
+    let fixed: *const Level = p
+    (fixed as! *Level).id = 8
+    print(level.id)                     //> 8
+    let view = slice_from(numbers, 2)
+    view[1] = 5
+    print(level.size)                   //> 5
+    print(size_of<Level>())             //> 8
+    print(align_of<Level>())            //> 4
+}

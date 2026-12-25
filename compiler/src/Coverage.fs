@@ -10,6 +10,7 @@ open CatLang.Typed
 type Constructor =
     /// The only way, as for a tuple or a struct.
     | Whole
+    /// A variant of an enum, or a type of a join.
     | OfVariant of int
     | Truth of bool
     /// All integers or characters from the first to the last number.
@@ -28,8 +29,9 @@ type Shape =
 let private partsOf (layouts: Layouts) t constructor =
     match t, constructor with
     | TupleOf types, _ -> types
-    | NamedStruct id, _ -> (layouts.Struct id.Id) |> List.map _.Type
-    | NamedEnum id, OfVariant i -> (List.item i (layouts.Enum id.Id)).Fields |> List.map _.Type
+    | NamedStruct id, _ -> (layouts.Struct id) |> List.map _.Type
+    | NamedEnum id, OfVariant i -> (List.item i (layouts.Enum id)).Fields |> List.map _.Type
+    | JoinOf types, OfVariant i -> [ types[i] ]
     | _ -> []
 
 /// The constructors at the start of a pattern.
@@ -55,10 +57,11 @@ let private constructors (layouts: Layouts) t (used: Constructor list) =
 
     match t with
     | BoolType -> [ Truth true; Truth false ]
-    | NamedEnum id -> (layouts.Enum id.Id) |> List.mapi (fun i _ -> OfVariant i)
+    | NamedEnum id -> (layouts.Enum id) |> List.mapi (fun i _ -> OfVariant i)
+    | JoinOf types -> types |> List.mapi (fun i _ -> OfVariant i)
     | IntegerType t -> numbers (minValue t) (maxValue t)
     | CharType -> numbers 0I (bigint 0xD7FF) @ numbers (bigint 0xE000) (bigint 0x10FFFF)
-    | StringType | FloatingType _ | PointerTo _ | SliceOf _ | ArrayOf _ -> (used |> List.distinct) @ [ Unnamed ]
+    | StringType | FloatingType _ | PointerTo _ | SliceOf _ | ArrayOf _ | Parameter _ -> (used |> List.distinct) @ [ Unnamed ]
     | TupleOf _ | NamedStruct _ | UnitType -> [ Whole ]
     | NeverType -> []
     | Const _ -> failwith "`const` was removed before"
@@ -130,13 +133,15 @@ let rec describe (layouts: Layouts) t shape : string =
 
     match shape, t with
     | Built(OfVariant i, parts), NamedEnum id ->
-        let variant = List.item i (layouts.Enum id.Id)
+        let variant = List.item i (layouts.Enum id)
 
         if variant.Fields.IsEmpty then $".{variant.Name}"
         elif variant.HasNames then $".{variant.Name} {{ {named variant.Fields parts} }}"
         else $".{variant.Name}({positional (variant.Fields |> List.map _.Type) parts})"
+    | Built(OfVariant i, [ Built(OfVariant _, _) as inner ]), JoinOf types -> describe layouts types[i] inner
+    | Built(OfVariant i, _), JoinOf types -> $"_: {typeName types[i]}"
     | Built(Whole, parts), TupleOf types -> $"({positional types parts})"
-    | Built(Whole, parts), NamedStruct id -> $"{id.Name} {{ {named (layouts.Struct id.Id) parts} }}"
+    | Built(Whole, parts), NamedStruct id -> $"{id.Name} {{ {named (layouts.Struct id) parts} }}"
     | Built(Truth value, _), _ -> if value then "true" else "false"
     | Built(Numbers(a, b), _), _ -> if a = b then number a else $"{number a}..={number b}"
     | Built(Literal text, _), _ -> text

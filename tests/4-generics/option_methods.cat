@@ -1,0 +1,17 @@
+import std.{print}
+
+struct No { x: i32 }
+
+implement<T> ?T {
+    fn is_some(self) -> bool { match self { case .Some(_) => true; case .None => false } }
+    fn then<U>(self, x: U) -> ?U { if self.is_some() { x } else { .None } }
+}
+implement<T: Equal> Option<T> { fn holds(self, x: T) -> bool { self == .Some(x) } }
+
+fn main() {
+    let x: ?i32 = 5
+    print(x.is_some())                          //> true
+    print(x.holds(5))                           //> true
+    print(x.then("u")!)                         //> u
+    print(Option.Some(No { x: 1 }).is_some())   //> true
+}

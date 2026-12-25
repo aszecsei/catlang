@@ -1,0 +1,29 @@
+import std.{print}
+
+struct Node { value: i32, next: ?*Node = .None }
+
+fn max<T>(a: T, b: T, first: bool) -> T { if first { a } else { b } }
+fn or<T>(items: []const T, otherwise: T) -> T { if items.len() == 0 { otherwise } else { items[0] } }
+fn last(node: ?*const Node) -> i32 { if let n = node { if n.next == .None { n.value } else { last(n.next) } } else { 0 } }
+fn count(items: ?[]const i32) -> usize { if let i = items { i.len() } else { 0 } }
+
+fn main() {
+    let a: i32 = 1
+    let b: i64 = 5000000000
+    print(max(a, b, false))          //> 5000000000
+    print(max(b, a, false))          //> 1
+    let x: f64 = max(1, 2, true)
+    print(x)                         //> 1.0
+    print(max(1, 2.5, true))         //> 1.0
+    print(max(2.5, 1, false))        //> 1.0
+    let wide: []const i64 = [b]
+    print(or(wide, a))               //> 5000000000
+
+    var end = Node { value: 7 }
+    var start = Node { value: 1, next: &end }
+    print(last(&start))              //> 7
+    print(last(start.next))          //> 7
+    var numbers = [1, 2, 3]
+    let some: ?[]i32 = numbers[..]
+    print(count(some))               //> 3
+}
