@@ -12,7 +12,7 @@ The library covers what programs of any kind need:
 | --- | --- |
 | Iterators | functions for every iterator |
 | Collections | `List`, a hash map, a hash set |
-| Memory | `Arena`, and a pool for values of one size |
+| Memory | `Arena`, `Pool` |
 | Text | parsing, splitting, and `StringBuilder` |
 | System | files, printing, command-line arguments, time |
 | Threads | threads and locks |
@@ -209,6 +209,62 @@ implement Allocator for Arena {
 
 `free_bytes` does nothing. `reset` makes the whole block available again, and `free_all` returns the block to the backing allocator. An arena does not grow: when it is full, `alloc` returns `.None`.
 
+### Pool
+
+A `Pool<T>` holds objects of one type that are added and removed often, such as enemies or bullets. Other code refers to an object by a `Handle<T>`, and the pool can tell whether that object still exists.
+
+```
+struct Pool<T> { ... }
+struct Handle<T> { ... }
+
+implement<T> Pool<T> {
+    fn init(a: dyn Allocator = default()) -> Pool<T>
+    fn free(self: *Self)
+
+    fn len(self: *const Self) -> usize
+    fn contains(self: *const Self, handle: Handle<T>) -> bool
+    fn get_ref(self: *Self, handle: Handle<T>) -> ?*T
+    fn get_ref(self: *const Self, handle: Handle<T>) -> ?*const T
+
+    fn add(self: *Self, value: T) -> Handle<T>
+    fn remove(self: *Self, handle: Handle<T>) -> ?T
+    fn clear(self: *Self)
+
+    fn handles(self: *const Self) -> PoolHandles<T>
+}
+
+implement<T> Lookup<Handle<T>> for Pool<T> {
+    type Element = T
+    fn lookup(self: *const Self, key: Handle<T>) -> ?T
+}
+```
+
+A handle can be stored for any length of time:
+
+```
+let target = enemies.add(enemy)
+
+if let e = enemies.get_ref(target) {
+    e.health -= 1
+} else {
+    find_new_target()    // the enemy was removed
+}
+```
+
+A handle holds the number of a slot, and a count of how often that slot has been used. If the object is removed and its slot is used again, the counts differ, so an old handle never gives the new object. `Handle<T>` implements `Equal` and `Hash`.
+
+A pool grows when it is full, but an object does not move while it is in the pool. A pointer from `get_ref` therefore stays valid until that object is removed, or the pool is cleared or freed.
+
+`for e in enemies` and `for &e in enemies` go through the objects. Their order is not defined. `handles` goes through the handles, and the loop can remove the object of the current handle:
+
+```
+for h in enemies.handles() {
+    if enemies.get_ref(h)!.health <= 0 { _ = enemies.remove(h) }
+}
+```
+
+A pool does not detect a handle that belongs to another pool of the same type.
+
 ## Text
 
 These functions belong to built-in types, and are in scope when `std` is imported.
@@ -279,3 +335,215 @@ fn write_file(path: string, bytes: []const u8) -> Result<(), IoError>
 ```
 
 `Other` carries the error code of the operating system. The caller frees the result of `read_file` with `free_slice`.
+
+## System
+
+### Printing
+
+```
+fn print(value: dyn const Display)
+fn print_part(value: dyn const Display)
+fn print_error(value: dyn const Display)
+
+fn stdout() -> dyn Writer
+fn stderr() -> dyn Writer
+```
+
+`print` writes a value and ends the line. `print_part` does not end the line. `print_error` writes a line to the error output. `stdout` and `stderr` are for code that can write to any `Writer`.
+
+These functions ignore a failure to write, because almost no program can do anything about one. A program that must know whether its output arrived writes to a file instead.
+
+### Command-line arguments
+
+```
+fn args() -> Args              // an iterator of string
+fn program_path() -> string
+```
+
+`args` does not include the path of the program. The strings stay valid until the program ends.
+
+### Time
+
+```
+struct Instant { ... }
+struct Duration { ... }
+
+implement Instant { fn now() -> Instant }
+implement Sub<Instant> for Instant {
+    type Result = Duration
+    fn sub(self, other: Instant) -> Duration
+}
+
+implement Duration {
+    fn from_seconds(seconds: f32) -> Duration
+    fn seconds(self) -> f32
+}
+
+fn sleep(duration: Duration)
+fn unix_time() -> i64
+```
+
+An `Instant` is for measuring time. It never goes backwards, even if the clock of the computer is changed:
+
+```
+var last = Instant.now()
+while running {
+    let now = Instant.now()
+    let dt = (now - last).seconds()
+    last = now
+    update(dt)
+}
+```
+
+`Duration` is a separate type, so `sleep(500)` is a compile error, and a reader does not have to know whether a number is in seconds or milliseconds.
+
+`unix_time` gives the number of seconds since the start of 1970 (UTC), from the clock of the computer. Calendars and time zones are left to other libraries.
+
+## Numbers
+
+### Math functions
+
+The mathematical functions are methods of `f32` and `f64`, such as `x.sqrt()`, `x.sin()`, `x.floor()`, and `x.pow(y)`. Angles are always in radians. `x.to_radians()` and `x.to_degrees()` convert between radians and degrees.
+
+Constants belong to the type: `f32.PI`, `f32.TAU` (twice `PI`), and `f32.INFINITY`. `f64` has the same constants.
+
+```
+fn min<T: Comparable>(a: T, b: T) -> T
+fn max<T: Comparable>(a: T, b: T) -> T
+fn clamp<T: Comparable>(value: T, low: T, high: T) -> T
+
+fn lerp(a: f32, b: f32, t: f32) -> f32
+fn lerp(a: f64, b: f64, t: f64) -> f64
+```
+
+`lerp` gives `a` when `t` is 0, and `b` when `t` is 1. It does not limit `t` to that range.
+
+### Random
+
+`Random` produces random numbers. It is an ordinary value, and there is no hidden global one:
+
+```
+var rng = Random.from_seed(level_seed)
+
+let damage = rng.range(5..=10)
+if rng.chance(0.1) { spawn_bonus() }
+if let enemy = rng.pick(enemies.items()) { taunt(enemy) }
+```
+
+| Function | Result |
+| --- | --- |
+| `Random.from_seed(seed)` | a generator that always gives the same numbers for the same seed |
+| `Random.from_system()` | a generator that starts differently each time |
+| `rng.range(values)` | a number from a range |
+| `rng.float()` | an `f32` that is at least 0 and less than 1 |
+| `rng.chance(p)` | `true` with the probability `p` |
+| `rng.pick(items)` | a copy of one element, or `.None` if there are no elements |
+| `rng.shuffle(items)` | nothing; it changes the order of the elements |
+
+The numbers for a seed are the same on every platform and in every version of the library, so replays and generated levels stay the same. The algorithm therefore cannot change. A better one would need a new name.
+
+A copy of a `Random` gives the same numbers as the original, so a function that uses one takes a `*Random`.
+
+`Random` is not suitable for passwords, keys, or anything else that must not be guessed. A later `crypto` module of `std` could provide secure random numbers.
+
+### OrderedFloat
+
+`OrderedFloat<T>` holds an `f32` or an `f64`, and implements `Equal`, `Comparable`, and `Hash`. It can therefore be a key of a `HashMap`. NaN is equal to itself and comes after every other value, and `0.0` is equal to `-0.0`.
+
+## Threads
+
+The language defines how threads share memory, and provides `Atomic<T>`. The library provides the rest. The compiler does not check that threads share data safely.
+
+### Mutex
+
+A `Mutex` is a lock that one thread at a time can hold. It is separate from the data that it protects, so one lock can protect several things. The program decides which lock belongs to which data.
+
+```
+struct Mutex { ... }
+
+implement Mutex {
+    fn init() -> Mutex
+    fn lock(self: *Self)
+    fn try_lock(self: *Self) -> bool
+    fn unlock(self: *Self)
+    fn with<R, F: fn() -> R>(self: *Self, body: F) -> R
+}
+```
+
+`lock` waits until no other thread holds the lock. `try_lock` does not wait, and returns `false` if the lock is held.
+
+```
+scores_lock.lock()
+defer scores_lock.unlock()
+scores.push(10)
+```
+
+`with` holds the lock while it runs a closure, and gives the result of the closure:
+
+```
+scores_lock.with([&scores] () => { scores.push(10) })
+```
+
+It follows the ordinary rules for closures. Data that the closure changes is listed with `&`, and `return` and `?` leave only the closure.
+
+A copy of a `Mutex` is a different lock, so threads that share a lock must use the same `Mutex`, through a global variable or a pointer.
+
+A thread that locks a `Mutex` that it already holds waits forever. Debug builds stop the program with an error message instead.
+
+### Thread
+
+```
+struct Thread<R> { ... }
+
+implement<R> Thread<R> {
+    fn start<F: fn() -> R>(body: F, a: dyn Allocator = default()) -> Thread<R>
+    fn try_start<F: fn() -> R>(body: F, a: dyn Allocator = default()) -> Result<Thread<R>, ThreadError>
+    fn join(self) -> R
+    fn detach(self)
+}
+
+fn cpu_count() -> usize
+```
+
+`start` runs a closure on a new thread. The closure is copied into memory from the allocator, so values that it captured by copy stay valid. Anything that it captured by reference must stay valid until the thread ends. The allocator must be safe to use from several threads, as the default one is.
+
+`join` waits for the thread to end, and gives the result of the closure:
+
+```
+let loader = Thread.start(() => load_level(path))
+draw_loading_screen()
+let level = loader.join()?
+```
+
+`detach` lets the thread run without anything waiting for it. A program must call either `join` or `detach` once for each thread. Debug builds report a thread for which it called neither.
+
+If the system cannot start a thread, `start` stops the program, and `try_start` returns the failure.
+
+When `main` ends, the program ends, even if other threads are still running. A thread that must finish its work, such as writing a file, has to be joined. A failed runtime check on any thread stops the whole program.
+
+`cpu_count` gives the number of threads that the computer can run at the same time.
+
+### Condition
+
+A `Condition` lets a thread wait until another thread wakes it.
+
+```
+struct Condition { ... }
+
+implement Condition {
+    fn init() -> Condition
+    fn wait(self: *Self, lock: *Mutex)
+    fn wake_one(self: *Self)
+    fn wake_all(self: *Self)
+}
+```
+
+The thread that calls `wait` must hold the lock. `wait` releases the lock while it waits, and holds it again when it returns. It can return early, so it belongs in a loop that checks for the reason to wait:
+
+```
+jobs_lock.lock()
+defer jobs_lock.unlock()
+while jobs.len() == 0 { jobs_ready.wait(&jobs_lock) }
+```
+
+Job systems are left to other libraries.
