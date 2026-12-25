@@ -1,0 +1,15 @@
+// The path starts at the folder of the library.
+import round.{Circle}
+
+interface Shape {
+    fn area(self) -> f32
+    fn name(self) -> string { "shape" }
+}
+
+fn largest(circles: []const Circle) -> Circle {
+    var best = circles[0]
+    for c in circles { if c.area() > best.area() { best = c } }
+    best
+}
+
+fn main() {}   // in a library, this is an ordinary function

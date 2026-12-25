@@ -89,7 +89,7 @@ for _ in 0..3 { spawn_enemy() }
 
 ### Program Start
 
-A program starts at the function `main`. It can be declared in any module in the root folder of the program (see [Finding Modules](#finding-modules)). A program must have exactly one, and a second one in another module is a compile error. A `main` in a library is not the start of the program.
+A program starts at the function `main`. It can be declared in any file that is directly in the root folder of the program (see [Finding Modules](#finding-modules)). A program must have exactly one, and a second one in another of these files is a compile error. A `main` in a folder inside the root folder, or in a library, is not the start of the program.
 
 `main` takes no parameters. It returns either nothing or a `Result<(), E>`, where `E` implements `Display`:
 
@@ -115,7 +115,17 @@ let hit = physics.raycast(origin, Vector3.up())
 
 Modules can import each other in a circle.
 
-The methods that are declared in an anonymous block in the same module as their type are always available, wherever a value of the type is used. Importing a module also brings the methods that it adds to types of other modules into scope (see [Extending Types](#extending-types)). Implementations of named interfaces do not have to be imported, because they apply in the whole program. To call the function of a named interface with dot notation, the interface itself must be in scope.
+The methods that are declared in an anonymous block in the same module as their type are always available, wherever a value of the type is used. Importing a module also brings the methods that it adds to types of other modules into scope (see [Extending Types](#extending-types)). Implementations of named interfaces do not have to be imported, because they apply in the whole program. To call the function of a named interface with dot notation, a module must contain the interface or import something from the module that does. A function that a type parameter requires, or that belongs to the interface of a `dyn` value, can always be called.
+
+An import gives names only to the module that contains it. Other modules cannot reach them through that module, and must import them from where they are declared.
+
+A module cannot import a name that it also declares, or import two different declarations with the same name. Either is a compile error, even if both are functions with different parameters. A program can import the module instead, and write its name before the dot.
+
+### Unused Code
+
+The program that the compiler produces contains only what it needs: `main`, the functions that C can call (see [Callbacks](#callbacks)), and everything that these use, directly or through others. A library that `@link` names is needed only if the program uses a function of the `extern` block.
+
+The compiler still checks all the code of a program, so unused code can cause a compile error.
 
 ### Names That Are Always in Scope
 
@@ -170,11 +180,17 @@ module physics {
 }
 ```
 
+If a field without a default value is private, only the modules that can see the field can write a value of the struct. A pattern in another module cannot name a private field either. A type with such a field therefore needs a function that creates its values.
+
+The functions of an interface cannot be private.
+
 ### Module Conflicts
 
 Two modules with the same path are a compile error. For example, the files `random` and `random/index` both define the module `random`. In the same way, a nested module `boss` declared in `enemies/index` conflicts with the file `enemies/boss`.
 
 ### Finding Modules
+
+The compiler is given a folder or a file. A folder is a program that consists of all the modules in it, at any depth. A file is a program that consists of that file and the modules that it imports, directly or through other modules. Its root folder is the folder that contains the file.
 
 A program has one root folder. The path in an `import` always starts at the root, wherever the import is written. For example, `import enemies.boss` refers to the file `enemies/boss.cat` in the root folder, or to a module `boss` nested in the module `enemies`.
 
@@ -1149,7 +1165,7 @@ Calling a function never changes the function value itself, because its captures
 ```
 struct Button { on_click: dyn fn(i32) }
 
-let start = level => load(level)
+let start = (level: i32) => load(level)
 let button = Button { on_click: &start }
 button.on_click(3)  // calls the function in the field
 ```
@@ -1242,7 +1258,7 @@ Each provided function that allocates has a version that starts with `try_`, suc
 
 The programmer is responsible for the validity of references. The compiler does not prove that a reference points to live memory, and it does not reject a program because a reference might outlive its memory.
 
-Debug builds detect use-after-free and memory leaks at runtime. Release builds do not perform these checks. A debug build stops the program when it detects a use-after-free, in the same way as a failed [runtime check](#runtime-checks), and reports memory leaks when the program ends. In a release build, the behavior of a program after a use-after-free is undefined.
+Debug builds detect use-after-free and memory leaks at runtime. Release builds do not perform these checks. A debug build stops the program when it detects a use-after-free, in the same way as a failed [runtime check](#runtime-checks). It also stops the program if memory is freed twice, if the number of bytes that are freed is not the number that was allocated, or if the memory does not come from the heap. When the program ends, a debug build reports memory leaks, which do not change the exit code. The checks apply to memory from the heap, and not to the parts of it that another allocator gives out. In a release build, the behavior of a program after a use-after-free is undefined.
 
 ### Copying
 
@@ -2021,6 +2037,15 @@ A type can implement the interface of an operator several times, for different t
 
 The left operand can be a built-in type if the right one is not. For example, `2.0 * velocity` needs `implement Mul<Vec2> for f32`.
 
+Every built-in numeric type implements these interfaces for its own type, except that the unsigned types do not implement `Neg`. Generic code can therefore use the operators with numbers and with other types:
+
+```
+fn cube<T: Mul<T, Result = T>>(x: T) -> T { x * x * x }
+
+cube(3)    // 27
+cube(1.5)  // 3.375
+```
+
 A program cannot define new operators, or change what an operator does for the built-in numeric types. The operators `&&`, `||`, `??`, and assignment have no interfaces, because they control what is evaluated or stored. The one exception is assignment to an element, such as `x[key] = value` (see [Indexing](#indexing)). `a += b` means `a = a + b`, except that `a` is evaluated only once (see [Evaluation Order](#evaluation-order)). The other compound assignments follow the same pattern.
 
 #### Negation and Shifts
@@ -2203,7 +2228,7 @@ A struct that is shared with C is declared with the [`@layout(c)` annotation](#a
 
 A C pointer can be null, so a pointer that comes from C has the type `?*T`.
 
-The [`@link` annotation](#annotations) names the library that contains the functions.
+The [`@link` annotation](#annotations) names the library that contains the functions. It can be repeated, if the functions need several libraries. The C standard library, including its mathematical functions, is always available and needs no `@link`.
 
 An `extern` declaration can end its parameter list with `...`, for a C function that takes a variable number of arguments. This is not possible in any other declaration. It differs from [`params`](#variable-numbers-of-arguments), which passes a slice, because C passes each argument separately and does not pass their number or types.
 
@@ -2213,6 +2238,17 @@ extern "C" { fn printf(format: *const u8, ...) -> c.int }
 
 #### C Types
 
+A function that C provides or calls can use only types that have an equivalent in C:
+
+- the numeric types and `bool`
+- a pointer to any type, and an option of a pointer, which is a null pointer if it is missing
+- a struct with `@layout(c)`, whose fields must have an equivalent in C too
+- an array of such a type, but only as a field
+- an `extern union`
+- a C function pointer, and an option of one
+
+Any other type is a compile error in the declaration, such as `string`, a slice, or `char`.
+
 The size of some C types depends on the platform. A standard module provides a name for each, such as `c.int`, `c.long`, and `c.size_t`.
 
 An `extern union` is a C union. All of its fields share the same memory, and the program can read any of them. The compiler does not check that the field was the last one written.
@@ -2220,6 +2256,8 @@ An `extern union` is a C union. All of its fields share the same memory, and the
 ```
 extern union Value { i: i32, f: f32 }
 ```
+
+A value of a union is written with exactly one field, as in `Value { f: 1.0 }`. A union has no automatic implementations, and its fields cannot be read during compilation.
 
 This is different from a discriminated union, which is declared with [`enum`](#discriminated-unions).
 
@@ -2237,7 +2275,7 @@ load_texture(c_path.ptr())
 
 #### Callbacks
 
-A function that is declared with `extern "C"` and has a body can be called from C. The type of a C function pointer is written in the same way, without a name:
+A function that is declared with `extern "C"` and has a body can be called from C. It must state its return type, even if that is `()`. C functions cannot be overloaded. The type of a C function pointer is written in the same way, without a name:
 
 ```
 extern "C" fn on_event(code: i32) -> i32 { ... }
@@ -2452,9 +2490,13 @@ Missing values and failures are common, so each frequent way to handle them has 
 
 Requiring a starting value works for every type. The alternative of using zero does not: a pointer is never null, so it has no zero value, and a forgotten field would silently be zero. `uninit` avoids the cost of filling memory that is about to be overwritten, and makes the risk visible. The cost is that adding a field without a default value causes an error at each place that creates the struct, although each of those places needs a decision about the new field.
 
+### Checking unused code
+
+Leaving unused functions and libraries out keeps a program small, and lets a program contain bindings for a library that only some of its uses need. The code is still checked, because an unused function would otherwise break without notice when something that it depends on changes. The cost is that a broken file in the folder of a program stops compilation, even if nothing imports it.
+
 ### Operators as interfaces
 
-Vector math is a large part of game code, and it is hard to read as method calls. Defining operators as interfaces makes them available to every type, and lets generic code require them, without a new mechanism. The cost is that an operator can hide a function call, and that a type can give an operator an unexpected meaning.
+Vector math is a large part of game code, and it is hard to read as method calls. Defining operators as interfaces makes them available to every type, and lets generic code require them, without a new mechanism. The numeric types implement the same interfaces, so one generic function works for numbers and vectors. The cost is that an operator can hide a function call, and that a type can give an operator an unexpected meaning.
 
 ### C declarations before C headers
 

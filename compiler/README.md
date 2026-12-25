@@ -7,6 +7,10 @@ dotnet build compiler -c Release
 dotnet compiler/bin/Release/net10.0/catc.dll run tests/1-basics/hello.cat
 ```
 
+A program can also be a folder, which stands for all the modules in it. A file stands for that file and the modules that it imports. `--lib physics=path/to/physics` provides a library, and `-L path` names a folder that contains C libraries.
+
+A debug build, which is the default, detects memory that is used after it was freed, and memory that is never freed. Its messages name the lines that allocated and freed the memory. `--release` leaves these checks out.
+
 Run `catc` without arguments for its other commands and options. The environment variable `CATC_CLANG` selects a different Clang.
 
 ## Stages
@@ -20,8 +24,8 @@ The compiler grows in stages. Each one ends with programs that run. The parser a
 | 3. Memory (done) | pointers, `const`, methods, embedding, arrays, slices, `bytes()`, `defer`, `uninit` | a program can change data in place |
 | 4. Generics (done) | type parameters, type aliases, `Option`, `Result`, `?` `!` `??`, `errdefer`, `as`, casts of pointers, `offset`, `slice_from`, `size_of`, `params`, type joins | errors work as specified |
 | 5. Interfaces (done) | named interfaces, what a type parameter requires, a `main` that fails with any `Display` type, operators, the other automatic implementations, functions inside functions, closures, iterators, `chars()`, `dyn`, formatted literals, specialization | `for` works over any type |
-| 6. Whole programs | modules, `private`, libraries, `extern "C"`, annotations, allocators | a program can open a raylib window |
-| 7. Standard library | `std`, written in CatLang | both programs in `examples/` run |
+| 6. Whole programs (done) | modules, `private`, libraries, `extern "C"`, annotations except `@shared`, allocators | a program can open a raylib window |
+| 7. Standard library | `std`, written in CatLang, with threads and `Atomic` | both programs in `examples/` run |
 
 ## Source files
 
@@ -33,6 +37,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Lexer.fs` | text to tokens, including the rules for line ends |
 | `Combinators.fs` | parser combinators that work on tokens, and recovery after a mistake |
 | `Parser.fs` | tokens to the syntax tree, with the rules of [grammar.md](../docs/grammar.md) |
+| `Modules.fs` | finds the files of a program, and replaces every name with the full name of what it refers to |
 | `Typed.fs` | the checked program |
 | `Instances.fs` | copies generic functions for the type arguments that a program uses, and finds the implementation that each call of an interface needs |
 | `Derive.fs` | writes the automatic implementations, and those of the built-in types |
@@ -41,8 +46,8 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Checker.fs` | the syntax tree to the checked program |
 | `EmitC.fs` | the checked program to C |
 | `Program.fs` | the command line |
-| `runtime/core.cat` | the part of the language that is written in CatLang: `Option`, `Result`, the interfaces, the iterators of slices, and conversion to text |
-| `runtime/runtime.c` | C code that is part of every program |
+| `runtime/core.cat` | the part of the language that is written in CatLang: `Option`, `Result`, the interfaces, the iterators of slices, conversion to text, and `Allocator` |
+| `runtime/runtime.c` | C code that is part of every program, including the heap |
 
 ## Tests
 
@@ -58,7 +63,11 @@ A test is a CatLang program in `tests/`, in the folder of the stage that it belo
 | `//> 42` | the program prints this line |
 | `// error: is fixed` | the compiler reports a mistake on this line, with this text in the message |
 | `// stops: division by zero` | the program stops on this line, with this text in the message |
+| `// debug stops: already freed` | the same, but only a debug build detects the mistake, so the release build does not run |
+| `// leaks: 1 allocation` | a debug build reports memory from this line that is never freed |
 | `// fails: not found` | `main` returns this failure |
 | `// options: --check-overflow` | extra options for the compiler, on the first line of the file |
+
+A folder with a file `main.cat` is one program. `{dir}` in its options stands for the folder. If it contains C files, the program can use them with `@link("native")`.
 
 A program with mistakes must have exactly the ones in its comments. Every other program runs in a debug build and in a release build. The tests also parse `examples/` and the code blocks in `docs/`.

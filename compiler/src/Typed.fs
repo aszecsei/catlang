@@ -44,6 +44,8 @@ and Type =
     | MemberOf of Type * interfaceId: TypeId * name: string
     /// `dyn Widget`, or `dyn const Widget`
     | DynOf of Bound * isConst: bool
+    /// `extern "C" fn(A, B) -> R`, the address of a function
+    | CFunction of Type list * Type
     /// `const T`, for a part of a value that is fixed even if the value is not. An expression never has this type, because
     /// a copy can change again, and neither does the target of a `PointerTo` or a `SliceOf`, which have their own flag.
     | Const of Type
@@ -145,6 +147,10 @@ let rec typeName t =
     | NeverType -> "Never"
     | Const t -> "const " + operand t
     | MemberOf(t, _, name) -> $"{typeName t}.{name}"
+    | CFunction(parameters, result) ->
+        let parameters = parameters |> List.map typeName |> String.concat ", "
+        let result = if result = UnitType then "" else $" -> {typeName result}"
+        $"extern \"C\" fn({parameters}){result}"
     | DynOf(bound, isConst) -> (if isConst && bound.Interface.Id <> functionInterface then "dyn const " else "dyn ") + boundName bound
 
 and boundName bound =
@@ -200,6 +206,7 @@ let rec substitute (memberType: Type -> TypeId -> string -> Type) (args: Map<int
         | NamedStruct id -> NamedStruct { id with Args = List.map inside id.Args }
         | NamedEnum id -> NamedEnum { id with Args = List.map inside id.Args }
         | JoinOf types -> joinOf (List.map inside types)
+        | CFunction(parameters, result) -> CFunction(List.map inside parameters, inside result)
         | Const t -> Const(inside t)
         | MemberOf(t, id, name) -> memberType (inside t) { id with Args = List.map inside id.Args } name
         | DynOf(bound, isConst) -> DynOf(substituteBound memberType args bound, isConst)
@@ -246,6 +253,9 @@ type Layouts(load: int -> unit, substitute: Map<int, Type> -> Type -> Type) =
     let replaceVariants args (variants: VariantLayout list) =
         variants |> List.map (fun v -> { v with Fields = replaceFields args v.Fields })
 
+    /// The types that are marked with `@align(n)`, and the ones that are declared with `extern union`.
+    member val Alignments = Dictionary<int, int64>()
+    member val Unions = HashSet<int>()
     member _.IsKnown id = structs.ContainsKey id || enums.ContainsKey id
     /// `parameters` are the ids of the type parameters.
     member _.SetStruct(id, parameters, fields) = structs[id] <- (parameters, fields)
@@ -283,14 +293,27 @@ let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
     match t with
     | IntegerType t -> int64 (bits t / 8), int64 (bits t / 8)
     | FloatingType F32 | CharType -> 4L, 4L
-    | FloatingType F64 | PointerTo _ | Optional(PointerTo _) -> 8L, 8L
+    | FloatingType F64 | PointerTo _ | CFunction _ | Optional(PointerTo _ | CFunction _) -> 8L, 8L
     | BoolType -> 1L, 1L
     | StringType | SliceOf _ | DynOf _ -> 16L, 8L
     // A value of these types takes no memory.
     | UnitType | NeverType -> 0L, 0L
     | Const t -> sizeAndAlignment layouts t
     | TupleOf types -> together types
-    | NamedStruct id -> layouts.Struct id |> List.map _.Type |> together
+    | NamedStruct id ->
+        let types = layouts.Struct id |> List.map _.Type
+
+        let size, alignment =
+            if layouts.Unions.Contains id.Id then
+                let parts = types |> List.map (sizeAndAlignment layouts)
+                let alignment = parts |> List.map snd |> List.max |> max 1L
+                roundUp (parts |> List.map fst |> List.max) alignment, alignment
+            else
+                together types
+
+        match layouts.Alignments.TryGetValue id.Id with
+        | true, wanted when wanted > alignment -> roundUp size wanted, wanted
+        | _ -> size, alignment
     | NamedEnum id -> layouts.Enum id |> List.map (fun v -> v.Fields |> List.map _.Type) |> tagged
     | JoinOf types -> types |> List.map List.singleton |> tagged
     | ArrayOf(t, length) ->
@@ -355,6 +378,12 @@ and TypedKind =
     | FirstElement of TypedExpr
     /// The bytes of a string, as a slice.
     | BytesOf of TypedExpr
+    /// `c"text"`, a pointer to the first byte of a text that ends with a zero byte.
+    | CStringValue of string
+    /// The address of a function, for a C function pointer.
+    | FunctionPointer of int * typeArgs: Type list
+    /// A call of a C function pointer.
+    | CallPointer of TypedExpr * TypedExpr list
     | Uninitialized
     | BuildArray of TypedExpr list
     /// A tuple or a struct. The parts are in the order in which they are evaluated.
@@ -435,6 +464,15 @@ and DeferKind =
     /// `errdefer` in a sequence whose value is the value of the function, so that the value can be the failure.
     | OnFailureOrValue
 
+/// What a function has to do with C.
+type Linkage =
+    /// Only the program uses it.
+    | OnlyHere
+    /// It is declared in an `extern "C"` block, and C defines it.
+    | FromC of isVariadic: bool * libraries: string list
+    /// It is declared with `extern "C"` and has a body, so C can call it.
+    | ForC
+
 type TypedFunction =
     { Id: int
       Name: string
@@ -443,7 +481,10 @@ type TypedFunction =
       TypeParameters: int list
       Parameters: Variable list
       Result: Type
-      /// `None` for a function of the runtime, which is written in C.
+      Linkage: Linkage
+      /// `@inline` or `@noinline`
+      IsInline: bool option
+      /// `None` for a function that is written in C.
       Body: TypedExpr option }
 
 type TypedGlobal = { Variable: Variable; Start: TypedExpr }
@@ -454,6 +495,8 @@ type TypedProgram =
       Layouts: Layouts
       /// The tables of `dyn` values: the type of the value, and the ids of functions that take a pointer to it.
       Tables: (Type * int list) list
+      /// The names in `@link` that the program needs.
+      Libraries: string list
       /// Runs the program. Its value is the exit code, or `()`.
       Main: TypedExpr }
 

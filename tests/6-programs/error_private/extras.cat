@@ -1,0 +1,3 @@
+import bank.{Account}
+interface Describe { fn describe(self) {} }
+implement Describe for Account {}

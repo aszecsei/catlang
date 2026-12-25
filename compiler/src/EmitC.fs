@@ -41,6 +41,7 @@ let rec private plain t =
     | JoinOf types -> joinOf (List.map plain types)
     | NamedStruct id -> NamedStruct { id with Args = List.map plain id.Args }
     | NamedEnum id -> NamedEnum { id with Args = List.map plain id.Args }
+    | CFunction(parameters, result) -> CFunction(List.map plain parameters, plain result)
     // Every `dyn` value has the same form.
     | DynOf(bound, _) -> DynOf(bound, false)
     | _ -> t
@@ -48,7 +49,7 @@ let rec private plain t =
 /// Every pointer has an address, so 0 can stand for a missing one.
 let private (|OptionalPointer|_|) t =
     match t with
-    | Optional(PointerTo _ as pointer) -> Some pointer
+    | Optional(PointerTo _ | CFunction _ as pointer) -> Some pointer
     | _ -> None
 
 /// The C name of the only value in a type of a join.
@@ -69,8 +70,8 @@ let private floatConstant t (digits: string) =
 
     text
 
-/// The text between the braces of a `cat_string`.
-let private stringConstant (text: string) =
+/// The contents of a C string literal.
+let private stringLiteral (text: string) =
     let bytes = Encoding.UTF8.GetBytes text
 
     let escape (b: byte) =
@@ -78,8 +79,13 @@ let private stringConstant (text: string) =
         if b >= 32uy && b < 127uy && c <> '"' && c <> '\\' && c <> '?' then string c
         else "\\" + System.Convert.ToString(int b, 8).PadLeft(3, '0')
 
-    let content = bytes |> Array.map escape |> System.String.Concat
-    $"{{(const uint8_t *)\"{content}\", {bytes.Length}}}"
+    bytes |> Array.map escape |> System.String.Concat
+
+/// The text between the braces of a `cat_string`.
+let private stringConstant (text: string) =
+    $"{{(const uint8_t *)\"{stringLiteral text}\", {Encoding.UTF8.GetByteCount text}}}"
+
+let private cString text = $"((uint8_t *)\"{(stringLiteral text)}\")"
 
 let private cName prefix id (name: string) =
     let readable = name |> String.filter (fun c -> System.Char.IsAsciiLetterOrDigit c || c = '_')
@@ -87,7 +93,7 @@ let private cName prefix id (name: string) =
 
 let private variableName (v: Variable) = cName "v" v.Id v.Name
 let private functionName (f: TypedFunction) =
-    if f.Body.IsNone then $"cat_{f.Name}"
+    if f.Body.IsNone && f.Linkage = OnlyHere then $"cat_{f.Name}"
     // The copies of generic functions have negative ids.
     elif f.Id < 0 then cName "g" -f.Id f.Name else cName "f" f.Id f.Name
 
@@ -112,7 +118,7 @@ let private operatorText op =
     | And -> "&&"
     | Or -> "||"
 
-type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lineOf: Pos -> int, isRelease: bool) =
+type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, locationOf: Pos -> string, isRelease: bool) =
     let out = StringBuilder()
     let mutable depth = 0
     let mutable temporaries = 0
@@ -159,6 +165,17 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
                 undefined.Enqueue t
                 declarations.Append($"typedef struct {name} {name};\n") |> ignore
                 name
+        | CFunction(parameters, result) as t ->
+            match typeNames.TryGetValue t with
+            | true, name -> name
+            | _ ->
+                let types = parameters |> List.map nameOf
+                let types = if types.IsEmpty then "void" else String.concat ", " types
+                let result = if hasValue result then nameOf result else "void"
+                let name = $"function{typeNames.Count + 1}"
+                typeNames.Add(t, name)
+                declarations.Append($"typedef {result} (*{name})({types});\n") |> ignore
+                name
         | t -> simpleType t
 
     /// The name of a type whose definition is needed.
@@ -189,6 +206,8 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             | SliceOf(t, _) -> $"{nameOf t} *ptr; size_t len;"
             | ArrayOf(t, length) when hasValue t -> $"{cType t} e[{max length 1}];"
             | ArrayOf _ -> fields []
+            | NamedStruct id when program.Layouts.Unions.Contains id.Id ->
+                $"union {{ {fields ((program.Layouts.Struct id) |> List.map _.Type)} }};"
             | NamedStruct id -> fields ((program.Layouts.Struct id) |> List.map _.Type)
             | NamedEnum _ | JoinOf _ ->
                 let variants = variantsOf t
@@ -204,7 +223,13 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
                 else $"""{tag} union {{ {String.concat " " contents} }} as;"""
             | _ -> failwith "this type needs no definition"
 
-        definitions.Append($"struct {name} {{ {body} }};\n") |> ignore
+        let alignment =
+            match t with
+            | NamedStruct id when program.Layouts.Alignments.ContainsKey id.Id ->
+                $" __attribute__((aligned({program.Layouts.Alignments[id.Id]})))"
+            | _ -> ""
+
+        definitions.Append($"struct {name} {{ {body} }}{alignment};\n") |> ignore
 
     /// Memory that computed values refer to, and that belongs to no global variable.
     let constants = StringBuilder()
@@ -258,12 +283,19 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
         | StringResult text, _ -> stringConstant text
         | Parts cells, ArrayOf(t, _) -> $"{{ {{ {elements t cells} }} }}"
         | Parts cells, TupleOf types -> $"{{ {parts types cells} }}"
+        | Parts cells, NamedStruct id when program.Layouts.Unions.Contains id.Id ->
+            // Only one field has a value.
+            match List.zip (program.Layouts.Struct id) (List.ofArray cells) |> List.tryFindIndex (fun (_, c) -> not c.Value.IsNotSet) with
+            | Some i -> $"{{ .f{i} = {initializer (List.item i (program.Layouts.Struct id)).Type cells[i].Value} }}"
+            | None -> "{0}"
+        | FunctionResult id, _ -> functionName functions[id]
         | Parts cells, NamedStruct id -> $"{{ {parts ((program.Layouts.Struct id) |> List.map _.Type) cells} }}"
         | VariantResult(i, cells), OptionalPointer t -> if i = 0 then initializer t cells[0].Value else "0"
         | VariantResult(i, cells), (NamedEnum _ | JoinOf _ as t) ->
             let types = List.item i (variantsOf t)
             let contents = if List.exists hasValue types then $", .as.v{i} = {{ {parts types cells} }}" else ""
             $"{{ .tag = {i}{contents} }}"
+        | PointerResult cell, _ when not (isNull cell.CText) -> cString cell.CText
         | PointerResult cell, PointerTo(t, _) ->
             match findInGlobals (fun _ other path -> if obj.ReferenceEquals(other, cell) then Some path else None) with
             | Some path -> $"&{path}"
@@ -312,7 +344,11 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
     /// The C labels of a loop, and how many sequences were open around it.
     let loops = Dictionary<LoopId, string * int>()
 
-    let line (text: string) = out.Append(' ', depth * 4).Append(text).Append('\n') |> ignore
+    let mutable lastLine = ""
+
+    let line (text: string) =
+        lastLine <- text
+        out.Append(' ', depth * 4).Append(text).Append('\n') |> ignore
 
     let nested body =
         depth <- depth + 1
@@ -329,7 +365,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
         line $"{cType t} {name} = {value};"
         name
 
-    let failIf condition pos message = line $"if ({condition}) cat_fail({lineOf pos}, \"{message}\");"
+    let failIf condition pos message = line $"if ({condition}) cat_fail({locationOf pos}, \"{Modules.readable message}\");"
 
     let signature (f: TypedFunction) =
         let parameters =
@@ -337,8 +373,27 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             |> List.filter (fun p -> hasValue p.Type)
             |> List.map (fun p -> $"{cType p.Type} {variableName p}")
 
-        let parameters = if parameters.IsEmpty then "void" else String.concat ", " parameters
-        $"static {cType f.Result} {functionName f}({parameters})"
+        let parameters =
+            match f.Linkage, parameters with
+            | FromC(true, _), _ -> parameters @ [ "..." ]
+            | _, [] -> [ "void" ]
+            | _ -> parameters
+
+        let isStatic = if f.Linkage = OnlyHere then "static " else ""
+        $"""{isStatic}{cType f.Result} {functionName f}({String.concat ", " parameters})"""
+
+    /// The declaration of a function. A C function gets a name of its own here, so that it cannot clash with one in the
+    /// headers of the runtime.
+    let prototype (f: TypedFunction) =
+        let name = if f.Linkage = OnlyHere then "" else $" __asm__(CAT_SYMBOL(\"{Modules.shortName f.Name}\"))"
+
+        let attribute =
+            match f.IsInline with
+            | Some true -> "__attribute__((always_inline)) "
+            | Some false -> "__attribute__((noinline)) "
+            | None -> ""
+
+        $"{attribute}{signature f}{name};\n"
 
     let zero t =
         match t with
@@ -409,6 +464,12 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             [ $"!(trunc((double){value}) >= {text low} && trunc((double){value}) < {text high})" ]
         | _ -> []
 
+    /// Tells the runtime which line is running. Code of core.cat keeps the line of the program that called it.
+    let mark (pos: Pos) =
+        if not isRelease && pos >= 0 then
+            let text = $"cat_where = {locationOf pos};"
+            if text <> lastLine then line text
+
     /// Writes the statements that compute an expression, and gives a C expression for its value. The C expression has no
     /// effects, and its value cannot change later.
     member private this.Expr(e: TypedExpr) : string =
@@ -467,11 +528,11 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
 
             match stop with
             | Some stop when isChecked && inclusive ->
-                line $"if ({stop} >= {length} || {start} > {stop} + 1) cat_fail_range({lineOf e.Pos}, {start}, {stop}, {length});"
+                line $"if ({stop} >= {length} || {start} > {stop} + 1) cat_fail_range({locationOf e.Pos}, {start}, {stop}, {length});"
             | Some stop when isChecked ->
-                line $"if ({stop} > {length} || {start} > {stop}) cat_fail_range({lineOf e.Pos}, {start}, {stop}, {length});"
+                line $"if ({stop} > {length} || {start} > {stop}) cat_fail_range({locationOf e.Pos}, {start}, {stop}, {length});"
             | None when isChecked ->
-                line $"if ({start} > {length}) cat_fail_range({lineOf e.Pos}, {start}, {length}, {length});"
+                line $"if ({start} > {length}) cat_fail_range({locationOf e.Pos}, {start}, {length}, {length});"
             | _ -> ()
 
             let stop =
@@ -486,6 +547,19 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
                 | _ -> first
 
             hold e.Type $"({cType e.Type}){{ {moved}, {stop} - {start} }}"
+        | CStringValue text -> cString text
+        | FunctionPointer(id, _) -> $"(({cType e.Type}){functionName functions[id]})"
+        | CallPointer(callee, args) ->
+            let f = this.Expr callee
+            let args = args |> List.map (fun arg -> cType arg.Type |> ignore; this.Expr arg) |> String.concat ", "
+            let call = $"{f}({args})"
+            mark e.Pos
+
+            if hasValue e.Type then
+                hold e.Type call
+            else
+                line $"{call};"
+                ""
         | Length slice -> $"{this.Expr slice}.len"
         | FirstElement slice -> $"{this.Expr slice}.ptr"
         | BytesOf text ->
@@ -508,6 +582,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             let types = "char *" :: (args |> List.map (fst >> cType)) |> String.concat ", "
             let values = $"{value}.value" :: List.map snd args |> String.concat ", "
             let call = $"(({cType e.Type} (*)({types})){value}.table[{slot}])({values})"
+            mark e.Pos
 
             if hasValue e.Type then
                 hold e.Type call
@@ -620,6 +695,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             let values = args |> List.map (fun arg -> arg.Type, this.Expr arg)
             let values = values |> List.filter (fst >> hasValue) |> List.map snd |> String.concat ", "
             let call = $"{functionName functions[id]}({values})"
+            mark e.Pos
 
             if hasValue e.Type then
                 hold e.Type call
@@ -627,12 +703,12 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
                 line $"{call};"
                 ""
         | Panic message ->
-            line $"cat_panic({lineOf e.Pos}, {this.Expr message});"
+            line $"cat_panic({locationOf e.Pos}, {this.Expr message});"
             ""
         | Assert(condition, message) ->
             let holds = this.Expr condition
             let text = this.Expr message
-            line $"if (!{holds}) cat_panic({lineOf e.Pos}, {text});"
+            line $"if (!{holds}) cat_panic({locationOf e.Pos}, {text});"
             ""
         | Sequence(statements, value) ->
             waiting <- [] :: waiting
@@ -836,7 +912,10 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             | JoinOf _, JoinOf _ -> this.Expr e
             | JoinOf types, t -> $"{this.Place inner}{memberPath (List.findIndex ((=) t) types)}"
             | _ -> this.Place inner
-        | Follow pointer -> $"(*{this.Expr pointer})"
+        | Follow pointer ->
+            let pointer = this.Expr pointer
+            mark e.Pos
+            $"(*{pointer})"
         | Element(whole, index, isChecked) ->
             let elements, length =
                 match whole.Type with
@@ -847,7 +926,8 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
                 | _ -> failwith "only an array or a slice has elements"
 
             let index = this.Expr index
-            if isChecked then line $"if ({index} >= {length}) cat_fail_index({lineOf e.Pos}, {index}, {length});"
+            if isChecked then line $"if ({index} >= {length}) cat_fail_index({locationOf e.Pos}, {index}, {length});"
+            mark e.Pos
             $"{elements}[{index}]"
         | Constant inner -> this.Place inner
         | Temporary value ->
@@ -865,7 +945,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
         | Store(target, value) ->
             let place = this.Place target
             let value = this.Expr value
-            if hasValue target.Type then line $"{place} = {value};"
+            if hasValue target.Type then
+                mark target.Pos
+                line $"{place} = {value};"
         | Deferred _ -> failwith "the enclosing sequence writes deferred statements"
 
     /// The parts of a new value, computed in the order in which they are given.
@@ -877,7 +959,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
 
     member this.Run() : string =
         for f in program.Functions do
-            if f.Body.IsSome then prototypes.Append($"{signature f};\n") |> ignore
+            if f.Body.IsSome || f.Linkage <> OnlyHere then prototypes.Append(prototype f) |> ignore
 
         for number, (_, slots) in List.indexed program.Tables do
             let names = slots |> List.map (fun id -> $"(cat_function){functionName functions[id]}")
@@ -903,6 +985,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             line "cat_start();"
             waiting <- []
             let result = this.Expr program.Main
+            if not isRelease then line "cat_report_leaks();"
             line (if result = "" then "return 0;" else $"return {result};"))
 
         line "}"
@@ -921,7 +1004,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
 
         $"{declarations}{definitions}{prototypes}{announced}{constants}{started}{out}"
 
-/// `lineOf` gives the line of a position, for the messages of runtime checks.
-let emit (fileName: string) (lineOf: Pos -> int) (runtime: string) (isRelease: bool) (program: TypedProgram) globals : string =
-    let file = fileName.Replace("\\", "/").Replace("\"", "\\\"")
-    $"#define CAT_FILE \"{file}\"\n{runtime}\n{Emitter(program, globals, lineOf, isRelease).Run()}"
+/// `locationOf` gives the file and the line of a position as a C expression, for the messages of runtime checks.
+let emit (locationOf: Pos -> string) (runtime: string) (isRelease: bool) (program: TypedProgram) globals : string =
+    let settings = if isRelease then "" else "#define CAT_DEBUG 1\n"
+    $"{settings}{runtime}\n{Emitter(program, globals, locationOf, isRelease).Run()}"

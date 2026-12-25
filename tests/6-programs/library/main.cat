@@ -1,0 +1,13 @@
+// options: --lib shapes={dir}/shapes_library
+import std.{print}
+import shapes
+import shapes.round.{Circle}
+import game.scene.{total}
+
+fn main() {
+    let circle = Circle { radius: 2.0 }
+    print(circle.area())                    //> 12.0
+    print(shapes.largest([circle, Circle { radius: 1.0 }]).radius)  //> 2.0
+    print(total())                          //> 15.0
+    print(circle.name())                    //> circle
+}

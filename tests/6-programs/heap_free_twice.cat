@@ -1,0 +1,7 @@
+fn main() {
+    let a: dyn Allocator = default()
+    let items = a.create_slice(3, 1)
+    let same = items
+    a.free_slice(items)
+    a.free_slice(same)                        // debug stops: this memory was already freed; it was allocated at heap_free_twice.cat:3 and freed at heap_free_twice.cat:5
+}

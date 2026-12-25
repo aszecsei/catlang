@@ -105,6 +105,130 @@ interface Rem<Other> { type Result
 interface Neg { type Result
     fn neg(self) -> Self.Result }
 
+// Generic code uses these. The compiler handles the operators of two numbers itself.
+implement Add<i8> for i8 { type Result = i8
+    fn add(self, other: i8) -> i8 { self + other } }
+implement Add<i16> for i16 { type Result = i16
+    fn add(self, other: i16) -> i16 { self + other } }
+implement Add<i32> for i32 { type Result = i32
+    fn add(self, other: i32) -> i32 { self + other } }
+implement Add<i64> for i64 { type Result = i64
+    fn add(self, other: i64) -> i64 { self + other } }
+implement Add<u8> for u8 { type Result = u8
+    fn add(self, other: u8) -> u8 { self + other } }
+implement Add<u16> for u16 { type Result = u16
+    fn add(self, other: u16) -> u16 { self + other } }
+implement Add<u32> for u32 { type Result = u32
+    fn add(self, other: u32) -> u32 { self + other } }
+implement Add<u64> for u64 { type Result = u64
+    fn add(self, other: u64) -> u64 { self + other } }
+implement Add<usize> for usize { type Result = usize
+    fn add(self, other: usize) -> usize { self + other } }
+implement Add<f32> for f32 { type Result = f32
+    fn add(self, other: f32) -> f32 { self + other } }
+implement Add<f64> for f64 { type Result = f64
+    fn add(self, other: f64) -> f64 { self + other } }
+implement Sub<i8> for i8 { type Result = i8
+    fn sub(self, other: i8) -> i8 { self - other } }
+implement Sub<i16> for i16 { type Result = i16
+    fn sub(self, other: i16) -> i16 { self - other } }
+implement Sub<i32> for i32 { type Result = i32
+    fn sub(self, other: i32) -> i32 { self - other } }
+implement Sub<i64> for i64 { type Result = i64
+    fn sub(self, other: i64) -> i64 { self - other } }
+implement Sub<u8> for u8 { type Result = u8
+    fn sub(self, other: u8) -> u8 { self - other } }
+implement Sub<u16> for u16 { type Result = u16
+    fn sub(self, other: u16) -> u16 { self - other } }
+implement Sub<u32> for u32 { type Result = u32
+    fn sub(self, other: u32) -> u32 { self - other } }
+implement Sub<u64> for u64 { type Result = u64
+    fn sub(self, other: u64) -> u64 { self - other } }
+implement Sub<usize> for usize { type Result = usize
+    fn sub(self, other: usize) -> usize { self - other } }
+implement Sub<f32> for f32 { type Result = f32
+    fn sub(self, other: f32) -> f32 { self - other } }
+implement Sub<f64> for f64 { type Result = f64
+    fn sub(self, other: f64) -> f64 { self - other } }
+implement Mul<i8> for i8 { type Result = i8
+    fn mul(self, other: i8) -> i8 { self * other } }
+implement Mul<i16> for i16 { type Result = i16
+    fn mul(self, other: i16) -> i16 { self * other } }
+implement Mul<i32> for i32 { type Result = i32
+    fn mul(self, other: i32) -> i32 { self * other } }
+implement Mul<i64> for i64 { type Result = i64
+    fn mul(self, other: i64) -> i64 { self * other } }
+implement Mul<u8> for u8 { type Result = u8
+    fn mul(self, other: u8) -> u8 { self * other } }
+implement Mul<u16> for u16 { type Result = u16
+    fn mul(self, other: u16) -> u16 { self * other } }
+implement Mul<u32> for u32 { type Result = u32
+    fn mul(self, other: u32) -> u32 { self * other } }
+implement Mul<u64> for u64 { type Result = u64
+    fn mul(self, other: u64) -> u64 { self * other } }
+implement Mul<usize> for usize { type Result = usize
+    fn mul(self, other: usize) -> usize { self * other } }
+implement Mul<f32> for f32 { type Result = f32
+    fn mul(self, other: f32) -> f32 { self * other } }
+implement Mul<f64> for f64 { type Result = f64
+    fn mul(self, other: f64) -> f64 { self * other } }
+implement Div<i8> for i8 { type Result = i8
+    fn div(self, other: i8) -> i8 { self / other } }
+implement Div<i16> for i16 { type Result = i16
+    fn div(self, other: i16) -> i16 { self / other } }
+implement Div<i32> for i32 { type Result = i32
+    fn div(self, other: i32) -> i32 { self / other } }
+implement Div<i64> for i64 { type Result = i64
+    fn div(self, other: i64) -> i64 { self / other } }
+implement Div<u8> for u8 { type Result = u8
+    fn div(self, other: u8) -> u8 { self / other } }
+implement Div<u16> for u16 { type Result = u16
+    fn div(self, other: u16) -> u16 { self / other } }
+implement Div<u32> for u32 { type Result = u32
+    fn div(self, other: u32) -> u32 { self / other } }
+implement Div<u64> for u64 { type Result = u64
+    fn div(self, other: u64) -> u64 { self / other } }
+implement Div<usize> for usize { type Result = usize
+    fn div(self, other: usize) -> usize { self / other } }
+implement Div<f32> for f32 { type Result = f32
+    fn div(self, other: f32) -> f32 { self / other } }
+implement Div<f64> for f64 { type Result = f64
+    fn div(self, other: f64) -> f64 { self / other } }
+implement Rem<i8> for i8 { type Result = i8
+    fn rem(self, other: i8) -> i8 { self % other } }
+implement Rem<i16> for i16 { type Result = i16
+    fn rem(self, other: i16) -> i16 { self % other } }
+implement Rem<i32> for i32 { type Result = i32
+    fn rem(self, other: i32) -> i32 { self % other } }
+implement Rem<i64> for i64 { type Result = i64
+    fn rem(self, other: i64) -> i64 { self % other } }
+implement Rem<u8> for u8 { type Result = u8
+    fn rem(self, other: u8) -> u8 { self % other } }
+implement Rem<u16> for u16 { type Result = u16
+    fn rem(self, other: u16) -> u16 { self % other } }
+implement Rem<u32> for u32 { type Result = u32
+    fn rem(self, other: u32) -> u32 { self % other } }
+implement Rem<u64> for u64 { type Result = u64
+    fn rem(self, other: u64) -> u64 { self % other } }
+implement Rem<usize> for usize { type Result = usize
+    fn rem(self, other: usize) -> usize { self % other } }
+implement Rem<f32> for f32 { type Result = f32
+    fn rem(self, other: f32) -> f32 { self % other } }
+implement Rem<f64> for f64 { type Result = f64
+    fn rem(self, other: f64) -> f64 { self % other } }
+implement Neg for i8 { type Result = i8
+    fn neg(self) -> i8 { -self } }
+implement Neg for i16 { type Result = i16
+    fn neg(self) -> i16 { -self } }
+implement Neg for i32 { type Result = i32
+    fn neg(self) -> i32 { -self } }
+implement Neg for i64 { type Result = i64
+    fn neg(self) -> i64 { -self } }
+implement Neg for f32 { type Result = f32
+    fn neg(self) -> f32 { -self } }
+implement Neg for f64 { type Result = f64
+    fn neg(self) -> f64 { -self } }
+
 interface Index<Key> { type Element
     fn index(self: *Self, key: Key) -> *Self.Element }
 interface IndexConst<Key> { type Element
@@ -381,6 +505,82 @@ fn core_format(value: char, format: core_Format, out: dyn Writer) {
     var buffer: [4]u8 = uninit
     core_write_aligned(core_text_char(value, &buffer[0]), format, out)
 }
+
+// --- Memory ---
+
+struct OutOfMemory {}
+implement Display for OutOfMemory {
+    fn display(self: *const Self, out: dyn Writer) { out.write("out of memory") }
+}
+
+interface Allocator {
+    fn alloc(self: *Self, size: usize, align: usize) -> ?*u8
+    fn free_bytes(self: *Self, ptr: *u8, size: usize)
+
+    fn create<T: Default>(self: *Self) -> *T { self.create(T.default()) }
+    fn create<T>(self: *Self, value: T) -> *T { core_memory(self.try_create(value)) }
+    fn create_uninit<T>(self: *Self) -> *T { core_memory(self.try_create_uninit<T>()) }
+    fn create_slice<T>(self: *Self, count: usize, value: T) -> []T { core_memory(self.try_create_slice(count, value)) }
+
+    fn try_create<T: Default>(self: *Self) -> Result<*T, OutOfMemory> { self.try_create(T.default()) }
+    fn try_create<T>(self: *Self, value: T) -> Result<*T, OutOfMemory> {
+        let ptr = self.try_create_uninit<T>()?
+        *ptr = value
+        ptr
+    }
+    fn try_create_uninit<T>(self: *Self) -> Result<*T, OutOfMemory> {
+        // A value without a size needs an address, but no memory.
+        if size_of<T>() == 0 { return core_address(align_of<T>()) as! *T }
+        match self.alloc(size_of<T>(), align_of<T>()) {
+            case .Some(ptr) => ptr as! *T
+            case .None => .Err(OutOfMemory {})
+        }
+    }
+    fn try_create_slice<T>(self: *Self, count: usize, value: T) -> Result<[]T, OutOfMemory> {
+        let size = size_of<T>()
+        if count == 0 || size == 0 { return slice_from(core_address(align_of<T>()) as! *T, count) }
+        if count > ~usize(0) / size { return .Err(OutOfMemory {}) }
+        match self.alloc(count * size, align_of<T>()) {
+            case .Some(ptr) => {
+                let items = slice_from(ptr as! *T, count)
+                for i in 0..count { unchecked { items[i] = value } }
+                items
+            }
+            case .None => .Err(OutOfMemory {})
+        }
+    }
+
+    fn free<T>(self: *Self, ptr: *const T) {
+        if size_of<T>() > 0 { self.free_bytes(ptr as! *const u8 as! *u8, size_of<T>()) }
+    }
+    fn free_slice<T>(self: *Self, items: []const T) {
+        let size = items.len() * size_of<T>()
+        if size > 0 { self.free_bytes(items.ptr() as! *const u8 as! *u8, size) }
+    }
+}
+
+fn core_memory<T>(result: Result<T, OutOfMemory>) -> T {
+    match result {
+        case .Ok(value) => value
+        case .Err(_) => panic("out of memory")
+    }
+}
+
+// An address with the given alignment, at which there is no memory.
+fn core_address(align: usize) -> *u8
+
+fn core_heap_alloc(size: usize, align: usize) -> ?*u8
+fn core_heap_free(ptr: *u8, size: usize)
+
+// The heap that every program has.
+struct core_Heap {}
+implement Allocator for core_Heap {
+    fn alloc(self: *Self, size: usize, align: usize) -> ?*u8 { core_heap_alloc(size, align) }
+    fn free_bytes(self: *Self, ptr: *u8, size: usize) { core_heap_free(ptr, size) }
+}
+global var core_heap = core_Heap {}
+
+implement Default for dyn Allocator { fn default() -> Self { &core_heap } }
 
 // --- Output ---
 

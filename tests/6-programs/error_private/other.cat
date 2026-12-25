@@ -1,0 +1,2 @@
+import hidden_methods_user
+struct Account { x: i32 }

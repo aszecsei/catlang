@@ -1,0 +1,20 @@
+import std.c
+struct Plain { x: i32 }
+@layout(c)
+struct Good { x: i32 }
+extern union Value { i: i32, f: f32 }
+extern "C" {
+    fn takes(p: Plain)                        // error: Plain has no equivalent in C. Mark the struct with `@layout(c)`
+    fn text(s: string)                        // error: string has no equivalent in C. A C string is a `*const u8`, and `c"..."` makes one
+    fn slice(s: []u8) -> i32                  // error: []u8 has no equivalent in C. Use a pointer to the first element
+    fn letter(x: char)                        // error: char has no equivalent in C. Use `u32`, or `c.char` for a byte
+    fn missing(x: ?i32)                       // error: ?i32 has no equivalent in C. Only a pointer can be missing
+    fn generic<T>(x: T)                       // error: a C function has no type parameters
+    fn good(p: Good, q: *Plain) -> ?*Plain
+    fn many(count: c.int, ...)
+}
+extern "C" fn exported(x: i32) { x }          // error: `exported` can be called from C, so it needs a written return type
+extern "C" fn exported_text() -> string { "a" }  // error: string has no equivalent in C. A C string is a `*const u8`, and `c"..."` makes one
+fn catlang(x: i32, ...) {}                    // error: `...` is only allowed at the end of the parameters in an `extern` block
+type Callback = extern "C" fn(string)         // error: string has no equivalent in C. A C string is a `*const u8`, and `c"..."` makes one
+fn main() {}

@@ -28,7 +28,6 @@ let private i32Type = IntegerType I32
 let private f32Type = FloatingType F32
 
 /// The names of `std` that the compiler provides itself for now.
-let private stdFunctions = set [ "print"; "print_part"; "print_error" ]
 
 // --- Rules for types ---
 
@@ -48,6 +47,13 @@ let rec private innermost t =
     match t with
     | Const t | Optional t | Outcome(t, _) -> innermost t
     | _ -> t
+
+/// A type that a function or a closure converts to.
+let private (|FunctionTarget|_|) t =
+    match innermost t with
+    | DynOf(FunctionBound(types, result), _)
+    | CFunction(types, result) -> Some(types, result)
+    | _ -> None
 
 let private isNumber t =
     match t with
@@ -130,6 +136,8 @@ type private FunctionBody =
     | Missing
     /// A function of `core.cat` that is written in C.
     | InRuntime
+    /// A function in an `extern "C"` block.
+    | InC
 
 and private FunctionInfo =
     { Id: int
@@ -312,7 +320,7 @@ let rec private markFunctionValue (e: TypedExpr) : TypedExpr =
     | Select arms -> { e with Kind = Select(arms |> List.map (fun arm -> { arm with Body = markFunctionValue arm.Body })) }
     | _ -> e
 
-type private Checker(coreItems: Item list, items: Item list, options: Options, lineOf: Pos -> int) as this =
+type private Checker(coreItems: Item list, program: Modules.Program, options: Options, lineOf: Pos -> Pos -> string) as this =
     let errors = ResizeArray<Diagnostic>()
     let functions = Dictionary<string, ResizeArray<Function>>()
     /// Every function of an `implement` block, by its name.
@@ -363,8 +371,22 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
     let embedded = Dictionary<int, int list>()
     /// The default values of fields, by the id of the struct, or of the enum and the number of the variant.
     let fieldDefaults = Dictionary<int * int, Expr option list>()
-    let imported = HashSet<string>()
-    let mutable stdIsImported = false
+    /// The private fields, by the id of the struct and the number of the field.
+    let privateFields = HashSet<int * int>()
+    /// The names of private functions, with their positions.
+    let hiddenFunctions = HashSet<Name>()
+    /// The functions that are declared with `extern "C"`.
+    let cFunctions = HashSet<Function>(HashIdentity.Reference)
+    /// The names of C functions that take any number of arguments.
+    let variadicFunctions = HashSet<Name>()
+    /// The names in `@link` for the block of a C function.
+    let librariesOf = Dictionary<Name, string list>()
+    /// The structs with `@layout(c)`, and unions.
+    let cStructs = HashSet<int>()
+    let libraries = ResizeArray<string>()
+    /// The functions with `@inline` or `@noinline`.
+    let mutable annotatedInline = Map.empty<Name, bool>
+    let moduleAt = program.Scopes.ModuleAt
     let mutable nextId = 0
 
     // The function whose body is being checked.
@@ -396,6 +418,9 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         | SliceOf(a, _), SliceOf(b, true) -> a = b
         | PointerTo(t, isFixed), DynOf(bound, isConst) -> (isConst || not isFixed) && this.Meets bound t
         | DynOf(a, _), DynOf(b, true) -> a = b
+        // A C function pointer is only an address, so there is no place for captures.
+        | NamedStruct id, CFunction(parameters, result) when callables.ContainsKey id.Id ->
+            (layouts.Struct id).IsEmpty && this.SignatureOf from = Some(parameters, result)
         | from, JoinOf types -> membersOf from |> List.forall (fun t -> List.contains t types)
         | Outcome(a, error), Outcome(b, (JoinOf _ as target)) when a = b && convertsTo error target -> true
         | Optional(PointerTo(a, _)), Optional(PointerTo(b, true))
@@ -427,6 +452,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         | SliceOf(p, _), ArrayOf(a, _)
         | ArrayOf(p, _), ArrayOf(a, _) -> learn p a
         | TupleOf ps, TupleOf types when ps.Length = types.Length -> List.iter2 learn ps types
+        | CFunction(ps, p), CFunction(types, t) when ps.Length = types.Length -> List.iter2 learn (p :: ps) (t :: types)
         | NamedStruct p, NamedStruct a
         | NamedEnum p, NamedEnum a when p.Id = a.Id -> List.iter2 learn p.Args a.Args
         | DynOf(p, _), DynOf(a, _) when p.Interface.Id = a.Interface.Id ->
@@ -501,6 +527,10 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             | NeverType, _ -> typed (Convert e) target e.Pos
             | _, JoinOf _ -> typed (IntoJoin e) target e.Pos
             | PointerTo _, DynOf _ -> typed (IntoDyn e) target e.Pos
+            | NamedStruct id, CFunction _ ->
+                let c = callables[id.Id]
+                let args = List.zip c.TypeParameters id.Args |> Map.ofList
+                typed (FunctionPointer(c.Function, c.TypeArgs |> List.map (substitute args))) target e.Pos
             | Outcome(t, error), Outcome(_, newError) when target = resultOf t newError ->
                 let v = newVariable { Text = "result"; Pos = e.Pos } e.Type false
                 let read = typed (Read v) v.Type e.Pos
@@ -526,6 +556,8 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                 | PointerTo(a, _), _ when a = target -> ". Add `*` before it to read the value"
                 | _, PointerTo(b, _) when b = e.Type -> ". Add `&` before it to take its address"
                 | DynOf _, DynOf _ -> ""
+                | NamedStruct id, CFunction _ when callables.ContainsKey id.Id && not (layouts.Struct id).IsEmpty ->
+                    ". It captures variables, and a C function pointer has no place for them"
                 | PointerTo(t, _), DynOf(bound, _) when not (this.Meets bound t) -> $", which does not implement `{boundName bound}`"
                 | PointerTo _, DynOf _ -> ". The pointer cannot change the value, so this needs a `dyn const`"
                 | t, DynOf(bound, _) when this.Meets bound t -> ". Store the value in a variable, and add `&` before the name"
@@ -734,7 +766,16 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             match this.Resolve inner with
             | Const _ -> fail inner.Pos "a type argument cannot be `const`. A copy of the value can change anyway"
             | t -> optionOf t
-        | FunctionType(Some _, _, _) -> unsupported t.Pos "C function types"
+        | FunctionType(Some "C", parameters, result) ->
+            let pointer =
+                CFunction(
+                    List.map this.ResolveVariable parameters,
+                    result |> Option.map this.ResolveVariable |> Option.defaultValue UnitType
+                )
+
+            this.CheckForC t.Pos pointer
+            pointer
+        | FunctionType(Some abi, _, _) -> fail t.Pos $"the only language after `extern` is \"C\", but this is \"{abi}\""
         | FunctionType(None, _, _) ->
             fail t.Pos "a function type is an interface, not the type of a value. Write `dyn fn(...)`, or use a type parameter that requires it"
         | JoinType parts -> joinOf (List.map this.Resolve parts)
@@ -833,7 +874,32 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         | Ok n -> fail e.Pos $"an array of {n} elements is too large"
         | Error(pos, reason) ->
             if reason = "" then raise AlreadyReported
-            fail e.Pos $"this length cannot be computed during compilation: {reason} (line {lineOf pos})"
+            fail e.Pos $"this length cannot be computed during compilation: {reason} ({lineOf e.Pos pos})"
+
+    /// Reports a type that has no equivalent in C.
+    member private this.CheckForC pos t =
+        let rec check t =
+            match t with
+            | IntegerType _ | FloatingType _ | BoolType | PointerTo _ | Parameter _ | NeverType -> ()
+            | Optional(PointerTo _) -> ()
+            | Optional(CFunction _ as t) | Const t -> check t
+            | CFunction(parameters, result) ->
+                List.iter check parameters
+                if result <> UnitType then check result
+            | NamedStruct id when cStructs.Contains id.Id -> ()
+            | t ->
+                let hint =
+                    match t with
+                    | NamedStruct id when not (id.Name.Contains ' ') -> ". Mark the struct with `@layout(c)`"
+                    | StringType -> ". A C string is a `*const u8`, and `c\"...\"` makes one"
+                    | SliceOf _ | ArrayOf _ -> ". Use a pointer to the first element"
+                    | CharType -> ". Use `u32`, or `c.char` for a byte"
+                    | Optional _ -> ". Only a pointer can be missing"
+                    | _ -> ""
+
+                fail pos $"{typeName t} has no equivalent in C{hint}"
+
+        check t
 
     /// The type that an expression names, unless a variable hides it.
     member private this.TypeNamed (scope: Scope) (e: Expr) : Type option =
@@ -872,6 +938,16 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                 | NamedStruct inner -> this.FindField inner name |> Option.map (fun path -> (i, fields[i].Type) :: path)
                 | _ -> None)
 
+    /// Whether code at a position can use what is private in a module.
+    member private _.CanUse pos owner = program.Scopes.CanUsePrivate (moduleAt pos) owner
+
+    /// `name` is where the program names the field.
+    member private this.CheckField (id: TypeId) i (name: Name) =
+        let owner = Modules.moduleOf id.Name
+
+        if privateFields.Contains((id.Id, i)) && not (this.CanUse name.Pos owner) then
+            fail name.Pos $"`{List.item i (layouts.Struct id) |> _.Name}` is private to the module `{owner}`"
+
     /// `value.name`, where the value can be a pointer, and the field can come from an embedded struct.
     member private this.Field (value: TypedExpr) (name: Name) pos =
         let value = throughPointer value
@@ -880,7 +956,15 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         | NeverType -> value
         | NamedStruct id ->
             match this.FindField id name.Text with
-            | Some path -> path |> List.fold (fun value (i, t) -> placeOf (Part(value, i)) t pos) value
+            | Some path ->
+                let step (value: TypedExpr) (i, t) =
+                    match value.Type with
+                    | NamedStruct id -> this.CheckField id i name
+                    | _ -> ()
+
+                    placeOf (Part(value, i)) t pos
+
+                List.fold step value path
             | None when this.HasMethod value.Type name.Text ->
                 fail name.Pos $"`{name.Text}` is a method. Call it, or write `{typeName value.Type}.{name.Text}` to use it as a value"
             | None -> fail name.Pos $"`{id.Name}` has no field `{name.Text}`{variantHint name}"
@@ -945,6 +1029,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             | NamedStruct id | NamedEnum id -> List.exists mentions id.Args
             | MemberOf(t, id, _) -> mentions t || List.exists mentions id.Args
             | DynOf(bound, _) -> List.exists mentions bound.Interface.Args || List.exists (snd >> mentions) bound.Members
+            | CFunction(parameters, result) -> List.exists mentions (result :: parameters)
             | _ -> false
 
         mentions t
@@ -1022,7 +1107,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             | BoolType -> is (isAny [ "Equal"; "Hash"; "Display"; "Default" ])
             | CharType -> is (isAny [ "Equal"; "Comparable"; "Hash"; "Display" ])
             | StringType -> is (isAny forParts)
-            | PointerTo _ -> is (isAny [ "Equal"; "Hash" ])
+            | PointerTo _ | CFunction _ -> is (isAny [ "Equal"; "Hash" ])
             | UnitType -> is (isAny forParts)
             | TupleOf types -> is (isAny forParts && List.forall (withoutConst >> implementsIt) types)
             | ArrayOf(element, _) when isAny [ "Iterable"; "IterableRef"; "IterableConstRef" ] ->
@@ -1271,10 +1356,36 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
 
         throughDyn @ found
 
-    member private this.InterfaceCandidates t name : Candidate list =
-        match interfacesWith.TryGetValue name with
-        | true, list -> [ for i in list do yield! this.CandidatesOf i t name ]
+    member private this.InterfaceCandidates t (name: Name) : Candidate list =
+        match interfacesWith.TryGetValue name.Text with
+        | true, list ->
+            [ for i in list do
+                  // What a type parameter requires, or what a `dyn` type names, can always be called.
+                  let isKnown = (match t with Parameter _ | MemberOf _ | DynOf _ -> true | _ -> false)
+                  if isKnown || this.IsInScope name.Pos (Modules.moduleOf i.Name.Text) then yield! this.CandidatesOf i t name.Text ]
         | _ -> []
+
+    /// Whether the methods that a module adds to types can be called at a position. The program must import the module.
+    member private _.IsInScope pos owner = owner = "" || pos < 0 || (program.Scopes.Visible(moduleAt pos)).Contains owner
+
+    /// Explains that a method exists, but in a module that is not imported.
+    member private this.ImportHint t (name: Name) =
+        let fromBlocks =
+            match methods.TryGetValue name.Text with
+            | true, list -> [ for block, _ in list do if (this.Applies block t).IsSome then moduleAt block.Target.Pos ]
+            | _ -> []
+
+        let fromInterfaces =
+            match interfacesWith.TryGetValue name.Text with
+            | true, list ->
+                [ for i in list do
+                      if i.Functions |> List.exists (fun f -> f.Name.Text = name.Text) && not (this.Matches i.Id.Id t).IsEmpty then
+                          Modules.moduleOf i.Name.Text ]
+            | _ -> []
+
+        match fromBlocks @ fromInterfaces |> List.filter (fun m -> not (this.IsInScope name.Pos m)) with
+        | m :: _ -> $". The module `{m}` adds one, so import it"
+        | [] -> ""
 
     /// The declaration of a function of an interface, for the functions that the compiler writes.
     member private this.Declaration(info: FunctionInfo) : TypedFunction =
@@ -1284,6 +1395,8 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
           TypeParameters = info.TypeParameters |> List.map idOf
           Parameters = info.Parameters |> List.map (fun (name, t) -> newVariable name t false)
           Result = this.ResultOf info.Name.Pos info
+          Linkage = OnlyHere
+          IsInline = None
           Body = None }
 
     /// What a call of a function means for the actual types.
@@ -1336,7 +1449,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                         Other(id, inner :: typeArgs.Tail, receiver :: args.Tail)
                 | [ { Reason = IsBuiltIn } ] ->
                     match self with
-                    | IntegerType _ | FloatingType _ | BoolType | CharType | StringType | PointerTo _ when i.Name.Text = "Equal" ->
+                    | IntegerType _ | FloatingType _ | BoolType | CharType | StringType | PointerTo _ | CFunction _ when i.Name.Text = "Equal" ->
                         Instead(typed (Compare(Equal, args[0], args[1])) BoolType pos)
                     | _ when not own.IsEmpty -> Ordinary args
                     | _ -> Meaning.Written(fun () -> Derive.write core.Value i.Name.Text (this.Declaration info) typeArgs)
@@ -1381,6 +1494,8 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                     TypeParameters = []
                     Parameters = self :: rest
                     Result = result
+                    Linkage = OnlyHere
+                    IsInline = None
                     Body = Some(typed (CallValue(value, List.map read rest)) result -1) } ]
         | _ ->
             this.TableFunctions interfacesById[bound.Interface.Id]
@@ -1541,6 +1656,8 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         match implementation.Body with
         | Automatic when not (List.contains i.Name.Text [ "Equal"; "Comparable"; "Hash"; "Display"; "Default" ]) ->
             fail pos $"the compiler cannot write an implementation of `{i.Name.Text}`. Add a block with its functions"
+        | Automatic when (match target with NamedStruct id -> layouts.Unions.Contains id.Id | _ -> false) ->
+            fail pos $"`{i.Name.Text}` cannot be automatic here, because nothing records which field of a union has a value"
         | Automatic ->
             let isMissing (f: FieldLayout, value: Expr option) =
                 not (i.Name.Text = "Default" && value.IsSome) && not (this.Meets bound (withoutConst f.Type))
@@ -1633,7 +1750,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             | Some value -> value
             | None when this.IsFunctionValue scope e ->
                 match expected with
-                | Some(DynOf(FunctionBound(types, _), _)) -> this.FunctionValue scope e (Some(List.map Some types))
+                | Some(FunctionTarget(types, _)) -> this.FunctionValue scope e (Some(List.map Some types))
                 | _ -> this.FunctionValue scope e None
             | None -> this.ReadName e.Pos name
         | Unary(op, operand) -> this.Unary scope expected e.Pos op operand
@@ -1664,7 +1781,8 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         | Break label -> typed (BreakLoop(findLoop scope e.Pos "break" label)) NeverType e.Pos
         | Continue label -> typed (ContinueLoop(findLoop scope e.Pos "continue" label)) NeverType e.Pos
         | Char value -> typed (CharValue value) CharType e.Pos
-        | CString _ -> unsupported e.Pos "C strings"
+        | CString text when text.Contains '\000' -> fail e.Pos "a C string ends at the first zero byte, so it cannot contain one"
+        | CString text -> typed (CStringValue text) (PointerTo(IntegerType U8, true)) e.Pos
         | FString parts -> this.Formatted scope e parts
         | Uninit ->
             match expected with
@@ -1736,7 +1854,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             this.BuildVariant scope e.Pos (this.VariantOwner scope owner name).Value expected name None
         | Access(owner, _) when (this.TypeNamed scope owner).IsSome || this.IsInterface scope owner ->
             match expected with
-            | Some(DynOf(FunctionBound(types, _), _)) -> this.FunctionValue scope e (Some(List.map Some types))
+            | Some(FunctionTarget(types, _)) -> this.FunctionValue scope e (Some(List.map Some types))
             | _ -> this.FunctionValue scope e None
         | Access(value, name) -> this.Field (this.Infer scope None value) name e.Pos
         | StructValue(owner, fields) -> this.StructValue scope false expected e.Pos owner fields
@@ -1745,7 +1863,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         | Closure(captures, parameters, body) ->
             let types, result =
                 match expected with
-                | Some(DynOf(FunctionBound(types, result), _)) -> List.map Some types, Some result
+                | Some(FunctionTarget(types, result)) -> List.map Some types, Some result
                 | Some(NamedStruct id) when callables.ContainsKey id.Id ->
                     let c = callables[id.Id]
                     let args = List.zip c.TypeParameters id.Args |> Map.ofList
@@ -1778,7 +1896,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         if scope.Unchecked then
             value
         else
-            let check = typed (Assert(condition, typed (StringValue message) StringType pos)) UnitType pos
+            let check = typed (Assert(condition, typed (StringValue(Modules.readable message)) StringType pos)) UnitType pos
             typed (Sequence([ Evaluate check ], value)) value.Type pos
 
     /// Returns `.None` or the error of a value to the caller, for `?`.
@@ -2068,7 +2186,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             match left.Type, op with
             | NeverType, _ -> left
             | (IntegerType _ | FloatingType _ | CharType), _
-            | (BoolType | StringType | PointerTo _), (Equal | NotEqual) -> typed (Compare(op, left, right)) BoolType pos
+            | (BoolType | StringType | PointerTo _ | CFunction _), (Equal | NotEqual) -> typed (Compare(op, left, right)) BoolType pos
             | t, Equal when hasEquality t -> call "Equal" "equal" BoolType
             | t, NotEqual when hasEquality t -> typed (NotValue(call "Equal" "equal" BoolType)) BoolType pos
             | t, (Equal | NotEqual) ->
@@ -2111,7 +2229,12 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                 elif second.Type = NeverType then second
                 else
 
-                match this.CandidatesOf interfaces[name] first.Type function' with
+                let operator = interfaces[name]
+
+                /// Two numbers never need the implementation in core.cat, which would only make the message less clear.
+                let isForNumbers (c: Candidate) = isBuiltIn first.Type && c.Bound[idOf operator.Id.Args.Head] = first.Type
+
+                match this.CandidatesOf operator first.Type function' |> List.filter (isForNumbers >> not) with
                 | [] when isBuiltIn first.Type ->
                     fail pos $"`{operatorText op}` cannot combine {typeName first.Type} and {typeName second.Type}"
                 | [] ->
@@ -2303,6 +2426,23 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         let scope = bindings |> List.fold (fun scope (v, _) -> bind scope v) scope
         { Test = test; Bindings = bindings; Guard = None; Body = unitAt pattern.Pos }, scope, shape
 
+    /// A pattern that is the name of a constant in another module.
+    member private this.ConstantPattern (subject: TypedExpr) t (name: Name) =
+        let g = globals[name.Text]
+        if g.IsVar then fail name.Pos $"`{name.Text}` can change, so it cannot be a pattern"
+        let value = this.Expect (emptyScope ()) t { Kind = Name name.Text; Pos = name.Pos }
+
+        let shape =
+            match t with
+            | IntegerType _ ->
+                match evaluator.Value.Number(instances.Expr value) with
+                | Ok n -> Coverage.Numbers(n, n)
+                | Error _ -> raise AlreadyReported
+            | StringType | FloatingType _ -> Coverage.Literal name.Text
+            | _ -> fail name.Pos $"a constant can be a pattern only for a number or a string, but this is {typeName t}"
+
+        Some(typed (Compare(Equal, subject, value)) BoolType name.Pos), [], Coverage.Built(shape, [])
+
     /// Checks a pattern against a value. Gives the test for whether it matches, the variables that it declares, and its shape.
     member private this.Pattern (subject: TypedExpr) (pattern: Pattern) =
         let pos = pattern.Pos
@@ -2461,9 +2601,14 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             | PathPattern([ owner ], Some(Fields fields)), NamedStruct id when owner.Text = id.Name ->
                 let layout = (layouts.Struct id)
 
+                for name, _ in fields do
+                    layout |> List.tryFindIndex (fun f -> f.Name = name.Text) |> Option.iter (fun i -> this.CheckField id i name)
+
                 fields
                 |> fieldPatterns id.Name layout (fun i t -> placeOf (Part(subject, i)) t pos)
                 |> parts layout.Length Coverage.Whole
+            // `raylib.KEY_UP`
+            | PathPattern([ name ], None), t when globals.ContainsKey name.Text -> this.ConstantPattern subject t name
             | PathPattern(path, _), t ->
                 let path = path |> List.map _.Text |> String.concat "."
                 fail pos $"`{path}` cannot match {typeName t}"
@@ -2590,20 +2735,22 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             | Some(Choice1Of2 values) ->
                 List.map2 (fun (f: FieldLayout) value -> this.Expect scope f.Type value) layout.Fields values |> List.indexed
             | Some(Choice2Of2 _) when not layout.HasNames -> fail pos $"`{full}` has no named fields"
-            | Some(Choice2Of2 fields) -> this.FieldValues scope false pos full layout.Fields fieldDefaults[id.Id, i] (this.TypeNamesOf id) fields
+            | Some(Choice2Of2 fields) -> this.FieldValues scope false pos (fun _ _ -> ()) full layout.Fields fieldDefaults[id.Id, i] (this.TypeNamesOf id) fields
 
         typed (BuildVariant(i, parts)) (NamedEnum id) pos
 
     /// The values of all fields: first the ones that are written, and then the default values of the others.
     /// `isStart` tells whether the struct value is an argument or a starting value, so that its fields can use temporary
     /// storage as well.
-    member private this.FieldValues scope isStart pos owner (layout: FieldLayout list) (defaults: Expr option list) typeNames fields =
+    member private this.FieldValues scope isStart pos checkField owner (layout: FieldLayout list) (defaults: Expr option list) typeNames fields =
         let written =
             fields
             |> List.map (fun (name: Name, value) ->
                 match layout |> List.tryFindIndex (fun f -> f.Name = name.Text) with
                 | None -> fail name.Pos $"`{owner}` has no field `{name.Text}`"
-                | Some i -> i, name, defaultArg value { Kind = Name name.Text; Pos = name.Pos })
+                | Some i ->
+                    checkField i name
+                    i, name, defaultArg value { Kind = Name name.Text; Pos = name.Pos })
 
         for _, group in written |> List.groupBy (fun (i, _, _) -> i) do
             if group.Length > 1 then
@@ -2652,7 +2799,19 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                         { id with Args = id.Args |> List.map (substitute args) }
 
                 let layout = layouts.Struct id
-                let values = this.FieldValues scope isStart pos id.Name layout fieldDefaults[id.Id, 0] (this.TypeNamesOf id) fields
+
+                if layouts.Unions.Contains id.Id then
+                    match fields with
+                    | [ name, value ] ->
+                        match layout |> List.tryFindIndex (fun f -> f.Name = name.Text) with
+                        | None -> fail name.Pos $"`{id.Name}` has no field `{name.Text}`"
+                        | Some i ->
+                            let value = defaultArg value { Kind = Name name.Text; Pos = name.Pos }
+                            typed (Build [ i, this.Expect scope layout[i].Type value ]) (NamedStruct id) pos
+                    | _ -> fail pos "a value of a union has exactly one field"
+                else
+
+                let values = this.FieldValues scope isStart pos (this.CheckField id) id.Name layout fieldDefaults[id.Id, 0] (this.TypeNamesOf id) fields
                 typed (Build values) (NamedStruct id) pos
             | Some(NamedEnum id), _ -> fail pos $"`{id.Name}` is an enum, so a value needs the name of a variant"
             | _, Name name -> fail pos $"there is no struct `{name}`"
@@ -2807,17 +2966,26 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         match scope.Functions.TryFind name with
         | Some local -> Some(local.Declarations |> List.collect (this.Signatures(InFunction local)))
         | None when functions.ContainsKey name -> Some(this.FunctionsNamed name)
-        | None when imported.Contains name -> Some(this.FunctionsNamed $"core_{name}")
         | None -> None
 
-    member private this.NamedCandidates (scope: Scope) name : Candidate list =
+    member private this.NamedCandidates (scope: Scope) pos name : Candidate list =
         // A function in a block belongs to the same copy of the enclosing function as its caller.
         let outer =
             match scope.Functions.TryFind name with
             | Some local -> local.TypeParameters |> List.map (fun p -> idOf p, p) |> Map.ofList
             | None -> Map.empty
 
-        (this.FunctionsIn scope name).Value |> List.map (fun info -> { Info = info; Given = []; Bound = outer; Open = [] })
+        (this.FunctionsIn scope name).Value
+        |> List.map (fun info -> { Info = info; Given = []; Bound = outer; Open = [] })
+        |> this.OnlyVisible pos (Modules.moduleOf name) name
+
+    /// Leaves out the functions that are private to another module, unless there is nothing else to report.
+    member private this.OnlyVisible pos owner name (candidates: Candidate list) =
+        let isVisible (c: Candidate) = not (hiddenFunctions.Contains c.Info.Name) || this.CanUse pos owner
+
+        match candidates |> List.filter isVisible with
+        | [] when not candidates.IsEmpty -> fail pos $"`{name}` is private to the module `{owner}`"
+        | visible -> visible
 
     /// Makes a struct type for a closure or something like it. The same parts always give the same type, because an
     /// expression can be checked several times.
@@ -2847,7 +3015,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
 
         let name, candidates =
             match callee.Kind with
-            | Name name -> name, this.NamedCandidates scope name
+            | Name name -> name, this.NamedCandidates scope e.Pos name
             | Access(owner, name) -> name.Text, this.QualifiedCandidates scope owner name
             | _ -> failwith "this is not a function"
 
@@ -2999,7 +3167,8 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                       Parameters = types
                       Result = result
                       TypeArgs = enclosing
-                      TakesSelf = true }
+                      // Without captures, C can call the function too.
+                      TakesSelf = not captured.IsEmpty }
                 )
 
                 number
@@ -3010,8 +3179,10 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                   Name = "closure"
                   Pos = e.Pos
                   TypeParameters = List.map idOf enclosing
-                  Parameters = self :: variables
+                  Parameters = (if captured.IsEmpty then variables else self :: variables)
                   Result = result
+                  Linkage = OnlyHere
+                  IsInline = None
                   Body = Some(typed (Sequence(copies @ declared, markFunctionValue (convert value result))) result e.Pos) }
 
         typed (Build(captured |> List.mapi (fun i (_, _, value) -> i, value))) (NamedStruct id) e.Pos
@@ -3066,6 +3237,8 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                       TypeParameters = List.map idOf enclosing
                       Parameters = [ self; out ]
                       Result = UnitType
+                      Linkage = OnlyHere
+                      IsInline = None
                       Body = Some(typed (Sequence(statements, unitAt e.Pos)) UnitType e.Pos) }
 
         typed (Build(holes |> List.mapi (fun i (value, _) -> i, value))) (NamedStruct id) e.Pos
@@ -3127,10 +3300,18 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             if parameters.Length <> args.Length then
                 fail pos $"""this function takes {quantity parameters.Length "argument"}, but this call has {args.Length}"""
 
-            typed (CallValue(callee, List.map2 (this.ExpectStart scope) parameters args)) result pos
+            let args = List.map2 (this.ExpectStart scope) parameters args
+
+            match callee.Type with
+            | CFunction _ -> typed (CallPointer(callee, args)) result pos
+            | _ -> typed (CallValue(callee, args)) result pos
 
     /// The types of the parameters and of the result, if a value of the type can be called.
     member private this.SignatureOf t : (Type list * Type) option =
+        match t with
+        | CFunction(parameters, result) -> Some(parameters, result)
+        | _ ->
+
         match this.Matches functionInterface t with
         | [ m ] -> Some(List.take (m.Args.Length - 1) m.Args, List.last m.Args)
         | _ -> None
@@ -3212,7 +3393,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         match callee.Kind with
         | Name name when hasVariable scope name -> this.CallValue scope pos (this.Infer scope None callee) args
         | Name name when (this.FunctionsIn scope name).IsSome ->
-            this.CallOverloaded scope expected pos name (this.NamedCandidates scope name) typeArgs args
+            this.CallOverloaded scope expected pos name (this.NamedCandidates scope callee.Pos name) typeArgs args
         | Name "default" ->
             if not args.IsEmpty then fail pos $"`default` takes no arguments, but this call has {args.Length}"
 
@@ -3248,9 +3429,6 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         | Variant name -> this.ShortVariant scope expected pos name (Some(Choice1Of2 args))
         | Access(owner, name) when (this.VariantOwner scope owner name).IsSome ->
             this.BuildVariant scope pos (this.VariantOwner scope owner name).Value expected name (Some(Choice1Of2 args))
-        | Access({ Kind = Name "std" }, name) when stdIsImported ->
-            if not (stdFunctions.Contains name.Text) then unsupported name.Pos $"`std.{name.Text}`"
-            this.CallOverloaded scope expected pos name.Text (this.FunctionsNamed $"core_{name.Text}" |> List.map candidate) typeArgs args
         | Name "panic" -> typed (Panic(this.Expect scope StringType (one "panic"))) NeverType pos
         | Name("assert" | "debug_assert" as name) ->
             match args with
@@ -3272,7 +3450,6 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         | Access(owner, name) when (this.TypeNamed scope owner).IsSome || this.IsInterface scope owner ->
             this.CallOverloaded scope expected pos name.Text (this.QualifiedCandidates scope owner name) typeArgs args
         | Access(value, name) -> this.CallMethod scope expected pos (this.Infer scope None value) name typeArgs args
-        | Name name when stdFunctions.Contains name -> fail callee.Pos $"`{name}` is not in scope. Add `import std.{{{name}}}`"
         | Name name -> fail callee.Pos $"there is no function `{name}`"
         | _ -> this.CallValue scope pos (this.Infer scope None callee) args
 
@@ -3280,8 +3457,8 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
     member private this.QualifiedCandidates scope owner (name: Name) : Candidate list =
         match this.TypeNamed scope owner, owner.Kind with
         | Some t, _ ->
-            match this.MethodsOf t name.Text with
-            | [] -> fail name.Pos $"{typeName t} has no function `{name.Text}`"
+            match this.MethodsOf t name with
+            | [] -> fail name.Pos $"{typeName t} has no function `{name.Text}`{this.ImportHint t name}"
             | candidates -> candidates
         | None, Name i ->
             match this.InterfaceFunctions interfaces[i] name.Text with
@@ -3353,10 +3530,10 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                         embedded[id.Id] |> List.collect (fun i -> find (placeOf (Part(receiver, i)) fields[i].Type pos))
                     | _ -> []
 
-                (this.BlockMethodsOf receiver.Type name.Text |> List.map (fun f -> f, receiver)) @ inherited
+                (this.BlockMethodsOf receiver.Type name |> List.map (fun f -> f, receiver)) @ inherited
 
             // A struct shares the methods of the structs that it embeds, but not the interfaces that they implement.
-            let found = find receiver @ (this.InterfaceCandidates receiver.Type name.Text |> List.map (fun f -> f, receiver))
+            let found = find receiver @ (this.InterfaceCandidates receiver.Type name |> List.map (fun f -> f, receiver))
 
             let field =
                 match t with
@@ -3376,7 +3553,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                 | DynOf(bound, _) when interfacesById.ContainsKey bound.Interface.Id
                                        && not (this.InterfaceFunctions interfacesById[bound.Interface.Id] name.Text).IsEmpty ->
                     fail name.Pos $"`{name.Text}` cannot be called through a `dyn` value, because it has another `Self`, no `self`, or type parameters"
-                | _ -> fail name.Pos $"{typeName t} has no method `{name.Text}`{variantHint name}"
+                | _ -> fail name.Pos $"{typeName t} has no method `{name.Text}`{variantHint name}{this.ImportHint t name}"
 
             match found |> List.filter (fun (f, _) -> f.Info.IsMethod) with
             | [] -> fail name.Pos $"`{name.Text}` has no parameter `self`. Call it as `{typeName t}.{name.Text}(...)`"
@@ -3539,6 +3716,10 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
 
             [ if parameters.Length = args.Length then
                   { Candidate = c; Wanted = parameters; Packed = None }
+              elif args.Length > parameters.Length && variadicFunctions.Contains c.Info.Name then
+                  let others = args |> List.skip parameters.Length |> List.map (fun arg -> this.InferArgument scope arg)
+                  for arg in others do this.CheckForC arg.Pos arg.Type
+                  { Candidate = c; Wanted = parameters @ List.map _.Type others; Packed = None }
               if c.Info.IsVariadic && args.Length >= parameters.Length - 1 then
                   let count = args.Length - parameters.Length + 1
 
@@ -3601,6 +3782,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
 
             let takes =
                 match counts with
+                | _ when candidates |> List.exists (fun c -> variadicFunctions.Contains c.Info.Name) -> $"""at least {quantity (List.min counts) "argument"}"""
                 | _ when candidates |> List.exists _.Info.IsVariadic -> $"""at least {quantity (List.min counts - 1) "argument"}"""
                 | [ one ] -> quantity one "argument"
                 | _ -> $"""{counts |> List.map string |> String.concat " or "} arguments"""
@@ -3714,7 +3896,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             statements
             |> List.choose (fun statement ->
                 match statement.Kind with
-                | LocalFunction([], f) -> Some f
+                | LocalFunction(_, f) -> Some f
                 | _ -> None)
             |> List.groupBy _.Name.Text
             |> List.map (fun (name, list) -> name, this.LocalFunctions list)
@@ -3753,8 +3935,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                         result.Add(Declare(v, value))
                         scope <- bind scope v
                 | Assign(target, op, value) -> result.Add(this.Assign scope target op value)
-                | LocalFunction(a :: _, _) -> unsupported a.Name.Pos $"`@{a.Name.Text}`"
-                | LocalFunction([], _) -> ()
+                | LocalFunction(annotations, f) -> this.FunctionAnnotations f annotations
                 | Defer(onlyOnError, inner) ->
                     let scope = { scope with Loops = []; IsDeferred = true }
 
@@ -3990,7 +4171,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                     let given = parameters |> List.map (fun p -> typed (Read p) p.Type value.Pos)
                     let last = this.ExpectStart scope (snd (List.last target.Parameters)) value
                     typed (CallFunction(target.Id, target.TypeParameters, given @ [ last ])) (this.ResultOf value.Pos target) value.Pos
-                | Missing | InRuntime -> failwith "this function has no body"
+                | Missing | InRuntime | InC -> failwith "this function has no body"
 
             parameters, body, returnTypes.ToArray()
         finally
@@ -4080,6 +4261,12 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         try
             let result = this.ResultOf f.Name.Pos f
 
+            let linkage =
+                match f.Body with
+                | InC -> FromC(variadicFunctions.Contains f.Name, librariesOf[f.Name])
+                | Written _ when functions.ContainsKey f.Name.Text && functions[f.Name.Text] |> Seq.exists (fun g -> g.Name = f.Name && cFunctions.Contains g) -> ForC
+                | _ -> OnlyHere
+
             if f.HasMistakes then
                 None
             else
@@ -4088,7 +4275,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
 
                 let parameters, body =
                     match f.Body with
-                    | Missing | InRuntime -> f.Parameters |> List.map (fun (name, t) -> newVariable name t false), None
+                    | Missing | InRuntime | InC -> f.Parameters |> List.map (fun (name, t) -> newVariable name t false), None
                     | _ ->
                         let parameters, body, _ = this.CheckBody f (Some result)
                         parameters, Some(markFunctionValue (convert body result))
@@ -4100,6 +4287,8 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                       TypeParameters = f.TypeParameters |> List.choose (function Parameter(id, _) -> Some id | _ -> None)
                       Parameters = parameters
                       Result = result
+                      Linkage = linkage
+                      IsInline = annotatedInline.TryFind f.Name
                       Body = body }
         with Failed _ | AlreadyReported as mistake ->
             report mistake
@@ -4174,7 +4363,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
 
     member private this.MakeSignatures place owner typeParameters names locals (f: Function) =
         let parameters =
-            f.Parameters
+            (if variadicFunctions.Contains f.Name then List.take (f.Parameters.Length - 1) f.Parameters else f.Parameters)
             |> List.mapi (fun i parameter ->
                 match parameter, owner with
                 | Syntax.Parameter(name, isVariadic, t, value), _ ->
@@ -4197,7 +4386,15 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                     | _ -> fail t.Pos "`self` must be a `Self`, a `*Self`, or a `*const Self`"
                 | SelfParameter(name, _), Some _ -> fail name.Pos "`self` must be the first parameter"
                 | SelfParameter(name, _), None -> fail name.Pos "`self` is only allowed inside an `implement` block"
-                | Ellipsis, _ -> fail f.Name.Pos "`...` is only allowed in an `extern` block")
+                | Ellipsis, _ -> fail f.Name.Pos "`...` is only allowed at the end of the parameters in an `extern` block")
+
+        let isForC = cFunctions.Contains f
+
+        if isForC then
+            if not f.TypeParams.IsEmpty then fail f.TypeParams.Head.Name.Pos "a C function has no type parameters"
+
+            for _, t, _ in parameters do
+                this.CheckForC f.Name.Pos t
 
         for name, group in parameters |> List.map (fun (name, _, _) -> name) |> List.groupBy _.Text do
             if name <> "_" && group.Length > 1 then fail group[1].Pos $"there are two parameters `{name}`"
@@ -4215,6 +4412,12 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             match f.Result, f.Body with
             | None, None -> Some UnitType
             | written, _ -> written |> Option.map this.ResolveVariable
+
+        if isForC then
+            match result with
+            | None -> fail f.Name.Pos $"`{f.Name.Text}` can be called from C, so it needs a written return type"
+            | Some UnitType | Some NeverType -> ()
+            | Some t -> this.CheckForC f.Name.Pos t
 
         let isMethod = (match f.Parameters with SelfParameter _ :: _ -> true | _ -> false)
 
@@ -4245,6 +4448,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
         | Some block -> make parameters (Written block)
         | None when (match place with InInterface _ -> true | _ -> false) -> make parameters Missing
         | None when coreFunctions.Contains f -> make parameters InRuntime
+        | None when isForC -> make parameters InC
         | None -> fail f.Name.Pos $"`{f.Name.Text}` has no body"
 
     member private this.FunctionsNamed name : FunctionInfo list =
@@ -4292,18 +4496,34 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             searches.Remove((block, t)) |> ignore
 
     /// The functions with a name that a type gets from blocks without an interface.
-    member private this.BlockMethodsOf t name : Candidate list =
-        match methods.TryGetValue name with
+    member private this.BlockMethodsOf t (name: Name) : Candidate list =
+        /// The methods in the same module as the type are always in scope.
+        let home =
+            match t with
+            | NamedStruct id | NamedEnum id -> Modules.moduleOf id.Name
+            | _ -> ""
+
+        match methods.TryGetValue name.Text with
         | true, list ->
-            [ for block, f in list do
-                  match this.Applies block t with
-                  | Some bound ->
-                      for info in this.Signatures (InBlock block) f do
-                          { Info = info; Given = []; Bound = bound; Open = [] }
-                  | None -> () ]
+            let found =
+                [ for block, f in list do
+                      let owner = moduleAt block.Target.Pos
+
+                      if owner = home || this.IsInScope name.Pos owner then
+                          match this.Applies block t with
+                          | Some bound ->
+                              for info in this.Signatures (InBlock block) f do
+                                  owner, { Info = info; Given = []; Bound = bound; Open = [] }
+                          | None -> () ]
+
+            let isVisible (owner, c: Candidate) = not (hiddenFunctions.Contains c.Info.Name) || this.CanUse name.Pos owner
+
+            match List.filter isVisible found, found with
+            | [], (owner, _) :: _ -> fail name.Pos $"`{name.Text}` is private to the module `{owner}`"
+            | visible, _ -> List.map snd visible
         | _ -> []
 
-    member private this.MethodsOf t name : Candidate list = this.BlockMethodsOf t name @ this.InterfaceCandidates t name
+    member private this.MethodsOf t (name: Name) : Candidate list = this.BlockMethodsOf t name @ this.InterfaceCandidates t name
 
     member private _.RequireDistinct(infos: FunctionInfo list) =
         for i, info in List.indexed infos do
@@ -4323,15 +4543,69 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                 let types = info.Parameters |> List.map (snd >> typeName) |> String.concat ", "
                 fail info.Name.Pos $"there are two functions `{info.Name.Text}({types})`"
 
-    member private this.DeclareName isCore (item: Item) =
-        match item.Annotations with
-        | a :: _ -> unsupported a.Name.Pos $"`@{a.Name.Text}`"
+    /// Checks the annotations of a declaration. `allowed` are the ones that make sense there.
+    member private _.Annotations what (allowed: string list) (annotations: Annotation list) =
+        for i, a in List.indexed annotations do
+            let name = a.Name.Text
+
+            if not (List.contains name [ "inline"; "noinline"; "shared"; "layout"; "align"; "link" ]) then
+                fail a.Name.Pos $"there is no annotation `@{name}`"
+
+            if not (List.contains name allowed) then
+                let place =
+                    match name with
+                    | "layout" | "align" -> "a struct"
+                    | "link" -> "an `extern` block"
+                    | _ -> "a function"
+
+                fail a.Name.Pos $"`@{name}` is for {place}, not for {what}"
+
+            if name <> "link" && annotations |> List.take i |> List.exists (fun other -> other.Name.Text = name) then
+                fail a.Name.Pos $"`@{name}` is written twice"
+
+            match name, a.Args with
+            | ("inline" | "noinline"), [] -> ()
+            | "shared", _ -> unsupported a.Name.Pos "`@shared`"
+            | ("inline" | "noinline"), _ -> fail a.Name.Pos $"`@{name}` has no arguments"
+            | "layout", [ "c" ] -> ()
+            | "layout", _ -> fail a.Name.Pos "the only layout is `@layout(c)`"
+            | "align", [ n ] when (match System.Int64.TryParse n with | true, n -> n > 0L && n <= 65536L && System.Int64.IsPow2 n | _ -> false) -> ()
+            | "align", _ -> fail a.Name.Pos "`@align(n)` needs a power of two that is at most 65536"
+            | "link", [ name ] when name <> "" -> ()
+            | "link", _ -> fail a.Name.Pos "`@link(\"name\")` needs the name of a library"
+            | _ -> ()
+
+    /// `@inline` and `@noinline`
+    member private this.FunctionAnnotations (f: Function) annotations =
+        this.Annotations "this declaration" [ "inline"; "noinline"; "shared" ] annotations
+
+        match annotations |> List.map _.Name.Text with
         | [] -> ()
+        | [ name ] when f.Body.IsNone -> fail annotations.Head.Name.Pos $"`@{name}` needs a function with a body"
+        | [ name ] -> annotatedInline <- annotatedInline.Add(f.Name, (name = "inline"))
+        | _ -> fail annotations[1].Name.Pos "a function has only one of `@inline` and `@noinline`"
+
+    member private this.DeclareCFunction (f: Function) =
+        match List.tryLast f.Parameters with
+        | Some Ellipsis when f.Body.IsNone -> variadicFunctions.Add f.Name |> ignore
+        | _ -> ()
+
+        if functions.ContainsKey f.Name.Text then
+            fail f.Name.Pos $"`{f.Name.Text}` is already declared, and C functions cannot be overloaded"
+
+        functions[f.Name.Text] <- ResizeArray [ f ]
+        cFunctions.Add f |> ignore
+
+    member private this.DeclareName isCore (item: Item) =
+        match item.Declaration with
+        | FunctionItem f -> this.FunctionAnnotations f item.Annotations
+        | Struct _ -> this.Annotations "this declaration" [ "layout"; "align" ] item.Annotations
+        // `extern "C" fn f() { ... }`
+        | Extern(_, [ FunctionMember([], false, ({ Body = Some _ } as f)) ]) -> this.FunctionAnnotations f item.Annotations
+        | Extern _ -> this.Annotations "this declaration" [ "link" ] item.Annotations
+        | _ -> this.Annotations "this declaration" [] item.Annotations
 
         let checkTypeName (name: Name) =
-            if (numberType name.Text).IsSome || List.contains name.Text [ "bool"; "char"; "string"; "Never" ] then
-                fail name.Pos $"`{name.Text}` is a built-in type"
-
             if types.ContainsKey name.Text || aliases.ContainsKey name.Text || interfaces.ContainsKey name.Text then
                 fail name.Pos $"`{name.Text}` is already declared"
 
@@ -4348,9 +4622,17 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             types.Add(name.Text, make { Id = id; Name = name.Text; Args = parameters })
             typePositions.Add(name.Text, name.Pos)
 
+            for a in item.Annotations do
+                match a.Name.Text, a.Args with
+                | "layout", _ -> cStructs.Add id |> ignore
+                | "align", [ n ] -> layouts.Alignments[id] <- int64 n
+                | _ -> ()
+
+            id
+
         match item.Declaration with
-        | Struct(name, typeParams, fields) -> declareType name typeParams (fun id -> StructDeclaration(id, typeParams, fields))
-        | Enum(name, typeParams, variants) -> declareType name typeParams (fun id -> EnumDeclaration(id, typeParams, variants))
+        | Struct(name, typeParams, fields) -> declareType name typeParams (fun id -> StructDeclaration(id, typeParams, fields)) |> ignore
+        | Enum(name, typeParams, variants) -> declareType name typeParams (fun id -> EnumDeclaration(id, typeParams, variants)) |> ignore
         | Global(isVar, NameBinding name, t, start) ->
             if globals.ContainsKey name.Text then fail name.Pos $"`{name.Text}` is already declared"
 
@@ -4364,29 +4646,33 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                   IsBeingInferred = false }
             )
         | Global _ -> unsupported item.Pos "patterns in global variables"
-        | Import([ { Text = "std" } ], None) -> stdIsImported <- true
-        | Import([ { Text = "std" } ], Some names) ->
-            for name in names do
-                if stdFunctions.Contains name.Text then imported.Add name.Text |> ignore
-                else unsupported name.Pos $"`std.{name.Text}`"
-        | Import(path, _) -> unsupported path.Head.Pos "modules other than `std`"
         | FunctionItem f ->
             if not (functions.ContainsKey f.Name.Text) then functions[f.Name.Text] <- ResizeArray()
             functions[f.Name.Text].Add f
+            if item.IsPrivate then hiddenFunctions.Add f.Name |> ignore
             if isCore then coreFunctions.Add f |> ignore
         | Implement(typeParams, None, target, Members members) ->
             let block = { TypeParams = typeParams; Target = target; Known = None }
 
             for m in members do
                 match m with
-                | FunctionMember([], _, f) ->
+                | FunctionMember(annotations, isPrivate, f) ->
+                    this.FunctionAnnotations f annotations
+                    if isPrivate then hiddenFunctions.Add f.Name |> ignore
                     if not (methods.ContainsKey f.Name.Text) then methods[f.Name.Text] <- ResizeArray()
                     methods[f.Name.Text].Add((block, f))
-                | FunctionMember(a :: _, _, _) -> unsupported a.Name.Pos $"`@{a.Name.Text}`"
                 | TypeMember(name, _, _) -> fail name.Pos "a member type is only allowed in the implementation of an interface"
         // These are declared after every name is known.
-        | Implement(_, Some _, _, _) -> ()
-        | Module _ -> unsupported item.Pos "nested modules"
+        | Implement(_, Some _, _, body) ->
+            match body with
+            | Members members ->
+                for m in members do
+                    match m with
+                    | FunctionMember(_, true, f) -> fail f.Name.Pos "a function of an interface cannot be `private`, because the interface declares who can call it"
+                    | FunctionMember(annotations, _, f) -> this.FunctionAnnotations f annotations
+                    | _ -> ()
+            | _ -> ()
+        | Import _ | Module _ -> failwith "`Modules` replaces these"
         | TypeAlias(name, typeParams, t) ->
             checkTypeName name
 
@@ -4417,7 +4703,8 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
 
             for m in members do
                 match m with
-                | FunctionMember(a :: _, _, _) -> unsupported a.Name.Pos $"`@{a.Name.Text}`"
+                | FunctionMember(_, true, f) -> fail f.Name.Pos "a function of an interface cannot be `private`"
+                | FunctionMember(annotations, _, f) -> this.FunctionAnnotations f annotations
                 | _ -> ()
 
             for name, group in i.Members |> List.map fst |> List.groupBy _.Text do
@@ -4431,7 +4718,31 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                 if not (interfacesWith.ContainsKey name) then interfacesWith[name] <- ResizeArray()
                 interfacesWith[name].Add i
         | Implement(_, None, _, _) -> unsupported item.Pos "this `implement` block"
-        | Extern _ | ExternUnion _ -> unsupported item.Pos "`extern`"
+        | ExternUnion(name, fields) ->
+            if fields.IsEmpty then fail name.Pos "a union needs at least one field"
+
+            for f in fields do
+                if f.Default.IsSome then fail f.Name.Pos "a field of a union has no default value, because only one field has a value"
+                if f.IsEmbedded then fail f.Name.Pos "`embed` is only allowed in a struct"
+
+            let id = declareType name [] (fun id -> StructDeclaration(id, [], fields))
+            cStructs.Add id |> ignore
+            layouts.Unions.Add id |> ignore
+        | Extern(abi, _) when abi <> "C" -> fail item.Pos $"the only language after `extern` is \"C\", but this is \"{abi}\""
+        | Extern(_, members) ->
+            let linked = item.Annotations |> List.filter (fun a -> a.Name.Text = "link") |> List.collect _.Args
+            libraries.AddRange linked
+
+            for m in members do
+                match m with
+                | FunctionMember(annotations, isPrivate, f) ->
+                    if not (List.isEmpty annotations) then fail annotations.Head.Name.Pos "a function in an `extern` block has no annotations"
+                    if isPrivate || item.IsPrivate then hiddenFunctions.Add f.Name |> ignore
+                    if f.Body.IsSome && members.Length > 1 then
+                        fail f.Name.Pos "a function in an `extern` block has no body. Write `extern \"C\" fn` before a function that C can call"
+                    this.DeclareCFunction f
+                    librariesOf[f.Name] <- linked
+                | TypeMember(name, _, _) -> fail name.Pos "an `extern` block contains only functions"
         | ElidedItem -> fail item.Pos "`...` is only allowed in documentation"
 
     /// Finds the contents of a type that is needed before its turn.
@@ -4463,6 +4774,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                 if group.Length > 1 then fail group[1].Pos $"there are two fields `{name}`"
 
             fieldDefaults[(owner, index)] <- fields |> List.map _.Default
+            fields |> List.iteri (fun i f -> if f.IsPrivate then privateFields.Add((owner, i)) |> ignore)
             fields |> List.map (fun f -> { Name = f.Name.Text; Type = this.Resolve f.Type }: FieldLayout)
 
         match declared with
@@ -4483,9 +4795,9 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
             for v in variants do
                 match v.Payload with
                 | StructPayload list ->
-                    match list |> List.tryFind _.IsEmbedded with
-                    | Some f -> fail f.Name.Pos "`embed` is only allowed in a struct"
-                    | None -> ()
+                    for f in list do
+                        if f.IsEmbedded then fail f.Name.Pos "`embed` is only allowed in a struct"
+                        if f.IsPrivate then fail f.Name.Pos "the contents of a variant cannot be `private`"
                 | _ -> ()
 
             layouts.SetEnum(
@@ -4564,12 +4876,13 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                     report mistake
 
         let isClean () = errors.Count = 0
+        let mainName = defaultArg program.Main ""
         let failed () = Error(errors |> Seq.sortBy _.Pos |> Seq.toList)
 
         // Each step needs the results of the ones before it, for every declaration of the file.
         forEach coreItems (this.DeclareName true)
-        forEach items (this.DeclareName false)
-        let items = coreItems @ items
+        forEach program.Items (this.DeclareName false)
+        let items = coreItems @ program.Items
 
         forEach items (fun item ->
             match item.Declaration with
@@ -4605,6 +4918,20 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                 forEach types.Values (function
                     | StructDeclaration(id, _, _) -> this.CheckEmbedding id
                     | EnumDeclaration _ -> ())
+
+        if isClean () then
+            forEach items (fun item ->
+                let check name (fields: Field list) =
+                    match types.TryGetValue name with
+                    | true, StructDeclaration(id, _, _) when cStructs.Contains id.Id ->
+                        for f, layout in List.zip fields (layouts.Struct id) do
+                            let rec element t = (match withoutConst t with ArrayOf(t, _) -> element t | t -> t)
+                            this.CheckForC f.Name.Pos (element layout.Type)
+                    | _ -> ()
+
+                match item.Declaration with
+                | Struct(name, _, fields) | ExternUnion(name, fields) -> check name.Text fields
+                | _ -> ())
 
         if isClean () then
             let all = [ for list in implementations.Values do yield! list ]
@@ -4652,7 +4979,7 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                     this.NamedType pos entry.Key [] |> ignore)
 
         if isClean () then
-            match functions.TryGetValue "main" with
+            match functions.TryGetValue mainName with
             | true, mains when mains.Count = 1 && mains[0].Parameters.IsEmpty && mains[0].TypeParams.IsEmpty -> ()
             | true, mains -> report (Failed { Pos = mains[0].Name.Pos; Message = "a program has one `main`, which takes no parameters" })
             | _ -> report (Failed { Pos = 0; Message = "the program has no function `main`" })
@@ -4670,7 +4997,11 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
                 for id in unchecked do this.CheckedFunction id |> ignore
                 unchecked <- infos.Keys |> Seq.skip count |> Seq.toList
 
-            let main = (this.FunctionsNamed "main").Head
+            let forC =
+                [ for f in cFunctions do
+                      if f.Body.IsSome then (this.FunctionsNamed f.Name.Text |> List.find (fun info -> info.Body.IsWritten)).Id ]
+
+            let main = (this.FunctionsNamed mainName).Head
             let pos = main.Name.Pos
             let run = typed (CallFunction(main.Id, [], [])) (defaultArg main.Result NeverType) pos
 
@@ -4689,12 +5020,13 @@ type private Checker(coreItems: Item list, items: Item list, options: Options, l
 
             if isClean () then
                 try
-                    instances.Program(globals, layouts, start) |> Result.mapError List.singleton
+                    instances.Program(globals, layouts, forC, List.distinct (List.ofSeq libraries), start) |> Result.mapError List.singleton
                 with Failed d ->
                     Error [ d ]
             else
                 failed ()
 
-/// `coreItems` are the declarations of `core.cat`, and `lineOf` gives the line of a position.
-let check (options: Options) lineOf (coreItems: Item list) (items: Item list) : Result<TypedProgram, Diagnostic list> =
-    Checker(coreItems, items, options, lineOf).Run()
+/// `coreItems` are the declarations of `core.cat`. `lineOf` describes the line of the second position, for a message about the
+/// first one.
+let check (options: Options) lineOf (coreItems: Item list) (program: Modules.Program) : Result<TypedProgram, Diagnostic list> =
+    Checker(coreItems, program, options, lineOf).Run()

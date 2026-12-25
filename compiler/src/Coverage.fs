@@ -61,7 +61,7 @@ let private constructors (layouts: Layouts) t (used: Constructor list) =
     | JoinOf types -> types |> List.mapi (fun i _ -> OfVariant i)
     | IntegerType t -> numbers (minValue t) (maxValue t)
     | CharType -> numbers 0I (bigint 0xD7FF) @ numbers (bigint 0xE000) (bigint 0x10FFFF)
-    | StringType | FloatingType _ | PointerTo _ | SliceOf _ | ArrayOf _ | Parameter _ | MemberOf _ | DynOf _ -> (used |> List.distinct) @ [ Unnamed ]
+    | StringType | FloatingType _ | PointerTo _ | SliceOf _ | ArrayOf _ | Parameter _ | MemberOf _ | DynOf _ | CFunction _ -> (used |> List.distinct) @ [ Unnamed ]
     | TupleOf _ | NamedStruct _ | UnitType -> [ Whole ]
     | NeverType -> []
     | Const _ -> failwith "`const` was removed before"

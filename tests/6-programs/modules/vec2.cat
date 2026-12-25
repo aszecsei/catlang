@@ -1,0 +1,25 @@
+import std
+
+struct Vec2 { x: f32, y: f32 }
+
+let ORIGIN = Vec2 { x: 0.0, y: 0.0 }
+
+implement Display for Vec2
+implement Equal for Vec2
+implement Add<Vec2> for Vec2 {
+    type Result = Vec2
+    fn add(self, other: Vec2) -> Vec2 { Vec2 { x: self.x + other.x, y: self.y + other.y } }
+}
+
+implement Vec2 {
+    fn zero() -> Vec2 { ORIGIN }
+    fn length(self) -> f32 { length(self) }
+}
+
+fn length(v: Vec2) -> f32 { root(v.x * v.x + v.y * v.y) }
+
+private fn root(x: f32) -> f32 {
+    var guess = x
+    for _ in 0..20 { guess = (guess + x / guess) / 2.0 }
+    guess
+}

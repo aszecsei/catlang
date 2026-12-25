@@ -1,0 +1,4 @@
+fn main() {
+    let a: dyn Allocator = default()
+    let items = a.create_slice(~usize(0) / 2, 1)  // stops: out of memory
+}

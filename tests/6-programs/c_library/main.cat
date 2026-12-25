@@ -1,0 +1,79 @@
+import std.{print}
+import native
+import native.{Color, Handler, Mixed, Row, Value, Vec2}
+
+let TITLE: *const u8 = c"window"
+let DEFAULT_HANDLER: Handler = (code, _) => code + 100
+let START = Value { f: 1.0 }
+
+struct Counter { total: i32 }
+
+fn plain(code: i32, data: ?*()) -> i32 { code * 10 }
+
+fn main() {
+    let v = native.add(Vec2 { x: 1.0, y: 2.0 }, Vec2 { x: 0.5, y: 0.5 })
+    print(f"{v.x} {v.y}")                               //> 1.5 2.5
+    print(native.pack(Color { r: 1, g: 2, b: 3 }))      //> 16909311
+
+    let c = Color { r: 9, g: 9, b: 9 }
+    let mixed = native.change(Mixed { tag: 3, value: 1.25, colors: [c, c, c], name: c"n" })
+    print(f"{mixed.tag} {mixed.value} {mixed.colors[2].b} {mixed.colors[0].b}")  //> -3 2.5 7 9
+
+    let value = native.as_value(1.0)
+    print(value.i)                                      //> 1065353216
+    print(value.bytes[3])                               //> 63
+    print(native.value_bits(Value { i: 5 }))            //> 5
+    print(native.value_bits(START))                     //> 1065353216
+    var changing = START
+    changing.i = 0
+    print(changing.f)                                   //> 0.0
+    print(size_of<Value>())                             //> 8
+
+    let row = Row { m: [1.0, 2.0, 3.0, 4.0] }
+    print(native.is_aligned(&row))                      //> true
+    print(align_of<Row>())                              //> 16
+
+    print(native.sum(4, 1, 2.5, 3, 0.5))                //> 7
+    print(native.sum(0))                                //> 0
+
+    print(native.fire(1))                               //> -1
+    native.set_handler(plain, .None)
+    print(native.fire(4))                               //> 40
+    native.set_handler((code, _) => code + 1, .None)
+    print(native.fire(4))                               //> 5
+    native.set_handler(DEFAULT_HANDLER, .None)
+    print(native.fire(4))                               //> 104
+    print((native.get_handler()!)(7, .None))            //> 107
+    print(native.get_handler()! == DEFAULT_HANDLER)     //> true
+
+    // A callback without captures gets its data through a pointer.
+    var counter = Counter { total: 0 }
+    native.set_handler((code, data) => {
+        let counter = data! as! *Counter
+        counter.total += code
+        counter.total
+    }, &counter as! *())
+    _ = native.fire(20)
+    print(native.fire(22))                              //> 42
+    print(counter.total)                                //> 42
+    native.set_handler(.None, .None)
+    print(native.get_handler() == .None)                //> true
+
+    print(native.length_of(c"four"))                    //> 4
+    print(native.length_of(TITLE))                      //> 6
+    print(native.length_of(c"caf\u{E9}"))               //> 5
+    print(native.length_of(.None))                      //> -1
+    if let name = native.find_name(1) { print(native.length_of(name)) }  //> 3
+    print(native.find_name(2) == .None)                 //> true
+
+    // Memory from the heap has the alignment of its type.
+    let a: dyn Allocator = default()
+    let small = a.create(u8(1))
+    let row = a.create(Row { m: [1.0, 2.0, 3.0, 4.0] })
+    print(native.is_aligned(row))                       //> true
+    a.free(small)
+    a.free(row)
+
+    print(native.call_back_into_catlang(20))            //> 41
+    print(native.cat_double(4))                         //> 8
+}

@@ -5,8 +5,13 @@ Comments in a program say what must happen:
     //> text             the program prints this line; they are compared in order
     // error: text       the compiler reports a mistake on this line that contains the text
     // stops: text       the program stops at this line, with a message that contains the text
+    // debug stops: text the same, but only a debug build detects the mistake, so the release build does not run
+    // leaks: text       a debug build reports memory from this line that is never freed
     // fails: text       `main` returns this failure
     // options: --x      extra options for the compiler; must be the first line
+
+A folder with a file `main.cat` is one program, and its other files can have comments too. `{dir}` in the options stands
+for the folder. If the folder contains C files, the program can use them with `@link("native")`.
 
 A program with an `error` comment must have exactly those mistakes. Every other program runs twice: in a debug build and
 in a release build.
@@ -17,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -30,53 +36,87 @@ def run(*args):
     return done.returncode, done.stdout.decode("utf-8"), done.stderr.decode("utf-8", "replace")
 
 
-def marked(lines, mark):
-    """The text after a mark, with its line number."""
+def marked(files, mark):
+    """The text after a mark, with its file and line number."""
     pattern = re.compile(r"//\s?" + re.escape(mark) + r" ?(.*)$")
-    return [(i, m[1].rstrip()) for i, line in enumerate(lines, 1) if (m := pattern.search(line))]
+    return [((name, i), m[1].rstrip())
+            for name, lines in files for i, line in enumerate(lines, 1) if (m := pattern.search(line))]
+
+
+def place(line):
+    return f"{line[0]} line {line[1]}"
+
+
+def build_native(sources, folder):
+    """A C library called `native`."""
+    objects = []
+    for source in sources:
+        objects.append(Path(folder) / (source.stem + ".o"))
+        subprocess.run(["clang", "-c", "-O1", str(source), "-o", str(objects[-1])], check=True)
+    library = Path(folder) / ("native.lib" if os.name == "nt" else "libnative.a")
+    subprocess.run(["llvm-ar", "rcs", str(library), *map(str, objects)], check=True)
 
 
 def check_errors(path, options, errors):
     code, _, stderr = run("dotnet", CATC, "check", path, *options)
-    found = [(int(m[1]), m[2]) for m in re.finditer(r"^.*?:(\d+):\d+: error: (.*)$", stderr, re.M)]
-    problems = [f"line {n}: missing error: {text}" for n, text in errors
+    found = [((Path(m[1]).name, int(m[2])), m[3]) for m in re.finditer(r"^(.*?):(\d+):\d+: error: (.*)$", stderr, re.M)]
+    problems = [f"{place(n)}: missing error: {text}" for n, text in errors
                 if not any(line == n and text in message for line, message in found)]
     lines = {n for n, _ in errors}
-    problems += [f"line {n}: unexpected error: {message}" for n, message in found if n not in lines]
+    problems += [f"{place(n)}: unexpected error: {message}" for n, message in found if n not in lines]
     if code != 1:
         problems.append(f"the compiler ended with {code}: {stderr.strip()[:300]}")
     return problems
 
 
-def check_run(path, options, printed, stops, fails):
+def check_run(path, options, printed, stops, fails, leaks=()):
     code, stdout, stderr = run("dotnet", CATC, "run", path, *options)
     problems = []
     if stdout != "".join(text + "\n" for _, text in printed):
         problems.append(f"printed:\n{stdout}")
     if stops:
         line, text = stops[0]
-        if code != 2 or f"{path.name}:{line}: stopped: " not in stderr or text not in stderr:
-            problems.append(f"should stop at line {line} with {text!r}, but ended with {code}: {stderr.strip()[:300]}")
+        # A release build does not know which line called a function of core.cat.
+        has_place = f"{line[0]}:{line[1]}: stopped: " in stderr or "--release" in options and stderr.startswith("stopped: ")
+        if code != 2 or not has_place or text not in stderr:
+            problems.append(f"should stop at {place(line)} with {text!r}, but ended with {code}: {stderr.strip()[:300]}")
     elif fails:
         if code != 1 or stderr.strip() != fails[0][1]:
             problems.append(f"should fail with {fails[0][1]!r}, but ended with {code}: {stderr.strip()[:300]}")
+    elif leaks:
+        wanted = sorted(f"{line[0]}:{line[1]}: leaked: {text}" for line, text in leaks)
+        if code != 0 or sorted(Path(m).name for m in stderr.splitlines()) != wanted:
+            problems.append(f"should leak {wanted}, but ended with {code}: {stderr.strip()[:300]}")
     elif code != 0 or stderr:
         problems.append(f"ended with {code}: {stderr.strip()[:600]}")
     return problems
 
 
 def test(path):
-    lines = path.read_text(encoding="utf-8").splitlines()
-    options = marked(lines[:1], "options:")
-    options = options[0][1].split() if options else []
+    paths = [path] if path.is_file() else [path / "main.cat"] + sorted(p for p in path.rglob("*.cat") if p != path / "main.cat")
+    lines = [(p.name, p.read_text(encoding="utf-8").splitlines()) for p in paths]
+    options = marked([(name, text[:1]) for name, text in lines[:1]], "options:")
+    options = options[0][1].replace("{dir}", str(path)).split() if options else []
     errors = marked(lines, "error:")
+    sources = sorted(path.glob("*.c")) if path.is_dir() else []
+    if sources:
+        with tempfile.TemporaryDirectory() as folder:
+            build_native(sources, folder)
+            return check(path, lines, options + ["-L", folder], errors)
+    return check(path, lines, options, errors)
+
+
+def check(path, lines, options, errors):
     try:
         if errors:
             return check_errors(path, options, errors)
         printed, stops, fails = marked(lines, ">"), marked(lines, "stops:"), marked(lines, "fails:")
-        return [f"{name} build: {problem}"
-                for name, extra in (("debug", []), ("release", ["--release"]))
-                for problem in check_run(path, options + extra, printed, stops, fails)]
+        debug_stops, leaks = marked(lines, "debug stops:"), marked(lines, "leaks:")
+        problems = [f"debug build: {problem}" for problem in check_run(path, options, printed, stops or debug_stops, fails, leaks)]
+        # What a release build does after a mistake that only a debug build detects is undefined.
+        if not debug_stops:
+            problems += [f"release build: {problem}" for problem in check_run(path, options + ["--release"], printed, stops, fails)]
+        return problems
     except subprocess.TimeoutExpired:
         return [f"took longer than {SECONDS} seconds"]
 
@@ -103,7 +143,9 @@ def main():
                 failures += 1
                 print(f"FAIL {place}: {message}")
 
-    tests = [p for p in sorted((ROOT / "tests").rglob("*.cat"))
+    programs = {next((folder for folder in p.parents if (folder / "main.cat").exists()), p)
+                for p in (ROOT / "tests").rglob("*.cat")}
+    tests = [p for p in sorted(programs)
              if not filters or any(f in p.relative_to(ROOT).as_posix() for f in filters)]
     with ThreadPoolExecutor(max(2, (os.cpu_count() or 2) // 2)) as pool:
         for path, problems in zip(tests, pool.map(test, tests)):

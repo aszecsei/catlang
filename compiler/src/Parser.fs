@@ -1264,10 +1264,26 @@ let rec private item c p : Reply<Item> =
 
 /// Runs a parser over the whole source text. `first` is the position of its start.
 let private runFrom (first: Pos) (elide: bool) (p: Parser<'a list>) (src: string) : 'a list * Diagnostic list =
-    let errors = ResizeArray<Diagnostic>()
+    let mistakes = ResizeArray<Diagnostic>()
+
+    let rec move (t: Token) =
+        let kind =
+            match t.Kind with
+            | FStringToken parts ->
+                parts
+                |> List.map (function
+                    | FHole(tokens, format) -> FHole(Array.map move tokens, format)
+                    | text -> text)
+                |> FStringToken
+            | kind -> kind
+
+        { t with Kind = kind; Pos = t.Pos + first }
+
+    let tokens = tokenize src mistakes |> Array.map move
+    let errors = mistakes |> Seq.map (fun d -> { d with Pos = d.Pos + first }) |> ResizeArray
 
     let context =
-        { Tokens = tokenize src errors |> Array.map (fun t -> { t with Pos = t.Pos + first })
+        { Tokens = tokens
           Head = false
           Elide = elide
           Furthest = Furthest()
@@ -1296,7 +1312,8 @@ let parseCore (src: string) : Item list =
     | items, [] -> items
     | _, mistake :: _ -> failwith $"core.cat has a mistake at {mistake.Pos + src.Length + 1}: {mistake.Message}"
 
-let parseFile (src: string) : Item list * Diagnostic list = run false (items item) src
+/// `first` is the position of the start of the file.
+let parseFile (first: Pos) (src: string) : Item list * Diagnostic list = runFrom first false (items item) src
 
 /// Checks a code block of the documentation: a mix of declarations and statements, or the arms of a `match`.
 let checkSnippet (src: string) : Diagnostic list =

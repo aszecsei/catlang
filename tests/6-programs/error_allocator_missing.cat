@@ -1,0 +1,6 @@
+struct Half {}
+implement Allocator for Half {                // error: this implementation of `Allocator` has no function `free_bytes`
+    fn alloc(self: *Self, size: usize, align: usize) -> ?*u8 { .None }
+}
+
+fn main() {}

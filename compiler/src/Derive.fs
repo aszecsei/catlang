@@ -164,8 +164,8 @@ let private display core (self: TypedExpr) (out: TypedExpr) =
     let helper name args = at (CallFunction(core.Helper name, [], args @ [ out ])) UnitType
 
     match contents core place, place.Type with
-    | OfParts parts, NamedStruct id when parts.IsEmpty -> sequence [ write (id.Name + " {}") ] unit
-    | OfParts parts, NamedStruct id -> sequence (list (id.Name + " { ") parts " }") unit
+    | OfParts parts, NamedStruct id when parts.IsEmpty -> sequence [ write (Modules.shortName id.Name + " {}") ] unit
+    | OfParts parts, NamedStruct id -> sequence (list (Modules.shortName id.Name + " { ") parts " }") unit
     | OfParts parts, _ -> sequence (list "(" parts ")") unit
     | OfElements slice, _ -> sequence [ display slice ] unit
     | OfVariants variants, _ ->

@@ -1,0 +1,5 @@
+import shop.till.{main_price}
+struct Item { price: i32 }
+private fn secret() {}
+private module hidden { fn f() {} }
+module boxes { fn f() {} }              // error: there are two modules `shop.boxes`

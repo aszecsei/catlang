@@ -1,0 +1,14 @@
+// This module and `enemies.boss` import each other.
+import enemies.boss
+
+struct Enemy { name: string, private health: i32 }
+
+global var count = boss.EXTRA + 1
+
+implement Display for Enemy
+
+implement Enemy {
+    fn new(name: string) -> Enemy { Enemy { name, health: 10 } }
+    fn hurt(self: *Self, damage: i32) { self.lower(damage) }
+    private fn lower(self: *Self, damage: i32) { self.health -= damage }
+}

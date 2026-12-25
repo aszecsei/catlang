@@ -30,5 +30,4 @@ implement Vec2 {
     }
 }
 
-@link("m")
 extern "C" { private fn sqrtf(x: f32) -> f32 }

@@ -1,0 +1,4 @@
+struct i32 { }                 // error: `i32` is a built-in type
+struct Store { }               // error: `Store` is part of the language and always in scope
+fn panic(text: string) {}      // error: `panic` is part of the language
+fn main() {}

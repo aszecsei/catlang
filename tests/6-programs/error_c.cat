@@ -1,0 +1,9 @@
+import std.c
+struct Plain { x: i32 }
+@layout(c)
+struct Good { x: i32 }
+@layout(c)
+struct Bad { name: string }                   // error: string has no equivalent in C. A C string is a `*const u8`, and `c"..."` makes one
+extern union Value { i: i32, f: f32 }
+extern union Other { i: i32, s: []u8 }        // error: []u8 has no equivalent in C. Use a pointer to the first element
+fn main() {}

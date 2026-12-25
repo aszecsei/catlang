@@ -1,0 +1,1 @@
+fn a() {}                               // error: there are two modules `twice`: this one and the file `twice/index.cat`

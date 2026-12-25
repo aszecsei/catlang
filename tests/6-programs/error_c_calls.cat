@@ -1,0 +1,23 @@
+import std.c
+extern union Value { i: i32, f: f32 }
+extern "C" {
+    fn many(count: c.int, ...)
+    fn on_event(handler: extern "C" fn(i32) -> i32)
+    fn load(path: *const u8) -> ?*u8
+}
+fn wrong(x: f32) -> i32 { 1 }
+fn main() {
+    let offset = 5
+    many()                                    // error: `many` takes at least 1 argument, but this call has 0
+    many(1, "text")                           // error: string has no equivalent in C. A C string is a `*const u8`, and `c"..."` makes one
+    many(1, 2, 3.0, c"x")
+    on_event(x => x + offset)                 // error: expected extern "C" fn(i32) -> i32, but this is a closure
+    on_event(wrong)                           // error: there is no function `wrong` with the parameters (i32)
+    on_event(x => "a")                        // error: expected i32, but this is string
+    load("path")                              // error: expected *const u8, but this is string
+    let p: *u8 = load(c"path")                // error: expected *u8, but this is ?*u8
+    let v = Value { i: 1, f: 2.0 }            // error: a value of a union has exactly one field
+    let w = Value {}                          // error: a value of a union has exactly one field
+    let z = Value { g: 1 }                    // error: `Value` has no field `g`
+    let s = c"a\u{0}b"                        // error: a C string ends at the first zero byte, so it cannot contain one
+}

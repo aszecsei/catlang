@@ -1,0 +1,27 @@
+@inline                                       // error: `@inline` is for a function, not for this declaration
+struct A { x: i32 }
+@layout(c)                                    // error: `@layout` is for a struct, not for this declaration
+fn f() {}
+@fast                                         // error: there is no annotation `@fast`
+fn g() {}
+@layout(packed)                               // error: the only layout is `@layout(c)`
+struct B { x: i32 }
+@align(3)                                     // error: `@align(n)` needs a power of two that is at most 65536
+struct C { x: i32 }
+@inline @noinline                             // error: a function has only one of `@inline` and `@noinline`
+fn h() {}
+@inline @inline                               // error: `@inline` is written twice
+fn i() {}
+@link("a")                                    // error: `@link` is for an `extern` block, not for this declaration
+fn j() {}
+@link                                         // error: `@link("name")` needs the name of a library
+extern "C" { fn k() }
+@align(8)                                     // error: `@align` is for a struct, not for this declaration
+enum D { X }
+interface E {
+    @inline                                   // error: `@inline` needs a function with a body
+    fn e(self)
+}
+@inline(always)                               // error: `@inline` has no arguments
+fn l() {}
+fn main() {}

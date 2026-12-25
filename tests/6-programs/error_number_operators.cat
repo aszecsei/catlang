@@ -1,0 +1,7 @@
+struct Vec2 { x: f32, y: f32 }
+implement Add<i32> for i32 {                  // error: i32 implements `Add<i32>` twice
+    type Result = i32
+    fn add(self, other: i32) -> i32 { 0 }
+}
+
+fn main() {}

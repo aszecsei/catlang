@@ -1,0 +1,5 @@
+fn main() {
+    let a: dyn Allocator = default()
+    let items = a.create_slice(3, 1)
+    a.free_slice(items[..2])                  // debug stops: 8 bytes are freed, but the allocation has 12; it was allocated at heap_free_part.cat:3
+}

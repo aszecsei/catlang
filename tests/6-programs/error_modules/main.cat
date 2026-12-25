@@ -1,0 +1,20 @@
+import std.{print, missing}             // error: the compiler does not support `std.missing` yet
+import nothing                          // error: there is no module `nothing`
+import empty                            // error: The folder `empty` has no file `index.cat`
+import shop.Item                        // error: Write `import shop.{Item}` to import a name from a module
+import shop.{Item, Coin}                 // error: the module `shop` has no `Coin`
+import shop.till
+import shop.till.{open, Item}           // error: `Item` is already imported
+import twice
+import shop.{secret}                    // error: `secret` is private to the module `shop`
+import shop.hidden                      // error: `hidden` is private to the module `shop`
+import shop.{main_price}                // error: It only imports it, so import it from the module that declares it
+
+fn main() {
+    let a = till                        // error: `shop.till` is a module, not a value
+    let b = till.close()                // error: the module `shop.till` has no `close`
+    let c: till.Lock = 5                // error: the module `shop.till` has no `Lock`
+    let d: shop.Item = 5
+    till.keys()                         // error: `keys` is private to the module `shop.till`
+}
+

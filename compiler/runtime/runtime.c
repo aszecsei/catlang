@@ -1,5 +1,9 @@
 /* The part of every CatLang program that is written in C. The compiler puts it in front of the code that it generates. */
 
+/* Without this, some systems hide the functions that are not part of the C standard. */
+#define _DEFAULT_SOURCE
+#define _DARWIN_C_SOURCE
+
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -11,6 +15,17 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <malloc.h>
+#elif defined CAT_DEBUG
+#include <signal.h>
+#include <sys/mman.h>
+#endif
+
+/* The name that the linker uses for a C function. */
+#ifdef __APPLE__
+#define CAT_SYMBOL(name) "_" name
+#else
+#define CAT_SYMBOL(name) name
 #endif
 
 typedef struct {
@@ -21,38 +36,52 @@ typedef struct {
 /* A failure that `main` returns ends the program with 1, so a program that was stopped uses another number. */
 enum { CAT_STOPPED = 2 };
 
+#ifdef CAT_DEBUG
+/* The line that is running, for a message about code that has no line of its own. The compiler keeps it up to date. */
+static _Thread_local const char *cat_where;
+static void cat_start_heap(void);
+#endif
+
 static void cat_start(void) {
 #ifdef _WIN32
     /* Without this, Windows writes \r\n for every \n. */
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
 #endif
+#ifdef CAT_DEBUG
+    cat_start_heap();
+#endif
 }
 
-_Noreturn static void cat_panic(int line, cat_string message) {
+/* `where` is a file and a line, or NULL for code of core.cat. */
+_Noreturn static void cat_panic(const char *where, cat_string message) {
     fflush(stdout);
-    fprintf(stderr, "%s:%d: stopped: ", CAT_FILE, line);
+#ifdef CAT_DEBUG
+    if (!where) where = cat_where;
+#endif
+    if (where) fprintf(stderr, "%s: ", where);
+    fputs("stopped: ", stderr);
     fwrite(message.ptr, 1, message.len, stderr);
     fputc('\n', stderr);
     exit(CAT_STOPPED);
 }
 
-_Noreturn static void cat_fail(int line, const char *message) {
-    cat_panic(line, (cat_string){(const uint8_t *)message, strlen(message)});
+_Noreturn static void cat_fail(const char *where, const char *message) {
+    cat_panic(where, (cat_string){(const uint8_t *)message, strlen(message)});
 }
 
-_Noreturn static void cat_fail_index(int line, size_t index, size_t length) {
+_Noreturn static void cat_fail_index(const char *where, size_t index, size_t length) {
     char text[100];
     snprintf(text, sizeof text, "index %llu is out of bounds for the length %llu", (unsigned long long)index,
              (unsigned long long)length);
-    cat_fail(line, text);
+    cat_fail(where, text);
 }
 
-_Noreturn static void cat_fail_range(int line, size_t start, size_t stop, size_t length) {
+_Noreturn static void cat_fail_range(const char *where, size_t start, size_t stop, size_t length) {
     char text[140];
     snprintf(text, sizeof text, "the range from %llu to %llu is out of bounds for the length %llu",
              (unsigned long long)start, (unsigned long long)stop, (unsigned long long)length);
-    cat_fail(line, text);
+    cat_fail(where, text);
 }
 
 /* The address of every value of type (), which has no memory of its own. */
@@ -68,6 +97,246 @@ typedef struct {
     char *value;
     const cat_function *table;
 } cat_dyn;
+
+/* --- The heap --- */
+
+static uint8_t *cat_core_address(size_t align) { return (uint8_t *)align; }
+
+static uint8_t *cat_plain_alloc(size_t size, size_t align) {
+#ifdef _WIN32
+    return _aligned_malloc(size, align);
+#else
+    void *ptr;
+    return posix_memalign(&ptr, align < sizeof(void *) ? sizeof(void *) : align, size) == 0 ? ptr : NULL;
+#endif
+}
+
+static void cat_plain_free(uint8_t *ptr) {
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    free(ptr);
+#endif
+}
+
+#ifndef CAT_DEBUG
+
+static uint8_t *cat_core_heap_alloc(size_t size, size_t align) { return cat_plain_alloc(size, align); }
+static void cat_core_heap_free(uint8_t *ptr, size_t size) { cat_plain_free(ptr); }
+
+#else
+
+/*
+ * The heap of a debug build. Every allocation has pages of its own, from one large range of addresses. Freeing it takes
+ * the memory away but never uses the addresses again, so the processor stops the program at any later access.
+ */
+
+enum { CAT_PAGE = 16384 };
+
+/* What is known about the allocation that starts in a page. */
+typedef struct {
+    uint8_t *ptr;
+    size_t size;
+    const char *allocated;
+    const char *freed; /* NULL while the memory is in use */
+    size_t pages;      /* how many pages the next record is away */
+} cat_record;
+
+static uint8_t *cat_heap;
+static cat_record *cat_records;
+static size_t cat_page_count;
+static size_t cat_next_page;
+
+#ifdef _WIN32
+
+/* These are declared here because windows.h is large, and defines many short names as macros. */
+__declspec(dllimport) void *__stdcall VirtualAlloc(void *, size_t, unsigned long, unsigned long);
+__declspec(dllimport) int __stdcall VirtualFree(void *, size_t, unsigned long);
+typedef struct {
+    unsigned long code, flags;
+    void *next, *address;
+    unsigned long count;
+    uintptr_t information[15];
+} cat_exception;
+typedef struct {
+    cat_exception *exception;
+    void *context;
+} cat_exception_pointers;
+typedef long(__stdcall *cat_exception_filter)(cat_exception_pointers *);
+__declspec(dllimport) cat_exception_filter __stdcall SetUnhandledExceptionFilter(cat_exception_filter);
+
+static void *cat_reserve(size_t size) { return VirtualAlloc(NULL, size, 0x2000 /* MEM_RESERVE */, 1 /* PAGE_NOACCESS */); }
+static void cat_release(void *ptr, size_t size) { VirtualFree(ptr, 0, 0x8000 /* MEM_RELEASE */); }
+static bool cat_commit(void *ptr, size_t size) {
+    return VirtualAlloc(ptr, size, 0x1000 /* MEM_COMMIT */, 4 /* PAGE_READWRITE */) != NULL;
+}
+static void cat_decommit(void *ptr, size_t size) { VirtualFree(ptr, size, 0x4000 /* MEM_DECOMMIT */); }
+
+#else
+
+static void *cat_reserve(size_t size) {
+    void *ptr = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return ptr == MAP_FAILED ? NULL : ptr;
+}
+static void cat_release(void *ptr, size_t size) { munmap(ptr, size); }
+static bool cat_commit(void *ptr, size_t size) {
+    /* mprotect needs the start of a page. */
+    size_t before = (uintptr_t)ptr % CAT_PAGE;
+    return mprotect((char *)ptr - before, size + before, PROT_READ | PROT_WRITE) == 0;
+}
+static void cat_decommit(void *ptr, size_t size) {
+    mmap(ptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+}
+
+#endif
+
+static size_t cat_pages(size_t size) { return (size + CAT_PAGE - 1) / CAT_PAGE; }
+
+/* The page of an address that the heap has given to an allocation at some time, or -1. */
+static size_t cat_page_of(const void *address) {
+    uintptr_t offset = (uintptr_t)address - (uintptr_t)cat_heap;
+    size_t used = __atomic_load_n(&cat_next_page, __ATOMIC_ACQUIRE);
+    if (!cat_heap || (uintptr_t)address < (uintptr_t)cat_heap || used > cat_page_count) used = cat_heap ? cat_page_count : 0;
+    return (uintptr_t)address >= (uintptr_t)cat_heap && offset / CAT_PAGE < used ? offset / CAT_PAGE : (size_t)-1;
+}
+
+/* The allocation that an address was part of, or NULL. A page without a record belongs to an allocation before it. */
+static cat_record *cat_record_of(const void *address) {
+    size_t page = cat_page_of(address);
+    if (page == (size_t)-1) return NULL;
+    while (page > 0 && !cat_records[page].ptr) page--;
+    return cat_records[page].ptr ? &cat_records[page] : NULL;
+}
+
+_Noreturn static void cat_fail_memory(const char *what, const cat_record *record) {
+    char text[600];
+    int n = snprintf(text, sizeof text, "%s", what);
+    if (record && record->allocated) n += snprintf(text + n, sizeof text - n, "; it was allocated at %.200s", record->allocated);
+    if (record && record->freed && *record->freed) snprintf(text + n, sizeof text - n, " and freed at %.200s", record->freed);
+    cat_fail(NULL, text);
+}
+
+static uint8_t *cat_core_heap_alloc(size_t size, size_t align) {
+    size_t extra = align > CAT_PAGE ? align / CAT_PAGE : 0;
+    if (size > SIZE_MAX / 2 || extra > cat_page_count) return NULL;
+    size_t count = cat_pages(size) + extra;
+    size_t page = count > cat_page_count ? cat_page_count : __atomic_fetch_add(&cat_next_page, count, __ATOMIC_ACQ_REL);
+
+    /* Without addresses, memory still works, but nothing watches over it. */
+    if (page >= cat_page_count || count > cat_page_count - page) return cat_plain_alloc(size, align);
+
+    uint8_t *ptr = (uint8_t *)(((uintptr_t)cat_heap + page * CAT_PAGE + align - 1) & ~(uintptr_t)(align - 1));
+    if (!cat_commit(ptr, size) || !cat_commit(&cat_records[page], count * sizeof(cat_record))) {
+        if (cat_commit(&cat_records[page], sizeof(cat_record))) cat_records[page].pages = count;
+        return NULL;
+    }
+
+    /* A recognizable pattern makes it easier to notice memory without a defined value. */
+    memset(ptr, 0xAA, size);
+    size_t first = cat_page_of(ptr);
+    cat_records[page].pages = first - page;
+    cat_records[first] = (cat_record){ptr, size, cat_where, NULL, count - (first - page)};
+    return ptr;
+}
+
+static void cat_core_heap_free(uint8_t *ptr, size_t size) {
+    size_t page = cat_page_of(ptr);
+    if (page == (size_t)-1) {
+        /* The heap ran out of addresses when it allocated this. */
+        if (cat_next_page > cat_page_count) return cat_plain_free(ptr);
+        cat_fail(NULL, "this memory does not come from the heap");
+    }
+
+    cat_record *record = &cat_records[page];
+    if (record->ptr != ptr) cat_fail_memory("this is not the start of an allocation", cat_record_of(ptr));
+    const char *expected = NULL;
+    if (!__atomic_compare_exchange_n(&record->freed, &expected, cat_where ? cat_where : "", false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        cat_fail_memory("this memory was already freed", record);
+    if (record->size != size) {
+        char text[100];
+        snprintf(text, sizeof text, "%llu bytes are freed, but the allocation has %llu", (unsigned long long)size,
+                 (unsigned long long)record->size);
+        record->freed = NULL;
+        cat_fail_memory(text, record);
+    }
+    cat_decommit(ptr, cat_pages(size) * CAT_PAGE);
+}
+
+/* Called when the program used an address that it has no access to. Returns if the heap knows nothing about it. */
+static void cat_bad_access(const void *address) {
+    if (cat_page_of(address) == (size_t)-1) return;
+    cat_record *record = cat_record_of(address);
+    if (record && record->freed) cat_fail_memory("this memory was used after it was freed", record);
+}
+
+#ifdef _WIN32
+static long __stdcall cat_on_exception(cat_exception_pointers *e) {
+    if (e->exception->code == 0xC0000005) cat_bad_access((void *)e->exception->information[1]);
+    return 0; /* EXCEPTION_CONTINUE_SEARCH */
+}
+#else
+static void cat_on_signal(int signal_number, siginfo_t *info, void *context) {
+    cat_bad_access(info->si_addr);
+    signal(signal_number, SIG_DFL);
+}
+#endif
+
+static void cat_start_heap(void) {
+    for (size_t pages = (size_t)1 << 30; pages >= 1024; pages /= 2) {
+        cat_heap = cat_reserve(pages * CAT_PAGE);
+        cat_records = cat_heap ? cat_reserve(pages * sizeof(cat_record)) : NULL;
+        if (cat_records) {
+            cat_page_count = pages;
+            break;
+        }
+        if (cat_heap) cat_release(cat_heap, pages * CAT_PAGE);
+        cat_heap = NULL;
+    }
+#ifdef _WIN32
+    SetUnhandledExceptionFilter(cat_on_exception);
+#else
+    struct sigaction action = {0};
+    action.sa_sigaction = cat_on_signal;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &action, NULL);
+    sigaction(SIGBUS, &action, NULL);
+#endif
+}
+
+static void cat_report_leaks(void) {
+    enum { MOST = 20 };
+    struct { const char *where; size_t count, size; } places[MOST];
+    size_t used = cat_next_page < cat_page_count ? cat_next_page : cat_page_count;
+    size_t count = 0, others = 0;
+
+    for (size_t page = 0; page < used; page += cat_records[page].pages) {
+        cat_record *record = &cat_records[page];
+        if (!record->ptr || record->freed) continue;
+        const char *where = record->allocated ? record->allocated : "";
+        size_t i = 0;
+        while (i < count && strcmp(places[i].where, where) != 0) i++;
+        if (i == MOST) {
+            others++;
+            continue;
+        }
+        if (i == count) {
+            places[count].where = where;
+            places[count].count = places[count].size = 0;
+            count++;
+        }
+        places[i].count++;
+        places[i].size += record->size;
+    }
+
+    fflush(stdout);
+    for (size_t i = 0; i < count; i++)
+        fprintf(stderr, "%s%sleaked: %llu %s, %llu bytes in total\n", places[i].where, *places[i].where ? ": " : "",
+                (unsigned long long)places[i].count, places[i].count == 1 ? "allocation" : "allocations",
+                (unsigned long long)places[i].size);
+    if (others) fprintf(stderr, "leaked: %llu allocations in other places\n", (unsigned long long)others);
+}
+
+#endif
 
 /* The functions of core.cat that have no body there. */
 

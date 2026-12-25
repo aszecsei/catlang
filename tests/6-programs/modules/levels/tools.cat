@@ -1,0 +1,2 @@
+struct Grid<T> { size: i32, first: ?T = .None }
+fn make_grid<T>(size: i32) -> Grid<T> { Grid { size } }

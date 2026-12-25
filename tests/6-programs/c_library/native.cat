@@ -1,0 +1,32 @@
+import std.c
+
+@layout(c)
+struct Vec2 { x: f32, y: f32 }
+@layout(c)
+struct Color { r: u8, g: u8, b: u8, a: u8 = 255 }
+@layout(c)
+struct Mixed { tag: c.schar, value: c.double, colors: [3]Color, name: ?*const u8 }
+@layout(c) @align(16)
+struct Row { m: [4]f32 }
+extern union Value { i: i32, f: f32, bytes: [8]u8 }
+
+type Handler = extern "C" fn(c.int, ?*()) -> c.int
+
+@link("native")
+extern "C" {
+    fn add(a: Vec2, b: Vec2) -> Vec2
+    fn pack(c: Color) -> c.uint
+    fn change(m: Mixed) -> Mixed
+    fn as_value(f: f32) -> Value
+    fn value_bits(v: Value) -> i32
+    fn is_aligned(row: *const Row) -> bool
+    fn sum(count: c.int, ...) -> c.int
+    fn set_handler(h: ?Handler, data: ?*())
+    fn fire(code: c.int) -> c.int
+    fn get_handler() -> ?Handler
+    fn length_of(text: ?*const u8) -> c.int
+    fn find_name(id: c.int) -> ?*const u8
+    fn call_back_into_catlang(n: c.int) -> c.int
+}
+
+extern "C" fn cat_double(n: i32) -> i32 { n * 2 }

@@ -2,4 +2,3 @@ struct Cat { }
 enum Cat { A }                 // error: `Cat` is already declared
 let LIMIT = 8
 let LIMIT = 10                 // error: `LIMIT` is already declared
-struct i32 { }                 // error: `i32` is a built-in type

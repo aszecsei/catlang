@@ -1,0 +1,5 @@
+fn main() {
+    let a: dyn Allocator = default()
+    var x = 1
+    a.free(&x)                                // debug stops: this memory does not come from the heap
+}

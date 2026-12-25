@@ -1,0 +1,94 @@
+import std.{print}
+
+struct Point { x: i32 = 1, y: i32 = 2 }
+implement Default for Point { fn default() -> Self { Point {} } }
+implement Display for Point
+
+struct Nothing {}
+
+// Gives out parts of one block, and counts how often it is asked.
+struct Arena { block: []u8, used: usize = 0, frees: i32 = 0 }
+implement Allocator for Arena {
+    fn alloc(self: *Self, size: usize, align: usize) -> ?*u8 {
+        let start = (self.used + align - 1) / align * align
+        if start + size > self.block.len() { return .None }
+        self.used = start + size
+        &self.block[start]
+    }
+    fn free_bytes(self: *Self, ptr: *u8, size: usize) { self.frees += 1 }
+}
+
+// The functions that the interface provides also work without `dyn`.
+fn two<A: Allocator>(a: *A) -> i32 {
+    let x = a.create(20)
+    let y = a.create(22)
+    defer a.free(x)
+    defer a.free(y)
+    *x + *y
+}
+
+fn points(count: usize, a: dyn Allocator = default()) -> []Point { a.create_slice(count, Point {}) }
+
+fn load(is_broken: bool, a: dyn Allocator) -> Result<*Point, string> {
+    let p = a.create<Point>()
+    errdefer a.free(p)
+    if is_broken { return .Err("broken") }
+    p
+}
+
+let heap: dyn Allocator = default()
+
+fn main() {
+    let a: dyn Allocator = default()
+    let p = a.create<Point>()
+    let q = a.create(Point { x: 5 })
+    let r = a.create_uninit<Point>()
+    *r = Point { y: 9 }
+    print(f"{*p} {*q} {*r}")                  //> Point { x: 1, y: 2 } Point { x: 5, y: 2 } Point { x: 1, y: 9 }
+    a.free(p)
+    a.free(q)
+    a.free(r)
+
+    let items = a.create_slice(4, 7)
+    items[2] = 1
+    print(items)                              //> [7, 7, 1, 7]
+    a.free_slice(items)
+
+    let line = points(2)
+    print(line[1].y)                          //> 2
+    heap.free_slice(line)
+
+    // Values without a size need no memory.
+    let none = a.create_slice(0, 1)
+    let nothing = a.create(())
+    print(none.len())                         //> 0
+    a.free_slice(none)
+    a.free(nothing)
+    let empty = a.create(Nothing {})
+    a.free(empty)
+
+    var block: [64]u8 = default()
+    var arena = Arena { block: block[..] }
+    print(two(&arena))                        //> 42
+    print(f"{arena.used} {arena.frees}")      //> 8 2
+
+    let small: dyn Allocator = &arena
+    match small.try_create_slice(100, 1) {
+        case .Ok(_) => print("too much")
+        case .Err(e) => print(e)              //> out of memory
+    }
+    if let .Ok(n) = small.try_create(u64(8)) { print(*n) }  //> 8
+    match a.try_create_slice(~usize(0) / 2, 1) {
+        case .Ok(_) => print("too much")
+        case .Err(e) => print(e)              //> out of memory
+    }
+
+    match load(true, a) {
+        case .Ok(_) => print("loaded")
+        case .Err(e) => print(e)              //> broken
+    }
+    if let .Ok(p) = load(false, a) {
+        print(p.x)                            //> 1
+        a.free(p)
+    }
+}

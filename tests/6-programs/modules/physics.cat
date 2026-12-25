@@ -1,0 +1,17 @@
+private let STEP = "step"
+
+module units {
+    let gravity = 10.0
+    let SEVEN = 7
+    enum Kind { Light, Heavy }
+    fn kind(weight: i32) -> Kind { if weight > 2 { .Heavy } else { .Light } }
+}
+
+private fn step() -> string { STEP }
+
+module debug {
+    private fn draw() -> string { step() }
+    fn trace() -> string { draw() }
+}
+
+fn fall(seconds: f32) -> f32 { units.gravity * seconds }

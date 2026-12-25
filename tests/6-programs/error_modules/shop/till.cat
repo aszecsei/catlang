@@ -1,0 +1,5 @@
+fn open() {}
+let main_price = 5
+private fn keys() {}
+struct Item { x: i32 }
+import shop.{Item}                      // error: `Item` is already declared in this module

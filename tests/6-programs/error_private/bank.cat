@@ -1,0 +1,7 @@
+struct Account { owner: string, private balance: i32 = 0 }
+struct Vault { size: i32, private code: i32 }
+fn open(owner: string) -> Account { Account { owner, balance: 1 } }
+implement Account {
+    fn deposit(self: *Self, n: i32) { self.balance += n; self.audit() }
+    private fn audit(self) {}
+}

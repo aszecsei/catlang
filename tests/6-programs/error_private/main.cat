@@ -1,0 +1,24 @@
+import bank
+import bank.{Account, Vault, open}
+import extras.{Describe}
+import other
+
+fn main() {
+    var a = open("Tom")
+    print_name(a)
+    a.balance = 5                       // error: `balance` is private to the module `bank`
+    let b = Account { owner: "Ann", balance: 9 }  // error: `balance` is private to the module `bank`
+    let c = Account { owner: "Ann" }
+    a.audit()                           // error: `audit` is private to the module `bank`
+    let Account { owner, balance } = a  // error: `balance` is private to the module `bank`
+    let v = Vault { size: 1 }           // error: this `Vault` has no value for `code`
+    a.deposit(5)
+    a.shout()                           // error: Account has no method `shout`. The module `hidden_methods` adds one, so import it
+    a.whisper()                         // error: The module `hidden_methods` adds one, so import it
+    a.describe()
+    _ = Account.audit                   // error: `audit` is private to the module `bank`
+    let d: bank.Account = Account { owner: "Ann" }
+    let e: other.Account = d            // error: expected other.Account, but this is bank.Account
+}
+
+fn print_name(a: Account) { _ = a.owner }

@@ -1,0 +1,16 @@
+import std.{print}
+
+fn main() {
+    let a: dyn Allocator = default()
+    for i in 0..3 {
+        let p = a.create(i)                   // leaks: 3 allocations, 12 bytes in total
+        print(*p)
+    }
+    let big = a.create_slice(100000, u8(1))   // leaks: 1 allocation, 100000 bytes in total
+    print(big[99999])
+    a.free(a.create(1))
+    //> 0
+    //> 1
+    //> 2
+    //> 1
+}

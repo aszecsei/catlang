@@ -1,0 +1,5 @@
+fn main() {
+    let a: dyn Allocator = default()
+    let items = a.create_slice(3, 1)
+    a.free(&items[1])                         // debug stops: this is not the start of an allocation; it was allocated at heap_free_inside.cat:3
+}

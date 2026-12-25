@@ -1,0 +1,4 @@
+import bank.{Account}
+implement Account { fn shout(self) {} }
+interface Quiet { fn whisper(self) }
+implement Quiet for Account { fn whisper(self) {} }

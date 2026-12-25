@@ -1,0 +1,6 @@
+extern "C" {
+    fn good(x: i32)
+    fn good(x: u8)                            // error: `good` is already declared, and C functions cannot be overloaded
+}
+extern "Rust" fn other() {}                   // error: the only language after `extern` is "C", but this is "Rust"
+fn main() {}

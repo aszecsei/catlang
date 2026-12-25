@@ -1,0 +1,4 @@
+extern "C" { fn abs(n: i32) -> i32 }
+let computed = twice()                        // error: this value cannot be computed during compilation: it calls the C function `abs` (line 3)
+fn twice() -> i32 { abs(-1) * 2 }
+fn main() { _ = computed }

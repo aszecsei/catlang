@@ -1,0 +1,4 @@
+extern union Value { i: i32, f: f32 }
+implement Equal for Value                     // error: `Equal` cannot be automatic here, because nothing records which field of a union has a value
+
+fn main() {}

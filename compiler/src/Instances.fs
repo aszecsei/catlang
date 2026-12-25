@@ -53,6 +53,13 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
 
     let kind =
         match e.Kind with
+        | CStringValue _ -> e.Kind
+        | FunctionPointer(id, _) when id < 0 -> e.Kind
+        | FunctionPointer(id, typeArgs) ->
+            match r.Call e.Pos id (List.map t typeArgs) [] with
+            | Choice1Of2(id, _) -> FunctionPointer(id, [])
+            | Choice2Of2 _ -> failwith "a function of an interface has no address"
+        | CallPointer(f, args) -> CallPointer(inside f, List.map inside args)
         | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | UnitValue | Uninitialized
         | BreakLoop _ | ContinueLoop _ -> e.Kind
         | Read v -> Read(variable v)
@@ -138,6 +145,7 @@ let rec private depthOf t =
     | TupleOf types | JoinOf types -> deepest types
     | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> 1 + depthOf t
     | NamedStruct id | NamedEnum id -> deepest id.Args
+    | CFunction(parameters, result) -> deepest (result :: parameters)
     | DynOf(bound, _) -> deepest (bound.Interface.Args @ List.map snd bound.Members)
     | _ -> 0
 
@@ -149,6 +157,9 @@ type Instances(rules: Rules) =
     let finished = Dictionary<int, TypedFunction option>()
     let tables = Dictionary<Bound * Type, int>()
     let tableContents = ResizeArray<Type * int list>()
+    /// The functions that each function calls, by their ids.
+    let calls = Dictionary<int, HashSet<int>>()
+    let mutable caller = 0
     /// The functions that the program needs, in the order in which they are found.
     let needed = ResizeArray<int>()
     let isNeeded = HashSet<int>()
@@ -180,6 +191,17 @@ type Instances(rules: Rules) =
             number
 
     and call pos id typeArgs args =
+        let result = callOf pos id typeArgs args
+
+        match result with
+        | Choice1Of2(id, _) ->
+            if not (calls.ContainsKey caller) then calls[caller] <- HashSet()
+            calls[caller].Add id |> ignore
+        | Choice2Of2 _ -> ()
+
+        result
+
+    and callOf pos id typeArgs args =
         match rules.Meaning pos id typeArgs args with
         | Ordinary args when typeArgs.IsEmpty -> Choice1Of2(need id, args)
         | Ordinary args ->
@@ -214,17 +236,23 @@ type Instances(rules: Rules) =
         match finished.TryGetValue id with
         | true, f -> f
         | _ ->
+            let outer = caller
+            caller <- id
+
             let f =
                 if id < 0 then (snd makers[-1 - id]) () |> Option.map (fun f -> { f with Id = id })
                 else rules.Find id |> Option.map (copy id Map.empty)
 
+            caller <- outer
             finished[id] <- f
             f
 
     /// A program without generic functions, which contains only the functions that it uses.
-    member this.Program(globals: TypedGlobal list, layouts, main) : Result<TypedProgram, Diagnostic> =
+    /// C can call the functions `forC`, so the program needs them even if nothing else calls them.
+    member this.Program(globals: TypedGlobal list, layouts, forC: int list, libraries, main) : Result<TypedProgram, Diagnostic> =
         let globals = globals |> List.map (fun g -> { g with Start = this.Expr g.Start })
         let main = this.Expr main
+        for id in forC do need id |> ignore
         let result = ResizeArray<TypedFunction>()
         let mutable next = 0
         let mutable endless = None
@@ -240,6 +268,23 @@ type Instances(rules: Rules) =
 
             next <- next + 1
 
+        /// Whether a function calls itself, even through others.
+        let isRecursive id =
+            let seen = HashSet<int>()
+
+            let rec reaches from =
+                match calls.TryGetValue from with
+                | true, called -> called |> Seq.exists (fun next -> next = id || (seen.Add next && reaches next))
+                | _ -> false
+
+            reaches id
+
+        if endless.IsNone then
+            endless <-
+                result
+                |> Seq.tryFind (fun f -> f.IsInline = Some true && isRecursive f.Id)
+                |> Option.map (fun f -> { Pos = f.Pos; Message = $"`{f.Name}` calls itself, so its calls cannot all be inlined" })
+
         match endless with
         | Some d -> Error d
         | None ->
@@ -248,4 +293,9 @@ type Instances(rules: Rules) =
                   Globals = globals
                   Layouts = layouts
                   Tables = List.ofSeq tableContents
+                  // A library is needed only if the program uses one of its functions. The order can matter to the linker.
+                  Libraries =
+                    let used =
+                        result |> Seq.collect (fun f -> match f.Linkage with FromC(_, names) -> names | _ -> []) |> set
+                    libraries |> List.filter used.Contains
                   Main = main }

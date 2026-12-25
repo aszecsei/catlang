@@ -1,0 +1,6 @@
+import shapes.{Shape}
+struct Circle { radius: f32 }
+implement Shape for Circle {
+    fn area(self) -> f32 { self.radius * self.radius * 3.0 }
+    fn name(self) -> string { "circle" }
+}

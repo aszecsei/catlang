@@ -1,0 +1,37 @@
+import std.{print}
+
+struct Vec2 { x: f32, y: f32 }
+implement Display for Vec2
+implement Mul<Vec2> for f32 {
+    type Result = Vec2
+    fn mul(self, v: Vec2) -> Vec2 { Vec2 { x: self * v.x, y: self * v.y } }
+}
+
+fn cube<T: Mul<T, Result = T>>(x: T) -> T { x * x * x }
+fn sum<T: Add<T, Result = T> + Default>(values: []const T) -> T {
+    var total = T.default()
+    for v in values { total += v }
+    total
+}
+fn mix<T: Sub<T, Result = T> + Div<T, Result = T> + Rem<T, Result = T>>(a: T, b: T) -> T { (a - b) / b - a % b }
+fn opposite<T: Neg>(x: T) -> T.Result { -x }
+fn half<T: Div<T>>(a: T, b: T) -> T.Result {
+    a / b                                     // stops: division by zero
+}
+
+let NINE = cube(2) + 1
+
+fn main() {
+    print(cube(3))                            //> 27
+    print(cube(1.5))                          //> 3.375
+    print(cube(u8(6)))                        //> 216
+    print(sum([1.5, 2.5]))                    //> 4.0
+    print(sum([1, 2, 3]))                     //> 6
+    print(mix(17, 5))                         //> 0
+    print(opposite(4))                        //> -4
+    print(opposite(2.5))                      //> -2.5
+    print(2.0 * Vec2 { x: 1.0, y: 2.0 })      //> Vec2 { x: 2.0, y: 4.0 }
+    print(NINE)                               //> 9
+    print(half(6, 2))                         //> 3
+    print(half(6, 0))
+}

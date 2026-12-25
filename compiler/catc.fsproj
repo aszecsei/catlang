@@ -17,6 +17,7 @@
     <Compile Include="src/Lexer.fs" />
     <Compile Include="src/Combinators.fs" />
     <Compile Include="src/Parser.fs" />
+    <Compile Include="src/Modules.fs" />
     <Compile Include="src/Typed.fs" />
     <Compile Include="src/Instances.fs" />
     <Compile Include="src/Derive.fs" />

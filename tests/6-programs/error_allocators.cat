@@ -1,0 +1,12 @@
+import std.{print}
+
+struct Point { x: i32 }
+
+fn main() {
+    let a: dyn Allocator = default()
+    let p = a.create<Point>()                 // error: `create` needs a type that implements `Default`, but Point does not
+    let q: *Point = a.create(1)               // error: expected Point, but this is i32
+    a.free(Point { x: 1 })                    // error: the type `T` of `free` is not known here. Write the type arguments, as in `free<i32>`
+    a.create(1)                               // error: the value of this statement (*i32) is not used. Write `_ = ...` to discard it
+    print("end")
+}

@@ -1,0 +1,4 @@
+@inline
+fn count(n: i32) -> i32 { if n == 0 { 0 } else { other(n - 1) } }  // error: `count` calls itself, so its calls cannot all be inlined
+fn other(n: i32) -> i32 { count(n) }
+fn main() { _ = count(3) }

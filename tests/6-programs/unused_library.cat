@@ -1,0 +1,14 @@
+import std.{print}
+
+// Nothing uses these functions, so the program does not need the library.
+@link("no_such_library")
+extern "C" { fn never_called(x: i32) -> i32 }
+
+fn unused() -> i32 { never_called(1) }
+
+// The C standard library is always available.
+extern "C" { fn sqrtf(x: f32) -> f32 }
+
+fn main() {
+    print(sqrtf(16.0))                        //> 4.0
+}

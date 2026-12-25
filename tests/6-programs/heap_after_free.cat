@@ -1,0 +1,17 @@
+import std.{print}
+
+struct Enemy { health: i32, target: ?*Enemy = .None }
+
+fn hit(e: *Enemy) {
+    e.health -= 1                             // debug stops: this memory was used after it was freed; it was allocated at heap_after_free.cat:11 and freed at heap_after_free.cat:14
+}
+
+fn main() {
+    let a: dyn Allocator = default()
+    let e = a.create(Enemy { health: 3 })
+    hit(e)
+    print(e.health)                           //> 2
+    a.free(e)
+    let other = a.create(Enemy { health: 5 })
+    hit(e)
+}

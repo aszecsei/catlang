@@ -1,0 +1,7 @@
+fn make() -> *i32 {
+    let a: dyn Allocator = default()
+    a.create(1)
+}
+let shared = make()                           // error: this value cannot be computed during compilation: it uses the heap (line 3)
+
+fn main() {}

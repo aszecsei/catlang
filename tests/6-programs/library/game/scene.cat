@@ -1,0 +1,17 @@
+import shapes.round.{Circle}
+import shapes.{Shape}
+
+struct Square { side: f32 }
+implement Shape for Square {
+    fn area(self) -> f32 { self.side * self.side }
+}
+
+fn total() -> f32 {
+    let shapes: [2]dyn const Shape = [&circle, &square]
+    var sum = 0.0
+    for s in shapes { sum += s.area() }
+    sum
+}
+
+let circle = Circle { radius: 2.0 }
+let square = Square { side: 1.7320508 }

@@ -1,0 +1,5 @@
+import enemies.{Enemy}
+
+let EXTRA = 1
+
+fn make() -> Enemy { Enemy.new("dragon") }

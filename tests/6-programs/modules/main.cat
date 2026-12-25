@@ -1,0 +1,56 @@
+import std.{print}
+import vec2.{Vec2, ORIGIN}
+import vec2
+import enemies
+import enemies.boss
+import levels.tools.{Grid, make_grid}
+import physics
+import physics.units.{gravity}
+
+struct Level { name: string, size: Vec2 }
+
+fn describe(level: Level) -> string { level.name }
+fn length(items: []const i32) -> usize { items.len() }   // the same name as a function in vec2
+
+fn main() {
+    let a = Vec2 { x: 3.0, y: 4.0 }
+    print(a.length())                       //> 5.0
+    print(vec2.length(a))                   //> 5.0
+    print(length([1, 2]))                   //> 2
+    print(a + ORIGIN)                       //> Vec2 { x: 3.0, y: 4.0 }
+    print(vec2.Vec2.zero() == ORIGIN)       //> true
+
+    var rat = enemies.Enemy.new("rat")
+    rat.hurt(3)
+    print(rat)                              //> Enemy { name: rat, health: 7 }
+    print(boss.make().name)                 //> dragon
+    print(enemies.count)                    //> 2
+    enemies.count += 1
+    print(enemies.count)                    //> 3
+
+    let level = Level { name: "cave", size: a }
+    print(describe(level))                  //> cave
+    print(tools_text())                     //> grid of 4
+
+    print(physics.fall(2.0))                //> 20.0
+    print(physics.units.gravity == gravity) //> true
+    print(physics.debug.trace())            //> step
+
+    match physics.units.kind(3) {
+        case physics.units.Kind.Heavy => print("heavy")   //> heavy
+        case .Light => print("light")
+    }
+    match 7 {
+        case physics.units.SEVEN => print("seven")        //> seven
+        default => print("other")
+    }
+
+    // A local name hides the module.
+    let physics = 5
+    print(physics + 1)                      //> 6
+}
+
+fn tools_text() -> string {
+    let grid: Grid<i32> = make_grid(4)
+    if grid.size == 4 { "grid of 4" } else { "?" }
+}

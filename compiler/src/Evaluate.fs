@@ -15,6 +15,9 @@ type Cell(value: Value) =
     /// compilation, but its contents are not.
     member val Owner: string = null with get, set
 
+    /// The text of a C string, if this is its first byte. The other bytes have no cells.
+    member val CText: string = null with get, set
+
 and [<NoEquality; NoComparison>] Value =
     | IntegerResult of bigint
     /// An f32 is stored as the f64 with the same value.
@@ -30,6 +33,7 @@ and [<NoEquality; NoComparison>] Value =
     | SliceResult of Cell[] * start: int * length: int
     /// A `dyn` value: a pointer, and the number of the table of functions.
     | DynResult of Cell * table: int
+    | FunctionResult of int
     /// Memory that is still `uninit`.
     | NotSet
 
@@ -232,6 +236,7 @@ type Evaluator(source: Source, maxSteps: int64) =
         match e.Kind with
         | Read v when v.IsGlobal -> this.Global e.Pos v
         | Read v -> variables[v.Id]
+        | Part({ Type = NamedStruct id }, _) when source.Layouts.Unions.Contains id.Id -> impossible e.Pos "it uses a field of an `extern union`"
         | Part(inner, index) ->
             let whole = this.Place inner
             if leaving.IsStaying then (cellsOf whole.Value)[index] else nowhere
@@ -423,6 +428,18 @@ type Evaluator(source: Source, maxSteps: int64) =
                 | NotSet when leaving.IsStaying -> impossible e.Pos "it reads memory that has no defined value"
                 | _ -> UnitResult
             | _ -> this.Then value (fun _ -> BoolResult true)
+        | Build parts when (match e.Type with NamedStruct id -> source.Layouts.Unions.Contains id.Id | _ -> false) ->
+            let id = (match e.Type with NamedStruct id -> id | _ -> failwith "this is a struct")
+
+            this.All (List.map snd parts) (fun values ->
+                let cells = source.Layouts.Struct id |> List.map (fun _ -> Cell NotSet) |> List.toArray
+                cells[fst parts.Head] <- Cell values.Head
+                Parts cells)
+        | CStringValue text ->
+            let bytes = System.Text.Encoding.UTF8.GetBytes text
+            PointerResult(Cell(IntegerResult(if bytes.Length = 0 then 0I else bigint (int bytes[0])), CText = text))
+        | FunctionPointer(id, _) -> FunctionResult id
+        | CallPointer _ -> impossible e.Pos "it calls a function through a C function pointer"
         | Build parts ->
             this.All (List.map snd parts) (fun values -> Parts(inOrder parts values))
         | BuildVariant(variant, parts) ->
@@ -620,6 +637,8 @@ type Evaluator(source: Source, maxSteps: int64) =
         match f.Body, f.Name, values with
         | Some _, ("core_print" | "core_print_part" | "core_print_error"), _ -> impossible pos "it prints"
         | None, "core_char", [ IntegerResult code ] -> CharResult(int code)
+        | None, _, _ when f.Linkage <> OnlyHere -> impossible pos $"it calls the C function `{f.Name}`"
+        | None, ("core_heap_alloc" | "core_heap_free" | "core_address"), _ -> impossible pos "it uses the heap"
         | None, _, _ -> impossible pos "it converts a value to text"
         | Some body, _, _ ->
             if depth >= maxDepth then impossible pos $"`{f.Name}` calls itself too deeply"
@@ -675,7 +694,7 @@ type Evaluator(source: Source, maxSteps: int64) =
             numberOf (this.Eval e))
 
     /// Computes the starting value of every global variable.
-    member this.Globals (globals: TypedGlobal list) (lineOf: Pos -> int) : Result<(Variable * Cell) list, Diagnostic list> =
+    member this.Globals (globals: TypedGlobal list) (lineOf: Pos -> Pos -> string) : Result<(Variable * Cell) list, Diagnostic list> =
         let errors = ResizeArray<Diagnostic>()
 
         let values =
@@ -687,6 +706,6 @@ type Evaluator(source: Source, maxSteps: int64) =
                   | Error(pos, reason) ->
                       errors.Add
                           { Pos = g.Start.Pos
-                            Message = $"this value cannot be computed during compilation: {reason} (line {lineOf pos})" } ]
+                            Message = $"this value cannot be computed during compilation: {reason} ({lineOf g.Start.Pos pos})" } ]
 
         if errors.Count = 0 then Ok values else Error(List.ofSeq errors)
