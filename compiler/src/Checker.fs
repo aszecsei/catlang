@@ -337,7 +337,7 @@ let rec private markFunctionValue (e: TypedExpr) : TypedExpr =
     | Select arms -> { e with Kind = Select(arms |> List.map (fun arm -> { arm with Body = markFunctionValue arm.Body })) }
     | _ -> e
 
-type private Checker(coreItems: Item list, program: Modules.Program, options: Options, lineOf: Pos -> Pos -> string) as this =
+type private Checker(coreItems: Item list, program: Modules.Program, options: Options, lineOf: Pos -> Pos -> string, warnings: ResizeArray<Diagnostic>) as this =
     let errors = ResizeArray<Diagnostic>()
     let functions = Dictionary<string, ResizeArray<Function>>()
     /// Every function of an `implement` block, by its name.
@@ -496,9 +496,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Failed d when not (errors.Contains d) -> errors.Add d
         | _ -> ()
 
+    let warn pos message =
+        let warning = { Pos = pos; Message = message }
+        if pos >= 0 && not (warnings.Contains warning) then warnings.Add warning
+
     /// Tries something that can fail, without reporting why.
     let succeeds attempt =
         let count = errors.Count
+        let warningCount = warnings.Count
 
         try
             try
@@ -507,6 +512,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 false
         finally
             errors.RemoveRange(count, errors.Count - count)
+            warnings.RemoveRange(warningCount, warnings.Count - warningCount)
 
     /// Does something while other type parameters and another `Self` are in scope.
     let withTypeNames names self (action: unit -> 'a) : 'a =
@@ -3050,6 +3056,27 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         { Id = id; Name = description; Args = enclosing }, isNew
 
+    /// Selects between functions that fit equally well. The one of the module that contains the call wins, or of the
+    /// nearest module around it.
+    member private _.Nearest pos name (tied: 'a list) (infoOf: 'a -> FunctionInfo) : 'a option =
+        let owner item = moduleAt (infoOf item).Name.Pos
+
+        program.Scopes.Around(moduleAt pos)
+        |> List.tryPick (fun path ->
+            match tied |> List.filter (fun item -> owner item = path) with
+            | [] -> None
+            | own -> Some(path, own))
+        |> function
+            | Some(path, [ own ]) ->
+                let place path = if path = "" then "the language" else $"the module `{path}`"
+
+                let others =
+                    tied |> List.map owner |> List.filter ((<>) path) |> List.distinct |> List.map place |> String.concat " and "
+
+                warn pos $"`{name}` could also be the one from {others}. This uses the one from {place path}, which is nearer"
+                Some own
+            | _ -> None
+
     /// A function as a value. `expected` are the types of the parameters that the context needs, as far as they are known.
     member private this.FunctionValue scope (e: Expr) (expected: Type option list option) : TypedExpr =
         let callee, stated =
@@ -3101,7 +3128,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 $" with the parameters ({types})"
             | _ -> ""
 
-        match candidates |> List.choose fit with
+        let fitting =
+            match candidates |> List.choose fit with
+            | (info, args) :: others as all when not others.IsEmpty ->
+                let types (info: FunctionInfo, args) = info.Parameters |> List.map (snd >> substitute args)
+
+                if others |> List.forall (fun other -> types other = types (info, args)) then
+                    this.Nearest e.Pos name all fst |> Option.map List.singleton |> Option.defaultValue all
+                else all
+            | all -> all
+
+        match fitting with
         | [ info, args ] ->
             let id, isNew = this.MadeType info.Id (info.TypeParameters |> List.map (substitute args)) [] $"the function `{name}`" []
 
@@ -3914,7 +3951,34 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                 List.forall2 fits (types a) (types b)
 
-            match applicable, applicable |> List.filter (fun f -> applicable |> List.forall (isMoreSpecific f)) with
+            let best =
+                match applicable |> List.filter (fun f -> applicable |> List.forall (isMoreSpecific f)) with
+                | [ one ] -> [ one ]
+                | _ ->
+                    // A function does not take part in a tie if another one is more specific.
+                    let isBeaten f = applicable |> List.exists (fun g -> isMoreSpecific g f && not (isMoreSpecific f g))
+
+                    /// Whether the block of one method is for fewer types than the block of another one that is otherwise equal.
+                    let hasNarrowerBlock (a: Form, _) (b: Form, _) =
+                        let covers (wide: FunctionInfo) (narrow: FunctionInfo) =
+                            match wide.Owner, narrow.Owner with
+                            | Some pattern, Some t ->
+                                let found = Dictionary()
+                                learn (wide.TypeParameters |> List.map idOf |> set) found pattern t
+                                substitute (found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq) pattern = t
+                            | _ -> false
+
+                        let a, b = a.Candidate.Info, b.Candidate.Info
+                        covers b a && not (covers a b)
+
+                    let isBeaten f = isBeaten f || applicable |> List.exists (fun g -> isMoreSpecific g f && hasNarrowerBlock g f)
+
+                    match applicable |> List.filter (isBeaten >> not) with
+                    | [ one ] when applicable |> List.forall (isMoreSpecific one) -> [ one ]
+                    | _ :: _ :: _ as tied -> this.Nearest pos name tied (fun (form, _) -> form.Candidate.Info) |> Option.toList
+                    | _ -> []
+
+            match applicable, best with
             | _, [ form, typeArgs ] ->
                 List.zip3 form.Wanted args known
                 |> List.map (fun (t, arg, known) ->
@@ -5085,6 +5149,6 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 failed ()
 
 /// `coreItems` are the declarations of `core.cat`. `lineOf` describes the line of the second position, for a message about the
-/// first one.
-let check (options: Options) lineOf (coreItems: Item list) (program: Modules.Program) : Result<TypedProgram, Diagnostic list> =
-    Checker(coreItems, program, options, lineOf).Run()
+/// first one. `warnings` receives what is not a mistake, but might not be what the programmer means.
+let check (options: Options) lineOf warnings (coreItems: Item list) (program: Modules.Program) : Result<TypedProgram, Diagnostic list> =
+    Checker(coreItems, program, options, lineOf, warnings).Run()

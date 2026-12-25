@@ -1,0 +1,17 @@
+import std.{print}
+
+struct Bag<T> { item: T }
+
+implement<T> T { fn kind(self) -> string { "anything" } }
+implement<T> Bag<T> { fn kind(self) -> string { "a bag" } }
+implement Bag<i32> { fn kind(self) -> string { "a bag with a number" } }
+implement<I: Iterator> I { fn walk(self) -> string { "any iterator" } }
+implement core_Chars { fn walk(self) -> string { "characters" } }
+
+fn main() {
+    print(true.kind())                        //> anything
+    print(Bag { item: true }.kind())          //> a bag
+    print(Bag { item: 1 }.kind())             //> a bag with a number
+    print((0..3).iter().walk())               //> any iterator
+    print("abc".chars().walk())               //> characters
+}

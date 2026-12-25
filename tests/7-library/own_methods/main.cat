@@ -1,0 +1,44 @@
+import std.{print}
+import extras
+
+implement<I: Iterator> I {
+    fn count(self) -> usize { 1000 }
+    // A literal is an i32, so this accepts one better than the method of `std`, which needs a usize.
+    fn skip(self, amount: i32) -> i32 { amount }
+}
+implement string { fn trim(self) -> string { "mine" } }
+
+// This is more specific than the method of `std`, so there is no tie.
+implement core_Chars { fn enumerate(self) -> string { "chars" } }
+
+module inner {
+    import std.{print}
+
+    fn from_outside() { print((0..3).iter().count()) }  // warning: This uses the one from the module `main`
+
+    module deep {
+        import std.{print}
+        implement<I: Iterator> I { fn count(self) -> usize { 7 } }
+        fn show() { print((0..3).iter().count()) }  // warning: from the module `main` and the module `std`. This uses the one from the module `main.inner.deep`
+    }
+}
+
+fn main() {
+    print((0..3).iter().count())              // warning: `count` could also be the one from the module `std`. This uses the one from the module `main`, which is nearer
+    print(" a ".trim())                       // warning: `trim` could also be
+    print((0..3).iter().skip(5))
+    print("abc".chars().enumerate())
+    print(extras.count_in_extras())
+    let words = ["a", "b"]
+    print(words[..].iter().map(string.trim).fold(0, (n, s) => n + s.bytes().len() as! i32))  // warning: `trim` could also be
+    inner.from_outside()
+    inner.deep.show()
+    //> 1000
+    //> mine
+    //> 5
+    //> chars
+    //> 3
+    //> 8
+    //> 1000
+    //> 7
+}

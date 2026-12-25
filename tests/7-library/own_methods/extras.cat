@@ -1,0 +1,3 @@
+import std
+
+fn count_in_extras() -> usize { (0..3).iter().count() }

@@ -38,7 +38,7 @@ let private lineOf (src: string) (pos: Pos) = 1 + (src.AsSpan(0, max 0 (min pos 
 /// The file that contains a position. The start of the program stands for a mistake that has no place.
 let private fileOf (files: Modules.SourceFile list) pos = files |> List.findBack (fun f -> f.Start <= pos)
 
-let private report (files: Modules.SourceFile list) (diagnostics: Diagnostic list) =
+let private reportAs (kind: string) (files: Modules.SourceFile list) (diagnostics: Diagnostic list) =
     for d in diagnostics do
         if d.Pos < 0 then failwith $"mistake at {d.Pos} from the end of core.cat: {d.Message}"
         let file = fileOf files d.Pos
@@ -47,9 +47,11 @@ let private report (files: Modules.SourceFile list) (diagnostics: Diagnostic lis
         let start = if pos = 0 then 0 else src.LastIndexOf('\n', pos - 1) + 1
         let stop = match src.IndexOf('\n', pos) with -1 -> src.Length | i -> i
         let marker = String.map (fun c -> if c = '\t' then '\t' else ' ') (src.Substring(start, pos - start))
-        eprintfn $"{path}:{lineOf src pos}:{pos - start + 1}: error: {Modules.readable d.Message}"
+        eprintfn $"{path}:{lineOf src pos}:{pos - start + 1}: {kind}: {Modules.readable d.Message}"
         eprintfn $"    {src.Substring(start, stop - start)}"
         eprintfn $"    {marker}^"
+
+let private report = reportAs "error"
 
 let private codeBlocks (markdown: string) =
     Regex.Matches(markdown, @"(?ms)^```(\w*)\n(.*?)^```")
@@ -141,8 +143,10 @@ let private compile command (arguments: string list) (path: string) (output: str
             let path = file.ShortPath.Replace("\\", "/").Replace("\"", "\\\"")
             $"\"{path}:{lineOf file.Text (pos - file.Start)}\""
 
+    let warnings = ResizeArray<Diagnostic>()
+
     let result =
-            Checker.check options describe coreItems loaded
+            Checker.check options describe warnings coreItems loaded
             |> Result.bind (fun program ->
                 let functions = program.Functions |> List.map (fun f -> f.Id, f) |> dict
                 let tables = List.toArray program.Tables
@@ -156,6 +160,8 @@ let private compile command (arguments: string list) (path: string) (output: str
 
                 Evaluate.Evaluator(source, options.EvaluationSteps).Globals program.Globals describe
                 |> Result.map (fun globals -> program, globals))
+
+    reportAs "warning" files (warnings |> Seq.sortBy _.Pos |> Seq.toList)
 
     match result with
     | Error diagnostics ->

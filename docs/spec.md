@@ -458,6 +458,18 @@ player.damage(5)         // error: could mean either one
 player.entity.damage(5)  // the method of Entity
 ```
 
+A tie between methods of different modules is not always an error. A method that is declared in the module of the call wins, and otherwise one from the nearest module around it. The compiler then gives a warning, which names the modules of the other methods:
+
+```
+import std.{print}
+
+implement<I: Iterator> I { fn count(self) -> usize { ... } }
+
+enemies.iter().count()  // warning: std has a method count too; this uses the one above
+```
+
+If all the methods are imported, the tie remains a compile error.
+
 #### Qualified Calls
 
 A method can also be called through the name of its type or of its interface. `self` is then an ordinary first argument:
@@ -2452,6 +2464,10 @@ Because a `match` must cover every value, adding a variant to a union produces a
 ### Methods belong to types
 
 Dot notation says that an operation belongs to a particular type or value. Only functions in an `implement` block can be called with it. `Vector3.lerp(a, b, t)` and `a.dot(b)` read differently, and the difference carries meaning: the first is an operation that the type provides, and the second is something done with `a`. If any function could be called with a dot, the notation would no longer say where the operation belongs. The cost is that methods and other functions are separate concepts.
+
+### A module's own methods win
+
+A module brings the methods of every module that it imports into scope, and a library can gain a method in a later version. If that caused an error, adding a method to a library could stop programs that already have one with the same name. The nearer method wins, as a name in an inner module hides one in an outer module. The cost is that the same call can mean different things in two modules, so the compiler gives a warning. Giving the method another name removes it.
 
 ### Extension through interfaces
 

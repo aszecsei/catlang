@@ -64,6 +64,7 @@ A test is a CatLang program in `tests/`, in the folder of the stage that it belo
 | --- | --- |
 | `//> 42` | the program prints this line |
 | `// error: is fixed` | the compiler reports a mistake on this line, with this text in the message |
+| `// warning: could also be` | the compiler reports a warning on this line, with this text in the message |
 | `// stops: division by zero` | the program stops on this line, with this text in the message |
 | `// debug stops: already freed` | the same, but only a debug build detects the mistake, so the release build does not run |
 | `// leaks: 1 allocation` | a debug build reports memory from this line that is never freed |
@@ -72,4 +73,4 @@ A test is a CatLang program in `tests/`, in the folder of the stage that it belo
 
 A folder with a file `main.cat` is one program. `{dir}` in its options stands for the folder. `{temp}` in the options of any program stands for a new folder that is deleted afterwards. If it contains C files, the program can use them with `@link("native")`.
 
-A program with mistakes must have exactly the ones in its comments. Every other program runs in a debug build and in a release build. The tests also parse `examples/` and the code blocks in `docs/`.
+A program with mistakes or warnings must have exactly the ones in its comments. Every other program runs in a debug build and in a release build. The tests also parse `examples/` and the code blocks in `docs/`.

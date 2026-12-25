@@ -4,6 +4,7 @@ Comments in a program say what must happen:
 
     //> text             the program prints this line; they are compared in order
     // error: text       the compiler reports a mistake on this line that contains the text
+    // warning: text     the compiler reports a warning on this line that contains the text
     // stops: text       the program stops at this line, with a message that contains the text
     // debug stops: text the same, but only a debug build detects the mistake, so the release build does not run
     // leaks: text       a debug build reports memory from this line that is never freed
@@ -14,7 +15,7 @@ A folder with a file `main.cat` is one program, and its other files can have com
 for the folder, and `{temp}` for a new folder that is deleted afterwards. If the folder contains C files, the program
 can use them with `@link("native")`.
 
-A program with an `error` comment must have exactly those mistakes. Every other program runs twice: in a debug build and
+A program must have exactly the warnings in its comments. One with an `error` comment must have exactly those mistakes. Every other program runs twice: in a debug build and
 in a release build.
 
 Usage: python tools/run_tests.py [part of a path ...]
@@ -58,21 +59,29 @@ def build_native(sources, folder):
     subprocess.run(["llvm-ar", "rcs", str(library), *map(str, objects)], check=True)
 
 
-def check_errors(path, options, errors):
-    code, _, stderr = run("dotnet", CATC, "check", path, *options)
-    found = [((Path(m[1]).name, int(m[2])), m[3]) for m in re.finditer(r"^(.*?):(\d+):\d+: error: (.*)$", stderr, re.M)]
-    problems = [f"{place(n)}: missing error: {text}" for n, text in errors
+def compare_reports(kind, stderr, expected):
+    """The differences between the errors or warnings of the compiler and the ones in the comments."""
+    found = [((Path(m[1]).name, int(m[2])), m[3])
+             for m in re.finditer(rf"^(.*?):(\d+):\d+: {kind}: (.*)$", stderr, re.M)]
+    problems = [f"{place(n)}: missing {kind}: {text}" for n, text in expected
                 if not any(line == n and text in message for line, message in found)]
-    lines = {n for n, _ in errors}
-    problems += [f"{place(n)}: unexpected error: {message}" for n, message in found if n not in lines]
+    lines = {n for n, _ in expected}
+    return problems + [f"{place(n)}: unexpected {kind}: {message}" for n, message in found if n not in lines]
+
+
+def check_errors(path, options, errors, warnings):
+    code, _, stderr = run("dotnet", CATC, "check", path, *options)
+    problems = compare_reports("error", stderr, errors) + compare_reports("warning", stderr, warnings)
     if code != 1:
         problems.append(f"the compiler ended with {code}: {stderr.strip()[:300]}")
     return problems
 
 
-def check_run(path, options, printed, stops, fails, leaks=()):
+def check_run(path, options, printed, stops, fails, warnings, leaks=()):
     code, stdout, stderr = run("dotnet", CATC, "run", path, *options)
-    problems = []
+    problems = compare_reports("warning", stderr, warnings)
+    # The rest of the output is from the program. A warning also shows its line and a marker.
+    stderr = re.sub(r"^.*?:\d+:\d+: warning: .*\r?\n.*\r?\n.*\r?\n", "", stderr, flags=re.M)
     if stdout != "".join(text + "\n" for _, text in printed):
         problems.append(f"printed:\n{stdout}")
     if stops:
@@ -112,14 +121,15 @@ def test(path):
 
 def check(path, lines, options, errors):
     try:
+        warnings = marked(lines, "warning:")
         if errors:
-            return check_errors(path, options, errors)
+            return check_errors(path, options, errors, warnings)
         printed, stops, fails = marked(lines, ">"), marked(lines, "stops:"), marked(lines, "fails:")
         debug_stops, leaks = marked(lines, "debug stops:"), marked(lines, "leaks:")
-        problems = [f"debug build: {problem}" for problem in check_run(path, options, printed, stops or debug_stops, fails, leaks)]
+        problems = [f"debug build: {problem}" for problem in check_run(path, options, printed, stops or debug_stops, fails, warnings, leaks)]
         # What a release build does after a mistake that only a debug build detects is undefined.
         if not debug_stops:
-            problems += [f"release build: {problem}" for problem in check_run(path, ["--release"] + options, printed, stops, fails)]
+            problems += [f"release build: {problem}" for problem in check_run(path, ["--release"] + options, printed, stops, fails, warnings)]
         return problems
     except subprocess.TimeoutExpired:
         return [f"took longer than {SECONDS} seconds"]

@@ -50,6 +50,8 @@ type Scopes =
       /// The modules whose methods and interfaces can be used in a module: itself, the ones around it, and the ones that
       /// they import.
       Visible: string -> Set<string>
+      /// A module and the ones around it in the same file, from the inside out.
+      Around: string -> string list
       /// Whether code in the first module can use what is private in the second one.
       CanUsePrivate: string -> string -> bool }
 
@@ -767,6 +769,11 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
                 | Some(_, _, path) -> path
                 | None -> ""
           Visible = find
+          Around =
+            fun path ->
+                match modules.TryGetValue path with
+                | true, Some m -> List.unfold (Option.map (fun (m: Module) -> m.Path, m.Parent)) (Some m)
+                | _ -> []
           CanUsePrivate = this.CanUsePrivate }
 
 /// Loads a program. `path` is a file, or a folder that contains the whole program. A program that starts with a file consists
