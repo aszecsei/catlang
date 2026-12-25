@@ -4,6 +4,24 @@ The standard library is the library `std`. It is written in CatLang, and has no 
 
 This document is a draft. Every part of it can still change. Functions are shown without their bodies.
 
+## Scope
+
+The library covers what programs of any kind need:
+
+| Area | Contents |
+| --- | --- |
+| Iterators | functions for every iterator |
+| Collections | `List`, a hash map, a hash set |
+| Memory | `Arena`, and a pool for values of one size |
+| Text | parsing, splitting, and `StringBuilder` |
+| System | files, printing, command-line arguments, time |
+| Threads | threads and locks |
+| Numbers | math functions, random numbers, `OrderedFloat` |
+
+Vectors, matrices, quaternions, and colors are not part of `std`. A second library that is provided with the language contains them, so that game libraries can share these types, and programs that do not need them do not depend on them. It has its own document.
+
+Windows, graphics, sound, and input are left to other libraries, because they change quickly and differ between platforms.
+
 ## Conventions
 
 - A type that allocates takes an allocator when it is created, stores it, and has a function `free`. The allocator parameter defaults to `default()`.
@@ -114,6 +132,56 @@ An index that is not less than `len` stops the program. A list uses the same ite
 
 `items` has two versions. A list that can be changed gives a slice that can be changed, because `*Self` is more specific than `*const Self`.
 
+### HashMap
+
+`HashMap<K, V>` stores values by key. `[]` gives an option, which is `.None` if the key is missing. Assignment to `[]` adds the key or replaces its value.
+
+```
+struct HashMap<K: Hash + Equal, V> { ... }
+
+implement<K: Hash + Equal, V> HashMap<K, V> {
+    fn init(a: dyn Allocator = default()) -> HashMap<K, V>
+    fn free(self: *Self)
+
+    fn len(self: *const Self) -> usize
+    fn contains(self: *const Self, key: K) -> bool
+    fn get_ref(self: *Self, key: K) -> ?*V
+    fn get_ref(self: *const Self, key: K) -> ?*const V
+
+    fn get_or_add(self: *Self, key: K, value: V) -> *V
+    fn remove(self: *Self, key: K) -> ?V
+    fn clear(self: *Self)
+}
+
+implement<K: Hash + Equal, V> Lookup<K> for HashMap<K, V> {
+    type Element = V
+    fn lookup(self: *const Self, key: K) -> ?V
+}
+implement<K: Hash + Equal, V> Store<K> for HashMap<K, V> {
+    type Element = V
+    fn set(self: *Self, key: K, value: V)
+}
+```
+
+`get_ref` gives a pointer to a value, so that it can be changed in place. `get_or_add` adds the key with the given value if it is missing, and gives a pointer to the value in either case:
+
+```
+var scores = HashMap<string, i32>.init()
+defer scores.free()
+
+scores["Tom"] = 3
+*scores.get_or_add("Tom", 0) += 1
+print(scores["Tom"] ?? 0)          // 4
+```
+
+Adding a key can move every value, and pointers to them then dangle. A key that is a `string` or a slice is not copied, so its text must stay alive as long as the key is in the map.
+
+`for (key, value) in scores` goes through the entries. Their order is not defined.
+
+### HashSet
+
+`HashSet<T>` stores each value at most once. It has the functions `init`, `free`, `len`, `contains`, `add`, `remove`, and `clear`, and `T` must implement `Hash` and `Equal`.
+
 ## Memory
 
 ### Arena
@@ -158,6 +226,42 @@ implement i32 { fn parse(text: string) -> ?i32 }
 ```
 
 None of these allocate. The strings that they return are parts of the original text, and dangle when it is freed. The other numeric types have `parse` too.
+
+### StringBuilder
+
+A `string` refers to text that is stored somewhere else. A `StringBuilder` owns its memory, and builds text piece by piece:
+
+```
+struct StringBuilder { ... }
+
+implement StringBuilder {
+    fn init(a: dyn Allocator = default()) -> StringBuilder
+    fn free(self: *Self)
+
+    fn len(self: *const Self) -> usize
+    fn text(self: *const Self) -> string
+    fn clear(self: *Self)
+}
+
+implement Writer for StringBuilder {
+    fn write(self: *Self, text: string)
+}
+```
+
+`write` adds text to the end. Because `StringBuilder` implements `Writer`, any value that implements `Display` can be written to it, including an f-string:
+
+```
+var line = StringBuilder.init()
+defer line.free()
+
+line.write("Score: ")
+f"{score}, lives: {lives}".display(&line)
+draw_text(line.text())
+```
+
+`len` is the length in bytes. `text` does not copy: the `string` that it returns dangles when more text is written, or when the builder is cleared or freed. `clear` removes the text and keeps the memory, so one builder can be used again in every frame.
+
+Functions take a `string`, and not a `StringBuilder`. There is no automatic conversion between them, so `text()` shows where a reference to the builder's memory is made.
 
 ## Files
 

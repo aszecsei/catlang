@@ -1822,7 +1822,7 @@ let next = position.add(velocity.mul(dt))
 
 A type can implement the interface of an operator several times, for different types of the other operand. The operand types select the implementation, as they do for any [overloaded function](#function-overloading).
 
-A program cannot define new operators, or change what an operator does for the built-in numeric types. The operators `&&`, `||`, `??`, and assignment have no interfaces, because they control what is evaluated or stored. `a += b` means `a = a + b`, and the other compound assignments follow the same pattern.
+A program cannot define new operators, or change what an operator does for the built-in numeric types. The operators `&&`, `||`, `??`, and assignment have no interfaces, because they control what is evaluated or stored. The one exception is assignment to an element, such as `x[key] = value` (see [Indexing](#indexing)). `a += b` means `a = a + b`, and the other compound assignments follow the same pattern.
 
 #### Precedence
 
@@ -1849,7 +1849,9 @@ Bitwise operators apply before comparisons, so `flags & MASK == 0` means `(flags
 
 #### Indexing
 
-A type supports indexing with `[]` by implementing one or both of these interfaces:
+A type supports `[]` in one of two ways, which depend on whether an element that is not there is a mistake or an ordinary result.
+
+If it is a mistake, as in a grid or a list, the type implements one or both of these interfaces:
 
 ```
 interface Index<Key> {
@@ -1865,6 +1867,48 @@ interface IndexConst<Key> {
 `grid[key]` means `*grid.index(key)` if `grid` can be changed and its type implements `Index`. Otherwise it means `*grid.index_const(key)`. Because the functions return a pointer, `grid[key]` can be read, and through `Index` it can also be assigned.
 
 The type parameter `Key` allows a type to have several kinds of index. For example, a grid can implement `Index<(usize, usize)>` and be used as `grid[(x, y)]`. The implementation is responsible for checking that the key is valid.
+
+If a missing element is an ordinary result, as in a hash map, the type implements `Lookup`:
+
+```
+interface Lookup<Key> {
+    type Element
+    fn lookup(self: *const Self, key: Key) -> ?Self.Element
+}
+```
+
+`scores[key]` then means `scores.lookup(key)`. The result is an option that holds a copy of the element, so the usual [shorthands](#unwrapping) apply:
+
+```
+let a = scores["Tom"] ?? 0
+let b = scores["Tom"]!
+scores["Tom"] += 1          // error: a ?i32 and an i32 cannot be added
+```
+
+A type that supports `Lookup` can also implement `Store`, which gives a meaning to assignment:
+
+```
+interface Store<Key> {
+    type Element
+    fn set(self: *Self, key: Key, value: Self.Element)
+}
+```
+
+`scores[key] = value` then means `scores.set(key, value)`. For a hash map, this adds the key or replaces its value. `scores["Tom"] += 1` is still an error, because it means `scores["Tom"] = scores["Tom"] + 1`.
+
+A type can implement several of these interfaces. The type of the key selects the function, as it does for any [overloaded function](#function-overloading). A read chooses between `lookup` and `index` (or `index_const`), and an assignment chooses between `set` and `index`. A tie is a compile error where `[]` is used, and the program can call the function by name instead:
+
+```
+implement<K, V> Lookup<K> for OrderedMap<K, V> { ... }      // by key
+implement<K, V> Index<usize> for OrderedMap<K, V> { ... }   // by position
+
+names["Tom"]    // names is an OrderedMap<string, i32>: uses lookup
+names[0]        // uses index
+
+ids[0]          // error: ids is an OrderedMap<usize, i32>, so both match
+ids.lookup(0)   // allowed
+*ids.index(0)   // allowed
+```
 
 Indexing of arrays and slices is built in.
 
@@ -2329,6 +2373,14 @@ If the element type of an iterator were a type parameter, one type could impleme
 ### Two versions for access
 
 A type that gives out pointers to its contents declares one function for changing them and one for reading them. A single function that covers both would need a new kind of type in its signature. The cost is some repetition, mostly in libraries that define collections.
+
+### Two meanings of indexing
+
+An index outside a list is almost always a bug, while a key that is missing from a hash map is an ordinary case. `[]` therefore gives an element of a list, and an option for a hash map. The type of the result makes the program handle a missing key, and nothing is added to a hash map by reading it. The cost is that the meaning of `[]` depends on the type.
+
+Assignment to a missing key adds it, because the program has asked for the value to be stored. The cost is that `=` after `[]` can be a function call, which can allocate memory.
+
+A type that supports both meanings follows the rule for overloaded functions. A ban on such types would be a separate rule, and would reject a generic type such as `OrderedMap<K, V>` because of the one key type that is ambiguous. The cost is that the conflict is found where `[]` is used, not where the type is defined.
 
 ### Strings as views
 
