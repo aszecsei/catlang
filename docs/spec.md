@@ -43,6 +43,10 @@ A statement continues on the next line if either of these is true:
 - The statement is incomplete at the end of the line. For example, a `(` or `[` is still open, or the line ends with a binary operator.
 - The next line starts with something that cannot begin a statement, such as `.`, `&&`, `/`, or `else`.
 
+`case` and `default` are different: at the start of a line in a `match`, they always end the arm above and start a new one.
+
+The innermost open bracket decides whether the end of a line matters. Inside `(` or `[` it does not, but inside a `{` that is nested in them, statements end at the end of the line as usual.
+
 ```
 let nearby = enemies.iter()
     .filter(e => e.is_alive())  // continues: "." cannot begin a statement
@@ -111,7 +115,7 @@ let hit = physics.raycast(origin, Vector3.up())
 
 Modules can import each other in a circle.
 
-Importing a module also brings the methods of its anonymous interfaces into scope (see [Extending Types](#extending-types)). Implementations of named interfaces do not have to be imported, because they apply in the whole program. To call the function of a named interface with dot notation, the interface itself must be in scope.
+The methods that are declared in an anonymous block in the same module as their type are always available, wherever a value of the type is used. Importing a module also brings the methods that it adds to types of other modules into scope (see [Extending Types](#extending-types)). Implementations of named interfaces do not have to be imported, because they apply in the whole program. To call the function of a named interface with dot notation, the interface itself must be in scope.
 
 ### Folders
 
@@ -314,6 +318,8 @@ struct Enemy {
 let a = Enemy { position: spawn_point }  // health and target use their defaults
 let b = Enemy { health: 50 }             // error: position has no value
 ```
+
+The fields of a struct definition, the variants of an enum, and the fields of a struct value are separated by commas or by the end of a line. A comma after the last one is allowed.
 
 The default value of a field is evaluated each time a struct value is created without that field.
 
@@ -552,7 +558,7 @@ print(f"Score: {score}, lives: {lives}")
 let title = f"Level {n}".to_string(a)  // a is an allocator
 ```
 
-A formatted literal is not a `string`. It is a value that holds the text and a copy of the value of each expression, in the same way that a [closure](#closures) holds its captures. Creating one does not allocate memory. It implements `Display`, the interface for conversion to text, and the text is produced only when the value is printed or converted.
+A formatted literal is not a `string`. It is a value that holds the text and a copy of the value of each expression, in the same way that a [closure](#closures) holds its captures. Creating one does not allocate memory. It implements `Display`, the [interface for conversion to text](#automatic-implementations), and the text is produced only when the value is printed or converted.
 
 The type of each expression must implement `Display`. In a formatted literal, `{{` and `}}` stand for single braces. In an ordinary string, braces have no special meaning.
 
@@ -568,6 +574,8 @@ A format can follow the expression after a colon:
 | `8` | minimum width | `f"{42:8}"` | 42, filled with spaces to 8 characters |
 | `08` | minimum width, filled with zeros | `f"{42:08}"` | `00000042` |
 | `<8` `>8` `^8` | minimum width, aligned left, right, or centered | `f"{name:<8}"` | the name, followed by spaces |
+
+Formats apply only to numbers, strings, and characters.
 
 ### Discriminated Unions
 
@@ -697,7 +705,7 @@ A shared copy finds the functions of an interface in a table, as a `dyn` value d
 
 ### Interfaces
 
-An interface declares a set of functions that a type can implement. A type implements an interface only through an explicit declaration. Having functions with matching names and signatures is not enough.
+An interface declares a set of functions that a type can implement. A declared type implements an interface only through an explicit declaration. Having functions with matching names and signatures is not enough.
 
 ```
 interface Comparable {
@@ -757,7 +765,7 @@ position.to_screen(camera)
 
 An anonymous interface has no name, so it cannot be used as a requirement on a type parameter or with `dyn`. In every other way it follows the same rules as a named interface.
 
-An anonymous interface comes into scope when the module that declares it is imported.
+If an anonymous block is in the same module as the type, its methods are always in scope. Otherwise they come into scope when the module that declares the block is imported.
 
 #### Automatic Implementations
 
@@ -781,6 +789,29 @@ implement Equal for Entity {  // written by hand
 
 The type of every field must implement the interface, except that `Default` does not require this of a field that has a default value. Otherwise the request is a compile error. For an enum, the automatic `Default` is the first variant that is declared. If that variant carries data, the type of each value in it must implement `Default`, or have a default value if it is a named field. For an enum, two values are equal if they hold the same variant and its contents are equal. A variant that is declared earlier is ordered before one that is declared later.
 
+`Display` and `Hash` pass their result on piece by piece, so an implementation does not allocate memory:
+
+```
+interface Display { fn display(self: *const Self, out: dyn Writer) }
+interface Writer { fn write(self: *Self, text: string) }
+
+interface Hash { fn hash(self: *const Self, hasher: dyn Hasher) }
+interface Hasher { fn write_bytes(self: *Self, bytes: []const u8) }
+```
+
+For example, an implementation of `Display` can use a formatted literal:
+
+```
+implement Display for LevelError {
+    fn display(self: *const Self, out: dyn Writer) {
+        match *self {
+            case .NoCat => out.write("the level has no cat")
+            case .BadLine(n) => f"line {n} is not valid".display(out)
+        }
+    }
+}
+```
+
 A type that does not implement `Equal` cannot be compared with `==`, and a type that does not implement `Comparable` cannot be ordered. `a != b` always means the opposite of `a == b`.
 
 The built-in types implement `Equal`. Numbers are compared by value, strings by their text, and pointers by address. Slices are compared by their contents, so the time that a comparison takes depends on their length.
@@ -788,6 +819,17 @@ The built-in types implement `Equal`. Numbers are compared by value, strings by 
 The operators `==` and `<` on floating-point types follow the IEEE 754 standard. In particular, a value that is not a number (NaN) is not equal to itself. `Comparable.compare` orders NaN after every other value, so that sorting always has a defined result.
 
 Floating-point types do not implement `Hash`, so a struct with a floating-point field cannot request it. The standard library provides `OrderedFloat`, a type that holds a floating-point value and can be compared and hashed consistently.
+
+#### Implementations Without a Declaration
+
+The compiler provides some implementations for types that have no declaration of their own:
+
+- Functions and closures implement the [function type](#function-types) that matches them.
+- A [tuple](#tuples) implements the interfaces listed there, if all of its elements do.
+- A [type join](#type-joins) implements an interface if all of its types do, and if every function of the interface can be called through a `dyn` value. A call uses the implementation of the type that the value holds.
+- A [`dyn` value](#interface-values) implements its own interface under the condition given there.
+
+Every other implementation must be declared.
 
 #### Where Implementations Are Declared
 
@@ -920,7 +962,7 @@ var handlers: List<dyn fn(Event)>                            // chosen at runtim
 
 As with any interface, a function type can state a requirement on a type parameter or be used with `dyn`, and it is not the type of a value on its own.
 
-The compiler provides the implementations of function types. This is the one exception to the rule that a type implements an interface only through an explicit declaration.
+The compiler provides the implementations of function types (see [Implementations Without a Declaration](#implementations-without-a-declaration)).
 
 #### Capture Mode
 
@@ -1395,9 +1437,24 @@ for p in paths { save(p) }      // error: the Result of save is not used
 for p in paths { _ = save(p) }  // allowed
 ```
 
+#### Conversion of Branches
+
+If the context expects a type, the value of each branch of an `if` and each arm of a `match` converts to that type separately. The branches do not have to have the same type before the conversion:
+
+```
+fn finish(cat: ?Cat) -> Result<Level, LevelError> {
+    match cat {
+        case .Some(c) => Level { cat: c }  // converts to .Ok
+        case .None => .Err(.NoCat)
+    }
+}
+```
+
+If the context does not expect a type, there must be one branch whose type all of the others convert to, and that is the type of the expression.
+
 ### If
 
-`if` is an expression. Its value is the value of the branch that runs, and all branches must have compatible types. The value of an `if` without an `else` is `()`. Its block ends with an implicit `()` (see [Blocks](#blocks)).
+`if` is an expression. Its value is the value of the branch that runs, and the branches convert to one type (see [Conversion of Branches](#conversion-of-branches)). The value of an `if` without an `else` is `()`. Its block ends with an implicit `()` (see [Blocks](#blocks)).
 
 #### Braces After a Condition
 
@@ -1416,7 +1473,7 @@ let speed = if sprinting { 10.0 } else { 5.0 }
 
 ### Match
 
-`match` compares a value with a series of patterns, and evaluates the arm whose pattern matches. It is an expression, and its value is the value of that arm. All arms must have compatible types.
+`match` compares a value with a series of patterns, and evaluates the arm whose pattern matches. It is an expression, and its value is the value of that arm. The arms convert to one type (see [Conversion of Branches](#conversion-of-branches)).
 
 ```
 let damage = match weapon {
@@ -1428,7 +1485,18 @@ let damage = match weapon {
 
 Each arm starts with `case` and a pattern, or is a `default` arm.
 
-In a pattern, a variant is written with its type or with a leading `.`. A bare name is a new variable, which matches any value and holds it.
+In a pattern, a variant is written with its type or with a leading `.`. A bare name is a new variable, which matches any value and holds a fixed copy of it.
+
+With `&` before the name, the variable is a pointer to the matched value instead, as in a [`for` loop](#loops). This makes it possible to change a value inside an enum:
+
+```
+match mouse.state {
+    case .Wandering { remaining: &left } => { *left -= dt }
+    default => {}
+}
+```
+
+The matched expression must then be something that has an address, such as a variable or a field. If it cannot be changed, `&left` gives a pointer to a constant. If the program stores a different variant in the matched value, the pointer must not be used any more.
 
 A range is a pattern that matches every value in the range:
 
@@ -2136,6 +2204,14 @@ Parentheses around every condition would remove the need for a rule about braces
 ### One form for casts
 
 Every cast that can fail gives an option, so the usual ways to handle a missing value apply to it, and `as!` is short for the most common one. Pointer casts use the same form. The cost is that a pointer cast can succeed and still be wrong, because the program cannot check what the memory holds. Pointer arithmetic uses named functions, so that it does not look like ordinary arithmetic, and slices remain the easier choice.
+
+### Pointers in patterns
+
+Captured variables, loop variables, and names in patterns follow one rule: they are copies, and `&` gives a reference. Without it, changing one value inside an enum would require building the whole value again.
+
+### Methods travel with their type
+
+A value can reach a module that never imports the module of its type, for example as a field of another struct. Its own methods are always available, so that the program does not need an import only to call them. Methods that another module adds still need an import, because the program must choose to use them.
 
 ### Strings as views
 

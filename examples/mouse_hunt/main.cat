@@ -1,0 +1,55 @@
+import std.{Arena, IoError}
+import entities.{Drawable, WIDTH, HEIGHT, draw_all}
+import level.{Level, LevelError, load_level}
+import raylib
+import raylib.{Color}
+
+let INK = Color { r: 30, g: 30, b: 40 }
+let PAPER = Color { r: 245, g: 240, b: 230 }
+
+global var total_catches: u32 = 0
+
+fn main() -> Result<(), IoError | LevelError> {
+    var level = load_level("levels/garden.txt")?
+    defer level.mice.free()
+
+    var frame = Arena.init(64 * 1024)
+    defer frame.free_all()
+
+    raylib.InitWindow(WIDTH, HEIGHT, c"Mouse Hunt")
+    defer raylib.CloseWindow()
+    raylib.SetTargetFPS(60)
+
+    while !raylib.WindowShouldClose() && level.mice.len() > 0 {
+        update(&level, raylib.GetFrameTime())
+        draw(&level, &frame)
+        frame.reset()
+    }
+
+    print(f"Caught {total_catches} mice")
+}
+
+fn update(level: *Level, dt: f32) {
+    level.cat.steer(dt)
+    for &mouse in level.mice { mouse.update(&level.cat, dt) }
+
+    let before = level.mice.len()
+    level.mice.keep_if(m => m.state != .Caught)
+    total_catches += (before - level.mice.len()) as! u32
+}
+
+fn draw(level: *const Level, a: dyn Allocator) {
+    raylib.BeginDrawing()
+    defer raylib.EndDrawing()
+
+    raylib.ClearBackground(PAPER)
+    for &mouse in level.mice { mouse.draw() }
+    draw_all(&level.cat)
+
+    let nearest = level.mice.iter()
+        .map(m => (m.position - level.cat.position).length())
+        .fold(f32.MAX, (best, d) => if d < best { d } else { best })
+
+    let hud = f"Mice: {level.mice.len()}  Nearest: {nearest:.0}".to_string(a)
+    raylib.DrawText(hud.to_c_string(a).ptr(), 10, 10, 20, INK)
+}

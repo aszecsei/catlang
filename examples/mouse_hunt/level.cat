@@ -1,0 +1,57 @@
+import std.{IoError, List, read_file}
+import entities.{Cat, Mouse}
+import vec2.{Vec2}
+
+struct Level { cat: Cat, mice: List<Mouse> }
+
+enum LevelError {
+    NotText
+    BadLine(usize)
+    NoCat
+}
+
+implement Display for LevelError {
+    fn display(self: *const Self, out: dyn Writer) {
+        match *self {
+            case .NotText => out.write("the level is not a text file")
+            case .BadLine(n) => f"line {n} is not valid".display(out)
+            case .NoCat => out.write("the level has no cat")
+        }
+    }
+}
+
+/// Reads a level file. Each line has the form `cat 400 300` or `mouse 100 50`.
+fn load_level(path: string, a: dyn Allocator = default()) -> Result<Level, IoError | LevelError> {
+    let bytes = read_file(path, a)?
+    defer a.free_slice(bytes)
+
+    let text = match string.from_utf8(bytes) {
+        case .Some(t) => t
+        case .None => return .Err(LevelError.NotText)
+    }
+
+    var cat: ?Cat = .None
+    var mice = List<Mouse>.init(a)
+    errdefer mice.free()
+
+    for (i, line) in text.lines().enumerate() {
+        match parse_line(line) {
+            case .Some(("cat", position)) => { cat = Cat.at(position) }
+            case .Some(("mouse", position)) => mice.push(Mouse.at(position))
+            default => return .Err(LevelError.BadLine(i + 1))
+        }
+    }
+
+    match cat {
+        case .Some(c) => Level { cat: c, mice: mice }
+        case .None => .Err(LevelError.NoCat)
+    }
+}
+
+private fn parse_line(line: string) -> ?(string, Vec2) {
+    var words = line.split(' ')
+    let kind = words.next()?
+    let x = f32.parse(words.next()?)?
+    let y = f32.parse(words.next()?)?
+    (kind, Vec2 { x: x, y: y })
+}

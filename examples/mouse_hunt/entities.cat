@@ -1,0 +1,112 @@
+import raylib
+import raylib.{Color}
+import vec2.{Vec2}
+
+let WIDTH = 800
+let HEIGHT = 600
+
+interface Drawable { fn draw(self: *const Self) }
+
+fn draw_all(items: params []dyn const Drawable) {
+    for item in items { item.draw() }
+}
+
+fn clamp<T: Comparable>(value: T, low: T, high: T) -> T {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+/// What every moving thing has. Other types embed it.
+struct Body { position: Vec2, radius: f32, speed: f32 }
+
+implement Body {
+    fn move(self: *Self, direction: Vec2, dt: f32) {
+        let next = self.position + direction.normalized() * self.speed * dt
+        self.position = Vec2 {
+            x: clamp(next.x, 0.0, f32(WIDTH))
+            y: clamp(next.y, 0.0, f32(HEIGHT))
+        }
+    }
+
+    fn touches(self: *const Self, other: *const Body) -> bool {
+        (self.position - other.position).length() < self.radius + other.radius
+    }
+}
+
+struct Cat { embed body: Body, catches: u32 = 0 }
+
+implement Cat {
+    fn at(position: Vec2) -> Cat {
+        Cat { body: Body { position: position, radius: 14.0, speed: 220.0 } }
+    }
+
+    fn steer(self: *Self, dt: f32) {
+        var direction = Vec2 {}
+        if raylib.IsKeyDown(raylib.KEY_RIGHT) { direction.x += 1.0 }
+        if raylib.IsKeyDown(raylib.KEY_LEFT) { direction.x -= 1.0 }
+        if raylib.IsKeyDown(raylib.KEY_DOWN) { direction.y += 1.0 }
+        if raylib.IsKeyDown(raylib.KEY_UP) { direction.y -= 1.0 }
+        self.move(direction, dt)
+    }
+}
+
+implement Drawable for Cat {
+    fn draw(self: *const Self) {
+        raylib.DrawCircleV(self.position, self.radius, Color { r: 240, g: 150, b: 60 })
+    }
+}
+
+enum MouseState {
+    Wandering { direction: Vec2, remaining: f32 }
+    Fleeing
+    Caught
+}
+
+implement Equal for MouseState
+
+struct Mouse {
+    embed body: Body
+    state: MouseState = .Wandering { direction: Vec2 {}, remaining: 0.0 }
+}
+
+implement Mouse {
+    fn at(position: Vec2) -> Mouse {
+        Mouse { body: Body { position: position, radius: 6.0, speed: 150.0 } }
+    }
+
+    fn update(self: *Self, cat: *const Cat, dt: f32) {
+        let away = self.position - cat.position
+
+        match self.state {
+            case .Caught => {}
+            case _ if self.touches(&cat.body) => { self.state = .Caught }
+            case _ if away.length() < 120.0 => {
+                self.state = .Fleeing
+                self.move(away, dt)
+            }
+            case .Wandering { direction: d, remaining: &left } if *left > 0.0 => {
+                *left -= dt
+                self.move(d * 0.5, dt)
+            }
+            default => {
+                self.state = .Wandering { direction: random_direction(), remaining: 1.5 }
+            }
+        }
+    }
+}
+
+implement Drawable for Mouse {
+    fn draw(self: *const Self) {
+        let color = match self.state {
+            case .Fleeing => Color { r: 230, g: 90, b: 90 }
+            default => Color { r: 170, g: 170, b: 180 }
+        }
+        raylib.DrawCircleV(self.position, self.radius, color)
+    }
+}
+
+private fn random_direction() -> Vec2 {
+    Vec2 {
+        x: f32(raylib.GetRandomValue(-100, 100))
+        y: f32(raylib.GetRandomValue(-100, 100))
+    }
+}
