@@ -345,6 +345,22 @@ static void cat_report_leaks(void) {
 
 /* The functions of core.cat that have no body there. */
 
+/* These are macros because they work with several types. */
+#define cat_core_atomic_load(ptr, order) __atomic_load_n(ptr, order)
+#define cat_core_atomic_store(ptr, value, order) __atomic_store_n(ptr, value, order)
+#define cat_core_atomic_swap(ptr, value, order) __atomic_exchange_n(ptr, value, order)
+#define cat_core_atomic_add(ptr, amount, order) __atomic_fetch_add(ptr, amount, order)
+#define cat_core_atomic_sub(ptr, amount, order) __atomic_fetch_sub(ptr, amount, order)
+/* If the value is not the expected one, nothing is written, so there is nothing to release. */
+#define cat_core_atomic_compare_swap(ptr, expected, value, order)                                              \
+    ({                                                                                                         \
+        __typeof__(expected) cat_expected = (expected);                                                        \
+        __atomic_compare_exchange_n(ptr, &cat_expected, value, false, order,                                   \
+                                    (order) == __ATOMIC_RELEASE   ? __ATOMIC_RELAXED                           \
+                                    : (order) == __ATOMIC_ACQ_REL ? __ATOMIC_ACQUIRE                           \
+                                                                  : (order));                                  \
+    })
+
 static void cat_core_write(cat_string s, bool is_error) { fwrite(s.ptr, 1, s.len, is_error ? stderr : stdout); }
 static uint32_t cat_core_char(uint32_t code) { return code; }
 

@@ -1,0 +1,18 @@
+struct Pair { a: i32, b: i32 }
+global var number = Atomic<i32>.init(0)
+global var flag = Atomic<bool>.init(false)
+
+fn with_order(order: MemoryOrder) -> i32 { number.load(order) }  // error: the order of an atomic operation must be known during compilation
+
+fn main() {
+    var x = Atomic<f32>.init(1.0)             // error: an `Atomic` can hold an integer, a bool, or a pointer, but not f32
+    var p = Atomic<Pair>.init(Pair { a: 1, b: 2 })  // error: an `Atomic` can hold an integer, a bool, or a pointer, but not Pair
+    _ = number.load(.Release)                 // error: `load` writes nothing, so the order cannot be `.Release`
+    number.store(1, .Acquire)                 // error: `store` reads nothing, so the order cannot be `.Acquire`
+    number.store(1, .AcquireRelease)          // error: `store` reads nothing, so the order cannot be `.AcquireRelease`
+    _ = flag.add(true)                        // error: Atomic<bool> has no method `add`
+    let y = number + 1                        // error: `+` does not apply to Atomic<i32>, because it does not implement `Add`
+    number.add(1)                             // error: the value of this statement (i32) is not used. Write `_ = ...` to discard it
+    number.value = 3                          // error: `value` is private to the language, so use the functions of the type
+    _ = with_order(.Relaxed)
+}

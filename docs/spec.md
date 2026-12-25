@@ -1300,7 +1300,54 @@ The language defines how threads share memory, and provides atomic operations. T
 
 The programmer is responsible for making sure that threads share data safely. If two threads access the same memory at the same time, at least one of them writes to it, and the accesses are not atomic, the behavior of the program is undefined. The compiler does not check for this.
 
-Atomic operations are provided by the type `Atomic<T>`. By default they are sequentially consistent, which means that all threads see them in the same order. A program can ask for a weaker ordering, which can be faster.
+#### Atomic Operations
+
+An `Atomic<T>` holds a value that several threads can use at the same time. `T` can be an integer type, `bool`, a pointer, or an option of a pointer. Any other type is a compile error, because a processor cannot change it in one step.
+
+```
+global var loaded = Atomic<i32>.init(0)
+
+_ = loaded.add(1)
+if loaded.load() == LEVEL_COUNT { start() }
+```
+
+| Function | Effect |
+| --- | --- |
+| `Atomic<T>.init(value)` | creates an atomic value |
+| `load()` | gives the value |
+| `store(value)` | replaces the value |
+| `swap(value)` | replaces the value, and gives the old one |
+| `compare_swap(expected, value)` | replaces the value only if it is `expected`, and gives `true` if it was |
+| `add(amount)` `sub(amount)` | changes an integer, and gives the old value |
+
+`add` and `sub` wrap around if the result does not fit, in every build.
+
+By default, the operations are sequentially consistent, which means that all threads see them in the same order. Each one except `init` accepts a weaker order as an optional last argument, which can be faster:
+
+```
+enum MemoryOrder { Relaxed, Acquire, Release, AcquireRelease, Sequential }
+
+level.name = "Garden"
+is_ready.store(true, .Release)
+
+// in another thread
+while !is_ready.load(.Acquire) {}
+print(level.name)  // Garden
+```
+
+| Order | Guarantee |
+| --- | --- |
+| `.Relaxed` | the operation is atomic, but says nothing about other memory |
+| `.Release` | a thread that reads the value with `.Acquire` also sees everything that this thread wrote before |
+| `.Acquire` | the other half of `.Release` |
+| `.AcquireRelease` | both, for an operation that reads and writes |
+| `.Sequential` | also one order of all such operations, which every thread sees |
+
+The order must be known during compilation. `load` does not accept `.Release` or `.AcquireRelease`, and `store` does not accept `.Acquire` or `.AcquireRelease`. If `compare_swap` does not replace the value, it only reads, so the part of the order that applies to writing has no effect.
+
+An `Atomic` is copied like any other value, and a copy is separate from the original. Threads that share one use it through a pointer or a global variable. Atomic operations are not possible during compilation, except for `init`.
+
+#### Coroutines
 
 Coroutines and generators, which are functions that can pause and resume later, are not part of the language. They are a possible later addition. Until then, logic that runs over many frames can be written as a state machine with `enum` and `match`.
 
@@ -2505,6 +2552,10 @@ Vector math is a large part of game code, and it is hard to read as method calls
 ### Concurrency in libraries
 
 Most game engines have their own job system, so the language provides only what a library cannot: rules for shared memory, and atomic operations. Checking at compile time that threads share data safely would need rules like those for lifetimes, which CatLang leaves out for the same reasons. Coroutines suit scripted sequences, but they need rules for where their state is stored and how they interact with `defer`. They can be added later without changing existing programs.
+
+### The order of an atomic operation
+
+Most programs never need a weaker order, so it is an optional argument, and leaving it out gives the safest one. The argument is at the operation because one value is often used with several orders. The cost is that some combinations have no meaning. The order must be known during compilation so that the compiler can reject them.
 
 ### Automatic implementations on request
 

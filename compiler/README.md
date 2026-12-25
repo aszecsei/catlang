@@ -25,7 +25,7 @@ The compiler grows in stages. Each one ends with programs that run. The parser a
 | 4. Generics (done) | type parameters, type aliases, `Option`, `Result`, `?` `!` `??`, `errdefer`, `as`, casts of pointers, `offset`, `slice_from`, `size_of`, `params`, type joins | errors work as specified |
 | 5. Interfaces (done) | named interfaces, what a type parameter requires, a `main` that fails with any `Display` type, operators, the other automatic implementations, functions inside functions, closures, iterators, `chars()`, `dyn`, formatted literals, specialization | `for` works over any type |
 | 6. Whole programs (done) | modules, `private`, libraries, `extern "C"`, annotations except `@shared`, allocators | a program can open a raylib window |
-| 7. Standard library | `std`, written in CatLang, with threads and `Atomic` | both programs in `examples/` run |
+| 7. Standard library (done) | `std`, written in CatLang, with threads and `Atomic` | both programs in `examples/` run |
 
 ## Source files
 

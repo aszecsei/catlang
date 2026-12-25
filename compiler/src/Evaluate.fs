@@ -235,7 +235,10 @@ type Evaluator(source: Source, maxSteps: int64) =
 
         match e.Kind with
         | Read v when v.IsGlobal -> this.Global e.Pos v
-        | Read v -> variables[v.Id]
+        | Read v ->
+            match variables.TryGetValue v.Id with
+            | true, cell -> cell
+            | _ -> impossible e.Pos $"it uses the local variable `{v.Name}`"
         | Part({ Type = NamedStruct id }, _) when source.Layouts.Unions.Contains id.Id -> impossible e.Pos "it uses a field of an `extern union`"
         | Part(inner, index) ->
             let whole = this.Place inner
@@ -639,6 +642,7 @@ type Evaluator(source: Source, maxSteps: int64) =
         | None, "core_char", [ IntegerResult code ] -> CharResult(int code)
         | None, _, _ when f.Linkage <> OnlyHere -> impossible pos $"it calls the C function `{f.Name}`"
         | None, ("core_heap_alloc" | "core_heap_free" | "core_address"), _ -> impossible pos "it uses the heap"
+        | None, name, _ when name.StartsWith "core_atomic" -> impossible pos "it uses an atomic operation"
         | None, _, _ -> impossible pos "it converts a value to text"
         | Some body, _, _ ->
             if depth >= maxDepth then impossible pos $"`{f.Name}` calls itself too deeply"

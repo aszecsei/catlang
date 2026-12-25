@@ -639,6 +639,80 @@ implement Writer for core_Output {
     fn write(self: *Self, text: string) { core_write(text, self.is_error) }
 }
 
+// --- Atomic operations ---
+
+/// How the threads see an atomic operation in relation to the memory around it.
+enum MemoryOrder { Relaxed, Acquire, Release, AcquireRelease, Sequential }
+
+// The types that a processor can read and write in one step.
+interface core_AtomicValue {}
+interface core_AtomicInteger {}
+implement core_AtomicValue for i8 {}
+implement core_AtomicInteger for i8 {}
+implement core_AtomicValue for i16 {}
+implement core_AtomicInteger for i16 {}
+implement core_AtomicValue for i32 {}
+implement core_AtomicInteger for i32 {}
+implement core_AtomicValue for i64 {}
+implement core_AtomicInteger for i64 {}
+implement core_AtomicValue for u8 {}
+implement core_AtomicInteger for u8 {}
+implement core_AtomicValue for u16 {}
+implement core_AtomicInteger for u16 {}
+implement core_AtomicValue for u32 {}
+implement core_AtomicInteger for u32 {}
+implement core_AtomicValue for u64 {}
+implement core_AtomicInteger for u64 {}
+implement core_AtomicValue for usize {}
+implement core_AtomicInteger for usize {}
+implement core_AtomicValue for bool {}
+implement<T> core_AtomicValue for *T {}
+implement<T> core_AtomicValue for *const T {}
+implement<T> core_AtomicValue for ?*T {}
+implement<T> core_AtomicValue for ?*const T {}
+
+struct Atomic<T: core_AtomicValue> { private value: T }
+
+// The compiler checks that the order is known during compilation, and that it fits the operation.
+implement<T: core_AtomicValue> Atomic<T> {
+    fn init(value: T) -> Atomic<T> { Atomic { value } }
+    fn load(self: *const Self, order: MemoryOrder = .Sequential) -> T { core_atomic_load(&self.value, core_order(order)) }
+    fn store(self: *Self, value: T, order: MemoryOrder = .Sequential) {
+        core_atomic_store(&self.value, value, core_order(order))
+    }
+    fn swap(self: *Self, value: T, order: MemoryOrder = .Sequential) -> T {
+        core_atomic_swap(&self.value, value, core_order(order))
+    }
+    fn compare_swap(self: *Self, expected: T, value: T, order: MemoryOrder = .Sequential) -> bool {
+        core_atomic_compare_swap(&self.value, expected, value, core_order(order))
+    }
+}
+implement<T: core_AtomicValue + core_AtomicInteger> Atomic<T> {
+    fn add(self: *Self, amount: T, order: MemoryOrder = .Sequential) -> T {
+        core_atomic_add(&self.value, amount, core_order(order))
+    }
+    fn sub(self: *Self, amount: T, order: MemoryOrder = .Sequential) -> T {
+        core_atomic_sub(&self.value, amount, core_order(order))
+    }
+}
+
+// The numbers that Clang uses.
+fn core_order(order: MemoryOrder) -> i32 {
+    match order {
+        case .Relaxed => 0
+        case .Acquire => 2
+        case .Release => 3
+        case .AcquireRelease => 4
+        case .Sequential => 5
+    }
+}
+fn core_atomic_load<T>(ptr: *const T, order: i32) -> T
+fn core_atomic_store<T>(ptr: *T, value: T, order: i32)
+fn core_atomic_swap<T>(ptr: *T, value: T, order: i32) -> T
+fn core_atomic_compare_swap<T>(ptr: *T, expected: T, value: T, order: i32) -> bool
+fn core_atomic_add<T>(ptr: *T, amount: T, order: i32) -> T
+fn core_atomic_sub<T>(ptr: *T, amount: T, order: i32) -> T
+
 // Gives the exit code of a program whose `main` can fail.
 fn core_finish<T, E: Display>(result: Result<T, E>) -> i32 {
     match result {

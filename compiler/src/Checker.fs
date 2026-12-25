@@ -893,6 +893,29 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if reason = "" then raise AlreadyReported
             fail e.Pos $"this length cannot be computed during compilation: {reason} ({lineOf e.Pos pos})"
 
+    /// Checks an argument of an atomic operation, if it is an order.
+    member private this.CheckMemoryOrder operation (value: TypedExpr) =
+        match value.Type with
+        | NamedEnum { Name = "MemoryOrder" } ->
+            let number =
+                match value.Kind with
+                | BuildVariant(i, _) -> i
+                | _ ->
+                    match evaluator.Value.Number(instances.Expr(typed (VariantNumber value) (IntegerType USize) value.Pos)) with
+                    | Ok n -> int n
+                    | Error(_, "") -> raise AlreadyReported
+                    | Error _ -> fail value.Pos "the order of an atomic operation must be known during compilation"
+
+            let name = List.item number [ "Relaxed"; "Acquire"; "Release"; "AcquireRelease"; "Sequential" ]
+
+            match operation, name with
+            | "load", ("Release" | "AcquireRelease") ->
+                fail value.Pos $"`load` writes nothing, so the order cannot be `.{name}`. Use `.Acquire`, `.Relaxed`, or `.Sequential`"
+            | "store", ("Acquire" | "AcquireRelease") ->
+                fail value.Pos $"`store` reads nothing, so the order cannot be `.{name}`. Use `.Release`, `.Relaxed`, or `.Sequential`"
+            | _ -> ()
+        | _ -> ()
+
     /// Reports a type that has no equivalent in C.
     member private this.CheckForC pos t =
         let rec check t =
@@ -963,7 +986,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let owner = Modules.moduleOf id.Name
 
         if privateFields.Contains((id.Id, i)) && not (this.CanUse name.Pos owner) then
-            fail name.Pos $"`{List.item i (layouts.Struct id) |> _.Name}` is private to the module `{owner}`"
+            let place = if owner = "" then "the language, so use the functions of the type" else $"the module `{owner}`"
+            fail name.Pos $"`{List.item i (layouts.Struct id) |> _.Name}` is private to {place}"
 
     /// `value.name`, where the value can be a pointer, and the field can come from an embedded struct.
     member private this.Field (value: TypedExpr) (name: Name) pos =
@@ -1734,6 +1758,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     let bound = substituteBound args bound
 
                     if not (this.Meets bound t) then
+                        if boundName bound = "core_AtomicValue" then
+                            fail pos $"an `Atomic` can hold an integer, a bool, or a pointer, but not {typeName t}"
+
                         fail pos $"`{id.Name}` needs a type that implements `{boundName bound}`, but {typeName t} does not"
         | _ -> ()
 
@@ -3791,6 +3818,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         first @ [ typed (TakeSlice(place, None, None, false, false)) slice pos ]
                     | _ -> failwith "`params` needs a slice"
 
+            if pos >= 0 && info.Name.Pos < 0 then List.iter (this.CheckMemoryOrder info.Name.Text) values
             let given = form.Candidate.Given
             let result = this.ResultOf pos info |> substitute typeArgs
             let types = info.TypeParameters |> List.map (substitute typeArgs)

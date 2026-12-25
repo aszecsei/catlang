@@ -1,0 +1,70 @@
+import std.{List, Thread, print}
+
+let ORDER = MemoryOrder.Relaxed
+
+global var total = Atomic<i32>.init(0)
+
+struct Shared { count: Atomic<u64> = Atomic<u64>.init(0), data: i32 = 0, is_ready: Atomic<bool> = Atomic<bool>.init(false) }
+struct Node { value: i32, next: ?*Node }
+
+fn main() {
+    print(total.load())                       //> 0
+    total.store(5)
+    print(total.swap(7))                      //> 5
+    print(total.add(1))                       //> 7
+    print(total.sub(3, .Relaxed))             //> 8
+    print(total.compare_swap(5, 9))           //> true
+    print(total.compare_swap(5, 10, .AcquireRelease))  //> false
+    print(total.load(ORDER))                  //> 9
+    total.store(0, .Release)
+
+    var small = Atomic<u8>.init(255)
+    print(small.add(1))                       //> 255
+    print(small.load(.Acquire))               //> 0
+
+    var shared = Shared {}
+    var threads = List<Thread<()>>.init()
+    defer threads.free()
+    for _ in 0..8 {
+        threads.push(Thread.start([&shared] () => {
+            for _ in 0..20000 {
+                _ = total.add(1, .Relaxed)
+                _ = shared.count.add(2)
+            }
+        }))
+    }
+    for t in threads { t.join() }
+    print(f"{total.load()} {shared.count.load()}")  //> 160000 320000
+
+    // The value is written before the flag, so a thread that sees the flag sees the value too.
+    let writer = Thread.start([&shared] () => {
+        shared.data = 42
+        shared.is_ready.store(true, .Release)
+    })
+    while !shared.is_ready.load(.Acquire) {}
+    print(shared.data)                        //> 42
+    writer.join()
+
+    // A list that several threads add to without a lock.
+    var head = Atomic<?*Node>.init(.None)
+    let a: dyn Allocator = default()
+    let push = [&head] (value: i32) => {
+        let node = a.create(Node { value, next: .None })
+        while true {
+            node.next = head.load(.Relaxed)
+            if head.compare_swap(node.next, node, .Release) { break }
+        }
+    }
+    let first = Thread.start([&push] () => { for i in 0..1000 { push(i) } })
+    let second = Thread.start([&push] () => { for i in 0..1000 { push(i) } })
+    first.join()
+    second.join()
+    var sum = 0
+    var next = head.load()
+    while let node = next {
+        sum += node.value
+        next = node.next
+        a.free(node)
+    }
+    print(sum)                                //> 999000
+}

@@ -1205,12 +1205,9 @@ extern "C" {
 
     private fn cat_sys_cpu_count() -> i32
     private fn cat_sys_start_thread(body: extern "C" fn(*()), data: *()) -> bool
-    private fn cat_sys_load(address: *const u32) -> u32
-    private fn cat_sys_swap(address: *u32, value: u32) -> u32
-    private fn cat_sys_add(address: *u32, value: u32)
-    private fn cat_sys_wait(address: *u32, old: u32)
-    private fn cat_sys_wake_one(address: *u32)
-    private fn cat_sys_wake_all(address: *u32)
+    private fn cat_sys_wait(address: *Atomic<u32>, old: u32)
+    private fn cat_sys_wake_one(address: *Atomic<u32>)
+    private fn cat_sys_wake_all(address: *Atomic<u32>)
     private fn cat_sys_mutex_is_mine(owner: *const u32) -> bool
     private fn cat_sys_mutex_try_lock(state: *u32, owner: *u32) -> bool
     private fn cat_sys_mutex_lock(state: *u32, owner: *u32)
@@ -1367,22 +1364,22 @@ implement Mutex {
     }
 }
 
-struct Condition { private wakes: u32 }
+struct Condition { private wakes: Atomic<u32> }
 
 implement Condition {
-    fn init() -> Condition { Condition { wakes: 0 } }
+    fn init() -> Condition { Condition { wakes: Atomic<u32>.init(0) } }
     fn wait(self: *Self, lock: *Mutex) {
-        let wakes = cat_sys_load(&self.wakes)
+        let wakes = self.wakes.load()
         lock.unlock()
         cat_sys_wait(&self.wakes, wakes)
         lock.lock()
     }
     fn wake_one(self: *Self) {
-        cat_sys_add(&self.wakes, 1)
+        _ = self.wakes.add(1)
         cat_sys_wake_one(&self.wakes)
     }
     fn wake_all(self: *Self) {
-        cat_sys_add(&self.wakes, 1)
+        _ = self.wakes.add(1)
         cat_sys_wake_all(&self.wakes)
     }
 }
@@ -1397,7 +1394,7 @@ private let FINISHED: u32 = 1
 private let DETACHED: u32 = 2
 
 // What a thread shares with the rest of the program. It is in one allocation with the closure.
-private struct ThreadState<R> { result: R, phase: u32, memory: *u8, size: usize, allocator: dyn Allocator }
+private struct ThreadState<R> { result: R, phase: Atomic<u32>, memory: *u8, size: usize, allocator: dyn Allocator }
 private struct ThreadStart<R, F> { state: ThreadState<R>, body: F }
 
 implement<R> ThreadState<R> {
@@ -1419,7 +1416,7 @@ implement<R> Thread<R> {
     fn try_start<F: fn() -> R>(body: F, a: dyn Allocator = default()) -> Result<Thread<R>, ThreadError> {
         let start = a.create_uninit<ThreadStart<R, F>>()
         start.body = body
-        start.state.phase = RUNNING
+        start.state.phase = Atomic<u32>.init(RUNNING)
         start.state.memory = start as! *u8
         start.state.size = size_of<ThreadStart<R, F>>()
         start.state.allocator = a
@@ -1427,7 +1424,7 @@ implement<R> Thread<R> {
         let run: extern "C" fn(*()) = data => {
             let start = data as! *ThreadStart<R, F>
             start.state.result = (start.body)()
-            if cat_sys_swap(&start.state.phase, FINISHED) == DETACHED {
+            if start.state.phase.swap(FINISHED) == DETACHED {
                 start.state.free()
             } else {
                 // Another thread can free the memory now, but only its address is used.
@@ -1442,15 +1439,15 @@ implement<R> Thread<R> {
     }
 
     fn join(self) -> R {
-        while cat_sys_load(&self.state.phase) == RUNNING { cat_sys_wait(&self.state.phase, RUNNING) }
+        while self.state.phase.load() == RUNNING { cat_sys_wait(&self.state.phase, RUNNING) }
         let result = self.state.result
         self.state.free()
         result
     }
     fn detach(self) {
-        if cat_sys_swap(&self.state.phase, DETACHED) == FINISHED { self.state.free() }
+        if self.state.phase.swap(DETACHED) == FINISHED { self.state.free() }
     }
-    fn is_finished(self: *const Self) -> bool { cat_sys_load(&self.state.phase) == FINISHED }
+    fn is_finished(self: *const Self) -> bool { self.state.phase.load() == FINISHED }
 }
 
 fn cpu_count() -> usize { cat_sys_cpu_count() as! usize }

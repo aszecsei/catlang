@@ -206,9 +206,6 @@ bool cat_sys_start_thread(void (*body)(void *), void *data) {
     return false;
 }
 
-uint32_t cat_sys_load(const uint32_t *address) { return __atomic_load_n(address, __ATOMIC_SEQ_CST); }
-uint32_t cat_sys_swap(uint32_t *address, uint32_t value) { return __atomic_exchange_n(address, value, __ATOMIC_SEQ_CST); }
-void cat_sys_add(uint32_t *address, uint32_t value) { __atomic_fetch_add(address, value, __ATOMIC_SEQ_CST); }
 /* Returns when the number has probably changed. */
 void cat_sys_wait(uint32_t *address, uint32_t old) { cat_wait(address, old); }
 void cat_sys_wake_one(uint32_t *address) { cat_wake_one(address); }

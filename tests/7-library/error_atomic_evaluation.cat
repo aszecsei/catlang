@@ -1,0 +1,9 @@
+global var number = Atomic<i32>.init(0)
+let early = twice()                           // error: this value cannot be computed during compilation: it uses an atomic operation (line 6)
+
+fn twice() -> i32 {
+    let n = Atomic<i32>.init(1)
+    n.load() * 2
+}
+
+fn main() {}
