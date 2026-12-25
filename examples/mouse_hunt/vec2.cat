@@ -5,15 +5,18 @@ implement Default for Vec2
 implement Equal for Vec2
 implement Display for Vec2
 
-implement Add<Vec2, Vec2> for Vec2 {
+implement Add<Vec2> for Vec2 {
+    type Result = Vec2
     fn add(self, other: Vec2) -> Vec2 { Vec2 { x: self.x + other.x, y: self.y + other.y } }
 }
 
-implement Sub<Vec2, Vec2> for Vec2 {
+implement Sub<Vec2> for Vec2 {
+    type Result = Vec2
     fn sub(self, other: Vec2) -> Vec2 { Vec2 { x: self.x - other.x, y: self.y - other.y } }
 }
 
-implement Mul<f32, Vec2> for Vec2 {
+implement Mul<f32> for Vec2 {
+    type Result = Vec2
     fn mul(self, factor: f32) -> Vec2 { Vec2 { x: self.x * factor, y: self.y * factor } }
 }
 

@@ -92,7 +92,8 @@ type-alias = 'type' NAME type-params? '=' type
 
 interface = 'interface' NAME type-params? functions
 functions = '{' seps? (member (seps member)*)? seps? '}'
-member = annotation* 'private'? function
+member = annotation* 'private'? function / member-type
+member-type = 'type' NAME (':' type-unary ('+' type-unary)*)? ('=' type)?
 
 implement = 'implement' type-params? type-unary 'for' type-unary (functions / 'via' NAME)?
           / 'implement' type-params? type-unary functions
@@ -104,7 +105,7 @@ global = 'global' 'var' binding (':' type)? '=' expr
        / 'let' binding (':' type)? '=' expr
 ```
 
-A function can have no block only in an `interface` or in an `extern` block. `...` is allowed only in an `extern` block.
+A function can have no block only in an `interface` or in an `extern` block. `...` is allowed only in an `extern` block. A `member-type` has a `type` after `=` in an `implement` block, and only there.
 
 ## Types
 
@@ -115,13 +116,14 @@ type-unary = ('*' / 'const' / 'dyn' / '?' / '??') type-unary
            / type-primary
 type-primary = function-type
              / '(' (type (',' type)* ','?)? ')'
-             / 'Self'
+             / 'Self' ('.' NAME)*
              / path type-args?
 function-type = ('extern' STRING)? 'fn' '(' (type (',' type)* ','?)? ')' ('->' type)?
-type-args = '<' type (',' type)* ','? '>'
+type-args = '<' type-arg (',' type-arg)* ','? '>'
+type-arg = NAME '=' type / type
 ```
 
-`??` in a type is two `?` operators.
+`??` in a type is two `?` operators. A `type-arg` with a name is allowed only for an interface.
 
 ## Statements
 
@@ -202,8 +204,11 @@ jump = 'return' expr? / ('break' / 'continue') NAME?
 `head` is an `expr` in which a `struct-value` or a `closure` can appear only inside parentheses, brackets, or a block. This decides two cases that could otherwise be read in two ways:
 
 ```
-if a == Enemy { ... }      // the brace starts the block
-case x if ready => go(x)   // the arrow belongs to the arm, not to a closure
+if a == Enemy { ... }          // the brace starts the block
+match x {
+    case y if ready => go(y)   // the arrow belongs to the arm, not to a closure
+    default => {}
+}
 ```
 
 `shift-right` is `>` `>`, and `shift-right-assign` is `>` `>=`, with nothing between the tokens. `END` is the end of the file.

@@ -25,7 +25,7 @@ This document defines the language. It is written so that a programmer can learn
 
 The following words are reserved, and cannot be used as names:
 
-```
+```text
 as break case const continue defer dyn else embed enum errdefer extern
 false fn for global if implement import in interface let match module
 params private return self Self struct true type unchecked uninit union
@@ -178,7 +178,7 @@ A program has one root folder. The path in an `import` always starts at the root
 
 A library is another root folder with a name. The compiler flag `--lib` provides it:
 
-```
+```text
 --lib physics=path/to/physics
 ```
 
@@ -762,6 +762,44 @@ An implementation can replace a provided function with its own version, unless t
 
 A provided function with type parameters can be called through a `dyn` value, because its body is known. A function with type parameters but no body cannot.
 
+#### Member Types
+
+An interface can declare types as well as functions. Each implementation then states which type it uses:
+
+```
+interface Iterator {
+    type Item
+    fn next(self: *Self) -> ?Self.Item
+}
+
+implement Iterator for Countdown {
+    type Item = i32
+    fn next(self: *Self) -> ?i32 { ... }
+}
+```
+
+A member type is decided by the implementation, while a type parameter is chosen by the code that uses the interface. A type can therefore implement `Mul<f32>` and `Mul<Vec2>`, but can implement `Iterator` only once, with one `Item`.
+
+Inside the interface, a member type is written `Self.Item`. In generic code, it is written with the name of the type parameter. A requirement can state what the member type must be, or what it must implement:
+
+```
+fn first<I: Iterator>(it: *I) -> ?I.Item { it.next() }
+fn total_health<I: Iterator<Item = Enemy>>(it: I) -> i32 { ... }
+
+interface Iterable {
+    type Iter: Iterator
+    fn iter(self: *const Self) -> Self.Iter
+}
+```
+
+These rules follow for other features:
+
+- If a type parameter requires two interfaces that both have a member type `Item`, `T.Item` is a compile error.
+- A more [specific implementation](#specialization) must use the same member types as the general one that it replaces, so that code that uses the general one stays correct.
+- A `dyn` type must state every member type, as in `dyn Iterator<Item = Enemy>`.
+- A [type join](#type-joins) implements an interface with member types only if they are the same for all of its types.
+- An implementation with `via` uses the member types of the embedded field.
+
 #### Extending Types
 
 Code adds methods to a type only by implementing an interface for it. The type can be defined in the same module or elsewhere. The functions of the interface can then be called on a value of the type with dot notation, wherever the interface is in scope.
@@ -782,6 +820,14 @@ implement <unnamed> for Vector3 {
 }
 
 position.to_screen(camera)
+```
+
+A block can also add methods to every type that implements an interface, by using a type parameter as the type:
+
+```
+implement<I: Iterator> I {
+    fn count(self) -> usize { ... }
+}
 ```
 
 An anonymous interface has no name, so it cannot be used as a requirement on a type parameter or with `dyn`. In every other way it follows the same rules as a named interface.
@@ -856,7 +902,7 @@ Every other implementation must be declared.
 
 An implementation can be declared in any module, including one that defines neither the interface nor the type. A program can therefore connect two libraries that do not know about each other.
 
-A program can contain only one implementation of a named interface for a given type. If the interface has type parameters, each combination of type arguments counts separately, so `Mul<f32, Vec2>` and `Mul<Vec2, Vec2>` can both be implemented for `Vec2`. A second implementation is a compile error, even if it is in a different module. The implementation applies in the whole program, so a type implements an interface in the same way everywhere.
+A program can contain only one implementation of a named interface for a given type. If the interface has type parameters, each combination of type arguments counts separately, so `Mul<f32>` and `Mul<Vec2>` can both be implemented for `Vec2`. A second implementation is a compile error, even if it is in a different module. The implementation applies in the whole program, so a type implements an interface in the same way everywhere.
 
 Implementations that apply to different sets of types are not duplicates, even if the sets overlap (see [Specialization](#specialization)). Two anonymous blocks for the same type are not duplicates either, because each one implements an interface of its own.
 
@@ -1369,11 +1415,12 @@ The value of a loop is `()`.
 
 #### Iterators
 
-An iterator is a value that implements `Iterator<T>`. Its function `next` returns the next element, or `.None` when there are no more:
+An iterator is a value that implements `Iterator`. Its function `next` returns the next element, or `.None` when there are no more:
 
 ```
-interface Iterator<T> {
-    fn next(self: *Self) -> ?T
+interface Iterator {
+    type Item
+    fn next(self: *Self) -> ?Self.Item
 }
 ```
 
@@ -1391,25 +1438,30 @@ var it = enemies.iter_ref()
 while let e = it.next() { ... }
 ```
 
-`iter` provides the elements, and `iter_ref` provides pointers to them. A type that cannot provide pointers, for example because it computes its elements, does not implement `iter_ref`, and `for &e` is then a compile error. Arrays and slices implement both. Ranges implement only `iter`.
-
-`Iterator` can have [provided functions](#provided-functions), such as `filter` and `map`, that return another iterator and do not allocate memory.
+`iter` provides the elements, and `iter_ref` provides pointers to them. A type that cannot provide pointers, for example because it computes its elements, does not implement `iter_ref`, and `for &e` is then a compile error. Arrays and slices provide both. Ranges provide only `iter`.
 
 These interfaces declare the functions that `for` uses:
 
 ```
-interface Iterable<T, I: Iterator<T>> {
-    fn iter(self: *const Self) -> I
+interface Iterable {
+    type Iter: Iterator
+    fn iter(self: *const Self) -> Self.Iter
 }
-interface IterableRef<T, I: Iterator<*T>> {
-    fn iter_ref(self: *Self) -> I
+interface IterableRef {
+    type RefIter: Iterator
+    fn iter_ref(self: *Self) -> Self.RefIter
 }
-interface IterableConstRef<T, I: Iterator<*const T>> {
-    fn iter_const_ref(self: *const Self) -> I
+interface IterableConstRef {
+    type ConstRefIter: Iterator
+    fn iter_const_ref(self: *const Self) -> Self.ConstRefIter
 }
 ```
 
-`for &e` uses `iter_ref` if the elements can be changed, and `iter_const_ref` if they cannot.
+Functions that work on every iterator, such as `filter` and `map`, are not part of the language. The standard library adds them (see [Extending Types](#extending-types)).
+
+`for &e` uses `iter_ref` if the sequence can be changed and its type implements `IterableRef`. Otherwise it uses `iter_const_ref`.
+
+A slice is a reference, so a fixed variable of type `[]T` still gives access to elements that can be changed. The `iter_const_ref` of a `[]T` therefore gives pointers of type `*T`, and that of a `[]const T` gives `*const T`.
 
 ### Defer
 
@@ -1751,13 +1803,15 @@ A pointer cast checks only what the table shows. It cannot check that the memory
 
 ### Operators
 
-An arithmetic operator on a type that is not a built-in numeric type is shorthand for a method call. Each such operator has an interface, and a type supports the operator by implementing that interface. The interfaces are `Add` (`+`), `Sub` (`-`), `Mul` (`*`), `Div` (`/`), and `Rem` (`%`). The type parameters of each are the type of the other operand and the type of the result.
+An arithmetic operator on a type that is not a built-in numeric type is shorthand for a method call. Each such operator has an interface, and a type supports the operator by implementing that interface. The interfaces are `Add` (`+`), `Sub` (`-`), `Mul` (`*`), `Div` (`/`), and `Rem` (`%`). The type parameter of each is the type of the other operand, and its member type `Result` is the type of the result.
 
 ```
-implement Add<Vec2, Vec2> for Vec2 {
+implement Add<Vec2> for Vec2 {
+    type Result = Vec2
     fn add(self, other: Vec2) -> Vec2 { ... }
 }
-implement Mul<f32, Vec2> for Vec2 {
+implement Mul<f32> for Vec2 {
+    type Result = Vec2
     fn mul(self, factor: f32) -> Vec2 { ... }
 }
 
@@ -1795,7 +1849,24 @@ Bitwise operators apply before comparisons, so `flags & MASK == 0` means `(flags
 
 #### Indexing
 
-A type supports indexing with `[]` by implementing the interface `Index`. Its function returns a pointer to the element, so `grid[x]` can be read and assigned.
+A type supports indexing with `[]` by implementing one or both of these interfaces:
+
+```
+interface Index<Key> {
+    type Element
+    fn index(self: *Self, key: Key) -> *Self.Element
+}
+interface IndexConst<Key> {
+    type Element
+    fn index_const(self: *const Self, key: Key) -> *const Self.Element
+}
+```
+
+`grid[key]` means `*grid.index(key)` if `grid` can be changed and its type implements `Index`. Otherwise it means `*grid.index_const(key)`. Because the functions return a pointer, `grid[key]` can be read, and through `Index` it can also be assigned.
+
+The type parameter `Key` allows a type to have several kinds of index. For example, a grid can implement `Index<(usize, usize)>` and be used as `grid[(x, y)]`. The implementation is responsible for checking that the key is valid.
+
+Indexing of arrays and slices is built in.
 
 ### Integer Overflow
 
@@ -2201,7 +2272,7 @@ Producing a `string` from a formatted literal would need memory, and so an alloc
 
 ### Loops use iterators
 
-Because `for` is shorthand for calls to `next`, it works with lists, trees, hash tables, and sequences without an end, and `break` and `return` need no special treatment. The same interface supports chains of `filter` and `map`, and generators could use it if they are added.
+Because `for` is shorthand for calls to `next`, it works with lists, trees, hash tables, and sequences without an end, and `break` and `return` need no special treatment. A library can add functions such as `filter` and `map` to every iterator, and generators could use it if they are added.
 
 ### Tuples for small groups
 
@@ -2250,6 +2321,14 @@ A value can reach a module that never imports the module of its type, for exampl
 ### Declared type parameters
 
 If `implement Copy for List<T>` introduced `T` without a declaration, a misspelled type name would silently become a type parameter. Declaring every parameter after `implement` turns that mistake into an error, and uses the same notation as functions and types.
+
+### Types inside interfaces
+
+If the element type of an iterator were a type parameter, one type could implement `Iterator` for two element types, and a `for` loop could not know which one to use. The result of an operator has the same problem. A member type is decided once by the implementation. It also keeps signatures short, because generic code names it only when it needs to.
+
+### Two versions for access
+
+A type that gives out pointers to its contents declares one function for changing them and one for reading them. A single function that covers both would need a new kind of type in its signature. The cost is some repetition, mostly in libraries that define collections.
 
 ### Strings as views
 
