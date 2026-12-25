@@ -7,7 +7,7 @@ dotnet build compiler -c Release
 dotnet compiler/bin/Release/net10.0/catc.dll run tests/1-basics/hello.cat
 ```
 
-A program can also be a folder, which stands for all the modules in it. A file stands for that file and the modules that it imports. `--lib physics=path/to/physics` provides a library, and `-L path` names a folder that contains C libraries.
+A program can also be a folder, which stands for all the modules in it. A file stands for that file and the modules that it imports. `--lib physics=path/to/physics` provides a library, and `-L path` names a folder that contains C libraries. What follows `--` are arguments for the program that `run` starts.
 
 A debug build, which is the default, detects memory that is used after it was freed, and memory that is never freed. Its messages name the lines that allocated and freed the memory. `--release` leaves these checks out.
 
@@ -48,6 +48,8 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Program.fs` | the command line |
 | `runtime/core.cat` | the part of the language that is written in CatLang: `Option`, `Result`, the interfaces, the iterators of slices, conversion to text, and `Allocator` |
 | `runtime/runtime.c` | C code that is part of every program, including the heap |
+| `runtime/system.c` | files, time, arguments, and threads, for programs that use these parts of the standard library |
+| `../std/index.cat` | the standard library, which the build copies next to the compiler |
 
 ## Tests
 
@@ -68,6 +70,6 @@ A test is a CatLang program in `tests/`, in the folder of the stage that it belo
 | `// fails: not found` | `main` returns this failure |
 | `// options: --check-overflow` | extra options for the compiler, on the first line of the file |
 
-A folder with a file `main.cat` is one program. `{dir}` in its options stands for the folder. If it contains C files, the program can use them with `@link("native")`.
+A folder with a file `main.cat` is one program. `{dir}` in its options stands for the folder. `{temp}` in the options of any program stands for a new folder that is deleted afterwards. If it contains C files, the program can use them with `@link("native")`.
 
 A program with mistakes must have exactly the ones in its comments. Every other program runs in a debug build and in a release build. The tests also parse `examples/` and the code blocks in `docs/`.

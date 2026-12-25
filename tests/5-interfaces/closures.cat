@@ -29,10 +29,10 @@ implement<I: Iterator, U, F: fn(I.Item) -> U> Iterator for Map<I, U, F> {
     fn next(self: *Self) -> ?U { (self.change)(self.source.next()?) }
 }
 implement<I: Iterator> I {
-    fn filter<F: fn(I.Item) -> bool>(self, keep: F) -> Filter<I, F> { Filter { source: self, keep: keep } }
-    fn map<U, F: fn(I.Item) -> U>(self, change: F) -> Map<I, U, F> { Map { source: self, change: change } }
-    fn total(self, start: I.Item) -> I.Item { start }
-    fn count(self) -> usize {
+    fn own_filter<F: fn(I.Item) -> bool>(self, keep: F) -> Filter<I, F> { Filter { source: self, keep: keep } }
+    fn own_map<U, F: fn(I.Item) -> U>(self, change: F) -> Map<I, U, F> { Map { source: self, change: change } }
+    fn own_total(self, start: I.Item) -> I.Item { start }
+    fn own_count(self) -> usize {
         var n: usize = 0
         for _ in self { n += 1 }
         n
@@ -67,8 +67,8 @@ fn main() {
     let nested = (x: i32) => (y: i32) => x * 100 + y * factor
     print(nested(1)(2))                                                 //> 140
 
-    print([1, 2, 3, 4].iter().filter(x => x % 2 == 0).map(x => x * x).count())  //> 2
-    for x in [1, 2, 3, 4].iter().filter(x => x % 2 == 0).map(x => (x, "!")) { print(x) }
+    print([1, 2, 3, 4].iter().own_filter(x => x % 2 == 0).own_map(x => x * x).own_count())  //> 2
+    for x in [1, 2, 3, 4].iter().own_filter(x => x % 2 == 0).own_map(x => (x, "!")) { print(x) }
     //> (2, !)
     //> (4, !)
 
@@ -80,7 +80,7 @@ fn main() {
     print(apply(Point { x: 1, y: 2 }, Point.length))                    //> 3
     let f = double
     print(f(f(3)))                                                      //> 12
-    for x in [Point { x: 1, y: 2 }].iter().map(Point.length) { print(x) }  //> 3
+    for x in [Point { x: 1, y: 2 }].iter().own_map(Point.length) { print(x) }  //> 3
 
     // `return` and `?` leave the closure.
     let next = (n: ?i32) => n? + 1

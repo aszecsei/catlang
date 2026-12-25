@@ -635,7 +635,7 @@ type Evaluator(source: Source, maxSteps: int64) =
             | None -> impossible pos ""
 
         match f.Body, f.Name, values with
-        | Some _, ("core_print" | "core_print_part" | "core_print_error"), _ -> impossible pos "it prints"
+        | Some _, ("std\u0001print" | "std\u0001print_part" | "std\u0001print_error"), _ -> impossible pos "it prints"
         | None, "core_char", [ IntegerResult code ] -> CharResult(int code)
         | None, _, _ when f.Linkage <> OnlyHere -> impossible pos $"it calls the C function `{f.Name}`"
         | None, ("core_heap_alloc" | "core_heap_free" | "core_address"), _ -> impossible pos "it uses the heap"

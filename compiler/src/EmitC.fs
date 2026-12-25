@@ -63,8 +63,12 @@ let private integerConstant t (value: bigint) =
     $"(({simpleType (IntegerType t)}){number})"
 
 let private floatConstant t (digits: string) =
+    let value = System.Double.Parse(digits, CultureInfo.InvariantCulture)
+
     let text =
         match t with
+        | _ when System.Double.IsInfinity value -> if value > 0.0 then "HUGE_VAL" else "-HUGE_VAL"
+        | _ when System.Double.IsNaN value -> "NAN"
         | F32 -> System.Single.Parse(digits, CultureInfo.InvariantCulture).ToString("E8", CultureInfo.InvariantCulture) + "f"
         | F64 -> System.Double.Parse(digits, CultureInfo.InvariantCulture).ToString("E16", CultureInfo.InvariantCulture)
 
@@ -464,11 +468,12 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             [ $"!(trunc((double){value}) >= {text low} && trunc((double){value}) < {text high})" ]
         | _ -> []
 
-    /// Tells the runtime which line is running. Code of core.cat keeps the line of the program that called it.
+    /// Tells the runtime which line is running. Code of core.cat and of the standard library keeps the line of the program that called it.
     let mark (pos: Pos) =
-        if not isRelease && pos >= 0 then
-            let text = $"cat_where = {locationOf pos};"
-            if text <> lastLine then line text
+        if not isRelease then
+            let where = locationOf pos
+            let text = $"cat_where = {where};"
+            if where <> "NULL" && text <> lastLine then line text
 
     /// Writes the statements that compute an expression, and gives a C expression for its value. The C expression has no
     /// effects, and its value cannot change later.
@@ -979,10 +984,10 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             line "}"
 
         line ""
-        line "int main(void) {"
+        line "int main(int argument_count, char **arguments) {"
 
         nested (fun () ->
-            line "cat_start();"
+            line "cat_start(argument_count, arguments);"
             waiting <- []
             let result = this.Expr program.Main
             if not isRelease then line "cat_report_leaks();"

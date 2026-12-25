@@ -1,0 +1,36 @@
+import std.{List, print}
+
+struct Enemy { name: string, health: i32, x: f32 }
+
+fn main() {
+    let xs = [5, 3, 8, 1, 9, 2]
+    let numbers = xs[..].iter()
+    print(numbers.filter(x => x % 2 == 1).map(x => x * 10).fold(0, (a, b) => a + b))  //> 180
+    for (i, x) in numbers.enumerate().skip(1).take(2) { print(f"{i}: {x}") }
+    //> 1: 3
+    //> 2: 8
+    for (a, b) in numbers.zip("cat".chars()) { print(f"{a}{b}") }
+    //> 5c
+    //> 3a
+    //> 8t
+
+    var sum = 0
+    numbers.for_each([&sum] x => { sum += x })
+    print(sum)                                //> 28
+    print(numbers.find(x => x > 5) ?? 0)      //> 8
+    print(numbers.find(x => x > 50) == .None) //> true
+    print(numbers.any(x => x == 9))           //> true
+    print(numbers.all(x => x < 9))            //> false
+    print(numbers.filter(x => x > 4).count()) //> 3
+    print((0..10).iter().skip(20).count())    //> 0
+
+    let enemies = [Enemy { name: "a", health: 5, x: 2.5 }, Enemy { name: "b", health: 2, x: 0.5 },
+                   Enemy { name: "c", health: 2, x: 9.0 }]
+    print(enemies[..].iter().min_by(e => e.health)!.name)  //> b
+    print(enemies[..].iter().max_by(e => e.x)!.name)       //> c
+    print(numbers.filter(x => x > 50).max_by(x => x) == .None)  //> true
+
+    var list = numbers.map(x => x * x).to_list()
+    defer list.free()
+    print(list.items())                       //> [25, 9, 64, 1, 81, 4]
+}

@@ -1,0 +1,48 @@
+import std.{Arena, Handle, List, Pool, print}
+
+struct Enemy { health: i32, target: ?Handle<Enemy> = .None }
+
+@align(64)
+struct Wide { x: u8 }
+
+fn main() {
+    var arena = Arena.init(1024)
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    let first = a.create(u8(1))
+    let wide = a.create(Wide { x: 2 })
+    print(wide.address() % 64)                //> 0
+    print(first.address() != wide.address())  //> true
+    if let .Err(e) = a.try_create_slice(2000, u8(0)) { print(e) }  //> out of memory
+    arena.reset()
+    let again = a.create(u8(3))
+    print(again.address() == first.address()) //> true
+    var list = List<i32>.init(&arena)
+    for i in 0..10 { list.push(i) }
+    print(list[9])                            //> 9
+
+    var enemies = Pool<Enemy>.init()
+    defer enemies.free()
+    let tom = enemies.add(Enemy { health: 3 })
+    let ann = enemies.add(Enemy { health: 5, target: tom })
+    print(f"{enemies.len()} {enemies[tom]!.health} {enemies[ann]!.health}")  //> 2 3 5
+    let pointer = enemies.get_ref(ann)!
+    for i in 0..200 { _ = enemies.add(Enemy { health: 100 + i }) }
+    print(pointer.health)                     //> 5
+    print(enemies.get_ref(ann)! == pointer)   //> true
+
+    print(enemies.remove(tom)!.health)        //> 3
+    if let _ = enemies.remove(tom) { print("again") }
+    let new = enemies.add(Enemy { health: 9 })
+    print(f"{enemies.contains(tom)} {enemies.contains(new)} {tom == new}")  //> false true false
+
+    for (h, enemy) in enemies.entries() {
+        if enemy.health > 100 { _ = enemies.remove(h) }
+    }
+    var total = 0
+    for &e in enemies { e.health += 1 }
+    for e in enemies { total += e.health }
+    print(f"{enemies.len()} {total}")         //> 3 117
+    enemies.clear()
+    print(f"{enemies.len()} {enemies.contains(new)}")  //> 0 false
+}

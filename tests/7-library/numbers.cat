@@ -1,0 +1,67 @@
+import std.{HashMap, OrderedFloat, Random, clamp, lerp, max, min, print}
+
+let HALF_TURN = f32.PI
+
+fn main() {
+    print(f"{i32.MAX} {i32.MIN} {u8.MAX} {u64.MAX} {i64.MIN}")
+    //> 2147483647 -2147483648 255 18446744073709551615 -9223372036854775808
+    print(f"{f32.MAX} {f64.INFINITY} {-f32.INFINITY}")  //> 3.4028235e38 inf -inf
+    print(f"{f32.PI} {f64.TAU} {HALF_TURN}")  //> 3.1415927 6.283185307179586 3.1415927
+
+    print(i32.parse("123") ?? -1)             //> 123
+    print(i32.parse("-2147483648") ?? 0)      //> -2147483648
+    print(i64.parse("-9223372036854775808") ?? 0)  //> -9223372036854775808
+    print(u64.parse("18446744073709551615") ?? 0)  //> 18446744073709551615
+    var failures = 0
+    for text in ["", "-", "2147483648", " 1", "1 ", "0x1", "1.5", "99999999999999999999999"] {
+        if let _ = i32.parse(text) { failures += 1 }
+    }
+    for text in ["", "-", ".", "1.", ".5", " 1", "0x1", "inf", "nan", "1e", "1.5f", "--1"] {
+        if let _ = f32.parse(text) { failures += 1 }
+        if let _ = f64.parse(text) { failures += 1 }
+    }
+    if let _ = u8.parse("256") { failures += 1 }
+    if let _ = u8.parse("-1") { failures += 1 }
+    print(failures)                           //> 0
+    print(f32.parse("-1.25e2") ?? 0.0)        //> -125.0
+    print(f64.parse("0.1") ?? 0.0)            //> 0.1
+    print(f64.parse("0.1000000000000000000000000000000000000000000000000000000000000000000000000000001") ?? 0.0)  //> 0.1
+
+    print((16.0).sqrt())                      //> 4.0
+    print((2.0).pow(10.0))                    //> 1024.0
+    print(f"{(90.0).to_radians().sin():.3} {f64.PI.to_degrees():.1}")  //> 1.000 180.0
+    print(f"{(-2.5).floor()} {(-2.5).ceil()} {(2.5).round()} {(-2.7).trunc()} {(-3.0).abs()}")  //> -3.0 -2.0 3.0 -2.0 3.0
+    print(f"{min(3, 4)} {max(1.5, 0.5)} {clamp(12, 0, 10)} {clamp(-0.5, 0.0, 1.0)}")  //> 3 1.5 10 0.0
+    print(f"{lerp(10.0, 20.0, 0.25)} {lerp(1.0, 3.0, 1.0)}")  //> 12.5 3.0
+
+    var names = HashMap<OrderedFloat<f32>, string>.init()
+    defer names.free()
+    names[OrderedFloat { value: 0.0 }] = "zero"
+    names[OrderedFloat { value: f32.INFINITY - f32.INFINITY }] = "nan"
+    print(names[OrderedFloat { value: -0.0 }] ?? "missing")  //> zero
+    print(names[OrderedFloat { value: f32.INFINITY * 0.0 }] ?? "missing")  //> nan
+
+    var rng = Random.from_seed(0)
+    print(rng.range(u64.MIN..=u64.MAX))       //> 11091344671253066420
+    var counts: [6]i32 = default()
+    for _ in 0..6000 { counts[(rng.range(1..=6) - 1) as! usize] += 1 }
+    for n in counts { if n < 850 || n > 1150 { failures += 1 } }
+    for _ in 0..1000 {
+        let x = lerp(-1.5, 2.5, rng.float())
+        let y = rng.float()
+        let z = rng.range(i8(-100)..i8(100))
+        if x < -1.5 || x >= 2.5 || y < 0.0 || y >= 1.0 || z < -100 || z >= 100 { failures += 1 }
+        if rng.chance(0.0) || !rng.chance(1.0) { failures += 1 }
+    }
+    var cards = [1, 2, 3, 4, 5, 6, 7, 8]
+    rng.shuffle(cards[..])
+    var sum = 0
+    for c in cards { sum += c }
+    print(f"{failures} {sum}")                //> 0 36
+    let none: []const i32 = []
+    print(rng.pick(none) == .None)            //> true
+    print(rng.pick(cards[..]) != .None)       //> true
+    var copy = rng
+    print(copy.range(0..1000000) == rng.range(0..1000000))  //> true
+    _ = rng.range(5..5)                       // stops: this range has no numbers
+}

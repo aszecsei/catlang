@@ -1,4 +1,4 @@
-import std.{print, missing}             // error: the compiler does not support `std.missing` yet
+import std.{print, missing}             // error: the module `std` has no `missing`
 import nothing                          // error: there is no module `nothing`
 import empty                            // error: The folder `empty` has no file `index.cat`
 import shop.Item                        // error: Write `import shop.{Item}` to import a name from a module

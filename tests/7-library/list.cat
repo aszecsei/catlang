@@ -1,0 +1,47 @@
+import std.{List, print}
+
+struct Item { id: i32, weight: f32 }
+
+fn main() {
+    var list = List<i32>.init()
+    defer list.free()
+    print(list.pop() == .None)                //> true
+    for i in 0..20 { list.push(i) }
+    print(f"{list.len()} {list[19]}")         //> 20 19
+    list[0] = 100
+    list[1] += 5
+    print(list.items()[..3])                  //> [100, 6, 2]
+    list.keep_if(x => x % 2 == 0)
+    print(list.items())                       //> [100, 6, 2, 4, 6, 8, 10, 12, 14, 16, 18]
+    list.insert(1, 7)
+    list.insert(list.len(), 8)
+    print(list.remove(0))                     //> 100
+    print(list.swap_remove(0))                //> 7
+    print(list.items())                       //> [8, 6, 2, 4, 6, 8, 10, 12, 14, 16, 18]
+    for &x in list { *x *= 2 }
+    var total = 0
+    for x in list { total += x }
+    print(total)                              //> 208
+    print(list.pop()!)                        //> 36
+
+    list.items().sort()
+    print(list.items())                       //> [4, 8, 12, 12, 16, 16, 20, 24, 28, 32]
+    list.items().sort_by(x => -x)
+    print(list.items()[..2])                  //> [32, 28]
+    list.clear()
+    print(list.len())                         //> 0
+
+    var items = List<Item>.init()
+    defer items.free()
+    for i in 0..1000 { items.push(Item { id: i, weight: f32(i * 7919 % 1000) }) }
+    items.items().sort_by(e => e.weight)
+    var is_sorted = true
+    for i in 1..items.len() {
+        if items[i - 1].weight > items[i].weight { is_sorted = false }
+    }
+    print(is_sorted)                          //> true
+
+    let fixed: *const List<Item> = &items
+    print((*fixed)[0].id + fixed.items()[0].id)  //> 0
+    print(list[0])                            // stops: index 0 is out of bounds for the length 0
+}

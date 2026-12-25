@@ -11,7 +11,8 @@ Comments in a program say what must happen:
     // options: --x      extra options for the compiler; must be the first line
 
 A folder with a file `main.cat` is one program, and its other files can have comments too. `{dir}` in the options stands
-for the folder. If the folder contains C files, the program can use them with `@link("native")`.
+for the folder, and `{temp}` for a new folder that is deleted afterwards. If the folder contains C files, the program
+can use them with `@link("native")`.
 
 A program with an `error` comment must have exactly those mistakes. Every other program runs twice: in a debug build and
 in a release build.
@@ -99,10 +100,13 @@ def test(path):
     options = options[0][1].replace("{dir}", str(path)).split() if options else []
     errors = marked(lines, "error:")
     sources = sorted(path.glob("*.c")) if path.is_dir() else []
-    if sources:
+    if sources or "{temp}" in options:
         with tempfile.TemporaryDirectory() as folder:
-            build_native(sources, folder)
-            return check(path, lines, options + ["-L", folder], errors)
+            options = [option.replace("{temp}", folder) for option in options]
+            if sources:
+                build_native(sources, folder)
+                options = ["-L", folder] + options
+            return check(path, lines, options, errors)
     return check(path, lines, options, errors)
 
 
@@ -115,7 +119,7 @@ def check(path, lines, options, errors):
         problems = [f"debug build: {problem}" for problem in check_run(path, options, printed, stops or debug_stops, fails, leaks)]
         # What a release build does after a mistake that only a debug build detects is undefined.
         if not debug_stops:
-            problems += [f"release build: {problem}" for problem in check_run(path, options + ["--release"], printed, stops, fails)]
+            problems += [f"release build: {problem}" for problem in check_run(path, ["--release"] + options, printed, stops, fails)]
         return problems
     except subprocess.TimeoutExpired:
         return [f"took longer than {SECONDS} seconds"]

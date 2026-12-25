@@ -654,9 +654,9 @@ A format can follow the expression after a colon:
 | `08` | minimum width, filled with zeros | `f"{42:08}"` | `00000042` |
 | `<8` `>8` `^8` | minimum width, aligned left, right, or centered | `f"{name:<8}"` | the name, followed by spaces |
 
-Formats apply only to numbers, strings, and characters. Decimal places are only for floating-point numbers, `x` and `b` only for integers, and zeros only for numbers.
+A width and an alignment apply to every type that implements `Display`. Decimal places are only for floating-point numbers, `x` and `b` only for integers, and zeros only for numbers.
 
-The parts of a format can be combined, in this order: the alignment or `0`, the width, and then the decimal places, `x`, or `b`. For example, `08.2` fills a number with two decimal places to 8 characters. Without an alignment, numbers are aligned right, and strings and characters left. The width counts characters, not bytes. The largest width is 10000, and the largest number of decimal places is 100. A negative number in hexadecimal or binary is written with a `-`, as in `-ff`.
+The parts of a format can be combined, in this order: the alignment or `0`, the width, and then the decimal places, `x`, or `b`. For example, `08.2` fills a number with two decimal places to 8 characters. Without an alignment, numbers are aligned right, and everything else left. In generic code, this depends on the actual type. The width counts characters, not bytes. The largest width is 10000, and the largest number of decimal places is 100. A negative number in hexadecimal or binary is written with a `-`, as in `-ff`.
 
 ### Discriminated Unions
 
@@ -2589,6 +2589,10 @@ A formatted literal is often displayed at once, and a variable for it would only
 ### Unit as an ordinary type
 
 If "no value" were a special case, generic code and types such as `Result` would each need a separate form for functions that return nothing. With `()`, the same rules cover them.
+
+### Widths for every type
+
+A table can contain any type that has a text, such as the variants of an enum, so a width does not depend on the type. The text of a value that is not a number, a string, or a character is produced twice, once to measure it and once to write it. The alternatives are to allocate memory for the text, or to pass the format to every implementation of `Display`, which would then have to handle it.
 
 ### A default value for allocators
 

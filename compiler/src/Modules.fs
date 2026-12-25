@@ -92,8 +92,11 @@ let private builtInTypes =
 
 let private builtInFunctions = set [ "size_of"; "align_of"; "slice_from"; "panic"; "assert"; "debug_assert" ]
 
-/// The functions of `std` that core.cat contains.
-let private stdFunctions = [ "print"; "print_part"; "print_error" ]
+/// Names of the standard library, for a hint if the program uses one without an import.
+let private stdNames =
+    [ "print"; "print_part"; "print_error"; "stdout"; "stderr"; "args"; "read_file"; "write_file"; "sleep"
+      "min"; "max"; "clamp"; "lerp"; "List"; "HashMap"; "HashSet"; "Arena"; "Pool"; "Handle"; "StringBuilder"
+      "Random"; "OrderedFloat"; "Instant"; "Duration"; "Mutex"; "Thread"; "Condition"; "IoError" ]
 
 /// The module `std.c`. The sizes of some C types depend on the platform.
 let private cTypes =
@@ -246,6 +249,7 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
         let stop = file.Start + file.Text.Length + 1
         spans.Add((file.Start, stop, modulePath))
         this.Declare m items stop
+        if modulePath = "std" then m.Names["c"] <- { Found = InModule modules["std.c"].Value; IsPrivate = false }
         m
 
     /// Finds a module by its path from the root folder, and loads its file if that has not happened yet.
@@ -279,16 +283,9 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
                     modules[path] <- None
                     None
 
-    /// The standard library, of which the compiler has only a part so far.
-    member this.LoadStd() =
-        let root = { Folder = ""; Library = Some "std" }
-        let std = this.New("std", root, None)
-
-        for name in stdFunctions do
-            std.Names.Add(name, { Found = Declared $"core_{name}"; IsPrivate = false })
-
-        let c = this.New("std.c", root, Some std)
-        std.Names.Add("c", { Found = InModule c; IsPrivate = false })
+    /// The module `std.c`, which the compiler writes because it depends on the platform.
+    member this.LoadCTypes() =
+        let c = this.New("std.c", libraries["std"], None)
         let file, items = this.AddFile("std/c.cat", "std/c.cat", cTypes)
         spans.Add((file.Start, file.Start + file.Text.Length + 1, "std.c"))
         // `char` is a built-in type, but `c.char` cannot be mistaken for it.
@@ -308,7 +305,6 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
         | true, entry when entry.IsPrivate && not (this.CanUsePrivate user.Path m.Path) ->
             fail name.Pos $"`{name.Text}` is private to the module `{m.Path}`"
         | true, entry -> entry.Found
-        | _ when m.Path = "std" -> fail name.Pos $"the compiler does not support `std.{name.Text}` yet"
         | _ ->
             let isImported =
                 m.Items
@@ -342,11 +338,6 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
         let name = path |> List.map _.Text |> String.concat "."
 
         let target =
-            if first.Text = "std" then
-                match modules.TryGetValue name with
-                | true, Some found -> found
-                | _ -> fail last.Pos $"the compiler does not support `{name}` yet"
-            else
                 match this.Find root all with
                 | Some found -> found
                 | None ->
@@ -420,7 +411,7 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
             match this.Lookup env.Module first.Text with
             | Some found -> follow found first rest
             | None ->
-                if List.contains first.Text stdFunctions then
+                if List.contains first.Text stdNames then
                     fail first.Pos $"`{first.Text}` is not in scope. Add `import std.{{{first.Text}}}`"
 
                 names
@@ -459,7 +450,7 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
             match this.Lookup env.Module name with
             | Some found -> expr found e
             | None ->
-                if List.contains name stdFunctions then
+                if List.contains name stdNames then
                     fail e.Pos $"`{name}` is not in scope. Add `import std.{{{name}}}`"
 
                 Choice2Of2 e
@@ -729,7 +720,7 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
             this.LoadFolder root (names @ [ Path.GetFileName inner ])
 
     member _.CheckLibraries() =
-        for name in "std" :: (libraries.Keys |> Seq.toList) do
+        for name in libraries.Keys do
             if hasFile program.Folder $"{name}.cat" || hasFile (Path.Combine(program.Folder, name)) "index.cat" then
                 errors.Add { Pos = 0; Message = $"there are two modules `{name}`: a library and a file of the program" }
 
@@ -786,6 +777,8 @@ let load (coreItems: Item list) (path: string) (libraries: (string * string) lis
     let program = { Folder = folder; Library = None }
     let coreNames = coreItems |> List.collect declaredNames |> List.map _.Text |> set
     let libraries = libraries |> List.map (fun (name, folder) -> name, { Folder = folder; Library = Some name }) |> Map.ofList
+    // The standard library is next to the compiler.
+    let libraries = libraries.Add("std", { Folder = Path.Combine(AppContext.BaseDirectory, "std"); Library = Some "std" })
     let loader = Loader(coreNames, program, libraries, readFile)
 
     if isFolder then
@@ -793,7 +786,7 @@ let load (coreItems: Item list) (path: string) (libraries: (string * string) lis
     else
         loader.LoadFile program [ Path.GetFileNameWithoutExtension path ] path |> ignore
 
-    loader.LoadStd()
+    loader.LoadCTypes()
     loader.CheckLibraries()
     loader.ImportAll()
 

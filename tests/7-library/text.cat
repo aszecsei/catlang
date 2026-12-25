@@ -1,0 +1,57 @@
+import std.{StringBuilder, print}
+
+fn show(text: string, separator: char) {
+    for part in text.split(separator) { print_quoted(part) }
+}
+fn print_quoted(text: string) { print(f"[{text}]") }
+
+fn main() {
+    let a: dyn Allocator = default()
+    print_quoted("  \t hello world \n".trim())  //> [hello world]
+    print_quoted("   ".trim())                //> []
+    show("a b  c", ' ')
+    //> [a]
+    //> [b]
+    //> []
+    //> [c]
+    show("", ',')                             //> []
+    show("x\u{E9}y", '\u{E9}')
+    //> [x]
+    //> [y]
+    for line in "one\u{D}\ntwo\n\nthree".lines() { print_quoted(line) }
+    //> [one]
+    //> [two]
+    //> []
+    //> [three]
+    print("a\nb\n".lines().count())           //> 2
+
+    print(string.from_utf8("h\u{E9}\u{20AC}\u{1F431}".bytes()) ?? "bad")  //> hé€🐱
+    let wrong: [6][3]u8 = [[0xC3, 65, 65], [0xE0, 0x80, 0x80], [0xED, 0xA0, 0x80], [65, 65, 0xC3], [0x80, 65, 65], [0xFF, 0, 0]]
+    var failures = 0
+    for &bytes in wrong {
+        if let _ = string.from_utf8((*bytes)[..]) { failures += 1 }
+    }
+    print(failures)                           //> 0
+
+    let title = f"Level {3}".to_string(a)
+    print(title)                              //> Level 3
+    a.free_slice(title.bytes())
+    let number = (-42).to_string()
+    print(number)                             //> -42
+    a.free_slice(number.bytes())
+    let c = "cat".to_c_string(a)
+    print(c)                                  //> [99, 97, 116, 0]
+    a.free_slice(c)
+
+    var line = StringBuilder.init()
+    defer line.free()
+    print(*line.c_text())                     //> 0
+    line.write("Score: ")
+    f"{12}, lives: {3}".display(&line)
+    print(f"{line.text()} ({line.len()})")    //> Score: 12, lives: 3 (19)
+    print(*line.c_text().offset(19))          //> 0
+    line.clear()
+    print_quoted(line.text())                 //> []
+    line.write("x")
+    print_quoted(line.text())                 //> [x]
+}

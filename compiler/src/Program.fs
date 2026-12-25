@@ -14,7 +14,7 @@ let private usage =
 A folder is a program of all the modules in it. A file is a program of that file and the modules that it imports.
 
 commands:
-  run      compile a program and run it
+  run      compile a program and run it. What follows `--` are arguments for the program
   build    compile a program
   check    report the mistakes in a program
   emit-c   print the C code that a program becomes
@@ -86,6 +86,9 @@ let private startProcess (file: string) (args: string list) =
     p.WaitForExit()
     p.ExitCode
 
+/// The name in `@link` that stands for system.c, which the standard library uses.
+let private systemPart = "cat_system"
+
 let private compileC (isRelease: bool) (names: string list) (folders: string list) (code: string) (output: string) =
     let source = Path.Combine(Path.GetTempPath(), $"catc-{Guid.NewGuid():N}.c")
     File.WriteAllText(source, code)
@@ -94,9 +97,12 @@ let private compileC (isRelease: bool) (names: string list) (folders: string lis
         let clang = Environment.GetEnvironmentVariable "CATC_CLANG" |> Option.ofObj |> Option.defaultValue "clang"
         let libraries =
             (folders |> List.map (fun folder -> $"-L{folder}"))
-            @ (names |> List.map (fun name -> $"-l{name}"))
+            @ (names |> List.filter ((<>) systemPart) |> List.map (fun name -> $"-l{name}"))
             // Windows keeps the functions that are inline in its headers, such as `printf`, in a library of their own.
-            @ [ (if OperatingSystem.IsWindows() then "-llegacy_stdio_definitions" else "-lm") ]
+            @ (if OperatingSystem.IsWindows() then [ "-llegacy_stdio_definitions" ] else [ "-lm" ])
+            @ (if not (List.contains systemPart names) then []
+               elif OperatingSystem.IsWindows() then [ "-lsynchronization"; "-lshell32" ]
+               else [ "-pthread" ])
         // -ffp-contract=off: a result must not depend on whether Clang joins two operations into one.
         let options = [ "-std=c17"; "-w"; "-ffp-contract=off"; "-fno-strict-aliasing"; (if isRelease then "-O2" else "-O0") ]
 
@@ -108,7 +114,7 @@ let private compileC (isRelease: bool) (names: string list) (folders: string lis
     finally
         File.Delete source
 
-let private compile command (path: string) (output: string option) libraries folders (options: Checker.Options) =
+let private compile command (arguments: string list) (path: string) (output: string option) libraries folders (options: Checker.Options) =
     let coreItems = Parser.parseCore (resource "core.cat")
 
     match Modules.load coreItems path libraries readSource with
@@ -130,6 +136,8 @@ let private compile command (path: string) (output: string option) libraries fol
             "NULL"
         else
             let file = fileOf files pos
+            // The line of the program that called the standard library is more helpful than a line inside it.
+            if file.ShortPath.StartsWith "std/" then "NULL" else
             let path = file.ShortPath.Replace("\\", "/").Replace("\"", "\\\"")
             $"\"{path}:{lineOf file.Text (pos - file.Start)}\""
 
@@ -154,7 +162,11 @@ let private compile command (path: string) (output: string option) libraries fol
         report files diagnostics
         1
     | Ok(program, globals) ->
-        let code () = EmitC.emit location (resource "runtime.c") options.IsRelease program globals
+        let runtime =
+            if List.contains systemPart program.Libraries then resource "runtime.c" + "\n" + resource "system.c"
+            else resource "runtime.c"
+
+        let code () = EmitC.emit location runtime options.IsRelease program globals
         let extension = if OperatingSystem.IsWindows() then ".exe" else ""
 
         match command with
@@ -170,7 +182,7 @@ let private compile command (path: string) (output: string option) libraries fol
 
             try
                 match compileC options.IsRelease program.Libraries folders (code ()) file with
-                | 0 -> startProcess file []
+                | 0 -> startProcess file arguments
                 | failure -> failure
             finally
                 File.Delete file
@@ -208,13 +220,19 @@ let private run (args: string[]) : int =
         eprintfn $"{message}"
         1
 
+    // What follows `--` is for the program.
+    let args, programArgs =
+        match Array.tryFindIndex ((=) "--") args with
+        | Some i -> Array.truncate i args, List.ofArray args[i + 1 ..]
+        | None -> args, []
+
     match List.ofArray args with
     | command :: rest ->
         match command, read [] None [] [] { CheckOverflow = false; IsRelease = false; EvaluationSteps = 10_000_000L } rest with
         | _, Error message -> fail message
         | _, Ok(files, _, _, _, _) when files |> List.exists (exists >> not) -> fail $"there is no file {files |> List.find (exists >> not)}"
         | "parse", Ok(files, _, _, _, _) when not files.IsEmpty && List.forall File.Exists files -> parseOnly files
-        | ("run" | "build" | "check" | "emit-c"), Ok([ file ], output, libraries, folders, options) -> compile command file output libraries folders options
+        | ("run" | "build" | "check" | "emit-c"), Ok([ file ], output, libraries, folders, options) -> compile command programArgs file output libraries folders options
         | _ -> fail usage
     | [] -> fail usage
 

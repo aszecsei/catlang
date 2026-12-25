@@ -1,0 +1,67 @@
+import std.{HashMap, HashSet, print}
+
+enum Kind { Grunt, Runner }
+implement Equal for Kind
+implement Hash for Kind
+
+fn main() {
+    var scores = HashMap<string, i32>.init()
+    defer scores.free()
+    print(scores["Tom"] == .None)             //> true
+    scores["Tom"] = 3
+    *scores.get_or_add("Tom", 0) += 1
+    *scores.get_or_add("Ann", 10) += 1
+    print(f"{scores["Tom"] ?? 0} {scores["Ann"]!} {scores.len()}")  //> 4 11 2
+    scores["Tom"] = 8
+    if let score = scores.get_ref("Tom") { *score += 1 }
+    print(scores["Tom"]!)                     //> 9
+    for (name, score) in scores.entries() { *score += 100 }
+    var total = 0
+    for (name, score) in scores { total += score }
+    print(total)                              //> 220
+    print(scores.remove("Tom") ?? 0)          //> 109
+    print(scores.remove("Tom") == .None)      //> true
+    print(scores.contains("Tom"))             //> false
+
+    // Compared with an array that holds the same data.
+    var map = HashMap<i32, i32>.init()
+    defer map.free()
+    var expected: [500]i32 = default()
+    var seed: u32 = 7
+    var failures = 0
+    for step in 0..20000 {
+        seed = seed *% 1664525 +% 1013904223
+        let key = i32.wrap(seed >> 8) % 500
+        if seed >> 30 == 0 {
+            let removed = map.remove(key) ?? 0
+            if removed != expected[key as! usize] { failures += 1 }
+            expected[key as! usize] = 0
+        } else {
+            map[key] = step + 1
+            expected[key as! usize] = step + 1
+        }
+    }
+    var count: usize = 0
+    for i in 0..500 {
+        let wanted = expected[i as! usize]
+        if (map[i] ?? 0) != wanted { failures += 1 }
+        if wanted != 0 { count += 1 }
+    }
+    print(f"{failures} {map.len() == count} {map.iter().count() == count}")  //> 0 true true
+    map.clear()
+    print(f"{map.len()} {map.contains(1)}")   //> 0 false
+
+    var kinds = HashSet<Kind>.init()
+    defer kinds.free()
+    kinds.add(.Runner)
+    kinds.add(.Runner)
+    print(f"{kinds.len()} {kinds.contains(.Runner)} {kinds.contains(.Grunt)}")  //> 1 true false
+    print(kinds.remove(.Runner))              //> true
+    print(kinds.remove(.Runner))              //> false
+
+    var pairs = HashMap<(i32, i32), string>.init()
+    defer pairs.free()
+    pairs[(1, 2)] = "a"
+    print(pairs[(1, 2)] ?? "none")            //> a
+    print(pairs[(2, 1)] ?? "none")            //> none
+}

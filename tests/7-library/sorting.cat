@@ -1,0 +1,44 @@
+import std.{List, print}
+
+fn is_sorted(items: []const u32) -> bool {
+    for i in 1..items.len() {
+        if items[i - 1] > items[i] { return false }
+    }
+    true
+}
+
+fn sum(items: []const u32) -> u32 {
+    var total: u32 = 0
+    for x in items { total +%= x }
+    total
+}
+
+fn main() {
+    var seed: u32 = 1
+    var failures = 0
+    for size in 0..200 {
+        for kind in 0..6 {
+            var list = List<u32>.init()
+            defer list.free()
+            for i in 0..size as! u32 {
+                seed = seed *% 1664525 +% 1013904223
+                list.push(match kind {
+                    case 0 => seed >> 8
+                    case 1 => i
+                    case 2 => 1000 - i
+                    case 3 => 7
+                    case 4 => seed >> 30
+                    default => if i % 2 == 0 { i } else { 500 - i }
+                })
+            }
+            let before = sum(list.items())
+            list.items().sort()
+            if !is_sorted(list.items()) || sum(list.items()) != before { failures += 1 }
+        }
+    }
+    print(failures)                           //> 0
+    let words = ["pear", "apple", "fig"]
+    var copy = words
+    copy[..].sort()
+    print(copy[..])                           //> [apple, fig, pear]
+}

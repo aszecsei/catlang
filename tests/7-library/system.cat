@@ -1,0 +1,38 @@
+// options: -- {temp} one "two" caté
+import std.{Duration, Instant, IoError, args, print, program_path, read_file, sleep, unix_time, write_file}
+
+fn main() -> Result<(), IoError> {
+    var words = args()
+    let folder = words.next()!
+    for argument in words { print(argument) }
+    //> one
+    //> "two"
+    //> caté
+    print(program_path().bytes().len() > 0)   //> true
+
+    let start = Instant.now()
+    sleep(Duration.from_seconds(0.02))
+    let time = (Instant.now() - start).seconds()
+    print(time >= 0.019 && time < 5.0)        //> true
+    print(unix_time() > 1700000000)           //> true
+
+    let path = f"{folder}/caf\u{E9}.bin".to_string()
+    let a: dyn Allocator = default()
+    defer a.free_slice(path.bytes())
+    let big = a.create_slice(200000, u8(7))
+    defer a.free_slice(big)
+    big[199999] = 9
+    write_file(path, big)?
+    let bytes = read_file(path)?
+    print(bytes == big)                       //> true
+    a.free_slice(bytes)
+    write_file(path, [])?
+    let none = read_file(path)?
+    print(none.len())                         //> 0
+    a.free_slice(none)
+
+    match read_file("no/such/file") {
+        case .Ok(_) => print("found")
+        case .Err(e) => print(e)              //> the file does not exist
+    }
+}

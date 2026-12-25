@@ -42,7 +42,12 @@ static _Thread_local const char *cat_where;
 static void cat_start_heap(void);
 #endif
 
-static void cat_start(void) {
+static int cat_argument_count;
+static char **cat_arguments;
+
+static void cat_start(int argument_count, char **arguments) {
+    cat_argument_count = argument_count;
+    cat_arguments = arguments;
 #ifdef _WIN32
     /* Without this, Windows writes \r\n for every \n. */
     _setmode(_fileno(stdout), _O_BINARY);

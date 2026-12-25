@@ -1,0 +1,29 @@
+import std.{print}
+
+enum Kind { Grunt, Runner }
+implement Display for Kind
+
+struct Point { x: i32, y: i32 }
+implement Display for Point { fn display(self: *const Self, out: dyn Writer) { f"({self.x}, {self.y})".display(out) } }
+
+struct Name { text: string }
+implement Display for Name { fn display(self: *const Self, out: dyn Writer) { out.write(self.text) } }
+
+fn cell<T: Display>(value: T) { print(f"[{value:6}]") }
+
+fn main() {
+    print(f"[{Kind.Grunt:<8}] [{Kind.Runner:>8}] [{Kind.Grunt:^8}]")  //> [Grunt   ] [  Runner] [ Grunt  ]
+    print(f"[{Point { x: 1, y: 2 }:8}]")      //> [(1, 2)  ]
+    print(f"[{Point { x: 100, y: 200 }:4}]")  //> [(100, 200)]
+    print(f"[{Name { text: "café" }:>6}]")    //> [  café]
+    print(f"[{true:6}] [{(1, 2):>8}]")        //> [true  ] [  (1, 2)]
+    print(f"[{f"{1}-{2}":>6}]")               //> [   1-2]
+    let missing: ?i32 = 5
+    print(f"[{missing:>9}]")                  //> [  Some(5)]
+
+    // In generic code, the alignment still depends on the actual type.
+    cell(42)                                  //> [    42]
+    cell(1.5)                                 //> [   1.5]
+    cell("ab")                                //> [ab    ]
+    cell(Kind.Grunt)                          //> [Grunt ]
+}

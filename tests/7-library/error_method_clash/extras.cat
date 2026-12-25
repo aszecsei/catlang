@@ -1,0 +1,2 @@
+import vec2.{Vec2}
+implement Vec2 { fn double(self) -> Vec2 { self } }

@@ -1,0 +1,12 @@
+import std.{print}
+import extras
+import vec2.{Vec2}
+
+// Both modules can have a method `count`, but a call here could mean either one.
+implement<I: Iterator> I { fn count(self) -> usize { 0 } }
+
+fn main() {
+    print((0..3).iter().count())              // error: several functions `count` accept ()
+    print((0..3).iter().take(2).fold(0, (a, b) => a + b))
+    print(Vec2 { x: 1 }.double().x)           // error: several functions `double` accept ()
+}

@@ -1,12 +1,16 @@
 import std.{print}
 struct Plain { x: i32 }
 fn takes(s: string) {}
+struct Silent {}
+
 fn main() {
     let p = Plain { x: 1 }
     print(f"{p}")                             // error: Plain does not implement `Display`, so it cannot be converted to text
     print(f"{1.5:x}")                         // error: `x` is for integers, but this is f32
     print(f"{1:.2}")                          // error: a number of decimal places is for floating-point numbers, but this is i32
-    print(f"{true:8}")                        // error: a format is only for numbers, strings, and characters, but this is bool
+    print(f"{true:08}")                       // error: a width filled with zeros is for numbers, but this is bool
+    print(f"{true:.1}")                       // error: a number of decimal places is for floating-point numbers, but this is bool
+    print(f"{Silent {}:8}")                   // error: Silent does not implement `Display`
     print(f"{"a":08}")                        // error: a width filled with zeros is for numbers, but this is string
     print(f"{1:q}")                           // error: there is no format `q`
     print(f"{1:}")                            // error: there is no format ``

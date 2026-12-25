@@ -20,15 +20,15 @@ implement<I: Iterator, R, F: fn(I.Item) -> R> Iterator for Map<I, F, R> {
     }
 }
 implement<I: Iterator> I {
-    fn filter<F: fn(I.Item) -> bool>(self, keep: F) -> Filter<I, F> { Filter { source: self, keep } }
-    fn map<R, F: fn(I.Item) -> R>(self, change: F) -> Map<I, F, R> { Map { source: self, change } }
-    fn fold<A, F: fn(A, I.Item) -> A>(self, start: A, combine: F) -> A {
+    fn own_filter<F: fn(I.Item) -> bool>(self, keep: F) -> Filter<I, F> { Filter { source: self, keep } }
+    fn own_map<R, F: fn(I.Item) -> R>(self, change: F) -> Map<I, F, R> { Map { source: self, change } }
+    fn own_fold<A, F: fn(A, I.Item) -> A>(self, start: A, combine: F) -> A {
         var it = self
         var result = start
         while let item = it.next() { result = combine(result, item) }
         result
     }
-    fn count(self) -> usize { self.fold(0, (n, _) => n + 1) }
+    fn own_count(self) -> usize { self.own_fold(0, (n, _) => n + 1) }
 }
 
 // A hash map with a fixed number of places.
@@ -93,11 +93,11 @@ fn main() {
         Enemy { name: "owl", health: 9, at: Position { x: 5, y: 6 } },
     ]
     let limit = 1
-    for name in enemies.iter().filter(e => e.health > limit).map(e => e.name) { print(name) }
+    for name in enemies.iter().own_filter(e => e.health > limit).own_map(e => e.name) { print(name) }
     //> rat
     //> owl
-    print(enemies.iter().filter(e => e.health == 0).count())               //> 1
-    print(enemies.iter().map(e => e.health).fold(0, (sum, h) => sum + h))  //> 12
+    print(enemies.iter().own_filter(e => e.health == 0).own_count())               //> 1
+    print(enemies.iter().own_map(e => e.health).own_fold(0, (sum, h) => sum + h))  //> 12
 
     var where: Table<Position, string> = Table.new()
     for e in enemies { where[e.at] = e.name }

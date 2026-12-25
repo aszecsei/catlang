@@ -1,0 +1,60 @@
+import std.{Condition, List, Mutex, Thread, cpu_count, print}
+
+struct Counter { lock: Mutex = Mutex.init(), value: i32 = 0 }
+
+global var jobs_lock = Mutex.init()
+global var jobs_ready = Condition.init()
+global var next_job = 0
+global var jobs_done = 0
+
+fn work() -> i32 {
+    var taken = 0
+    while true {
+        jobs_lock.lock()
+        defer jobs_lock.unlock()
+        while next_job == jobs_done { jobs_ready.wait(&jobs_lock) }
+        if next_job < 0 { return taken }
+        jobs_done += 1
+        taken += 1
+    }
+    0
+}
+
+fn main() {
+    var counter = Counter {}
+    var threads = List<Thread<()>>.init()
+    defer threads.free()
+    for _ in 0..8 {
+        threads.push(Thread.start([&counter] () => {
+            for _ in 0..10000 { counter.lock.with([&counter] () => { counter.value += 1 }) }
+        }))
+    }
+    for t in threads { t.join() }
+    print(counter.value)                      //> 80000
+
+    let text = Thread.start(() => "result")
+    print(text.join())                        //> result
+    print(cpu_count() > 0)                    //> true
+
+    let first = Thread.start(work)
+    let second = Thread.start(work)
+    for i in 1..=100 { jobs_lock.with(() => { next_job = i })
+        jobs_ready.wake_one() }
+    var is_done = false
+    while !is_done { is_done = jobs_lock.with(() => jobs_done == 100) }
+    jobs_lock.with(() => { next_job = -1 })
+    jobs_ready.wake_all()
+    print(first.join() + second.join())       //> 100
+
+    let quick = Thread.start(() => 1)
+    while !quick.is_finished() {}
+    print(quick.join())                       //> 1
+    let ended = Thread.start(() => 1)
+    while !ended.is_finished() {}
+    ended.detach()
+
+    var lock = Mutex.init()
+    print(lock.try_lock())                    //> true
+    print(lock.try_lock())                    //> false
+    lock.lock()                               // debug stops: this thread already holds the lock
+}

@@ -1,0 +1,7 @@
+import std.{Thread, print}
+
+fn main() {
+    let thread = Thread.start(() => 5)        // leaks: 1 allocation, 48 bytes in total
+    while !thread.is_finished() {}
+    print("done")                             //> done
+}

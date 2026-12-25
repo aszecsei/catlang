@@ -60,11 +60,28 @@ let private isNumber t =
     | IntegerType _ | FloatingType _ -> true
     | _ -> false
 
+let private numberConstants =
+    dict
+        [ "PI", "3.14159265358979323846"
+          "TAU", "6.28318530717958647693"
+          "INFINITY", "Infinity" ]
+
 let private numberType name =
     match name, List.tryFind (fst >> (=) name) intTypes with
     | "f32", _ -> Some(FloatingType F32)
     | "f64", _ -> Some(FloatingType F64)
     | _, Some(_, t) -> Some(IntegerType t)
+    | _ -> None
+
+/// A constant that belongs to a type of number, such as `i32.MAX` or `f32.PI`.
+let private numberConstant owner name =
+    match numberType owner, name with
+    | Some(IntegerType t), "MAX" -> Some(IntValue(maxValue t))
+    | Some(IntegerType t), "MIN" -> Some(IntValue(minValue t))
+    | Some(FloatingType t), ("MAX" | "MIN") ->
+        let largest = if t = F32 then "3.40282346638528859812e38" else "1.79769313486231570815e308"
+        Some(FloatValue(if name = "MAX" then largest else "-" + largest))
+    | Some(FloatingType _), _ when numberConstants.ContainsKey name -> Some(FloatValue numberConstants[name])
     | _ -> None
 
 /// The type that a number takes if nothing else decides it, for an expression made only of literals.
@@ -1848,8 +1865,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             this.WithValue scope value "?" (fun whole error has contents ->
                 let leave = this.Leave e.Pos whole error
                 typed (Choose(has, contents, convert leave contents.Type)) contents.Type e.Pos)
-        | Access({ Kind = Name owner }, name) when (numberType owner).IsSome ->
-            unsupported name.Pos $"`{owner}.{name.Text}`"
+        | Access({ Kind = Name owner }, name) when (numberConstant owner name.Text).IsSome ->
+            typed (numberConstant owner name.Text).Value (numberType owner).Value e.Pos
         | Access(owner, name) when (this.VariantOwner scope owner name).IsSome ->
             this.BuildVariant scope e.Pos (this.VariantOwner scope owner name).Value expected name None
         | Access(owner, _) when (this.TypeNamed scope owner).IsSome || this.IsInterface scope owner ->
@@ -3265,8 +3282,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let target =
             match value.Type with
             | IntegerType t -> IntegerType(if isSigned t then I64 else U64)
-            | FloatingType _ | StringType | CharType -> value.Type
-            | t -> fail pos $"a format is only for numbers, strings, and characters, but this is {typeName t}"
+            | t -> t
 
         let align =
             match (if has 1 then m.Groups[1].Value else "") with
@@ -3286,9 +3302,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
               i32 (if has 4 then number 4 else -1) ]
 
         let format = typed (Build(List.indexed format)) (struct' "core_Format") pos
-        let helper = this.FunctionsNamed "core_format" |> List.find (fun info -> snd info.Parameters.Head = target)
-        let value = if value.Type = target then value else typed (Wrap value) target pos
-        typed (CallFunction(helper.Id, [], [ value; format; out ])) UnitType pos
+
+        match target with
+        | IntegerType _ | FloatingType _ | StringType | CharType ->
+            let helper = this.FunctionsNamed "core_format" |> List.find (fun info -> snd info.Parameters.Head = target)
+            let value = if value.Type = target then value else typed (Wrap value) target pos
+            typed (CallFunction(helper.Id, [], [ value; format; out ])) UnitType pos
+        | t when isBuiltIn "Display" t ->
+            // In generic code, the type can still turn out to be a number, which is aligned right.
+            let helper = (this.FunctionsNamed(if has 1 then "core_format_any" else "core_format_default")).Head
+            typed (CallFunction(helper.Id, [ t ], [ value; format; out ])) UnitType pos
+        | t -> fail pos $"{typeName t} does not implement `Display`"
 
     /// Calls a closure, or another value that implements a function type.
     member private this.CallValue scope pos (callee: TypedExpr) (args: Expr list) =
@@ -4539,7 +4563,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                 f.Owner |> Option.map (substitute args), f.Parameters |> List.map (snd >> substitute args)
 
-            if infos |> List.take i |> List.exists (fun other -> other.Name.Text = info.Name.Text && types other = types info) then
+            /// Methods that different modules add are not duplicates. If both are in scope, a call is ambiguous.
+            let isElsewhere (other: FunctionInfo) =
+                info.Owner.IsSome && moduleAt other.Name.Pos <> moduleAt info.Name.Pos
+
+            if infos
+               |> List.take i
+               |> List.exists (fun other -> other.Name.Text = info.Name.Text && types other = types info && not (isElsewhere other)) then
                 let types = info.Parameters |> List.map (snd >> typeName) |> String.concat ", "
                 fail info.Name.Pos $"there are two functions `{info.Name.Text}({types})`"
 

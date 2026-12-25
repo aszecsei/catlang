@@ -506,6 +506,51 @@ fn core_format(value: char, format: core_Format, out: dyn Writer) {
     core_write_aligned(core_text_char(value, &buffer[0]), format, out)
 }
 
+// Counts characters. Every character has one byte that does not start with the bits 10.
+struct core_Counter { count: usize }
+implement Writer for core_Counter {
+    fn write(self: *Self, text: string) {
+        for b in text.bytes() {
+            if b & 0xC0 != 0x80 { self.count += 1 }
+        }
+    }
+}
+
+fn core_format_any<T: Display>(value: T, format: core_Format, out: dyn Writer) {
+    var counter = core_Counter { count: 0 }
+    value.display(&counter)
+    let missing: usize = if counter.count < format.width { format.width - counter.count } else { 0 }
+    let before: usize = match format.align {
+        case .Left => 0
+        case .Center => missing / 2
+        case .Right => missing
+    }
+    core_fill(" ", before, out)
+    value.display(out)
+    core_fill(" ", missing - before, out)
+}
+
+// The alignment of a type if a format does not contain one.
+interface core_Aligned { fn core_alignment() -> core_Align }
+implement<T> core_Aligned for T { fn core_alignment() -> core_Align { .Left } }
+implement core_Aligned for i8 { fn core_alignment() -> core_Align { .Right } }
+implement core_Aligned for i16 { fn core_alignment() -> core_Align { .Right } }
+implement core_Aligned for i32 { fn core_alignment() -> core_Align { .Right } }
+implement core_Aligned for i64 { fn core_alignment() -> core_Align { .Right } }
+implement core_Aligned for u8 { fn core_alignment() -> core_Align { .Right } }
+implement core_Aligned for u16 { fn core_alignment() -> core_Align { .Right } }
+implement core_Aligned for u32 { fn core_alignment() -> core_Align { .Right } }
+implement core_Aligned for u64 { fn core_alignment() -> core_Align { .Right } }
+implement core_Aligned for usize { fn core_alignment() -> core_Align { .Right } }
+implement core_Aligned for f32 { fn core_alignment() -> core_Align { .Right } }
+implement core_Aligned for f64 { fn core_alignment() -> core_Align { .Right } }
+
+fn core_format_default<T: Display>(value: T, format: core_Format, out: dyn Writer) {
+    var aligned = format
+    aligned.align = T.core_alignment()
+    core_format_any(value, aligned, out)
+}
+
 // --- Memory ---
 
 struct OutOfMemory {}
@@ -521,6 +566,7 @@ interface Allocator {
     fn create<T>(self: *Self, value: T) -> *T { core_memory(self.try_create(value)) }
     fn create_uninit<T>(self: *Self) -> *T { core_memory(self.try_create_uninit<T>()) }
     fn create_slice<T>(self: *Self, count: usize, value: T) -> []T { core_memory(self.try_create_slice(count, value)) }
+    fn create_slice_uninit<T>(self: *Self, count: usize) -> []T { core_memory(self.try_create_slice_uninit<T>(count)) }
 
     fn try_create<T: Default>(self: *Self) -> Result<*T, OutOfMemory> { self.try_create(T.default()) }
     fn try_create<T>(self: *Self, value: T) -> Result<*T, OutOfMemory> {
@@ -537,15 +583,16 @@ interface Allocator {
         }
     }
     fn try_create_slice<T>(self: *Self, count: usize, value: T) -> Result<[]T, OutOfMemory> {
+        let items = self.try_create_slice_uninit<T>(count)?
+        for i in 0..count { unchecked { items[i] = value } }
+        items
+    }
+    fn try_create_slice_uninit<T>(self: *Self, count: usize) -> Result<[]T, OutOfMemory> {
         let size = size_of<T>()
         if count == 0 || size == 0 { return slice_from(core_address(align_of<T>()) as! *T, count) }
         if count > ~usize(0) / size { return .Err(OutOfMemory {}) }
         match self.alloc(count * size, align_of<T>()) {
-            case .Some(ptr) => {
-                let items = slice_from(ptr as! *T, count)
-                for i in 0..count { unchecked { items[i] = value } }
-                items
-            }
+            case .Some(ptr) => slice_from(ptr as! *T, count)
             case .None => .Err(OutOfMemory {})
         }
     }
@@ -592,27 +639,14 @@ implement Writer for core_Output {
     fn write(self: *Self, text: string) { core_write(text, self.is_error) }
 }
 
-fn core_print(value: dyn const Display) {
-    var out = core_Output { is_error: false }
-    value.display(&out)
-    out.write("\n")
-}
-fn core_print_part(value: dyn const Display) {
-    var out = core_Output { is_error: false }
-    value.display(&out)
-}
-fn core_print_error(value: dyn const Display) {
-    var out = core_Output { is_error: true }
-    value.display(&out)
-    out.write("\n")
-}
-
 // Gives the exit code of a program whose `main` can fail.
 fn core_finish<T, E: Display>(result: Result<T, E>) -> i32 {
     match result {
         case .Ok(_) => 0
         case .Err(e) => {
-            core_print_error(e)
+            var out = core_Output { is_error: true }
+            e.display(&out)
+            out.write("\n")
             1
         }
     }
