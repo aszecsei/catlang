@@ -4,7 +4,7 @@
 
 CatLang is a statically typed systems programming language for game development. It compiles to native code and does not use garbage collection.
 
-This document defines the language. It is written so that a programmer can learn all of CatLang by reading it.
+This document defines the language. It is written so that a programmer can learn all of CatLang by reading it. The [grammar](grammar.md) defines the syntax exactly.
 
 ## Design Goals
 
@@ -29,7 +29,7 @@ The following words are reserved, and cannot be used as names:
 as break case const continue defer dyn else embed enum errdefer extern
 false fn for global if implement import in interface let match module
 params private return self Self struct true type unchecked uninit union
-var via where while
+var via while
 ```
 
 `default` is a keyword at the start of a `match` arm, and the name of a function everywhere else (see [Default Values](#default-values)).
@@ -40,7 +40,7 @@ A statement ends at the end of its line. A semicolon is not needed.
 
 A statement continues on the next line if either of these is true:
 
-- The statement is incomplete at the end of the line. For example, a `(` or `[` is still open, or the line ends with a binary operator.
+- The statement is incomplete at the end of the line. For example, a `(` or `[` is still open, or the line ends with a binary operator other than `>`, which can also end a type.
 - The next line starts with something that cannot begin a statement, such as `.`, `&&`, `/`, or `else`.
 
 `case` and `default` are different: at the start of a line in a `match`, they always end the arm above and start a new one.
@@ -116,6 +116,10 @@ let hit = physics.raycast(origin, Vector3.up())
 Modules can import each other in a circle.
 
 The methods that are declared in an anonymous block in the same module as their type are always available, wherever a value of the type is used. Importing a module also brings the methods that it adds to types of other modules into scope (see [Extending Types](#extending-types)). Implementations of named interfaces do not have to be imported, because they apply in the whole program. To call the function of a named interface with dot notation, the interface itself must be in scope.
+
+### Names That Are Always in Scope
+
+Every type, interface, and function that this document defines is in scope in every module without an import, such as `Option`, `Display`, `Allocator`, and `panic`. Everything that a library provides must be imported, including the standard library, whose name is `std`.
 
 ### Folders
 
@@ -320,6 +324,8 @@ let b = Enemy { health: 50 }             // error: position has no value
 ```
 
 The fields of a struct definition, the variants of an enum, and the fields of a struct value are separated by commas or by the end of a line. A comma after the last one is allowed.
+
+If a variable has the same name as the field, the value can be left out: `Enemy { position }` means `Enemy { position: position }`. The same short form works in a [pattern](#match), where it declares a variable with the name of the field.
 
 The default value of a field is evaluated each time a struct value is created without that field.
 
@@ -605,6 +611,8 @@ let c: Weapon = .Bow(5)
 
 This applies both when a program creates a value and in patterns.
 
+If the context expects a [type join](#type-joins), the short form can be used if exactly one enum in the join has a variant with that name. Otherwise the type must be written.
+
 #### Type Joins
 
 `A | B` is the type of a value that is either an `A` or a `B`. It works like an anonymous enum with one variant for each type, except that the variants have no names. The value records which type it holds.
@@ -693,7 +701,20 @@ f((a < b), c > (d))  // two arguments: two comparisons
 
 The following can come after a type argument list: `(` `)` `[` `]` `{` `}` `.` `,` `;` `:` `?` `==` `!=` `|` `^` `&&` `||` `&`, and the end of a line or file.
 
-A generic definition states what it requires of a type parameter by naming the interfaces that the type must implement (see [Interfaces](#interfaces)).
+A generic definition states what it requires of a type parameter by naming the interfaces that the type must implement (see [Interfaces](#interfaces)). Several interfaces are joined with `+`:
+
+```
+fn count_unique<T: Hash + Equal>(items: []const T) -> usize { ... }
+```
+
+An `implement` block can also have type parameters, which are declared after `implement`:
+
+```
+implement<T: Copy> Copy for List<T> { ... }
+implement<T> List<T> { ... }
+```
+
+Every type parameter is declared in this way. Any other name in a type refers to an existing type, so a misspelled name is a compile error.
 
 The compiler checks a generic definition once, on its own, using only the requirements it declares. A use of the definition with a type that does not meet those requirements is an error at the point of use.
 
@@ -866,8 +887,8 @@ If the context does not determine a type, the call is a compile error. The defau
 More than one implementation of an interface can apply to the same type. The most specific one is used, and a tie is a compile error. This is the same rule that selects between overloaded functions (see [Function Overloading](#function-overloading)).
 
 ```
-implement Copy for List<T> where T: Copy { ... }  // general
-implement Copy for List<u8> { ... }               // used for List<u8>
+implement<T: Copy> Copy for List<T> { ... }  // general
+implement Copy for List<u8> { ... }          // used for List<u8>
 ```
 
 The choice depends on the actual type, including inside generic code. A generic function that requires `T: Copy` uses the second implementation when `T` is `List<u8>`.
@@ -957,7 +978,7 @@ Each closure has its own type, because different closures store different captur
 
 ```
 fn filter<T, F: fn(T) -> bool>(items: []T, keep: F) { ... }  // chosen at compile time
-var handlers: List<dyn fn(Event)>                            // chosen at runtime
+var handlers: List<dyn fn(Event)> = ...                      // chosen at runtime
 ```
 
 As with any interface, a function type can state a requirement on a type parameter or be used with `dyn`, and it is not the type of a value on its own.
@@ -1245,12 +1266,25 @@ Defining `blend(a: Color, b: Color)` resolves the error, because it is more spec
 
 When the name of an overloaded function is used as a value instead of being called, the type that the context expects selects the function. If that does not select exactly one, it is a compile error.
 
+### Functions Inside Functions
+
+A function can be declared inside a block. It is visible only in that block, including before its declaration:
+
+```
+fn sort_enemies(enemies: []Enemy) {
+    fn is_closer(a: *const Enemy, b: *const Enemy) -> bool { ... }
+    ...
+}
+```
+
+Such a function cannot use the variables of the enclosing function. A [closure](#closures) can.
+
 ### Default Parameter Values
 
 A function definition can give a parameter a default value. A call can omit the argument for that parameter, and the parameter then takes the default value. This rule applies to parameters of any type.
 
 ```
-load_level(path: string, a: dyn Allocator = default())
+fn load_level(path: string, a: dyn Allocator = default()) -> Result<Level, LoadError> { ... }
 
 load_level("intro.lvl")                // uses the heap
 load_level("intro.lvl", &level_arena)  // uses level_arena
@@ -2212,6 +2246,10 @@ Captured variables, loop variables, and names in patterns follow one rule: they 
 ### Methods travel with their type
 
 A value can reach a module that never imports the module of its type, for example as a field of another struct. Its own methods are always available, so that the program does not need an import only to call them. Methods that another module adds still need an import, because the program must choose to use them.
+
+### Declared type parameters
+
+If `implement Copy for List<T>` introduced `T` without a declaration, a misspelled type name would silently become a type parameter. Declaring every parameter after `implement` turns that mistake into an error, and uses the same notation as functions and types.
 
 ### Strings as views
 

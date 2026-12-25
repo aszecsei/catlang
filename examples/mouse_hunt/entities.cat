@@ -36,7 +36,7 @@ struct Cat { embed body: Body, catches: u32 = 0 }
 
 implement Cat {
     fn at(position: Vec2) -> Cat {
-        Cat { body: Body { position: position, radius: 14.0, speed: 220.0 } }
+        Cat { body: Body { position, radius: 14.0, speed: 220.0 } }
     }
 
     fn steer(self: *Self, dt: f32) {
@@ -70,7 +70,7 @@ struct Mouse {
 
 implement Mouse {
     fn at(position: Vec2) -> Mouse {
-        Mouse { body: Body { position: position, radius: 6.0, speed: 150.0 } }
+        Mouse { body: Body { position, radius: 6.0, speed: 150.0 } }
     }
 
     fn update(self: *Self, cat: *const Cat, dt: f32) {

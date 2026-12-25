@@ -43,7 +43,7 @@ fn load_level(path: string, a: dyn Allocator = default()) -> Result<Level, IoErr
     }
 
     match cat {
-        case .Some(c) => Level { cat: c, mice: mice }
+        case .Some(c) => Level { cat: c, mice }
         case .None => .Err(LevelError.NoCat)
     }
 }
@@ -53,5 +53,5 @@ private fn parse_line(line: string) -> ?(string, Vec2) {
     let kind = words.next()?
     let x = f32.parse(words.next()?)?
     let y = f32.parse(words.next()?)?
-    (kind, Vec2 { x: x, y: y })
+    (kind, Vec2 { x, y })
 }
