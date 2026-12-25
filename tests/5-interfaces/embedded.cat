@@ -1,0 +1,33 @@
+import std.{print}
+
+interface Damageable { type Kind
+    fn damage(self: *Self, amount: i32) -> i32
+    fn health(self: *const Self) -> i32
+    fn is_alive(self) -> bool { self.health() > 0 }
+    fn kind(self) -> ?Self.Kind { return .None } }
+
+struct Entity { health: i32 }
+implement Damageable for Entity {
+    type Kind = string
+    fn damage(self: *Self, amount: i32) -> i32 { self.health -= amount; self.health }
+    fn health(self: *const Self) -> i32 { self.health }
+    fn kind(self) -> ?string { "entity" }
+}
+struct Player { score: i32, embed entity: Entity }
+implement Damageable for Player via entity
+struct Box { embed entity: Entity }
+
+fn hit<T: Damageable>(x: *T) -> i32 { x.damage(1) }
+
+fn main() {
+    var player = Player { score: 0, entity: Entity { health: 5 } }
+    print(player.damage(2))                     //> 3
+    print(hit(&player))                         //> 2
+    print(player.is_alive())                    //> true
+    print(player.kind() ?? "")                  //> entity
+    let d: dyn Damageable<Kind = string> = &player
+    print(d.damage(2))                          //> 0
+    print(d.is_alive())                         //> false
+    var box = Box { entity: Entity { health: 1 } }
+    print(box.entity.damage(1))                 //> 0
+}

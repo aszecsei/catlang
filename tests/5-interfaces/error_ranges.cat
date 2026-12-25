@@ -1,0 +1,8 @@
+fn main() {
+    let a = (0..)             // error: a range without a start or an end
+    let b = 0.0..1.0          // error: a range needs integers
+    let items = [1, 2, 3]
+    let c = 0..2
+    _ = items[c]              // error: expected usize
+    let d: Range<u8> = 0..300 // error: 300
+}

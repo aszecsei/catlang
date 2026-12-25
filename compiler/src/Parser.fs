@@ -641,6 +641,9 @@ and private postfix c p : Reply<Expr> =
         | Failure -> Success(value, p)
 
     match primary c p with
+    // `(x.f)(y)` calls the value in a field, and `x.f(y)` a method. The parentheses stay in the tree as a tuple of one.
+    | Success(({ Kind = Access _ } as first), next) when isAt c p "(" && isAt c next "(" ->
+        loop { first with Kind = Tuple [ first ] } next
     | Success(first, next) -> loop first next
     | Failure -> Failure
 
@@ -1259,12 +1262,12 @@ let rec private item c p : Reply<Item> =
 
 // --- Entry points ---
 
-/// Runs a parser over the whole source text.
-let private run (elide: bool) (p: Parser<'a list>) (src: string) : 'a list * Diagnostic list =
+/// Runs a parser over the whole source text. `first` is the position of its start.
+let private runFrom (first: Pos) (elide: bool) (p: Parser<'a list>) (src: string) : 'a list * Diagnostic list =
     let errors = ResizeArray<Diagnostic>()
 
     let context =
-        { Tokens = tokenize src errors
+        { Tokens = tokenize src errors |> Array.map (fun t -> { t with Pos = t.Pos + first })
           Head = false
           Elide = elide
           Furthest = Furthest()
@@ -1284,6 +1287,14 @@ let private run (elide: bool) (p: Parser<'a list>) (src: string) : 'a list * Dia
             []
 
     values, errors |> Seq.sortBy _.Pos |> Seq.toList
+
+let private run elide p src = runFrom 0 elide p src
+
+/// The declarations of `core.cat`. Their positions are negative, so that they cannot be mistaken for ones of the program.
+let parseCore (src: string) : Item list =
+    match runFrom -(src.Length + 1) false (items item) src with
+    | items, [] -> items
+    | _, mistake :: _ -> failwith $"core.cat has a mistake at {mistake.Pos + src.Length + 1}: {mistake.Message}"
 
 let parseFile (src: string) : Item list * Diagnostic list = run false (items item) src
 

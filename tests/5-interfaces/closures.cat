@@ -1,0 +1,95 @@
+import std.{print}
+
+fn apply<A, R, F: fn(A) -> R>(value: A, change: F) -> R { change(value) }
+fn keep<T, F: fn(T) -> bool>(items: []const T, test: F) -> i32 {
+    var n = 0
+    for x in items { if test(x) { n += 1 } }
+    n
+}
+fn fold<A, T, F: fn(A, T) -> A>(items: []const T, start: A, combine: F) -> A {
+    var result = start
+    for x in items { result = combine(result, x) }
+    result
+}
+fn each<T, F: fn(T)>(items: []const T, action: F) { for x in items { action(x) } }
+
+struct Filter<I: Iterator, F: fn(I.Item) -> bool> { source: I, keep: F }
+implement<I: Iterator, F: fn(I.Item) -> bool> Iterator for Filter<I, F> {
+    type Item = I.Item
+    fn next(self: *Self) -> ?I.Item {
+        while let item = self.source.next() {
+            if (self.keep)(item) { return item }
+        }
+        return .None
+    }
+}
+struct Map<I: Iterator, U, F: fn(I.Item) -> U> { source: I, change: F, unused: ?U = .None }
+implement<I: Iterator, U, F: fn(I.Item) -> U> Iterator for Map<I, U, F> {
+    type Item = U
+    fn next(self: *Self) -> ?U { (self.change)(self.source.next()?) }
+}
+implement<I: Iterator> I {
+    fn filter<F: fn(I.Item) -> bool>(self, keep: F) -> Filter<I, F> { Filter { source: self, keep: keep } }
+    fn map<U, F: fn(I.Item) -> U>(self, change: F) -> Map<I, U, F> { Map { source: self, change: change } }
+    fn total(self, start: I.Item) -> I.Item { start }
+    fn count(self) -> usize {
+        var n: usize = 0
+        for _ in self { n += 1 }
+        n
+    }
+}
+
+struct Point { x: i32, y: i32 }
+implement Point { fn length(self) -> i32 { self.x + self.y } }
+fn double(x: i32) -> i32 { x * 2 }
+fn describe(x: i32) -> string { "a number" }
+fn describe(x: string) -> string { "a text" }
+fn identity<T>(x: T) -> T { x }
+
+fn main() {
+    let limit = 2
+    print(apply(3, x => x + limit))                                     //> 5
+    print(apply(3, x => x > limit))                                     //> true
+    print(keep([1, 2, 3, 4], e => e > limit))                           //> 2
+    print(fold([1, 2, 3], 0, (sum, e) => sum + e))                      //> 6
+    print(fold([1, 2, 3], 0.5, (sum, e) => sum + f32(e)))               //> 6.5
+    print(fold([(1, 2), (3, 4)], 0, (sum, (a, b)) => sum + a * b))      //> 14
+
+    var total = 0
+    each([1, 2, 3], [&total] e => { total += e })
+    print(total)                                                        //> 6
+
+    // A copy is made when the closure is created.
+    var factor = 10
+    let scaled = (x: i32) => x * factor
+    factor = 20
+    print(scaled(2))                                                    //> 20
+    let nested = (x: i32) => (y: i32) => x * 100 + y * factor
+    print(nested(1)(2))                                                 //> 140
+
+    print([1, 2, 3, 4].iter().filter(x => x % 2 == 0).map(x => x * x).count())  //> 2
+    for x in [1, 2, 3, 4].iter().filter(x => x % 2 == 0).map(x => (x, "!")) { print(x) }
+    //> (2, !)
+    //> (4, !)
+
+    // Functions as values.
+    print(apply(4, double))                                             //> 8
+    print(apply(4, describe))                                           //> a number
+    print(apply("x", describe))                                         //> a text
+    print(apply(4, identity))                                           //> 4
+    print(apply(Point { x: 1, y: 2 }, Point.length))                    //> 3
+    let f = double
+    print(f(f(3)))                                                      //> 12
+    for x in [Point { x: 1, y: 2 }].iter().map(Point.length) { print(x) }  //> 3
+
+    // `return` and `?` leave the closure.
+    let next = (n: ?i32) => n? + 1
+    print(next(7) ?? 0)                                                 //> 8
+    print(next(.None) ?? 0)                                             //> 0
+    let sign = (x: i32) => {
+        if x < 0 { return "negative" }
+        "positive"
+    }
+    print(sign(-1))                                                     //> negative
+    print(sign(1))                                                      //> positive
+}

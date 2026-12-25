@@ -1,0 +1,125 @@
+import std.{print}
+
+// Iterator adapters, as the standard library will have them.
+struct Filter<I, F> { source: I, keep: F }
+implement<I: Iterator, F: fn(I.Item) -> bool> Iterator for Filter<I, F> {
+    type Item = I.Item
+    fn next(self: *Self) -> ?I.Item {
+        while let item = self.source.next() {
+            if (self.keep)(item) { return item }
+        }
+        return .None
+    }
+}
+struct Map<I, F, R> { source: I, change: F, unused: ?R = .None }
+implement<I: Iterator, R, F: fn(I.Item) -> R> Iterator for Map<I, F, R> {
+    type Item = R
+    fn next(self: *Self) -> ?R {
+        let item = self.source.next()?
+        return .Some((self.change)(item))
+    }
+}
+implement<I: Iterator> I {
+    fn filter<F: fn(I.Item) -> bool>(self, keep: F) -> Filter<I, F> { Filter { source: self, keep } }
+    fn map<R, F: fn(I.Item) -> R>(self, change: F) -> Map<I, F, R> { Map { source: self, change } }
+    fn fold<A, F: fn(A, I.Item) -> A>(self, start: A, combine: F) -> A {
+        var it = self
+        var result = start
+        while let item = it.next() { result = combine(result, item) }
+        result
+    }
+    fn count(self) -> usize { self.fold(0, (n, _) => n + 1) }
+}
+
+// A hash map with a fixed number of places.
+struct Fnv { state: u32 = 2166136261 }
+implement Hasher for Fnv {
+    fn write_bytes(self: *Self, bytes: []const u8) {
+        for b in bytes { self.state = (self.state ^ b) *% 16777619 }
+    }
+}
+struct Table<K, V> { keys: [16]?K, values: [16]?V }
+implement<K: Hash + Equal, V> Table<K, V> {
+    fn new() -> Self { Table { keys: default(), values: default() } }
+    fn place(self: *const Self, key: K) -> usize {
+        var hasher = Fnv {}
+        key.hash(&hasher)
+        var at = hasher.state % 16
+        while let other = self.keys[at] {
+            if other == key { break }
+            at = (at + 1) % 16
+        }
+        at
+    }
+}
+implement<K: Hash + Equal, V> Lookup<K> for Table<K, V> {
+    type Element = V
+    fn lookup(self: *const Self, key: K) -> ?V { self.values[self.place(key)] }
+}
+implement<K: Hash + Equal, V> Store<K> for Table<K, V> {
+    type Element = V
+    fn set(self: *Self, key: K, value: V) {
+        let at = self.place(key)
+        self.keys[at] = key
+        self.values[at] = value
+    }
+}
+
+struct Position { x: i32, y: i32 }
+implement Equal for Position
+implement Hash for Position
+implement Display for Position
+
+struct Enemy { name: string, health: i32, at: Position }
+
+fn sort<T: Comparable>(items: []T) {
+    for i in 1..items.len() {
+        var j = i
+        while j > 0 && items[j] < items[j - 1] {
+            let item = items[j]
+            items[j] = items[j - 1]
+            items[j - 1] = item
+            j -= 1
+        }
+    }
+}
+
+enum Event { Hit(i32), Quit }
+
+fn main() {
+    let enemies = [
+        Enemy { name: "rat", health: 3, at: Position { x: 1, y: 2 } },
+        Enemy { name: "bat", health: 0, at: Position { x: 3, y: 4 } },
+        Enemy { name: "owl", health: 9, at: Position { x: 5, y: 6 } },
+    ]
+    let limit = 1
+    for name in enemies.iter().filter(e => e.health > limit).map(e => e.name) { print(name) }
+    //> rat
+    //> owl
+    print(enemies.iter().filter(e => e.health == 0).count())               //> 1
+    print(enemies.iter().map(e => e.health).fold(0, (sum, h) => sum + h))  //> 12
+
+    var where: Table<Position, string> = Table.new()
+    for e in enemies { where[e.at] = e.name }
+    print(where[Position { x: 3, y: 4 }] ?? "nobody")                      //> bat
+    print(where[Position { x: 0, y: 0 }] ?? "nobody")                      //> nobody
+
+    var scores = Table<string, i32>.new()
+    scores["Tom"] = 5
+    scores["Tom"] = (scores["Tom"] ?? 0) + 1
+    print(scores["Tom"])                                                   //> Some(6)
+
+    var names = ["owl", "bat", "rat"]
+    sort(names[..])
+    print(names)                                                           //> [bat, owl, rat]
+
+    var health = 10
+    var log = 0
+    var on_hit = [&health] (e: Event) => { if let .Hit(n) = e { health -= n } }
+    var count = [&log] (e: Event) => { log += 1 }
+    let handlers: [2]dyn fn(Event) = [&on_hit, &count]
+    for event in [Event.Hit(3), Event.Hit(4), Event.Quit] {
+        for handler in handlers { handler(event) }
+    }
+    print(f"health {health}, {log} events")                                //> health 3, 3 events
+}

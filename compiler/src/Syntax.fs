@@ -72,6 +72,7 @@ and ExprKind =
     | Name of string
     /// `.North`
     | Variant of string
+    /// `(x.f)(y)` has a tuple of one around `x.f`, so that it differs from `x.f(y)`.
     | Tuple of Expr list
     | Array of Expr list
     | Unary of UnaryOp * Expr

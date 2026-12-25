@@ -1,0 +1,34 @@
+import std.{print}
+
+interface Copy { fn name(self) -> string }
+struct List<T> { item: T }
+implement<T: Copy> Copy for List<T> { fn name(self) -> string { "list" } }
+implement Copy for List<u8> { fn name(self) -> string { "bytes" } }
+implement Copy for i32 { fn name(self) -> string { "number" } }
+implement Copy for u8 { fn name(self) -> string { "byte" } }
+implement<T: Copy> Copy for ?T { fn name(self) -> string { if let x = self { x.name() } else { "nothing" } } }
+
+fn name_of<T: Copy>(x: T) -> string { x.name() }
+fn wrapped<T: Copy>(x: T) -> string { name_of(List { item: x }) }
+
+// Two sets of types that overlap.
+interface Kind { fn kind(self) -> string }
+implement<T> Kind for T { fn kind(self) -> string { "anything" } }
+implement<T: Display> Kind for T { fn kind(self) -> string { "text" } }
+implement<T: Display> Kind for []const T { fn kind(self) -> string { "texts" } }
+struct Secret {}
+
+fn main() {
+    print(name_of(List { item: 1 }))             //> list
+    let byte: u8 = 1
+    print(name_of(List { item: byte }))          //> bytes
+    print(wrapped(1))                            //> list
+    print(wrapped(byte))                         //> bytes
+    print(wrapped(List { item: byte }))          //> list
+    let some: ?u8 = byte
+    print(some.name())                           //> byte
+    print(Secret {}.kind())                      //> anything
+    print(5.kind())                              //> text
+    let items: []const i32 = [1]
+    print(items.kind())                          //> texts
+}

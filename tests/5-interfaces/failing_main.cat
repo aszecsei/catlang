@@ -1,0 +1,18 @@
+struct BadLine { line: i32 }
+enum LevelError { NoCat, Bad(BadLine) }
+implement Display for BadLine { fn display(self: *const Self, out: dyn Writer) { f"line {self.line} is not valid".display(out) } }
+implement Display for LevelError {
+    fn display(self: *const Self, out: dyn Writer) {
+        match *self {
+            case .NoCat => out.write("no cat")
+            case .Bad(b) => b.display(out)
+        }
+    }
+}
+
+fn load() -> Result<i32, LevelError> { .Err(.Bad(BadLine { line: 4 })) }
+
+fn main() {
+    _ = load()?
+    // fails: line 4 is not valid
+}

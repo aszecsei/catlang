@@ -1,0 +1,18 @@
+import std.{print}
+struct Countdown { n: i32 }
+struct Bag { n: i32 }
+implement Iterator for Countdown { type Item = i32
+ fn next(self: *Self) -> ?i32 { if self.n == 0 { return .None }
+ self.n -= 1
+ self.n } }
+fn main() {
+    for x in 5 {}                             // error: a loop needs an array, a slice, or a type that implements `Iterable`, but this is i32
+    for x in (Bag { n: 1 }) {}                // error: a loop needs an array, a slice, or a type that implements `Iterable`, but this is Bag
+    for &x in (Countdown { n: 3 }) {}         // error: Countdown computes its elements, or does not implement `IterableRef`, so there is nothing for
+    for x in (Countdown { n: 3 }) { x = 4 }   // error: `x` is fixed. Declare it with `var` to change it
+    for &i in 0..5 {}                         // error: a range computes its numbers, so there is nothing for `&` to point to
+    let fixed = [1, 2]
+    for &x in fixed { *x = 1 }                // error: this is behind a *const i32, so it cannot be changed
+    for (a, b) in [1, 2] {}                   // error: a pattern for a tuple of 2 elements cannot match i32
+    for x in "text" {}                        // error: a loop over a string needs `.chars()` for its characters, or `.bytes()` for its bytes
+}

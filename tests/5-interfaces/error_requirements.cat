@@ -1,0 +1,28 @@
+import std.{print}
+interface Shape { fn area(self) -> f32 }
+interface Tag { fn area(self) -> i32 }
+interface Named { fn name(self) -> string }
+struct Circle { r: f32 }
+struct Cat { r: f32 }
+implement Shape for Circle { fn area(self) -> f32 { self.r } }
+implement Tag for Circle { fn area(self) -> i32 { 1 } }
+fn total<T: Shape>(items: []const T) -> f32 { items[0].area() }
+fn both<T: Shape + Tag>(x: T) { _ = x.area() }  // error: several functions `area` accept (), and none is more specific than the others
+fn none<T>(x: T) { _ = x.area() }             // error: T has no method `area`
+fn wrong<T: Shape>(x: T) { x.name() }         // error: T has no method `name`
+fn unknown<T: Nothing>(x: T) {}               // error: there is no interface `Nothing`
+fn notone<T: Circle>(x: T) {}                 // error: `Circle` is a type, not an interface
+fn sum<I: Iterator<Item = i32>>(it: I) -> i32 { 1 }
+fn bad<I: Iterator<Thing = i32>>(it: I) -> i32 { 1 }  // error: `Iterator` has no member type `Thing`
+fn main() {
+    let c = Circle { r: 1.0 }
+    _ = c.area()                              // error: several functions `area` accept (), and none is more specific than the others
+    print(total([Cat { r: 1.0 }]))            // error: `total` needs a type that implements `Shape`, but Cat does not
+    both(Cat { r: 1.0 })                      // error: `both` needs a type that implements `Shape`, but Cat does not
+    _ = sum(["a"].iter())                     // error: `sum` needs a type that implements `Iterator<Item = i32>`, but Items<string> does not
+    _ = sum(5)                                // error: `sum` needs a type that implements `Iterator<Item = i32>`, but i32 does not
+    let s: Shape = c                          // error: `Shape` is an interface, not the type of a value
+    _ = Shape.area(c)
+    _ = Shape.area(Cat { r: 1.0 })            // error: `area` needs a type that implements `Shape`, but Cat does not
+    _ = Shape.volume(c)                       // error: `Shape` has no function `volume`
+}

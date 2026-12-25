@@ -1,0 +1,35 @@
+import std.{print}
+interface Counter { fn step(self: *Self)
+ fn value(self) -> i32
+ fn same(self, other: Self) -> bool
+ fn make<T>(self, x: T) -> i32 { 1 } }
+struct Clicks { n: i32 }
+struct Cat { n: i32 }
+implement Counter for Clicks {
+    fn step(self: *Self) { self.n += 1 }
+    fn value(self) -> i32 { self.n }
+    fn same(self, other: Clicks) -> bool { self.n == other.n }
+}
+fn needs<T: Counter>(x: *T) { x.step() }
+fn main() {
+    var c = Clicks { n: 1 }
+    let fixed = Clicks { n: 1 }
+    let a: dyn Counter = &c
+    let b: dyn Counter = &fixed               // error: expected dyn Counter, but this is *const Clicks
+    let d: dyn Counter = c                    // error: expected dyn Counter, but this is Clicks
+    let e: dyn const Counter = &fixed
+    e.step()                                  // error: `step` can change its value, but this is behind a dyn const Counter
+    _ = a.same(a)                             // error: `same` cannot be called through a `dyn` value, because it has another `Self`, no `self`, or
+    let f: dyn Counter = e                    // error: expected dyn Counter, but this is dyn const Counter
+    let g: dyn Counter = &Cat { n: 1 }        // error: this value has no address. Store it in a variable first
+    var cat = Cat { n: 1 }
+    let h: dyn Counter = &cat                 // error: expected dyn Counter, but this is *Cat, which does not implement `Counter`
+    var h2: dyn Counter = &c
+    needs(&h2)                                // error: `needs` needs a type that implements `Counter`, but dyn Counter does not, because not every
+    let i: dyn Iterator = &c                  // error: a `dyn` type must state every member type, as in `dyn Iterator<Item = i32>`
+    let j: dyn Clicks = &c                    // error: `Clicks` is a type, not an interface
+    let k: dyn Comparable = 5                 // error: expected dyn Comparable, but this is i32
+    let l: dyn const Display = [Cat { n: 1 }]  // error: expected dyn const Display, but this is [1]Cat, which does not implement `Display`
+    a.missing()                               // error: dyn Counter has no method `missing`
+    if a == a {}                              // error: values of type dyn Counter cannot be compared, because it does not implement `Equal`
+}

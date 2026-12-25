@@ -1,0 +1,16 @@
+import std.{print}
+interface Kind { type Out
+ fn kind(self) -> i32 }
+struct Pair<A, B> { a: A, b: B }
+implement<A> Kind for Pair<A, i32> { type Out = i32
+ fn kind(self) -> i32 { 1 } }
+implement<B> Kind for Pair<i32, B> { type Out = i32
+ fn kind(self) -> i32 { 2 } }
+interface Base { type Out
+ fn base(self) -> i32 }
+implement<T> Base for T { type Out = i32
+ fn base(self) -> i32 { 1 } }
+fn main() {
+    _ = (Pair { a: 1, b: "x" }.kind())
+    _ = (Pair { a: 1, b: 2 }.kind())          // error: several implementations of `Kind` apply to Pair<i32, i32>, and none is more specific than the others
+}

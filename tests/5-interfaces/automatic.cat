@@ -1,0 +1,102 @@
+import std.{print}
+
+struct Vec2 { x: f32, y: f32 }
+struct Entity { id: i32, position: Vec2 = Vec2 { x: 1.0, y: 2.0 }, name: string }
+enum Item { Nothing, Coin(i32), Sword { sharpness: i32, name: string } }
+struct Pair<A, B> { first: A, second: B }
+struct Empty {}
+
+implement Equal for Vec2
+implement Display for Vec2
+implement Default for Vec2
+implement Display for Entity
+implement Default for Entity
+implement Equal for Item
+implement Comparable for Item
+implement Display for Item
+implement Default for Item
+implement Hash for Item
+implement<A: Equal, B: Equal> Equal for Pair<A, B>
+implement<A: Display, B: Display> Display for Pair<A, B>
+implement<A: Default, B: Default> Default for Pair<A, B>
+implement<A: Comparable, B: Comparable> Comparable for Pair<A, B>
+implement Display for Empty
+
+// Written by hand, and used by everything that contains a Name.
+struct Name { text: string, age: i32 }
+implement Equal for Name { fn equal(self, other: Self) -> bool { self.text == other.text } }
+implement Comparable for Name { fn compare(self, other: Name) -> Ordering { self.age.compare(other.age) } }
+
+struct Sum { total: u64 }
+implement Hasher for Sum {
+    fn write_bytes(self: *Self, bytes: []const u8) {
+        for b in bytes { self.total = self.total *% 31 +% u64(b) }
+    }
+}
+fn hash_of<T: Hash>(value: T) -> u64 {
+    var sum = Sum { total: 7 }
+    value.hash(&sum)
+    sum.total
+}
+fn same<T: Equal>(a: T, b: T) -> bool { a == b }
+fn smallest<T: Comparable>(a: T, b: T) -> T { if b < a { b } else { a } }
+
+fn main() {
+    print(Vec2 { x: 1.0, y: 2.5 })                              //> Vec2 { x: 1.0, y: 2.5 }
+    print(Entity { id: 3, name: "Tom" })                        //> Entity { id: 3, position: Vec2 { x: 1.0, y: 2.0 }, name: Tom }
+    print(Item.Nothing)                                         //> Nothing
+    print(Item.Coin(5))                                         //> Coin(5)
+    print(Item.Sword { sharpness: 2, name: "Sting" })           //> Sword { sharpness: 2, name: Sting }
+    print(Empty {})                                             //> Empty {}
+    print((1, "a", true))                                       //> (1, a, true)
+    print([1, 2, 3])                                            //> [1, 2, 3]
+    let letters = ["a", "b"]
+    print(letters[..])                                          //> [a, b]
+    let some: ?i32 = 4
+    let none: ?i32 = .None
+    print(some)                                                 //> Some(4)
+    print(none)                                                 //> None
+    print(Pair { first: Item.Coin(1), second: () })             //> Pair { first: Coin(1), second: () }
+
+    let entity = Entity.default()
+    print(entity)                                               //> Entity { id: 0, position: Vec2 { x: 1.0, y: 2.0 }, name:  }
+    let item: Item = default()
+    print(item)                                                 //> Nothing
+    let pair: Pair<[2]i32, ?bool> = default()
+    print(pair)                                                 //> Pair { first: [0, 0], second: None }
+
+    print(same(Item.Coin(5), Item.Coin(5)))                     //> true
+    print(same(Item.Coin(5), Item.Coin(6)))                     //> false
+    print(Item.Nothing < Item.Coin(-5))                         //> true
+    print(Item.Coin(3) < Item.Coin(2))                          //> false
+    print(Item.Coin(3) >= Item.Coin(3))                         //> true
+    print((1, "b") < (1, "a"))                                  //> false
+    print("abc" < "abd" && "ab" < "abc" && !("b" <= "a"))       //> true
+    print(smallest("x", "b"))                                   //> b
+
+    let tom = Name { text: "Tom", age: 5 }
+    let old = Name { text: "Tom", age: 9 }
+    print(tom == old)                                           //> true
+    print((1, tom) == (1, old))                                 //> true
+    print([tom] == [old])                                       //> true
+    let toms = [tom]
+    let olds = [old]
+    print(toms[..] != olds[..])                                 //> false
+    print(Pair { first: tom, second: 1 } == Pair { first: old, second: 1 })  //> true
+    print(tom < old)                                            //> true
+    print(smallest(Pair { first: old, second: 1 }, Pair { first: tom, second: 2 }).second)  //> 2
+    print(tom.equal(old))                                       //> true
+
+    let zero = 0.0
+    let nan = zero / zero
+    print(nan == nan)                                           //> false
+    print(nan < 1.0)                                            //> false
+    print(nan.compare(1.0))                                     //> Greater
+    print(f32(1.0).compare(nan))                                //> Less
+    print(nan.compare(nan))                                     //> Equal
+
+    print(hash_of(Item.Coin(5)) == hash_of(Item.Coin(5)))       //> true
+    print(hash_of(Item.Coin(5)) == hash_of(Item.Nothing))       //> false
+    print(hash_of(("ab", "c")) == hash_of(("a", "bc")))         //> false
+    print(hash_of([1, 2]) == hash_of([1, 2]))                   //> true
+}

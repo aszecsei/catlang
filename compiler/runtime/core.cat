@@ -1,0 +1,419 @@
+// The part of every CatLang program that is written in CatLang: the interfaces that the language uses, and the
+// implementations for its own types. The compiler puts it in front of the program.
+//
+// Names that start with `core_` are not meant for programs. A function without a body is in runtime.c.
+
+// --- Options, results, and comparison ---
+
+enum Option<T> { Some(T), None }
+enum Result<T, E> { Ok(T), Err(E) }
+enum Ordering { Less, Equal, Greater }
+
+interface Equal { fn equal(self, other: Self) -> bool }
+interface Comparable { fn compare(self, other: Self) -> Ordering }
+interface Hasher { fn write_bytes(self: *Self, bytes: []const u8) }
+interface Hash { fn hash(self: *const Self, hasher: dyn Hasher) }
+interface Default { fn default() -> Self }
+
+implement<T: Equal> Equal for Option<T>
+implement<T: Hash> Hash for Option<T>
+implement<T: Display> Display for Option<T>
+implement<T> Default for Option<T> { fn default() -> Self { .None } }
+
+implement<T: Equal, E: Equal> Equal for Result<T, E>
+implement<T: Hash, E: Hash> Hash for Result<T, E>
+implement<T: Display, E: Display> Display for Result<T, E>
+
+implement Equal for Ordering
+implement Display for Ordering
+
+implement<T: Equal> Equal for []const T {
+    fn equal(self, other: Self) -> bool {
+        if self.len() != other.len() { return false }
+        for i in 0..self.len() {
+            if unchecked { self[i] != other[i] } { return false }
+        }
+        true
+    }
+}
+implement<T: Equal> Equal for []T {
+    fn equal(self, other: Self) -> bool {
+        let a: []const T = self
+        let b: []const T = other
+        a == b
+    }
+}
+
+implement<T: Hash> Hash for []const T {
+    fn hash(self: *const Self, hasher: dyn Hasher) {
+        self.len().hash(hasher)
+        for &e in *self { e.hash(hasher) }
+    }
+}
+implement<T: Hash> Hash for []T {
+    fn hash(self: *const Self, hasher: dyn Hasher) {
+        let items: []const T = *self
+        items.hash(hasher)
+    }
+}
+
+fn core_compare_floats(a: f64, b: f64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    if a == b { return .Equal }
+
+    // At least one of them is not a number, which comes last.
+    if a == a { return .Less }
+    if b == b { return .Greater }
+    return .Equal
+}
+
+fn core_compare_strings(a: string, b: string) -> Ordering {
+    let x = a.bytes()
+    let y = b.bytes()
+    var i: usize = 0
+    while i < x.len() && i < y.len() {
+        let order = unchecked { x[i].compare(y[i]) }
+        if order != .Equal { return order }
+        i += 1
+    }
+    x.len().compare(y.len())
+}
+
+fn core_hash_bytes<T>(value: *const T, hasher: dyn Hasher) {
+    hasher.write_bytes(slice_from(value as! *const u8, size_of<T>()))
+}
+
+// The length keeps ("ab", "c") apart from ("a", "bc").
+fn core_hash_string(value: string, hasher: dyn Hasher) {
+    value.bytes().len().hash(hasher)
+    hasher.write_bytes(value.bytes())
+}
+
+// --- Operators ---
+
+interface Add<Other> { type Result
+    fn add(self, other: Other) -> Self.Result }
+interface Sub<Other> { type Result
+    fn sub(self, other: Other) -> Self.Result }
+interface Mul<Other> { type Result
+    fn mul(self, other: Other) -> Self.Result }
+interface Div<Other> { type Result
+    fn div(self, other: Other) -> Self.Result }
+interface Rem<Other> { type Result
+    fn rem(self, other: Other) -> Self.Result }
+interface Neg { type Result
+    fn neg(self) -> Self.Result }
+
+interface Index<Key> { type Element
+    fn index(self: *Self, key: Key) -> *Self.Element }
+interface IndexConst<Key> { type Element
+    fn index_const(self: *const Self, key: Key) -> *const Self.Element }
+interface Lookup<Key> { type Element
+    fn lookup(self: *const Self, key: Key) -> ?Self.Element }
+interface Store<Key> { type Element
+    fn set(self: *Self, key: Key, value: Self.Element) }
+
+// --- Iterators ---
+
+interface Iterator { type Item
+    fn next(self: *Self) -> ?Self.Item }
+interface Iterable { type Iter: Iterator
+    fn iter(self: *const Self) -> Self.Iter }
+interface IterableRef { type RefIter: Iterator
+    fn iter_ref(self: *Self) -> Self.RefIter }
+interface IterableConstRef { type ConstRefIter: Iterator
+    fn iter_const_ref(self: *const Self) -> Self.ConstRefIter }
+
+// A loop can use an iterator itself, and works on a copy of it.
+implement<I: Iterator> Iterable for I {
+    type Iter = I
+    fn iter(self: *const Self) -> I { *self }
+}
+
+struct core_Items<T> { items: []const T, index: usize }
+struct core_Pointers<T> { items: []T, index: usize }
+struct core_ConstPointers<T> { items: []const T, index: usize }
+
+implement<T> Iterator for core_Items<T> {
+    type Item = T
+    fn next(self: *Self) -> ?T {
+        if self.index == self.items.len() { return .None }
+        self.index += 1
+        unchecked { self.items[self.index - 1] }
+    }
+}
+implement<T> Iterator for core_Pointers<T> {
+    type Item = *T
+    fn next(self: *Self) -> ?*T {
+        if self.index == self.items.len() { return .None }
+        self.index += 1
+        unchecked { &self.items[self.index - 1] }
+    }
+}
+implement<T> Iterator for core_ConstPointers<T> {
+    type Item = *const T
+    fn next(self: *Self) -> ?*const T {
+        if self.index == self.items.len() { return .None }
+        self.index += 1
+        unchecked { &self.items[self.index - 1] }
+    }
+}
+
+implement<T> Iterable for []T {
+    type Iter = core_Items<T>
+    fn iter(self: *const Self) -> Self.Iter { core_Items { items: *self, index: 0 } }
+}
+implement<T> Iterable for []const T {
+    type Iter = core_Items<T>
+    fn iter(self: *const Self) -> Self.Iter { core_Items { items: *self, index: 0 } }
+}
+implement<T> IterableRef for []T {
+    type RefIter = core_Pointers<T>
+    fn iter_ref(self: *Self) -> Self.RefIter { core_Pointers { items: *self, index: 0 } }
+}
+implement<T> IterableConstRef for []T {
+    type ConstRefIter = core_Pointers<T>
+    fn iter_const_ref(self: *const Self) -> Self.ConstRefIter { core_Pointers { items: *self, index: 0 } }
+}
+implement<T> IterableConstRef for []const T {
+    type ConstRefIter = core_ConstPointers<T>
+    fn iter_const_ref(self: *const Self) -> Self.ConstRefIter { core_ConstPointers { items: *self, index: 0 } }
+}
+
+// --- Ranges ---
+
+struct Range<T> { start: T, end: T, includes_end: bool }
+
+implement<T: Equal> Equal for Range<T>
+implement<T: Hash> Hash for Range<T>
+implement<T: Display> Display for Range<T> {
+    fn display(self: *const Self, out: dyn Writer) {
+        self.start.display(out)
+        out.write(if self.includes_end { "..=" } else { ".." })
+        self.end.display(out)
+    }
+}
+
+interface core_Integer { fn core_next(self) -> Self }
+implement core_Integer for i8 { fn core_next(self) -> Self { self + 1 } }
+implement core_Integer for i16 { fn core_next(self) -> Self { self + 1 } }
+implement core_Integer for i32 { fn core_next(self) -> Self { self + 1 } }
+implement core_Integer for i64 { fn core_next(self) -> Self { self + 1 } }
+implement core_Integer for u8 { fn core_next(self) -> Self { self + 1 } }
+implement core_Integer for u16 { fn core_next(self) -> Self { self + 1 } }
+implement core_Integer for u32 { fn core_next(self) -> Self { self + 1 } }
+implement core_Integer for u64 { fn core_next(self) -> Self { self + 1 } }
+implement core_Integer for usize { fn core_next(self) -> Self { self + 1 } }
+
+// The last number is not followed by another one, which might not fit in the type.
+struct core_Numbers<T> { next: T, end: T, includes_end: bool, is_done: bool }
+
+implement<T: core_Integer + Comparable> Iterator for core_Numbers<T> {
+    type Item = T
+    fn next(self: *Self) -> ?T {
+        let order = self.next.compare(self.end)
+        if self.is_done || order == .Greater || order == .Equal && !self.includes_end { return .None }
+        let number = self.next
+        if order == .Equal { self.is_done = true } else { self.next = number.core_next() }
+        number
+    }
+}
+implement<T: core_Integer + Comparable> Iterable for Range<T> {
+    type Iter = core_Numbers<T>
+    fn iter(self: *const Self) -> Self.Iter {
+        core_Numbers { next: self.start, end: self.end, includes_end: self.includes_end, is_done: false }
+    }
+}
+
+struct core_Chars { rest: []const u8 }
+
+implement string {
+    fn chars(self) -> core_Chars { core_Chars { rest: self.bytes() } }
+}
+
+implement Iterator for core_Chars {
+    type Item = char
+    fn next(self: *Self) -> ?char {
+        if self.rest.len() == 0 { return .None }
+
+        // A string is always valid UTF-8, so the first byte tells how many follow.
+        let first = u32(self.rest[0])
+        var code = first
+        var length: usize = 1
+        if first >= 0xF0 {
+            code = first & 0x07
+            length = 4
+        } else if first >= 0xE0 {
+            code = first & 0x0F
+            length = 3
+        } else if first >= 0xC0 {
+            code = first & 0x1F
+            length = 2
+        }
+
+        for i in 1..length { code = code << 6 | u32(self.rest[i]) & 0x3F }
+        self.rest = self.rest[length..]
+        core_char(code)
+    }
+}
+
+fn core_char(code: u32) -> char
+
+// --- Text ---
+
+interface Writer { fn write(self: *Self, text: string) }
+interface Display { fn display(self: *const Self, out: dyn Writer) }
+
+implement<T: Display> Display for []const T {
+    fn display(self: *const Self, out: dyn Writer) {
+        out.write("[")
+        for i in 0..self.len() {
+            if i > 0 { out.write(", ") }
+            unchecked { (*self)[i].display(out) }
+        }
+        out.write("]")
+    }
+}
+implement<T: Display> Display for []T {
+    fn display(self: *const Self, out: dyn Writer) {
+        let items: []const T = *self
+        items.display(out)
+    }
+}
+
+// Each of these writes text into the buffer, and gives the part that it used.
+fn core_text_signed(value: i64, base: i32, buffer: *u8) -> string
+fn core_text_unsigned(value: u64, base: i32, buffer: *u8) -> string
+fn core_text_f32(value: f32, buffer: *u8) -> string
+fn core_text_f64(value: f64, buffer: *u8) -> string
+fn core_text_decimals(value: f64, decimals: i32, buffer: *u8) -> string
+fn core_text_char(value: char, buffer: *u8) -> string
+
+fn core_display_signed(value: i64, out: dyn Writer) {
+    var buffer: [72]u8 = uninit
+    out.write(core_text_signed(value, 10, &buffer[0]))
+}
+fn core_display_unsigned(value: u64, out: dyn Writer) {
+    var buffer: [72]u8 = uninit
+    out.write(core_text_unsigned(value, 10, &buffer[0]))
+}
+fn core_display_f32(value: f32, out: dyn Writer) {
+    var buffer: [72]u8 = uninit
+    out.write(core_text_f32(value, &buffer[0]))
+}
+fn core_display_f64(value: f64, out: dyn Writer) {
+    var buffer: [72]u8 = uninit
+    out.write(core_text_f64(value, &buffer[0]))
+}
+fn core_display_char(value: char, out: dyn Writer) {
+    var buffer: [4]u8 = uninit
+    out.write(core_text_char(value, &buffer[0]))
+}
+
+// What follows the `:` in a formatted literal. `decimals` is -1 if it is not written.
+struct core_Format { width: usize, align: core_Align, has_zeros: bool, base: i32, decimals: i32 }
+enum core_Align { Left, Center, Right }
+
+fn core_fill(text: string, count: usize, out: dyn Writer) {
+    for _ in 0..count { out.write(text) }
+}
+
+fn core_write_aligned(text: string, format: core_Format, out: dyn Writer) {
+    var length: usize = 0
+    for _ in text.chars() { length += 1 }
+    let missing: usize = if length < format.width { format.width - length } else { 0 }
+
+    let before: usize = match format.align {
+        case .Left => 0
+        case .Center => missing / 2
+        case .Right => missing
+    }
+    core_fill(" ", before, out)
+    out.write(text)
+    core_fill(" ", missing - before, out)
+}
+
+fn core_write_number(is_negative: bool, digits: string, format: core_Format, out: dyn Writer) {
+    let sign = if is_negative { "-" } else { "" }
+    let length = digits.bytes().len() + sign.bytes().len()
+    let missing: usize = if length < format.width { format.width - length } else { 0 }
+
+    let before: usize = match format.align {
+        case _ if format.has_zeros => 0
+        case .Left => 0
+        case .Center => missing / 2
+        case .Right => missing
+    }
+    core_fill(" ", before, out)
+    out.write(sign)
+    if format.has_zeros { core_fill("0", missing, out) }
+    out.write(digits)
+    if !format.has_zeros { core_fill(" ", missing - before, out) }
+}
+
+fn core_format(value: i64, format: core_Format, out: dyn Writer) {
+    var buffer: [72]u8 = uninit
+    let size = if value < 0 { 0 -% u64.wrap(value) } else { u64.wrap(value) }
+    core_write_number(value < 0, core_text_unsigned(size, format.base, &buffer[0]), format, out)
+}
+fn core_format(value: u64, format: core_Format, out: dyn Writer) {
+    var buffer: [72]u8 = uninit
+    core_write_number(false, core_text_unsigned(value, format.base, &buffer[0]), format, out)
+}
+fn core_format(value: f32, format: core_Format, out: dyn Writer) {
+    var buffer: [72]u8 = uninit
+    if format.decimals >= 0 { return core_format(f64(value), format, out) }
+    let is_negative = value < 0.0
+    core_write_number(is_negative, core_text_f32(if is_negative { -value } else { value }, &buffer[0]), format, out)
+}
+fn core_format(value: f64, format: core_Format, out: dyn Writer) {
+    // The largest f64 has 309 digits before the point, and the compiler allows at most 100 after it.
+    var buffer: [420]u8 = uninit
+    let is_negative = value < 0.0
+    let size = if is_negative { -value } else { value }
+    let digits = if format.decimals < 0 { core_text_f64(size, &buffer[0]) }
+                 else { core_text_decimals(size, format.decimals, &buffer[0]) }
+    core_write_number(is_negative, digits, format, out)
+}
+fn core_format(value: string, format: core_Format, out: dyn Writer) { core_write_aligned(value, format, out) }
+fn core_format(value: char, format: core_Format, out: dyn Writer) {
+    var buffer: [4]u8 = uninit
+    core_write_aligned(core_text_char(value, &buffer[0]), format, out)
+}
+
+// --- Output ---
+
+fn core_write(text: string, is_error: bool)
+
+struct core_Output { is_error: bool }
+
+implement Writer for core_Output {
+    fn write(self: *Self, text: string) { core_write(text, self.is_error) }
+}
+
+fn core_print(value: dyn const Display) {
+    var out = core_Output { is_error: false }
+    value.display(&out)
+    out.write("\n")
+}
+fn core_print_part(value: dyn const Display) {
+    var out = core_Output { is_error: false }
+    value.display(&out)
+}
+fn core_print_error(value: dyn const Display) {
+    var out = core_Output { is_error: true }
+    value.display(&out)
+    out.write("\n")
+}
+
+// Gives the exit code of a program whose `main` can fail.
+fn core_finish<T, E: Display>(result: Result<T, E>) -> i32 {
+    match result {
+        case .Ok(_) => 0
+        case .Err(e) => {
+            core_print_error(e)
+            1
+        }
+    }
+}

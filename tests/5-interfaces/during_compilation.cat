@@ -1,0 +1,38 @@
+import std.{print}
+
+interface Shape { fn area(self: *const Self) -> i32 }
+struct Square { side: i32 }
+implement Shape for Square { fn area(self: *const Self) -> i32 { self.side * self.side } }
+struct Point { x: i32, y: i32 }
+implement Add<Point> for Point { type Result = Point
+    fn add(self, other: Point) -> Point { Point { x: self.x + other.x, y: self.y + other.y } } }
+implement Default for Point
+
+fn sum<I: Iterator<Item = i32>>(it: I) -> i32 { var t = 0; for x in it { t += x }; t }
+fn apply<F: fn(i32) -> i32>(f: F) -> i32 { f(4) }
+fn characters(text: string) -> usize { var n: usize = 0; for _ in text.chars() { n += 1 }; n }
+fn area(s: dyn const Shape) -> i32 { s.area() }
+
+let total = sum([1, 2, 3].iter())
+let squared = apply(x => x * x)
+let point = Point { x: 1, y: 2 } + Point { x: 3, y: 4 } + default()
+let length = characters("né€")
+let table: [characters("abc")]i32 = [1, 2, 3]
+let shape: dyn const Shape = Square { side: 3 }
+let computed = area(Square { side: 4 })
+let title = f"level {total}"
+let action: dyn const fn(i32) -> i32 = x => x + total
+let is_ordered = (1, "a") < (1, "b")
+
+fn main() {
+    print(total)             //> 6
+    print(squared)           //> 16
+    print(point.x * 10 + point.y)  //> 46
+    print(length)            //> 3
+    print(table.len())       //> 3
+    print(shape.area())      //> 9
+    print(computed)          //> 16
+    print(title)             //> level 6
+    print(action(1))         //> 7
+    print(is_ordered)        //> true
+}

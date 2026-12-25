@@ -1,0 +1,82 @@
+import std.{print}
+
+interface Widget {
+    fn draw(self: *const Self) -> string
+    fn click(self: *Self)
+    fn twice(self: *Self) { self.click(); self.click() }
+    fn same(self, other: Self) -> bool { true }
+}
+struct Button { clicks: i32 }
+struct Label { text: string }
+implement Widget for Button {
+    fn draw(self: *const Self) -> string { if self.clicks > 1 { "pressed" } else { "button" } }
+    fn click(self: *Self) { self.clicks += 1 }
+}
+implement Widget for Label {
+    fn draw(self: *const Self) -> string { self.text }
+    fn click(self: *Self) {}
+}
+
+interface Sound { fn noise(self: *const Self) -> string }
+struct Cat { name: string }
+implement Sound for Cat { fn noise(self: *const Self) -> string { "meow" } }
+struct Dog {}
+implement Sound for Dog { fn noise(self: *const Self) -> string { "woof" } }
+fn loudly<T: Sound>(x: T) -> string { x.noise() }
+
+fn draw_all(widgets: []dyn Widget) { for w in widgets { print(w.draw()) } }
+fn show(w: dyn const Widget) -> string { w.draw() }
+fn run(action: dyn fn(i32) -> i32) -> i32 { action(10) }
+fn run_const(action: dyn const fn(i32) -> i32) -> i32 { action(20) }
+
+struct Counter { left: i32 }
+implement Iterator for Counter {
+    type Item = i32
+    fn next(self: *Self) -> ?i32 {
+        if self.left == 0 { return .None }
+        self.left -= 1
+        self.left
+    }
+}
+fn sum(it: dyn Iterator<Item = i32>) -> i32 {
+    var total = 0
+    while let x = it.next() { total += x }
+    total
+}
+
+fn main() {
+    var button = Button { clicks: 0 }
+    var label = Label { text: "hello" }
+    let widget: dyn Widget = &button
+    widget.twice()
+    print(button.clicks)                        //> 2
+    draw_all([&button, &label])
+    //> pressed
+    //> hello
+    print(show(&label))                         //> hello
+    print(show(Label { text: "copy" }))         //> copy
+    print(show(widget))                         //> pressed
+
+    // Getting the original type back.
+    (widget as! *Button).clicks = 0
+    print(button.draw())                        //> button
+    print((widget as *Label) == .None)          //> true
+    let fixed: dyn const Widget = &label
+    if let l = fixed as *const Label { print(l.text) }  //> hello
+
+    // A dyn value implements its own interface.
+    let cat = Cat { name: "Tom" }
+    let dog = Dog {}
+    let sounds: [2]dyn const Sound = [&cat, &dog]
+    for s in sounds { print(loudly(s)) }
+    //> meow
+    //> woof
+
+    let offset = 5
+    var add = (x: i32) => x + offset
+    print(run(&add))                            //> 15
+    print(run_const(x => x * offset))           //> 100
+
+    var counter = Counter { left: 4 }
+    print(sum(&counter))                        //> 6
+}

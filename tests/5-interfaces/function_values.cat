@@ -1,0 +1,16 @@
+import std.{print}
+struct Button { on_click: dyn fn(i32) -> i32 }
+fn double(x: i32) -> i32 { x * 2 }
+fn run(f: dyn fn(i32) -> i32) -> i32 { f(5) }
+fn main() {
+    let step = 3
+    let add = (x: i32) => x + step
+    let button = Button { on_click: &add }
+    print(button.on_click(1))     //> 4
+    print(run(double))            //> 10
+    print(run(add))               //> 8
+    print(run(&add))              //> 8
+    print(run(x => x - step))     //> 2
+    let all: [2]dyn fn(i32) -> i32 = [&add, button.on_click]
+    print(all[1](7))              //> 10
+}

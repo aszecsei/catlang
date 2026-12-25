@@ -28,10 +28,11 @@ options:
 /// Source text with line ends as `\n`, so that positions are the same on every platform.
 let private readSource (path: string) = File.ReadAllText(path).Replace("\r\n", "\n")
 
-let private lineOf (src: string) (pos: Pos) = 1 + (src.AsSpan(0, min pos src.Length).Count '\n')
+let private lineOf (src: string) (pos: Pos) = 1 + (src.AsSpan(0, max 0 (min pos src.Length)).Count '\n')
 
 let private report (path: string) (src: string) (diagnostics: Diagnostic list) =
     for d in diagnostics do
+        if d.Pos < 0 then failwith $"mistake at {d.Pos} from the end of core.cat: {d.Message}"
         let pos = min d.Pos src.Length
         let start = if pos = 0 then 0 else src.LastIndexOf('\n', pos - 1) + 1
         let stop = match src.IndexOf('\n', pos) with -1 -> src.Length | i -> i
@@ -64,11 +65,11 @@ let private parseOnly (paths: string list) =
 
     if failures > 0 then 1 else 0
 
-let private runtime =
-    lazy
-        (use stream = Assembly.GetExecutingAssembly().GetManifestResourceStream "runtime.c"
-         use reader = new StreamReader(stream)
-         reader.ReadToEnd())
+/// A file that is part of the compiler.
+let private resource (name: string) =
+    use stream = Assembly.GetExecutingAssembly().GetManifestResourceStream name
+    use reader = new StreamReader(stream)
+    reader.ReadToEnd().Replace("\r\n", "\n")
 
 let private startProcess (file: string) (args: string list) =
     use p = Process.Start(ProcessStartInfo(file, args, UseShellExecute = false))
@@ -101,15 +102,17 @@ let private compile command (path: string) (output: string option) (options: Che
         if not syntaxErrors.IsEmpty then
             Error syntaxErrors
         else
-            Checker.check options (lineOf src) items
+            Checker.check options (lineOf src) (Parser.parseCore (resource "core.cat")) items
             |> Result.bind (fun program ->
-                let find id = program.Functions |> List.tryFind (fun f -> f.Id = id)
+                let functions = program.Functions |> List.map (fun f -> f.Id, f) |> dict
+                let tables = List.toArray program.Tables
                 let global' (v: Typed.Variable) = program.Globals |> List.tryFind (fun g -> g.Variable.Id = v.Id)
 
                 let source: Evaluate.Source =
                     { Layouts = program.Layouts
-                      Function = find
-                      Global = global' }
+                      Function = fun id -> Some functions[id]
+                      Global = global'
+                      Table = fun number -> snd tables[number] }
 
                 Evaluate.Evaluator(source, options.EvaluationSteps).Globals program.Globals (lineOf src)
                 |> Result.map (fun globals -> program, globals))
@@ -119,7 +122,7 @@ let private compile command (path: string) (output: string option) (options: Che
         report path src diagnostics
         1
     | Ok(program, globals) ->
-        let code () = EmitC.emit (Path.GetFileName path) (lineOf src) runtime.Value options.IsRelease program globals
+        let code () = EmitC.emit (Path.GetFileName path) (lineOf src) (resource "runtime.c") options.IsRelease program globals
         let extension = if OperatingSystem.IsWindows() then ".exe" else ""
 
         match command with

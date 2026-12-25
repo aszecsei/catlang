@@ -21,6 +21,7 @@ let private simpleType t =
     | StringType -> "cat_string"
     | CharType -> "uint32_t"
     | UnitType | NeverType -> "void"
+    | DynOf _ -> "cat_dyn"
     | _ -> failwith "this type needs a definition"
 
 /// Whether values of the type exist when the program runs.
@@ -40,6 +41,8 @@ let rec private plain t =
     | JoinOf types -> joinOf (List.map plain types)
     | NamedStruct id -> NamedStruct { id with Args = List.map plain id.Args }
     | NamedEnum id -> NamedEnum { id with Args = List.map plain id.Args }
+    // Every `dyn` value has the same form.
+    | DynOf(bound, _) -> DynOf(bound, false)
     | _ -> t
 
 /// Every pointer has an address, so 0 can stand for a missing one.
@@ -84,8 +87,9 @@ let private cName prefix id (name: string) =
 
 let private variableName (v: Variable) = cName "v" v.Id v.Name
 let private functionName (f: TypedFunction) =
+    if f.Body.IsNone then $"cat_{f.Name}"
     // The copies of generic functions have negative ids.
-    if f.Id < 0 then cName "g" -f.Id f.Name else cName "f" f.Id f.Name
+    elif f.Id < 0 then cName "g" -f.Id f.Name else cName "f" f.Id f.Name
 
 let private operatorText op =
     match op with
@@ -119,11 +123,10 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
     let declarations = StringBuilder()
     /// Their definitions, in the order in which they need each other.
     let definitions = StringBuilder()
-    let equalityFunctions = StringBuilder()
+    let prototypes = StringBuilder()
     let typeNames = Dictionary<Type, string>()
     let defined = HashSet<Type>()
     let undefined = Queue<Type>()
-    let equalities = Dictionary<Type, string>()
 
     /// The types in each variant of an enum. A join has a variant for each of its types.
     let variantsOf t =
@@ -202,58 +205,6 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             | _ -> failwith "this type needs no definition"
 
         definitions.Append($"struct {name} {{ {body} }};\n") |> ignore
-
-    /// A C expression for whether two values are equal.
-    let rec equal t a b =
-        match plain t with
-        | UnitType | NeverType -> "true"
-        | StringType -> $"cat_string_equal({a}, {b})"
-        | OptionalPointer _ -> $"{a} == {b}"
-        | TupleOf _ | SliceOf _ | ArrayOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ as t ->
-            let name =
-                match equalities.TryGetValue t with
-                | true, name -> name
-                | _ ->
-                    let name = $"equal_{cType t}"
-                    equalities.Add(t, name)
-                    let body = equalityBody t
-                    equalityFunctions.Append($"static bool {name}({cType t} a, {cType t} b) {{ {body} }}\n") |> ignore
-                    name
-
-            $"{name}({a}, {b})"
-        | _ -> $"{a} == {b}"
-
-    and equalityBody t =
-        let all path (types: Type list) =
-            types
-            |> List.indexed
-            |> List.filter (fun (_, t) -> hasValue t)
-            |> List.map (fun (i, t) -> $"""({equal t $"a{path}.f{i}" $"b{path}.f{i}"})""")
-            |> fun parts -> if parts.IsEmpty then "true" else String.concat " && " parts
-
-        let elements length t = $"for (size_t i = 0; i < {length}; i++) {t}"
-
-        match t with
-        | SliceOf(t, _) | ArrayOf(t, _) when not (hasValue t) ->
-            (match t with SliceOf _ -> "return a.len == b.len;" | _ -> "return true;")
-        | SliceOf(t, _) ->
-            let test = equal t "a.ptr[i]" "b.ptr[i]"
-            $"""if (a.len != b.len) return false; {elements "a.len" $"if (!({test})) return false;"} return true;"""
-        | ArrayOf(t, length) ->
-            let test = equal t "a.e[i]" "b.e[i]"
-            $"""{elements (string length) $"if (!({test})) return false;"} return true;"""
-        | TupleOf types -> $"""return {all "" types};"""
-        | NamedStruct id -> $"""return {all "" ((program.Layouts.Struct id) |> List.map _.Type)};"""
-        | NamedEnum _ | JoinOf _ ->
-            let cases =
-                variantsOf t
-                |> List.indexed
-                |> List.filter (fun (_, types) -> List.exists hasValue types)
-                |> List.map (fun (i, types) -> $"""case {i}: return {all $".as.v{i}" types};""")
-                |> String.concat " "
-
-            $"if (a.tag != b.tag) return false; switch (a.tag) {{ {cases} default: return true; }}"
-        | _ -> failwith "this type is compared directly"
 
     /// Memory that computed values refer to, and that belongs to no global variable.
     let constants = StringBuilder()
@@ -348,8 +299,11 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
                             $"{name} + {start}"
 
             $"{{ {elementsPath}, {length} }}"
+        | DynResult(cell, table), _ ->
+            let t, _ = program.Tables[table]
+            $"{{ (char *){initializer (PointerTo(t, false)) (PointerResult cell)}, table{table} }}"
         | NotSet, OptionalPointer _ -> "0"
-        | NotSet, (TupleOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ | ArrayOf _ | SliceOf _ | StringType) -> "{0}"
+        | NotSet, (TupleOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ | ArrayOf _ | SliceOf _ | StringType | DynOf _) -> "{0}"
         | NotSet, _ -> "0"
         | _ -> failwith "the value does not have its type"
 
@@ -389,7 +343,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
     let zero t =
         match t with
         | OptionalPointer _ -> "0"
-        | StringType | TupleOf _ | SliceOf _ | ArrayOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ -> $"(({cType t}){{0}})"
+        | StringType | TupleOf _ | SliceOf _ | ArrayOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ | DynOf _ -> $"(({cType t}){{0}})"
         | _ -> "0"
 
     /// Whether the C expression for a place gives the same value whenever it is used.
@@ -541,6 +495,26 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             match plain value.Type with
             | OptionalPointer _ -> hold BoolType $"""{this.Place value} {if variant = 0 then "!=" else "=="} 0"""
             | _ -> hold BoolType $"{this.Place value}.tag == {variant}"
+        | VariantNumber value ->
+            match plain value.Type with
+            | OptionalPointer _ -> hold e.Type $"{this.Place value} == 0"
+            | _ -> hold e.Type $"{this.Place value}.tag"
+        | BuildDyn(pointer, table) -> hold e.Type $"(cat_dyn){{ (char *){this.Expr pointer}, table{table} }}"
+        | HasTable(value, table) -> hold BoolType $"{this.Expr value}.table == table{table}"
+        | FromDyn value -> hold e.Type $"({cType e.Type}){this.Expr value}.value"
+        | CallTable(value, slot, args) ->
+            let value = this.Expr value
+            let args = args |> List.map (fun arg -> arg.Type, this.Expr arg) |> List.filter (fst >> hasValue)
+            let types = "char *" :: (args |> List.map (fst >> cType)) |> String.concat ", "
+            let values = $"{value}.value" :: List.map snd args |> String.concat ", "
+            let call = $"(({cType e.Type} (*)({types})){value}.table[{slot}])({values})"
+
+            if hasValue e.Type then
+                hold e.Type call
+            else
+                line $"{call};"
+                ""
+        | CallValue _ | IntoDyn _ | RefersTo _ -> failwith "`Instances` replaces these"
         | HoldsType(value, t) ->
             let place = this.Place value
 
@@ -584,9 +558,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             let b = this.Expr right
 
             match left.Type, op with
-            | (IntegerType _ | FloatingType _ | CharType | BoolType | PointerTo _), _ -> hold BoolType $"{a} {operatorText op} {b}"
-            | t, Equal -> hold BoolType (equal t a b)
-            | t, _ -> hold BoolType $"!({equal t a b})"
+            | StringType, Equal -> hold BoolType $"cat_string_equal({a}, {b})"
+            | StringType, _ -> hold BoolType $"!cat_string_equal({a}, {b})"
+            | _ -> hold BoolType $"{a} {operatorText op} {b}"
         | ShortCircuit(isAnd, left, right) ->
             let result = newTemporary ()
             line $"bool {result} = {this.Expr left};"
@@ -606,7 +580,10 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             | conditions -> hold BoolType $"""!({String.concat " || " conditions})"""
         | CastAddress value ->
             let v = this.Expr value
-            hold e.Type $"({cType e.Type})(uintptr_t){v}"
+
+            match value.Type, e.Type with
+            | PointerTo _, PointerTo _ -> hold e.Type $"({cType e.Type}){v}"
+            | _ -> hold e.Type $"({cType e.Type})(uintptr_t){v}"
         | PointsTo(value, t) ->
             let v = hold (IntegerType USize) $"(size_t){this.Expr value}"
             let alignment = max 1L (snd (sizeAndAlignment program.Layouts t))
@@ -649,13 +626,6 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             else
                 line $"{call};"
                 ""
-        | Print(value, toError, endLine) ->
-            let v = this.Expr value
-            let stream = if toError then "stderr" else "stdout"
-
-            this.Write value.Type v stream
-            if endLine then line $"fputc('\\n', {stream});"
-            ""
         | Panic message ->
             line $"cat_panic({lineOf e.Pos}, {this.Expr message});"
             ""
@@ -786,18 +756,6 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
             line $"goto continue_{label};"
             ""
 
-    member private _.Write t value stream =
-        let kind =
-            match t with
-            | IntegerType t -> if isSigned t then "int" else "uint"
-            | FloatingType F32 -> "f32"
-            | FloatingType F64 -> "f64"
-            | BoolType -> "bool"
-            | CharType -> "char"
-            | _ -> "string"
-
-        line $"cat_write_{kind}({stream}, {value});"
-
     /// Gives a loop labels of its own. The code of a deferred statement can be written several times, and a C function
     /// cannot contain the same label twice.
     member private _.StartLoop id =
@@ -919,16 +877,21 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
 
     member this.Run() : string =
         for f in program.Functions do
-            line $"{signature f};"
+            if f.Body.IsSome then prototypes.Append($"{signature f};\n") |> ignore
 
-        for f in program.Functions do
+        for number, (_, slots) in List.indexed program.Tables do
+            let names = slots |> List.map (fun id -> $"(cat_function){functionName functions[id]}")
+            let names = if names.IsEmpty then "0" else String.concat ", " names
+            prototypes.Append($"static const cat_function table{number}[] = {{ {names} }};\n") |> ignore
+
+        for f in program.Functions |> List.filter _.Body.IsSome do
             line ""
             line $"{signature f} {{"
 
             waiting <- []
 
             nested (fun () ->
-                let value = this.Expr f.Body
+                let value = this.Expr f.Body.Value
                 if value <> "" && hasValue f.Result then line $"return {value};")
 
             line "}"
@@ -938,22 +901,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
 
         nested (fun () ->
             line "cat_start();"
-            let main = functions[program.Main]
-
-            match main.Result with
-            | Outcome(_, error) ->
-                line $"{cType main.Result} result = {functionName main}();"
-                line "if (result.tag == 1) {"
-
-                nested (fun () ->
-                    this.Write error "result.as.v1.f0" "stderr"
-                    line "fputc('\\n', stderr);"
-                    line "return 1;")
-
-                line "}"
-            | _ -> line $"{functionName main}();"
-
-            line "return 0;")
+            waiting <- []
+            let result = this.Expr program.Main
+            line (if result = "" then "return 0;" else $"return {result};"))
 
         line "}"
 
@@ -969,7 +919,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, lin
         while undefined.Count > 0 do
             cType (undefined.Dequeue()) |> ignore
 
-        $"{declarations}{definitions}{equalityFunctions}{announced}{constants}{started}{out}"
+        $"{declarations}{definitions}{prototypes}{announced}{constants}{started}{out}"
 
 /// `lineOf` gives the line of a position, for the messages of runtime checks.
 let emit (fileName: string) (lineOf: Pos -> int) (runtime: string) (isRelease: bool) (program: TypedProgram) globals : string =

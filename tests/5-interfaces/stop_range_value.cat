@@ -1,0 +1,7 @@
+import std.{print}
+fn main() {
+    let items = [1, 2, 3]
+    let part: Range<usize> = 1..4
+    print(items.len())  //> 3
+    print(items[part])  // stops: range
+}

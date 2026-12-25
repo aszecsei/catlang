@@ -1,0 +1,12 @@
+struct Two { n: i32 }
+implement Lookup<i32> for Two { type Element = i32
+ fn lookup(self: *const Self, key: i32) -> ?i32 { 1 } }
+implement Index<i32> for Two { type Element = i32
+ fn index(self: *Self, key: i32) -> *i32 { &self.n } }
+fn main() {
+    var t = Two { n: 1 }
+    let x = t[0]                              // error: several functions `[]` accept (i32), and none is more specific than the others
+    let y: string = t[0]                      // error: several functions `[]` accept (i32), and none is more specific than the others
+    let u = Two { n: 1 }
+    let z: string = u[0]                      // error: expected string, but this is ?i32
+}

@@ -1,0 +1,2 @@
+struct Failure { code: i32 }
+fn main() -> Result<(), Failure> { .Err(Failure { code: 1 }) }  // error: `main` can fail with Failure, which does not implement `Display`

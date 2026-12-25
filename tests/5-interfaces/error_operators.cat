@@ -1,0 +1,36 @@
+import std.{print}
+struct Vec2 { x: f32, y: f32 }
+struct Grid { n: i32 }
+struct Map { n: i32 }
+struct Two { n: i32 }
+implement Mul<f32> for Vec2 { type Result = Vec2
+ fn mul(self, f: f32) -> Vec2 { self } }
+implement IndexConst<i32> for Grid { type Element = i32
+ fn index_const(self: *const Self, key: i32) -> *const i32 { &self.n } }
+implement Lookup<string> for Map { type Element = i32
+ fn lookup(self: *const Self, key: string) -> ?i32 { 1 } }
+implement Lookup<i32> for Two { type Element = i32
+ fn lookup(self: *const Self, key: i32) -> ?i32 { 1 } }
+implement Index<i32> for Two { type Element = i32
+ fn index(self: *Self, key: i32) -> *i32 { &self.n } }
+fn main() {
+    var v = Vec2 { x: 1.0, y: 1.0 }
+    _ = v + v                                 // error: `+` does not apply to Vec2, because it does not implement `Add`
+    _ = v * v                                 // error: expected f32, but this is Vec2
+    _ = 2.0 * v                               // error: `*` cannot combine f32 and Vec2
+    _ = -v                                    // error: does not implement `Neg`
+    v += 1.0                                  // error: `+` does not apply to Vec2, because it does not implement `Add`
+    v *= 2.0
+    var g = Grid { n: 1 }
+    print(g[0])
+    g[0] = 5                                  // error: this is behind a *const i32, so it cannot be changed
+    _ = g["a"]                                // error: expected i32, but this is string
+    var m = Map { n: 1 }
+    m["a"] = 1                                // error: Map does not implement `Store`, so its elements can only be read
+    m["a"] += 1                               // error: `+` does not apply to ?i32, because it does not implement `Add`
+    _ = m[1]                                  // error: expected string, but this is i32
+    var t = Two { n: 1 }
+    _ = t[0]                                  // error: several functions `[]` accept (i32), and none is more specific than the others
+    _ = v[0]                                  // error: Vec2 has no elements
+    _ = v & v                                 // error: `&` does not apply to Vec2
+}

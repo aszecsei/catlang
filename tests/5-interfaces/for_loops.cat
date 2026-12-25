@@ -1,0 +1,78 @@
+import std.{print}
+
+struct Grid { cells: [4]i32, width: usize }
+
+struct Cells { grid: *const Grid, index: usize }
+implement Iterator for Cells {
+    type Item = i32
+    fn next(self: *Self) -> ?i32 {
+        if self.index == self.grid.cells.len() { return .None }
+        self.index += 1
+        self.grid.cells[self.index - 1]
+    }
+}
+struct CellPointers { grid: *Grid, index: usize }
+implement Iterator for CellPointers {
+    type Item = *i32
+    fn next(self: *Self) -> ?*i32 {
+        if self.index == self.grid.cells.len() { return .None }
+        self.index += 1
+        &self.grid.cells[self.index - 1]
+    }
+}
+implement Iterable for Grid {
+    type Iter = Cells
+    fn iter(self: *const Self) -> Cells { Cells { grid: self, index: 0 } }
+}
+implement IterableRef for Grid {
+    type RefIter = CellPointers
+    fn iter_ref(self: *Self) -> CellPointers { CellPointers { grid: self, index: 0 } }
+}
+
+fn sum<C: Iterable<Iter = Cells>>(cells: C) -> i32 {
+    var total = 0
+    for x in cells { total += x }
+    total
+}
+fn count<C: Iterable>(items: C) -> i32 {
+    var n = 0
+    for _ in items { n += 1 }
+    n
+}
+
+fn main() {
+    var grid = Grid { cells: [1, 2, 3, 4], width: 2 }
+    for &c in grid { *c *= 10 }
+    var total = 0
+    outer: for c in grid {
+        if c == 20 { continue }
+        for d in grid { if c + d == 80 { break outer } }
+        total += c
+    }
+    print(total)                         //> 40
+    print(sum(grid))                     //> 100
+    print(count(grid))                   //> 4
+    print(count([1, 2, 3]))              //> 3
+    print(count("né€😀".chars()))         //> 4
+    for c in "né€😀".chars() { print(c) }
+    //> n
+    //> é
+    //> €
+    //> 😀
+
+    // An iterator can be used in a loop, which works on a copy.
+    var numbers = [5, 6, 7]
+    var it = numbers.iter()
+    print(it.next()!)                    //> 5
+    for x in it { print(x) }
+    //> 6
+    //> 7
+    print(it.next()!)                    //> 6
+    for p in numbers.iter_ref() { *p += 1 }
+    print(numbers[2])                    //> 8
+    for p in numbers.iter_const_ref() { total += *p }
+    print(total)                         //> 61
+    for x in numbers[1..].iter() { print(x) }
+    //> 7
+    //> 8
+}

@@ -1,0 +1,24 @@
+interface Shape { fn area(self) -> f32
+ fn name(self) -> string { "shape" } }
+interface Box2 { type Item
+ fn get(self) -> Self.Item }
+struct Circle { r: f32 }
+struct Square { r: f32 }
+struct Line { r: f32 }
+struct Dot { r: f32 }
+implement Shape for Circle {}                 // error: this implementation of `Shape` has no function `area`
+implement Shape for Square { fn area(self) -> i32 { 1 } }  // error: `area` returns f32 in `Shape`, but i32 here
+implement Shape for Line {
+    fn area(self) -> f32 { 1.0 }
+    fn length(self) -> f32 { 1.0 }            // error: `Shape` has no function `length`
+}
+implement Shape for Line { fn area(self) -> f32 { 2.0 } }  // error: Line implements `Shape` twice
+implement Shape for Dot { fn area(self: *Self) -> f32 { 2.0 } }  // error: the parameters of `area` must have the types (Dot), as in `Shape`, and the first one is `self`
+implement Shape for i32                       // error: the compiler cannot write an implementation of `Shape`
+implement Box2 for Circle { fn get(self) -> i32 { 1 } }  // error: this implementation of `Box2` does not state the type `Item`
+implement Box2 for Square { type Item = i32
+ type Other = i32                             // error: `Box2` has no member type `Other`
+ fn get(self) -> i32 { 1 } }
+implement Box2 for Line { type Item = i32
+ fn get(self) -> f32 { 1.0 } }                // error: `get` returns i32 in `Box2`, but f32 here
+fn main() {}

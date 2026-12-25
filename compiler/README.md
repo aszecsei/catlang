@@ -19,7 +19,7 @@ The compiler grows in stages. Each one ends with programs that run. The parser a
 | 2. Data (done) | structs, tuples, enums, `match`, `if let`, `char`, automatic `Equal`, overloading, default values of parameters, global variables, evaluation during compilation | a program can model a game's state |
 | 3. Memory (done) | pointers, `const`, methods, embedding, arrays, slices, `bytes()`, `defer`, `uninit` | a program can change data in place |
 | 4. Generics (done) | type parameters, type aliases, `Option`, `Result`, `?` `!` `??`, `errdefer`, `as`, casts of pointers, `offset`, `slice_from`, `size_of`, `params`, type joins | errors work as specified |
-| 5. Interfaces | named interfaces, what a type parameter requires (`Equal` works already), a `main` that fails with any `Display` type, operators, the other automatic implementations, functions inside functions, closures, iterators, `chars()`, `dyn`, formatted literals, specialization | `for` works over any type |
+| 5. Interfaces (done) | named interfaces, what a type parameter requires, a `main` that fails with any `Display` type, operators, the other automatic implementations, functions inside functions, closures, iterators, `chars()`, `dyn`, formatted literals, specialization | `for` works over any type |
 | 6. Whole programs | modules, `private`, libraries, `extern "C"`, annotations, allocators | a program can open a raylib window |
 | 7. Standard library | `std`, written in CatLang | both programs in `examples/` run |
 
@@ -34,12 +34,14 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Combinators.fs` | parser combinators that work on tokens, and recovery after a mistake |
 | `Parser.fs` | tokens to the syntax tree, with the rules of [grammar.md](../docs/grammar.md) |
 | `Typed.fs` | the checked program |
-| `Instances.fs` | copies generic functions for the type arguments that a program uses |
+| `Instances.fs` | copies generic functions for the type arguments that a program uses, and finds the implementation that each call of an interface needs |
+| `Derive.fs` | writes the automatic implementations, and those of the built-in types |
 | `Coverage.fs` | whether the arms of a `match` cover every value, which the checker uses |
 | `Evaluate.fs` | runs parts of the checked program to compute global variables, and the lengths of arrays for the checker |
 | `Checker.fs` | the syntax tree to the checked program |
 | `EmitC.fs` | the checked program to C |
 | `Program.fs` | the command line |
+| `runtime/core.cat` | the part of the language that is written in CatLang: `Option`, `Result`, the interfaces, the iterators of slices, and conversion to text |
 | `runtime/runtime.c` | C code that is part of every program |
 
 ## Tests

@@ -1,0 +1,55 @@
+import std.{print}
+
+// A type with both kinds of index: by name, and by position.
+struct Names { ids: [3]i32, count: usize }
+
+implement Lookup<string> for Names {
+    type Element = i32
+    fn lookup(self: *const Self, key: string) -> ?i32 {
+        if key == "first" { .Some(self.ids[0]) } else { .None }
+    }
+}
+implement Store<string> for Names {
+    type Element = i32
+    fn set(self: *Self, key: string, value: i32) {
+        print(f"set {key}")
+        self.ids[0] = value
+    }
+}
+implement Index<usize> for Names {
+    type Element = i32
+    fn index(self: *Self, key: usize) -> *i32 { &self.ids[key] }
+}
+implement IndexConst<usize> for Names {
+    type Element = i32
+    fn index_const(self: *const Self, key: usize) -> *const i32 { &self.ids[key] }
+}
+
+// Both functions accept the same key, so only a call by name is possible.
+struct Both { n: i32 }
+implement Lookup<i32> for Both {
+    type Element = i32
+    fn lookup(self: *const Self, key: i32) -> ?i32 { .Some(key) }
+}
+implement Index<i32> for Both {
+    type Element = i32
+    fn index(self: *Self, key: i32) -> *i32 { &self.n }
+}
+
+fn main() {
+    var names = Names { ids: [1, 2, 3], count: 3 }
+    print(names["first"] ?? 0)      //> 1
+    print(names["other"])           //> None
+    print(names[2])                 //> 3
+    names["first"] = 10             //> set first
+    names[1] = 20
+    names[1] += 1
+    print(names[0] + names[1])      //> 31
+
+    let fixed = names
+    print(fixed[1])                 //> 21
+
+    var both = Both { n: 7 }
+    print(both.lookup(4))           //> Some(4)
+    print(*both.index(4))           //> 7
+}

@@ -1,0 +1,10 @@
+interface Base { type Out
+    fn base(self) -> i32
+}
+implement<T> Base for T { type Out = i32
+    fn base(self) -> i32 { 1 }
+}
+implement Base for string { type Out = f32    // error: a more specific implementation of `Base` must have the same member types as the general one
+    fn base(self) -> i32 { 2 }
+}
+fn main() {}

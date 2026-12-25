@@ -1,0 +1,15 @@
+import std.{print}
+struct Vec2 { x: f32, y: f32 }
+implement Display for Vec2
+implement Neg for Vec2 {
+    type Result = Vec2
+    fn neg(self) -> Vec2 { Vec2 { x: -self.x, y: -self.y } }
+}
+fn opposite<T: Neg>(value: T) -> T.Result { -value }
+fn main() {
+    let v = Vec2 { x: 1.0, y: -2.0 }
+    print(-v)                     //> Vec2 { x: -1.0, y: 2.0 }
+    print(- -v == v)              //> true
+    print(opposite(v))            //> Vec2 { x: -1.0, y: 2.0 }
+}
+implement Equal for Vec2

@@ -14,7 +14,7 @@ fn main() {
     print(f("x"))              // error: expected i32, but this is string
     print(f(1, 2))             // error: `f` takes 1 argument, but this call has 2
     if big { }                 // error: expected bool, but this is i32
-    print("a" < "b")           // error: values of type string have no order
+    print(true < false)        // error: values of type bool have no order
     print("a" + "b")           // error: `+` does not apply to string
     print(-e)                  // error: u32 has no negative values
     let g = if true { 1 } else { "one" }  // error: this branch is string, but another one is i32

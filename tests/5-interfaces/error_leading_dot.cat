@@ -1,0 +1,9 @@
+fn first(items: []const i32) -> ?i32 {
+    for item in items { return item }
+    .None                      // error: To end a block with a variant, write `return .None`
+}
+fn wrap(n: i32) -> ?i32 {
+    let m = n
+    .Some(m)                   // error: To end a block with a variant, write `return .Some`
+}                              // error: expected ?i32, but this is ()
+fn main() {}

@@ -1,0 +1,6 @@
+import std.{print}
+fn main() {
+    print(f"{}")                              // error: unexpected end of the expression
+    print(f"{1")                              // error: expected } in the formatted literal
+    print(f"a } b")                           // error: write }} for a brace in a formatted literal
+}

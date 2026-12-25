@@ -1,0 +1,27 @@
+import std.{print}
+
+interface Shape { fn area(self: *const Self) -> f32
+    fn grow(self: *Self) }
+struct Square { side: f32 }
+struct Circle { radius: f32 }
+implement Shape for Square { fn area(self: *const Self) -> f32 { self.side * self.side }
+    fn grow(self: *Self) { self.side += 1.0 } }
+implement Shape for Circle { fn area(self: *const Self) -> f32 { 3.0 * self.radius * self.radius }
+    fn grow(self: *Self) { self.radius += 1.0 } }
+
+fn area<T: Shape>(shape: T) -> f32 { shape.area() }
+
+fn main() {
+    var shape: Square | Circle = Square { side: 2.0 }
+    shape.grow()
+    print(shape.area())                    //> 9.0
+    shape = Circle { radius: 1.0 }
+    print(area(shape))                     //> 3.0
+    let d: dyn Shape = &shape
+    d.grow()
+    print(area(shape))                     //> 12.0
+    let value: i32 | string = "text"
+    print(value)                           //> text
+    let other: i32 | string = 5
+    print(f"{other} {other == 5}")         //> 5 true
+}

@@ -40,11 +40,18 @@ and Type =
     | JoinOf of Type list
     /// A type parameter, in a generic definition. The program has none after `Instances` has copied the definition.
     | Parameter of int * name: string
+    /// `T.Item`, the type that `T` uses as a member type of an interface, while `T` is not known.
+    | MemberOf of Type * interfaceId: TypeId * name: string
+    /// `dyn Widget`, or `dyn const Widget`
+    | DynOf of Bound * isConst: bool
     /// `const T`, for a part of a value that is fixed even if the value is not. An expression never has this type, because
     /// a copy can change again, and neither does the target of a `PointerTo` or a `SliceOf`, which have their own flag.
     | Const of Type
     /// The type of an expression that never finishes.
     | NeverType
+
+/// An interface with its type arguments, and the member types that are stated, as in `Iterator<Item = Enemy>`.
+and Bound = { Interface: TypeId; Members: (string * Type) list }
 
 let intTypes =
     [ "i8", I8
@@ -91,6 +98,18 @@ let (|Outcome|_|) t =
     | NamedEnum { Id = id; Args = [ t; error ] } when id = resultId -> Some(t, error)
     | _ -> None
 
+/// `fn(A, B) -> R` is an interface with the type arguments `A`, `B`, and `R`.
+let functionInterface = -3
+
+let functionBound parameters result =
+    { Interface = { Id = functionInterface; Name = "fn"; Args = parameters @ [ result ] }; Members = [] }
+
+let (|FunctionBound|_|) (bound: Bound) =
+    if bound.Interface.Id <> functionInterface then None
+    else
+        let count = bound.Interface.Args.Length - 1
+        Some(List.take count bound.Interface.Args, List.item count bound.Interface.Args)
+
 let rec typeName t =
     /// A join after a unary operator needs parentheses.
     let operand t =
@@ -112,15 +131,31 @@ let rec typeName t =
     | ArrayOf(t, length) -> $"[{length}]{operand t}"
     | Optional t -> "?" + operand t
     | NamedStruct { Name = name; Args = [] } | NamedEnum { Name = name; Args = [] } -> name
+    // The type of a closure or a function has no name that a program could write, only a description.
+    | NamedStruct { Name = name } when name.Contains ' ' -> name
     | NamedStruct id | NamedEnum id ->
         let args = id.Args |> List.map typeName |> String.concat ", "
-        $"{id.Name}<{args}>"
+        // The iterators of slices have no name in a program.
+        let name = if id.Name.StartsWith "core_" then id.Name.Substring 5 else id.Name
+        $"{name}<{args}>"
     | JoinOf types -> types |> List.map typeName |> String.concat " | "
     | Parameter(_, name) -> name
     | StringType -> "string"
     | UnitType -> "()"
     | NeverType -> "Never"
     | Const t -> "const " + operand t
+    | MemberOf(t, _, name) -> $"{typeName t}.{name}"
+    | DynOf(bound, isConst) -> (if isConst && bound.Interface.Id <> functionInterface then "dyn const " else "dyn ") + boundName bound
+
+and boundName bound =
+    match bound with
+    | FunctionBound(parameters, result) ->
+        let parameters = parameters |> List.map typeName |> String.concat ", "
+        let result = if result = UnitType then "" else $" -> {typeName result}"
+        $"fn({parameters}){result}"
+    | _ ->
+        let args = List.map typeName bound.Interface.Args @ (bound.Members |> List.map (fun (name, t) -> $"{name} = {typeName t}"))
+        if args.IsEmpty then bound.Interface.Name else $"""{bound.Interface.Name}<{String.concat ", " args}>"""
 
 /// The type of a copy.
 let withoutConst t =
@@ -149,9 +184,9 @@ let membersOf t =
     | JoinOf types -> types
     | _ -> [ t ]
 
-/// Replaces type parameters.
-let rec substitute (args: Map<int, Type>) t =
-    let inside = substitute args
+/// Replaces type parameters. `memberType` finds a member type of a type that might have become known.
+let rec substitute (memberType: Type -> TypeId -> string -> Type) (args: Map<int, Type>) t =
+    let inside = substitute memberType args
 
     if args.IsEmpty then
         t
@@ -166,7 +201,13 @@ let rec substitute (args: Map<int, Type>) t =
         | NamedEnum id -> NamedEnum { id with Args = List.map inside id.Args }
         | JoinOf types -> joinOf (List.map inside types)
         | Const t -> Const(inside t)
+        | MemberOf(t, id, name) -> memberType (inside t) { id with Args = List.map inside id.Args } name
+        | DynOf(bound, isConst) -> DynOf(substituteBound memberType args bound, isConst)
         | _ -> t
+
+and substituteBound memberType args (bound: Bound) =
+    { Interface = { bound.Interface with Args = bound.Interface.Args |> List.map (substitute memberType args) }
+      Members = bound.Members |> List.map (fun (name, t) -> name, substitute memberType args t) }
 
 type FieldLayout = { Name: string; Type: Type }
 
@@ -176,8 +217,9 @@ type VariantLayout =
       /// `Sword { sharpness: i32 }`, as opposed to `Bow(i32)`
       HasNames: bool }
 
-/// What the declared types contain. `load` is called with the id of a type that is not known yet.
-type Layouts(load: int -> unit) =
+/// What the declared types contain. `load` is called with the id of a type that is not known yet, and `substitute`
+/// replaces type parameters.
+type Layouts(load: int -> unit, substitute: Map<int, Type> -> Type -> Type) =
     let structs = Dictionary<int, int list * FieldLayout list>()
     let enums = Dictionary<int, int list * VariantLayout list>()
     let structCopies = Dictionary<TypeId, FieldLayout list>()
@@ -243,7 +285,7 @@ let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
     | FloatingType F32 | CharType -> 4L, 4L
     | FloatingType F64 | PointerTo _ | Optional(PointerTo _) -> 8L, 8L
     | BoolType -> 1L, 1L
-    | StringType | SliceOf _ -> 16L, 8L
+    | StringType | SliceOf _ | DynOf _ -> 16L, 8L
     // A value of these types takes no memory.
     | UnitType | NeverType -> 0L, 0L
     | Const t -> sizeAndAlignment layouts t
@@ -255,7 +297,7 @@ let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
         match sizeAndAlignment layouts t with
         | _, 0L -> 1L, 1L
         | size, alignment -> size * int64 (max length 1), alignment
-    | Parameter _ -> failwith "the size of a type parameter is not known"
+    | Parameter _ | MemberOf _ -> failwith "the size of a type parameter is not known"
 
 type Variable =
     { Id: int
@@ -287,6 +329,8 @@ and TypedKind =
     /// A part of the contents of a variant. The value must hold that variant.
     | Contents of TypedExpr * variant: int * index: int
     | HoldsVariant of TypedExpr * int
+    /// The number of the variant that an enum holds, or of the type that a join holds, as an `i32`.
+    | VariantNumber of TypedExpr
     /// Converts a value to a join that includes its type, or all of its types.
     | IntoJoin of TypedExpr
     /// Whether a join holds one of the types of another type.
@@ -342,8 +386,21 @@ and TypedKind =
     | Wrap of TypedExpr
     /// `x as! T`. It stops the program if the value does not fit, unless the code is unchecked.
     | CheckedCast of TypedExpr * isChecked: bool
+    /// The function can belong to an interface. `Instances` then replaces the call by one of the implementation.
     | CallFunction of int * typeArgs: Type list * TypedExpr list
-    | Print of TypedExpr * toError: bool * endLine: bool
+    /// Calls a closure, a function that is a value, or a `dyn fn(...)`.
+    | CallValue of TypedExpr * TypedExpr list
+    /// Converts a pointer to a `dyn` type.
+    | IntoDyn of TypedExpr
+    /// Whether a `dyn` value refers to a value of the type.
+    | RefersTo of TypedExpr * Type
+    /// The pointer in a `dyn` value, which must refer to a value of the right type.
+    | FromDyn of TypedExpr
+    /// `Instances` replaces `IntoDyn`, `RefersTo`, and the calls through a `dyn` value by these three, which use the
+    /// number of a table of functions.
+    | BuildDyn of TypedExpr * table: int
+    | HasTable of TypedExpr * table: int
+    | CallTable of TypedExpr * slot: int * TypedExpr list
     | Panic of TypedExpr
     | Assert of condition: TypedExpr * message: TypedExpr
     | Sequence of TypedStatement list * TypedExpr
@@ -386,7 +443,8 @@ type TypedFunction =
       TypeParameters: int list
       Parameters: Variable list
       Result: Type
-      Body: TypedExpr }
+      /// `None` for a function of the runtime, which is written in C.
+      Body: TypedExpr option }
 
 type TypedGlobal = { Variable: Variable; Start: TypedExpr }
 
@@ -394,7 +452,12 @@ type TypedProgram =
     { Functions: TypedFunction list
       Globals: TypedGlobal list
       Layouts: Layouts
-      Main: int }
+      /// The tables of `dyn` values: the type of the value, and the ids of functions that take a pointer to it.
+      Tables: (Type * int list) list
+      /// Runs the program. Its value is the exit code, or `()`.
+      Main: TypedExpr }
+
+let typed kind t pos : TypedExpr = { Kind = kind; Type = t; Pos = pos }
 
 /// Whether an expression names memory, so that it can have an address.
 let rec isPlace (e: TypedExpr) =

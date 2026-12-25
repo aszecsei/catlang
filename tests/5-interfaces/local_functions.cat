@@ -1,0 +1,25 @@
+import std.{print}
+
+fn outer<T: Display>(value: T) -> i32 {
+    print(helper(2))
+    fn helper(x: i32) -> i32 { if x == 0 { 0 } else { 1 + other(x) } }
+    fn other(x: i32) -> i32 { helper(x - 1) }
+    fn show(x: T) { print(f"<{x}>") }
+    show(value)
+    let f = (x: i32) => helper(x) * 10
+    {
+        fn helper(x: i32) -> i32 { -x }
+        print(helper(7))
+    }
+    f(3)
+}
+fn helper(x: i32) -> i32 { 1000 }
+
+fn main() {
+    print(outer("a"))
+    //> 2
+    //> <a>
+    //> -7
+    //> 30
+    print(helper(1))     //> 1000
+}

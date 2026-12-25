@@ -1,0 +1,43 @@
+import std.{print, print_part}
+
+struct Vec2 { x: f32, y: f32 }
+implement Display for Vec2 {
+    fn display(self: *const Self, out: dyn Writer) { f"<{self.x:.1}, {self.y:.1}>".display(out) }
+}
+struct Buffer { bytes: [40]u8, count: usize }
+implement Writer for Buffer {
+    fn write(self: *Self, text: string) {
+        for b in text.bytes() { self.bytes[self.count] = b; self.count += 1 }
+    }
+}
+fn pad<T: Display>(value: T) { print(f"[{value}]") }
+
+fn main() {
+    let score = 10
+    var lives = 3
+    let text = f"Score: {score}, lives: {lives}"
+    lives = 0
+    print(text)                                 //> Score: 10, lives: 3
+    print(f"{{{score + 1}}}")                   //> {11}
+    print(f"")                                  //> 
+    print_part(f"a{1}")
+    print_part("b")
+    print("c")                                  //> a1bc
+    print(Vec2 { x: 1.25, y: -2.0 })            //> <1.2, -2.0>
+    pad(Vec2 { x: 1.0, y: 2.0 })                //> [<1.0, 2.0>]
+    pad(f"{score}!")                            //> [10!]
+
+    print(f"{1.5:.2}|{2.0:.0}|{0.125:8.2}|{-1.5:08.2}")     //> 1.50|2|    0.12|-0001.50
+    print(f"{255:x}|{5:b}|{-255:x}|{255:08x}")              //> ff|101|-ff|000000ff
+    print(f"{42:8}|{42:08}|{-42:08}|{42:<8}|{42:^8}|")      //>       42|00000042|-0000042|42      |   42   |
+    print(f"{"né":<5}|{"né":>5}|{"né":5}|{'x':3}|")         //> né   |   né|né   |x  |
+    let big: u64 = 18446744073709551615
+    let small: i64 = -9223372036854775808
+    print(f"{big}|{big:b}")                     //> 18446744073709551615|1111111111111111111111111111111111111111111111111111111111111111
+    print(f"{small}|{small:x}")                 //> -9223372036854775808|-8000000000000000
+
+    var buffer = Buffer { bytes: uninit, count: 0 }
+    f"{score}-{true}".display(&buffer)
+    print(buffer.count)                         //> 7
+    print(buffer.bytes[3])                      //> 116
+}

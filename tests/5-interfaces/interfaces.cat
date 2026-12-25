@@ -1,0 +1,71 @@
+import std.{print}
+
+interface Shape {
+    fn area(self: *const Self) -> f32
+    fn scale(self: *Self, factor: f32)
+
+    // provided
+    fn describe(self: *const Self) -> string { if self.area() > 10.0 { "large" } else { "small" } }
+    fn grow(self: *Self) { self.scale(2.0) }
+    fn pair<T>(self: *const Self, other: T) -> (f32, T) { (self.area(), other) }
+}
+
+struct Square { side: f32 }
+struct Circle { radius: f32 }
+
+implement Shape for Square {
+    fn area(self: *const Self) -> f32 { self.side * self.side }
+    fn scale(self: *Self, factor: f32) { self.side *= factor }
+}
+implement Shape for Circle {
+    fn area(self: *const Circle) -> f32 { 3.0 * self.radius * self.radius }
+    fn scale(self: *Self, factor: f32) { self.radius *= factor }
+    fn describe(self: *const Self) -> string { "round" }
+}
+
+fn grown<S: Shape>(shape: S) -> f32 {
+    var copy = shape
+    copy.grow()
+    copy.area()
+}
+fn description<S: Shape>(shape: *const S) -> string { shape.describe() }
+
+// A type can implement an interface that it is an argument of.
+interface Into<T> { fn into(self) -> T }
+implement Into<i32> for Square { fn into(self) -> i32 { self.side as! i32 } }
+implement Into<string> for Square { fn into(self) -> string { "square" } }
+
+fn convert<T, S: Into<T>>(value: S) -> T { value.into() }
+
+interface Named { fn name() -> string }
+implement Named for Square { fn name() -> string { "Square" } }
+implement Named for i32 { fn name() -> string { "i32" } }
+fn name_of<T: Named>(value: T) -> string { T.name() }
+
+fn main() {
+    var square = Square { side: 2.0 }
+    let circle = Circle { radius: 1.0 }
+    print(square.area())                        //> 4.0
+    print(square.describe())                    //> small
+    print(circle.describe())                    //> round
+    square.grow()
+    print(square.area())                        //> 16.0
+    print(description(&square))                 //> large
+    print(description(&circle))                 //> round
+    print(grown(circle))                        //> 12.0
+    print(circle.area())                        //> 3.0
+    print(square.pair(7).1)                     //> 7
+
+    print(Shape.area(&square))                  //> 16.0
+    Shape.scale(&square, 0.25)
+    print(Square.area(&square))                 //> 1.0
+
+    let number: i32 = convert(square)
+    print(number)                               //> 1
+    let text: string = convert(square)
+    print(text)                                 //> square
+
+    print(name_of(square))                      //> Square
+    print(name_of(5))                           //> i32
+    print(i32.name())                           //> i32
+}

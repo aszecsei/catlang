@@ -1,0 +1,16 @@
+import std.{print}
+struct Plain { x: i32 }
+struct Outer { inner: Plain, y: i32 }
+enum Kind { Full(Plain), Empty }
+struct Both { b: bool }
+fn main() {
+    let a = Plain { x: 1 }
+    print(a)                                  // error: expected dyn const Display, but this is Plain, which does not implement `Display`
+    print(a == a)                             // error: values of type Plain cannot be compared, because it does not implement `Equal`
+    print(a < a)                              // error: values of type Plain have no order, because it does not implement `Comparable`
+    print(f"{a}")                             // error: Plain does not implement `Display`, so it cannot be converted to text
+    print(true < false)                       // error: values of type bool have no order, because it does not implement `Comparable`
+    let b = default()                         // error: the type of this default value is not known here
+    let c: Plain = default()                  // error: Plain does not implement `Default`
+    let d: char = default()                   // error: char does not implement `Default`
+}

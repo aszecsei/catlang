@@ -1,15 +1,46 @@
-/// Makes the copies of generic functions that a program uses, one for each combination of type arguments.
+/// Makes the copies of generic functions that a program uses, one for each combination of type arguments, and the tables
+/// for its `dyn` values.
 ///
-/// The checker has checked the generic definition itself, so a copy only replaces the type parameters.
+/// The checker has checked the generic definition itself, so a copy only replaces the type parameters, and finds the
+/// implementations of the interface functions that it calls. They can depend on the actual types.
 module CatLang.Instances
 
 open System.Collections.Generic
 open CatLang.Syntax
 open CatLang.Typed
 
+/// What a call of a function means for the actual types.
+type Meaning =
+    /// A copy of the function itself.
+    | Ordinary of TypedExpr list
+    /// A call to another function.
+    | Other of int * Type list * TypedExpr list
+    /// Something that is not a call. It can contain calls that have no meaning yet.
+    | Instead of TypedExpr
+    /// A function that the compiler writes. It takes the same arguments.
+    | Written of (unit -> TypedFunction)
+
+/// What the checker knows about the program.
+type Rules =
+    { Substitute: Map<int, Type> -> Type -> Type
+      /// The checked definition of a function, or `None` if it has mistakes.
+      Find: int -> TypedFunction option
+      Meaning: Pos -> int -> Type list -> TypedExpr list -> Meaning
+      /// What calling a value does, with the type of the result.
+      CallValue: TypedExpr -> TypedExpr list -> Type -> TypedKind
+      /// The functions in the table of a `dyn` type for a type of value.
+      Table: Bound -> Type -> (unit -> TypedFunction) list }
+
+type private Replacer =
+    { Type: Type -> Type
+      Call: Pos -> int -> Type list -> TypedExpr list -> Choice<int * TypedExpr list, TypedExpr>
+      CallValue: TypedExpr -> TypedExpr list -> Type -> TypedKind
+      Table: Bound -> Type -> int }
+
 /// Replaces every type in an expression, and the target of every call.
-let rec private replace (t: Type -> Type) (call: int -> Type list -> int) (e: TypedExpr) : TypedExpr =
-    let inside = replace t call
+let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
+    let inside = replace r
+    let t = r.Type
     let variable (v: Variable) = { v with Type = t v.Type }
     let parts (parts: (int * TypedExpr) list) = parts |> List.map (fun (i, e) -> i, inside e)
 
@@ -28,6 +59,7 @@ let rec private replace (t: Type -> Type) (call: int -> Type list -> int) (e: Ty
         | Part(e, i) -> Part(inside e, i)
         | Contents(e, variant, i) -> Contents(inside e, variant, i)
         | HoldsVariant(e, variant) -> HoldsVariant(inside e, variant)
+        | VariantNumber e -> VariantNumber(inside e)
         | IntoJoin e -> IntoJoin(inside e)
         | HoldsType(e, target) -> HoldsType(inside e, t target)
         | FromJoin e -> FromJoin(inside e)
@@ -60,8 +92,25 @@ let rec private replace (t: Type -> Type) (call: int -> Type list -> int) (e: Ty
         | AlignmentOf target -> AlignmentOf(t target)
         | Wrap e -> Wrap(inside e)
         | CheckedCast(e, isChecked) -> CheckedCast(inside e, isChecked)
-        | CallFunction(id, typeArgs, args) -> CallFunction(call id (List.map t typeArgs), [], List.map inside args)
-        | Print(e, toError, endLine) -> Print(inside e, toError, endLine)
+        // It is a copy already.
+        | CallFunction(id, _, args) when id < 0 -> CallFunction(id, [], List.map inside args)
+        | CallFunction(id, typeArgs, args) ->
+            match r.Call e.Pos id (List.map t typeArgs) (List.map inside args) with
+            | Choice1Of2(id, args) -> CallFunction(id, [], args)
+            | Choice2Of2 e -> (inside e).Kind
+        | CallValue(callee, args) -> (inside { e with Kind = r.CallValue (inside callee) (List.map inside args) (t e.Type) }).Kind
+        | IntoDyn e' ->
+            match t e.Type, inside e' with
+            | DynOf(bound, _), ({ Type = PointerTo(target, _) } as pointer) -> BuildDyn(pointer, r.Table bound target)
+            | _ -> failwith "only a pointer becomes a `dyn` value"
+        | RefersTo(e, target) ->
+            match inside e with
+            | { Type = DynOf(bound, _) } as value -> HasTable(value, r.Table bound (t target))
+            | _ -> failwith "only a `dyn` value has a table"
+        | FromDyn e -> FromDyn(inside e)
+        | BuildDyn(e, table) -> BuildDyn(inside e, table)
+        | HasTable(e, table) -> HasTable(inside e, table)
+        | CallTable(e, slot, args) -> CallTable(inside e, slot, List.map inside args)
         | Panic e -> Panic(inside e)
         | Assert(condition, message) -> Assert(inside condition, inside message)
         | Sequence(statements, value) -> Sequence(List.map statement statements, inside value)
@@ -89,71 +138,104 @@ let rec private depthOf t =
     | TupleOf types | JoinOf types -> deepest types
     | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> 1 + depthOf t
     | NamedStruct id | NamedEnum id -> deepest id.Args
+    | DynOf(bound, _) -> deepest (bound.Interface.Args @ List.map snd bound.Members)
     | _ -> 0
 
-/// `find` gives the checked definition of a function, or `None` if it has mistakes.
-type Instances(find: int -> TypedFunction option) =
+type Instances(rules: Rules) =
+    /// The ids of copies, by the id of the original and its type arguments.
     let ids = Dictionary<int * Type list, int>()
-    let origins = Dictionary<int, int * Type list>()
-    let copies = Dictionary<int, TypedFunction option>()
+    /// How to make each copy. The one with the id -1 is the first.
+    let makers = ResizeArray<Type list * (unit -> TypedFunction option)>()
+    let finished = Dictionary<int, TypedFunction option>()
+    let tables = Dictionary<Bound * Type, int>()
+    let tableContents = ResizeArray<Type * int list>()
+    /// The functions that the program needs, in the order in which they are found.
+    let needed = ResizeArray<int>()
+    let isNeeded = HashSet<int>()
 
-    let idOf id typeArgs =
-        match typeArgs with
-        | [] -> id
-        | _ ->
-            match ids.TryGetValue((id, typeArgs)) with
-            | true, copy -> copy
-            | _ ->
-                // The ids of the checker are positive.
-                let copy = -1 - ids.Count
-                ids.Add((id, typeArgs), copy)
-                origins.Add(copy, (id, typeArgs))
-                copy
+    let need id =
+        if isNeeded.Add id then needed.Add id
+        id
 
-    /// An expression whose calls refer to copies.
-    member _.Expr(e: TypedExpr) = replace id idOf e
+    let add typeArgs make =
+        // The ids of the checker are positive.
+        makers.Add((typeArgs, make))
+        need -makers.Count
 
-    member _.Function(id: int) : TypedFunction option =
-        match copies.TryGetValue id with
+    /// The function with the types of a copy. `args` are the type arguments.
+    let rec copy id args (f: TypedFunction) =
+        { f with
+            Id = id
+            TypeParameters = []
+            Parameters = f.Parameters |> List.map (fun p -> { p with Type = rules.Substitute args p.Type })
+            Result = rules.Substitute args f.Result
+            Body = f.Body |> Option.map (replace (replacer args)) }
+
+    and copyOf id typeArgs make =
+        match ids.TryGetValue((id, typeArgs)) with
         | true, copy -> copy
         | _ ->
-            let original, typeArgs =
-                match origins.TryGetValue id with
-                | true, origin -> origin
-                | _ -> id, []
+            let number = add typeArgs make
+            ids.Add((id, typeArgs), number)
+            number
 
-            let copy =
-                find original
-                |> Option.map (fun f ->
-                    let args = List.zip f.TypeParameters typeArgs |> Map.ofList
+    and call pos id typeArgs args =
+        match rules.Meaning pos id typeArgs args with
+        | Ordinary args when typeArgs.IsEmpty -> Choice1Of2(need id, args)
+        | Ordinary args ->
+            let make () = rules.Find id |> Option.map (fun f -> copy 0 (List.zip f.TypeParameters typeArgs |> Map.ofList) f)
+            Choice1Of2(copyOf id typeArgs make, args)
+        | Other(id, typeArgs, args) -> call pos id typeArgs args
+        | Instead e -> Choice2Of2 e
+        | Written make -> Choice1Of2(copyOf id typeArgs (fun () -> Some(copy 0 Map.empty (make ()))), args)
 
-                    { f with
-                        Id = id
-                        TypeParameters = []
-                        Parameters = f.Parameters |> List.map (fun p -> { p with Type = substitute args p.Type })
-                        Result = substitute args f.Result
-                        Body = replace (substitute args) idOf f.Body })
+    and table bound target =
+        match tables.TryGetValue((bound, target)) with
+        | true, number -> number
+        | _ ->
+            let number = tables.Count
+            tables.Add((bound, target), number)
+            let slots = rules.Table bound target
+            tableContents.Add((target, slots |> List.map (fun make -> add [ target ] (fun () -> Some(copy 0 Map.empty (make ()))))))
+            number
 
-            copies[id] <- copy
-            copy
+    and replacer args =
+        { Type = rules.Substitute args
+          Call = call
+          CallValue = rules.CallValue
+          Table = table }
 
-    /// A program without generic functions. `functions` are the ids of the functions that have no type parameters.
-    member this.Program(functions: int list, globals: TypedGlobal list, layouts, main) : Result<TypedProgram, Diagnostic> =
+    /// An expression whose calls refer to copies.
+    member _.Expr(e: TypedExpr) = replace (replacer Map.empty) e
+
+    member _.Table number = snd tableContents[number]
+
+    member _.Function(id: int) : TypedFunction option =
+        match finished.TryGetValue id with
+        | true, f -> f
+        | _ ->
+            let f =
+                if id < 0 then (snd makers[-1 - id]) () |> Option.map (fun f -> { f with Id = id })
+                else rules.Find id |> Option.map (copy id Map.empty)
+
+            finished[id] <- f
+            f
+
+    /// A program without generic functions, which contains only the functions that it uses.
+    member this.Program(globals: TypedGlobal list, layouts, main) : Result<TypedProgram, Diagnostic> =
         let globals = globals |> List.map (fun g -> { g with Start = this.Expr g.Start })
+        let main = this.Expr main
         let result = ResizeArray<TypedFunction>()
         let mutable next = 0
         let mutable endless = None
 
-        for id in functions do
-            result.Add (this.Function id).Value
-
-        // Making a copy can add others to `origins`, at the end.
-        while next < ids.Count && endless.IsNone do
-            let id = -1 - next
+        // Finishing a function can add others to `needed`, at the end.
+        while next < needed.Count && endless.IsNone do
+            let id = needed[next]
             let f = (this.Function id).Value
             result.Add f
 
-            if snd origins[id] |> List.exists (fun t -> depthOf t > 64) then
+            if id < 0 && fst makers[-1 - id] |> List.exists (fun t -> depthOf t > 64) then
                 endless <- Some { Pos = f.Pos; Message = $"`{f.Name}` calls itself with ever larger type arguments, so it would need copies without end" }
 
             next <- next + 1
@@ -165,4 +247,5 @@ type Instances(find: int -> TypedFunction option) =
                 { Functions = List.ofSeq result
                   Globals = globals
                   Layouts = layouts
+                  Tables = List.ofSeq tableContents
                   Main = main }

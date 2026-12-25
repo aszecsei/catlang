@@ -1,0 +1,42 @@
+import std.{print}
+
+struct Vec2 { x: f32 = 1.5, y: f32 }
+implement Default for Vec2
+implement Display for Vec2
+
+fn show(label: string, values: params []dyn const Display) {
+    print(label)
+    for value in values { print(value) }
+}
+
+fn spawn(name: string, at: Vec2 = default(), count: i32 = default()) {
+    print(f"{name} {at} {count}")
+}
+
+fn total(values: params []i32) -> i32 {
+    var sum = 0
+    for v in values { sum += v }
+    sum
+}
+
+fn apply<F: fn(i32) -> i32>(x: i32, f: F) -> i32 { f(x) }
+fn run(f: dyn const fn(i32) -> i32) -> i32 { f(5) }
+fn double(x: i32) -> i32 { x * 2 }
+
+fn main() {
+    show("values", 1, "two", 3.0, 'c', true, Vec2 { y: 2.0 })
+    //> values
+    //> 1
+    //> two
+    //> 3.0
+    //> c
+    //> true
+    //> Vec2 { x: 1.5, y: 2.0 }
+    show("nothing")                 //> nothing
+    spawn("cat")                    //> cat Vec2 { x: 1.5, y: 0.0 } 0
+    spawn("dog", Vec2 { x: 3.0, y: 4.0 }, 2)  //> dog Vec2 { x: 3.0, y: 4.0 } 2
+    print(apply(total(1, 2, 3), double))      //> 12
+    print(run(double))              //> 10
+    let offset = 100
+    print(run(x => x + offset))     //> 105
+}

@@ -1,0 +1,11 @@
+interface Sound { fn sound(self) -> string }
+struct Cat { n: i32 }
+struct Dog { m: i32 }
+implement Sound for Cat { fn sound(self) -> string { "meow" } }
+struct Tom { embed cat: Cat, embed dog: Dog }
+implement Sound for Tom via cat
+struct Rex { embed cat: Cat, embed dog: Dog }
+implement Sound for Rex via dog               // error: the type of `dog` (Dog) does not implement `Sound`
+struct Max { embed cat: Cat }
+implement Sound for Max via missing           // error: `Max` has no field `missing`
+fn main() {}

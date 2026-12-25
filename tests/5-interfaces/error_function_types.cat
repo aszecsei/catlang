@@ -1,0 +1,13 @@
+import std.{print}
+struct Button { on_click: dyn fn(i32) }
+fn run(f: dyn fn(i32) -> i32) -> i32 { f(1) }
+fn main() {
+    let twice = (x: i32) => x * 2
+    print(run(twice))
+    print(run((x: f32) => 1))                 // error: expected dyn fn(i32) -> i32, but this is a closure, which does not implement `fn(i32) -> i32`
+    print(run((x: i32) => "a"))               // error: expected i32, but this is string
+    print(run(5))                             // error: expected dyn fn(i32) -> i32, but this is i32, which does not implement `fn(i32) -> i32`
+    let button = Button { on_click: 5 }       // error: expected dyn fn(i32), but this is i32, which does not implement `fn(i32)`
+    button.on_click("a")
+    button.missing(1)
+}

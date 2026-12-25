@@ -28,6 +28,8 @@ and [<NoEquality; NoComparison>] Value =
     | VariantResult of int * Cell[]
     | PointerResult of Cell
     | SliceResult of Cell[] * start: int * length: int
+    /// A `dyn` value: a pointer, and the number of the table of functions.
+    | DynResult of Cell * table: int
     /// Memory that is still `uninit`.
     | NotSet
 
@@ -82,7 +84,9 @@ let private isTrue value =
 type Source =
     { Layouts: Layouts
       Function: int -> TypedFunction option
-      Global: Variable -> TypedGlobal option }
+      Global: Variable -> TypedGlobal option
+      /// The ids of the functions in a table.
+      Table: int -> int list }
 
 type Evaluator(source: Source, maxSteps: int64) =
     let results = Dictionary<int, Cell>()
@@ -129,22 +133,12 @@ type Evaluator(source: Source, maxSteps: int64) =
         | Greater -> order > 0
         | _ -> order >= 0
 
-    /// Floating-point numbers inside a tuple compare as numbers do.
-    let rec equal a b =
-        let all (a: Cell[]) (b: Cell[]) = Array.forall2 (fun (a: Cell) (b: Cell) -> equal a.Value b.Value) a b
-
+    let equal a b =
         match a, b with
-        | IntegerResult a, IntegerResult b -> a = b
-        | FloatResult a, FloatResult b -> a = b
         | BoolResult a, BoolResult b -> a = b
-        | CharResult a, CharResult b -> a = b
         | StringResult a, StringResult b -> a = b
-        | UnitResult, UnitResult -> true
-        | Parts a, Parts b -> all a b
-        | VariantResult(i, a), VariantResult(j, b) -> i = j && all a b
         | PointerResult a, PointerResult b -> obj.ReferenceEquals(a, b)
-        | SliceResult(a, i, n), SliceResult(b, j, m) -> n = m && all (Array.sub a i n) (Array.sub b j m)
-        | _ -> false
+        | _ -> failwith "these values are not compared directly"
 
     let rec uninitialized t =
         let cells types = types |> List.map (fun t -> Cell(uninitialized t)) |> List.toArray |> Parts
@@ -387,6 +381,29 @@ type Evaluator(source: Source, maxSteps: int64) =
             | VariantResult(i, _) -> BoolResult((i = variant))
             | NotSet when leaving.IsStaying -> impossible e.Pos "it reads memory that has no defined value"
             | _ -> UnitResult
+        | VariantNumber value ->
+            match (this.Contents value).Value with
+            | VariantResult(i, _) -> IntegerResult(bigint i)
+            | NotSet when leaving.IsStaying -> impossible e.Pos "it reads memory that has no defined value"
+            | _ -> UnitResult
+        | BuildDyn(pointer, table) ->
+            this.Then pointer (function
+                | PointerResult cell -> DynResult(cell, table)
+                | _ -> failwith "this is not a pointer")
+        | HasTable(value, table) ->
+            this.Then value (function
+                | DynResult(_, other) -> BoolResult((other = table))
+                | _ -> failwith "this is not a `dyn` value")
+        | FromDyn value ->
+            this.Then value (function
+                | DynResult(cell, _) -> PointerResult cell
+                | _ -> failwith "this is not a `dyn` value")
+        | CallTable(value, slot, args) ->
+            this.Then value (function
+                | DynResult(cell, table) ->
+                    this.All args (fun values -> this.Call e.Pos (List.item slot (source.Table table)) (PointerResult cell :: values))
+                | _ -> failwith "this is not a `dyn` value")
+        | CallValue _ | IntoDyn _ | RefersTo _ -> failwith "`Instances` replaces these"
         | IntoJoin value | FromJoin value ->
             this.Then value (fun result ->
                 match value.Type, result, e.Type with
@@ -470,6 +487,8 @@ type Evaluator(source: Source, maxSteps: int64) =
                 | FloatResult n, IntegerType t ->
                     BoolResult(System.Double.IsFinite n && bigint (truncate n) >= minValue t && bigint (truncate n) <= maxValue t)
                 | _ -> BoolResult true)
+        // The compiler itself removes the type of a pointer, to call a function in a table.
+        | CastAddress({ Type = PointerTo(UnitType, _) } as pointer) -> this.Eval pointer
         | CastAddress _ | PointsTo _ | Offset _ | SliceFrom _ -> impossible e.Pos "it works with an address"
         | SizeOf t -> IntegerResult(bigint (fst (sizeAndAlignment source.Layouts t)))
         | AlignmentOf t -> IntegerResult(bigint (max 1L (snd (sizeAndAlignment source.Layouts t))))
@@ -494,27 +513,7 @@ type Evaluator(source: Source, maxSteps: int64) =
                 | FloatResult n, t -> FloatResult(round t n)
                 | _ -> failwith "a cast needs a number")
         | CallFunction(id, _, args) ->
-            this.All args (fun values ->
-                let f =
-                    match source.Function id with
-                    | Some f -> f
-                    | None -> impossible e.Pos ""
-
-                if depth >= maxDepth then impossible e.Pos $"`{f.Name}` calls itself too deeply"
-                let outer = variables
-                variables <- Dictionary()
-                List.iter2 (fun (p: Variable) value -> variables[p.Id] <- Cell value) f.Parameters values
-                depth <- depth + 1
-                let value = this.Eval f.Body
-                depth <- depth - 1
-                variables <- outer
-
-                match leaving with
-                | ToCaller(value, _) ->
-                    leaving <- Staying
-                    value
-                | _ -> value)
-        | Print _ -> impossible e.Pos "it prints"
+            this.All args (this.Call e.Pos id)
         | Panic message ->
             this.Then message (function
                 | StringResult text -> impossible e.Pos $"it stops with \"{text}\""
@@ -611,6 +610,39 @@ type Evaluator(source: Source, maxSteps: int64) =
         | ContinueLoop id ->
             leaving <- ToNextOf id
             UnitResult
+
+    member private this.Call pos id (values: Value list) : Value =
+        let f =
+            match source.Function id with
+            | Some f -> f
+            | None -> impossible pos ""
+
+        match f.Body, f.Name, values with
+        | Some _, ("core_print" | "core_print_part" | "core_print_error"), _ -> impossible pos "it prints"
+        | None, "core_char", [ IntegerResult code ] -> CharResult(int code)
+        | None, _, _ -> impossible pos "it converts a value to text"
+        | Some body, _, _ ->
+            if depth >= maxDepth then impossible pos $"`{f.Name}` calls itself too deeply"
+            let outer = variables
+            variables <- Dictionary()
+            List.iter2 (fun (p: Variable) value -> variables[p.Id] <- Cell value) f.Parameters values
+            depth <- depth + 1
+
+            let value =
+                try
+                    this.Eval body
+                with Impossible(inside, reason) when inside < 0 && pos >= 0 ->
+                    // The program contains the call, but not the function, which is in `core.cat`.
+                    impossible pos reason
+
+            depth <- depth - 1
+            variables <- outer
+
+            match leaving with
+            | ToCaller(value, _) ->
+                leaving <- Staying
+                value
+            | _ -> value
 
     member private _.Reset() =
         steps <- 0L

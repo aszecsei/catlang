@@ -121,6 +121,8 @@ The methods that are declared in an anonymous block in the same module as their 
 
 Every type, interface, and function that this document defines is in scope in every module without an import, such as `Option`, `Display`, `Allocator`, and `panic`. Everything that a library provides must be imported, including the standard library, whose name is `std`.
 
+A program cannot use one of these names for a type, interface, or function of its own. A type named `Store` is therefore a compile error, because `Store` is the interface for [assignment to an element](#indexing).
+
 ### Folders
 
 A file inside a folder is a module whose path includes the folder: the file `enemies/boss` is the module `enemies.boss`. A file named `index` takes the name of its folder: the file `enemies/index` is the module `enemies`. If a folder has no `index` file, the modules inside it can be imported, but the folder itself cannot.
@@ -547,7 +549,21 @@ for i in 0..count { ... }  // 0, 1, ..., count - 1
 for i in 1..=5 { ... }     // 1, 2, 3, 4, 5
 ```
 
-When a range takes a part of an array or a slice, either end can be left out. `items[..8]` is the first eight elements, and `items[8..]` is every element after them. If both are left out, the result is the whole sequence, so `items[..]` turns an array into a slice.
+The numbers of a range have one integer type. A range is a value of the type `Range<T>`, which can be stored and passed like any other:
+
+```
+struct Range<T> { start: T, end: T, includes_end: bool }
+
+let levels = 1..=3
+for level in levels { ... }
+
+let part: Range<usize> = 2..5
+print(items[part].len())  // 3
+```
+
+`Range<T>` implements `Iterable`, `Equal`, `Hash`, and `Display`. A range whose start is after its end has no numbers.
+
+When a range takes a part of an array or a slice, either end can be left out. `items[..8]` is the first eight elements, and `items[8..]` is every element after them. If both are left out, the result is the whole sequence, so `items[..]` turns an array into a slice. A range without both ends is not a value, and can only be written inside `[]`.
 
 `[N]` and `[]` are unary type operators, and combine with `*`, `const`, and `?` in the same way. For example, `[]const Enemy` is a slice of enemies that cannot be changed through the slice, and `[]*Enemy` is a slice of pointers to enemies.
 
@@ -576,6 +592,8 @@ name[0]                        // error
 name.bytes()[0]                // the first byte
 for c in name.chars() { ... }  // each character in turn
 ```
+
+Strings are ordered by their bytes, which is also the order of their code points. This is not the alphabetical order of any language.
 
 String types that can be changed or that allocate memory are not part of the language. They are provided by a standard library.
 
@@ -620,7 +638,9 @@ A format can follow the expression after a colon:
 | `08` | minimum width, filled with zeros | `f"{42:08}"` | `00000042` |
 | `<8` `>8` `^8` | minimum width, aligned left, right, or centered | `f"{name:<8}"` | the name, followed by spaces |
 
-Formats apply only to numbers, strings, and characters.
+Formats apply only to numbers, strings, and characters. Decimal places are only for floating-point numbers, `x` and `b` only for integers, and zeros only for numbers.
+
+The parts of a format can be combined, in this order: the alignment or `0`, the width, and then the decimal places, `x`, or `b`. For example, `08.2` fills a number with two decimal places to 8 characters. Without an alignment, numbers are aligned right, and strings and characters left. The width counts characters, not bytes. The largest width is 10000, and the largest number of decimal places is 100. A negative number in hexadecimal or binary is written with a `-`, as in `-ff`.
 
 ### Discriminated Unions
 
@@ -731,6 +751,9 @@ The compiler infers type arguments in this order:
 1. from the arguments whose type does not depend on the context, such as variables and calls
 2. from the type that the context expects
 3. from the other arguments, such as literals
+4. from closures
+
+Closures come last, so that the other arguments can decide the types of their parameters. In `items.map(e => e.name)`, the type of `e` is known from `items`.
 
 ```
 let x: f64 = max(1, 2)  // T is f64
@@ -920,6 +943,16 @@ interface Hash { fn hash(self: *const Self, hasher: dyn Hasher) }
 interface Hasher { fn write_bytes(self: *Self, bytes: []const u8) }
 ```
 
+The automatic `Display` writes a value in the same form as in a program, except that strings and characters have no quotes:
+
+| Value | Text |
+| --- | --- |
+| a struct | `Vec2 { x: 1.0, y: 2.0 }` |
+| a variant | `Empty`, `Coin(5)`, `Some(4)` |
+| a tuple | `(1, true)` |
+| an array or slice | `[1, 2]` |
+| unit | `()` |
+
 A floating-point number is written with the fewest digits that identify it among the values of its type, and always with a `.`. Very large and very small numbers have an exponent: `1.0`, `0.1`, `1.0e20`.
 
 For example, an implementation of `Display` can use a formatted literal:
@@ -935,9 +968,26 @@ implement Display for LevelError {
 }
 ```
 
+`compare` returns an `Ordering`, which is declared as `enum Ordering { Less, Equal, Greater }`.
+
 A type that does not implement `Equal` cannot be compared with `==`, and a type that does not implement `Comparable` cannot be ordered. `a != b` always means the opposite of `a == b`.
 
-The built-in types implement `Equal`. Numbers are compared by value, strings by their text, and pointers by address. Slices are compared by their contents, so the time that a comparison takes depends on their length.
+The built-in types implement these interfaces. A type that contains others, such as `[]T` or `?T`, implements an interface only if they do.
+
+| Type | `Equal` | `Comparable` | `Hash` | `Display` | `Default` |
+| --- | --- | --- | --- | --- | --- |
+| integers | yes | yes | yes | yes | 0 |
+| `f32`, `f64` | yes | yes | no | yes | 0.0 |
+| `bool` | yes | no | yes | yes | `false` |
+| `char` | yes | yes | yes | yes | no |
+| `string` | yes | yes | yes | yes | `""` |
+| pointers | yes | no | yes | no | no |
+| slices | yes | no | yes | yes | no |
+| arrays | yes | no | yes | yes | the default value of each element |
+| `Option` | yes | no | yes | yes | `.None` |
+| `Result` | yes | no | yes | yes | no |
+
+Numbers are compared by value, strings by their text, and pointers by address. Slices are compared by their contents, so the time that a comparison takes depends on their length.
 
 The operators `==` and `<` on floating-point types follow the IEEE 754 standard. In particular, a value that is not a number (NaN) is not equal to itself. `Comparable.compare` orders NaN after every other value, so that sorting always has a defined result.
 
@@ -1093,6 +1143,20 @@ var handlers: List<dyn fn(Event)> = ...                      // chosen at runtim
 ```
 
 As with any interface, a function type can state a requirement on a type parameter or be used with `dyn`, and it is not the type of a value on its own.
+
+Calling a function never changes the function value itself, because its captures are fixed. `dyn fn` is therefore always `const`, and `dyn const fn` means the same. A function, a closure, or any pointer to one converts to it, in the same way as for other `dyn const` types:
+
+```
+struct Button { on_click: dyn fn(i32) }
+
+let start = level => load(level)
+let button = Button { on_click: &start }
+button.on_click(3)  // calls the function in the field
+```
+
+A call such as `button.on_click(3)` calls the value of a field if the type has no method with that name. If it has both, the call is a compile error, and `(button.on_click)(3)` calls the value of the field.
+
+A function value implements only the function type that has exactly its parameter types and return type. Automatic conversions do not apply to them.
 
 The compiler provides the implementations of function types (see [Implementations Without a Declaration](#implementations-without-a-declaration)).
 
@@ -1413,7 +1477,7 @@ fn sort_enemies(enemies: []Enemy) {
 }
 ```
 
-Such a function cannot use the variables of the enclosing function. A [closure](#closures) can.
+Such a function cannot use the variables of the enclosing function. A [closure](#closures) can. It can use the type parameters of the enclosing function, because these are known during compilation.
 
 ### Default Parameter Values
 
@@ -1529,6 +1593,8 @@ while let e = it.next() { ... }
 ```
 
 `iter` provides the elements, and `iter_ref` provides pointers to them. A type that cannot provide pointers, for example because it computes its elements, does not implement `iter_ref`, and `for &e` is then a compile error. Arrays and slices provide both. Ranges provide only `iter`.
+
+An iterator can be used in a loop directly, as in `for name in enemies.iter().map(e => e.name)`. Every type that implements `Iterator` also implements `Iterable`, and its `iter` returns a copy of the iterator. The loop therefore does not advance the original.
 
 These interfaces declare the functions that `for` uses:
 
@@ -1934,7 +2000,7 @@ scores[next_id()] += bonus()  // next_id runs once, before bonus
 
 ### Operators
 
-An arithmetic operator on a type that is not a built-in numeric type is shorthand for a method call. Each such operator has an interface, and a type supports the operator by implementing that interface. The interfaces are `Add` (`+`), `Sub` (`-`), `Mul` (`*`), `Div` (`/`), and `Rem` (`%`). The type parameter of each is the type of the other operand, and its member type `Result` is the type of the result.
+An arithmetic operator on a type that is not a built-in numeric type is shorthand for a method call. Each such operator has an interface, and a type supports the operator by implementing that interface. The interfaces are `Add` (`+`), `Sub` (`-`), `Mul` (`*`), `Div` (`/`), and `Rem` (`%`). The type parameter of each is the type of the other operand, and its member type `Result` is the type of the result. `Neg` is the interface of the unary operator `-`. It has no type parameter, and its function is `neg`.
 
 ```
 implement Add<Vec2> for Vec2 {
@@ -1953,11 +2019,13 @@ let next = position.add(velocity.mul(dt))
 
 A type can implement the interface of an operator several times, for different types of the other operand. The operand types select the implementation, as they do for any [overloaded function](#function-overloading).
 
+The left operand can be a built-in type if the right one is not. For example, `2.0 * velocity` needs `implement Mul<Vec2> for f32`.
+
 A program cannot define new operators, or change what an operator does for the built-in numeric types. The operators `&&`, `||`, `??`, and assignment have no interfaces, because they control what is evaluated or stored. The one exception is assignment to an element, such as `x[key] = value` (see [Indexing](#indexing)). `a += b` means `a = a + b`, except that `a` is evaluated only once (see [Evaluation Order](#evaluation-order)). The other compound assignments follow the same pattern.
 
 #### Negation and Shifts
 
-`-x` is a compile error if the type of `x` is unsigned, because the result could not be negative.
+For an integer, `-x` is a compile error if the type of `x` is unsigned, because the result could not be negative.
 
 The right operand of `<<` and `>>` can have any integer type, and the result has the type of the left operand. A shift by at least as many bits as the type has moves every bit out. The result is then 0, or -1 if a negative number is shifted to the right:
 
@@ -2042,7 +2110,7 @@ interface Store<Key> {
 
 `scores[key] = value` then means `scores.set(key, value)`. For a hash map, this adds the key or replaces its value. `scores["Tom"] += 1` is still an error, because it means `scores["Tom"] = scores["Tom"] + 1`.
 
-A type can implement several of these interfaces. The type of the key selects the function, as it does for any [overloaded function](#function-overloading). A read chooses between `lookup` and `index` (or `index_const`), and an assignment chooses between `set` and `index`. A tie is a compile error where `[]` is used, and the program can call the function by name instead:
+A type can implement several of these interfaces. The type of the key selects the function, as it does for any [overloaded function](#function-overloading). A read chooses between `lookup` and `index` (or `index_const`), and an assignment chooses between `set` and `index`. Only the type of the key decides, not whether the function can change the value. A tie is a compile error where `[]` is used, and the program can call the function by name instead:
 
 ```
 implement<K, V> Lookup<K> for OrderedMap<K, V> { ... }      // by key
@@ -2572,9 +2640,17 @@ Strings follow the same division as slices and lists: the view is part of the la
 
 Indexes start at 0, so the most common range is `0..count`, which gives exactly the valid indexes of a sequence of `count` elements. The shorter form is the common one. The cost is that a programmer must know the default, because other languages use `..` for a range that includes its end.
 
+### Ranges are ordinary values
+
+A range can be stored, passed, and used for any purpose that has a start and an end, such as the limits of a random number. It has one type for both `..` and `..=`, so a function that takes a range accepts both. The cost is a field that records which one was written, and a check of it when the range is used. A range that is written in a loop or inside `[]` has no such cost.
+
 ### Loop variables are copies
 
 Closures and loops follow the same rule: a value is copied by default, and a reference is marked with `&`. A forgotten `&` is a compile error when the loop changes the element, because the copy is fixed. The cost is that a loop over large structs copies each one unless it uses `&`. The language accepts such a loop without a warning. A linter could report it.
+
+### Function values are always constant
+
+The captures of a closure are fixed, so a call has nothing in the closure to change. A `dyn fn` that could be written to would mean the same as one that could not, and `&` of a closure in a `let` would not convert to it for no visible reason. The cost is that `dyn` followed by `fn` differs from other interfaces, where `const` must be written.
 
 ### Arrow closures
 

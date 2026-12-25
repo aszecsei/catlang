@@ -1,0 +1,8 @@
+interface Shape { fn area(self) -> f32 }
+struct Circle { r: f32 }
+implement Missing for Circle {}               // error: there is no interface `Missing`
+implement Circle for Circle {}                // error: `Circle` is a type, not an interface
+implement Add for Circle { fn add(self, other: Circle) -> Circle { self } }
+fn typed(x: Shape) {}
+fn list(x: []Shape) {}
+fn main() {}

@@ -1,0 +1,69 @@
+import std.{print}
+
+struct Countdown { left: i32 }
+implement Iterator for Countdown {
+    type Item = i32
+    fn next(self: *Self) -> ?Self.Item {
+        if self.left == 0 { return .None }
+        self.left -= 1
+        self.left + 1
+    }
+}
+
+struct Doubled<I: Iterator<Item = i32>> { source: I }
+implement<I: Iterator<Item = i32>> Iterator for Doubled<I> {
+    type Item = I.Item
+    fn next(self: *Self) -> ?i32 { self.source.next()? * 2 }
+}
+
+struct Pairs<I: Iterator> { source: I }
+implement<I: Iterator> Iterator for Pairs<I> {
+    type Item = (I.Item, I.Item)
+    fn next(self: *Self) -> ?(I.Item, I.Item) {
+        let first = self.source.next()?
+        let second = self.source.next()?
+        (first, second)
+    }
+}
+
+fn first<I: Iterator>(it: *I) -> ?I.Item { it.next() }
+fn sum<I: Iterator<Item = i32>>(it: I) -> i32 {
+    var total = 0
+    for x in it { total += x }
+    total
+}
+fn last<I: Iterator>(it: I, otherwise: I.Item) -> I.Item {
+    var result = otherwise
+    for x in it { result = x }
+    result
+}
+// The element type follows from the iterator.
+fn largest<T: Comparable, I: Iterator<Item = T>>(it: I) -> ?T {
+    var best: ?T = .None
+    for x in it {
+        if let b = best { if x > b { best = x } } else { best = x }
+    }
+    best
+}
+fn first_of<C: Iterable>(items: *const C) -> ?C.Iter.Item {
+    var it = items.iter()
+    it.next()
+}
+
+fn main() {
+    var countdown = Countdown { left: 4 }
+    print(first(&countdown)!)                                   //> 4
+    print(countdown.left)                                       //> 3
+    print(sum(countdown))                                       //> 6
+    print(sum(Doubled { source: countdown }))                   //> 12
+    for (a, b) in (Pairs { source: Countdown { left: 5 } }) {
+        print(a * 10 + b)
+    }
+    //> 54
+    //> 32
+    print(last(Pairs { source: Countdown { left: 4 } }, (0, 0)).1)      //> 1
+    print(largest(Countdown { left: 3 }) ?? 0)                  //> 3
+    print(largest(["b", "c", "a"].iter()) ?? "")                //> c
+    let numbers = [1.5, 2.5]
+    print(first_of(&numbers) ?? 0.0)                            //> 1.5
+}

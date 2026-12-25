@@ -9,6 +9,8 @@ open CatLang.Typed
 open CatLang.Evaluate
 open CatLang.Instances
 
+type private Item = Syntax.Item
+
 type Options =
     { CheckOverflow: bool
       IsRelease: bool
@@ -41,57 +43,11 @@ let private integerFits from target =
     | _, USize -> false
     | _ -> minValue from >= minValue target && maxValue from <= maxValue target
 
-/// Whether a value converts without being asked to, because nothing can be lost.
-let rec private convertsTo from target =
-    match from, withoutConst target with
-    | from, target when from = target -> true
-    | NeverType, _ -> true
-    | IntegerType a, IntegerType b -> integerFits a b
-    | IntegerType a, FloatingType F32 -> a <> USize && bits a <= 16
-    | IntegerType a, FloatingType F64 -> a <> USize && bits a <= 32
-    | FloatingType F32, FloatingType F64 -> true
-    // Giving up the right to change something is always possible.
-    | PointerTo(a, _), PointerTo(b, true) -> a = b
-    | SliceOf(a, _), SliceOf(b, true) -> a = b
-    | from, JoinOf types -> membersOf from |> List.forall (fun t -> List.contains t types)
-    | Outcome(a, error), Outcome(b, (JoinOf _ as target)) when a = b && convertsTo error target -> true
-    | Optional(PointerTo(a, _)), Optional(PointerTo(b, true))
-    | Optional(SliceOf(a, _)), Optional(SliceOf(b, true)) when a = b -> true
-    // A value becomes the contents of `.Some` or `.Ok`.
-    | from, Optional t
-    | from, Outcome(t, _) -> convertsTo from t
-    | _ -> false
-
 /// The type inside the options and results that a value can convert to. A literal takes this type.
 let rec private innermost t =
     match t with
     | Const t | Optional t | Outcome(t, _) -> innermost t
     | _ -> t
-
-/// Finds type parameters: `pattern` contains them, and `actual` is the type of a value that has to convert to it.
-let rec private learn (wanted: Set<int>) (found: Dictionary<int, Type>) pattern actual =
-    let learn = learn wanted found
-
-    match pattern, actual with
-    | Parameter(id, _), _ when wanted.Contains id ->
-        if not (found.ContainsKey id) && actual <> NeverType then found[id] <- withoutConst actual
-    | Const p, a -> learn p (withoutConst a)
-    | PointerTo(p, _), PointerTo(a, _)
-    | SliceOf(p, _), SliceOf(a, _)
-    // An array literal can become a slice.
-    | SliceOf(p, _), ArrayOf(a, _)
-    | ArrayOf(p, _), ArrayOf(a, _) -> learn p a
-    | TupleOf ps, TupleOf types when ps.Length = types.Length -> List.iter2 learn ps types
-    | NamedStruct p, NamedStruct a
-    | NamedEnum p, NamedEnum a when p.Id = a.Id -> List.iter2 learn p.Args a.Args
-    | Optional p, a
-    | Outcome(p, _), a -> learn p a
-    | _ -> ()
-
-let private commonType a b =
-    if convertsTo a b then Some b
-    elif convertsTo b a then Some a
-    else None
 
 let private isNumber t =
     match t with
@@ -157,17 +113,28 @@ let rec private isFlexible (e: Expr) =
 
 let private quantity count what = if count = 1 then $"1 {what}" else $"{count} {what}s"
 
+/// Explains a mistake that is easy to make: a block that ends with a variant on a line of its own.
+let private variantHint (name: Name) =
+    if System.Char.IsUpper name.Text[0] then
+        $". A line that starts with `.` continues the line before it. To end a block with a variant, write `return .{name.Text}`"
+    else
+        ""
+
 // --- State ---
 
 type private FunctionBody =
     | Written of Block
     /// `fn f(x: i32, a: i32 = 10)` also declares `fn f(x: i32) { f(x, 10) }`.
     | FillsIn of FunctionInfo * defaultValue: Expr
+    /// A function of an interface that every implementation must declare.
+    | Missing
+    /// A function of `core.cat` that is written in C.
+    | InRuntime
 
 and private FunctionInfo =
     { Id: int
       Name: Name
-      /// The type of the `implement` block that the function is in.
+      /// The type of the `implement` block that the function is in. In an interface, it is the type parameter `Self`.
       Owner: Type option
       IsMethod: bool
       /// The type parameters of the `implement` block and of the function.
@@ -177,6 +144,8 @@ and private FunctionInfo =
       /// What the names of the type parameters mean in the body.
       TypeNames: Map<string, Type>
       Parameters: (Name * Type) list
+      /// The functions of enclosing blocks.
+      Locals: Map<string, LocalFunctions>
       /// Whether the last parameter has `params`.
       IsVariadic: bool
       Body: FunctionBody
@@ -185,6 +154,15 @@ and private FunctionInfo =
       mutable IsBeingInferred: bool
       /// Its mistakes have been reported already, while its return type was inferred.
       mutable HasMistakes: bool }
+
+/// The functions with one name in a block.
+and [<ReferenceEquality>] private LocalFunctions =
+    { Declarations: Function list
+      TypeParameters: Type list
+      TypeNames: Map<string, Type>
+      Self: Type option
+      /// They can call each other, so this includes the functions themselves.
+      mutable Visible: Map<string, LocalFunctions> }
 
 type private GlobalInfo =
     { Name: Name
@@ -200,16 +178,84 @@ type private DeclaredType =
     | EnumDeclaration of TypeId * TypeParam list * EnumVariant list
 
 /// An `implement` block. Its target is found when it is first needed.
+[<ReferenceEquality>]
 type private ImplementBlock =
     { TypeParams: TypeParam list
       Target: TypeExpr
       mutable Known: (Type * Type list * Map<string, Type>) option }
 
+[<ReferenceEquality>]
+type private InterfaceInfo =
+    { /// Its arguments are the type parameters.
+      Id: TypeId
+      Name: Name
+      /// The type parameter that stands for the type that implements the interface.
+      Self: Type
+      TypeNames: Map<string, Type>
+      /// The member types, with what they must implement.
+      Members: (Name * TypeExpr list) list
+      Functions: Function list }
+
+/// `implement Interface for T`
+[<ReferenceEquality>]
+type private Implementation =
+    { Block: ImplementBlock
+      Interface: TypeExpr
+      Body: ImplementBody
+      mutable Bound: Bound option
+      mutable MemberTypes: Map<string, Type> option
+      /// Its functions, by the id of the function of the interface.
+      mutable Functions: Map<int, FunctionInfo> option }
+
+/// Why a type implements an interface.
+type private Reason =
+    /// The map gives the type arguments of the `implement` block.
+    | Declared of Implementation * Map<int, Type>
+    /// A type parameter requires it.
+    | IsRequired
+    /// The compiler writes the implementation.
+    | IsBuiltIn
+    /// The type is a formatted literal, which this function writes.
+    | IsFormatted of int
+    /// It is a function type, and the type is the one of a function.
+    | IsCallable
+    /// The type is a `dyn` of the interface itself.
+    | IsDynamic
+
+/// An interface that a type implements.
+type private Match =
+    { /// The type arguments of the interface.
+      Args: Type list
+      /// The type parameters of the `implement` block that `Args` still contains.
+      Open: Type list
+      Member: string -> Type option
+      Reason: Reason }
+
+/// The type of a closure, or of a function that is used as a value.
+type private Callable =
+    { Function: int
+      /// The type parameters that the types below can contain.
+      TypeParameters: int list
+      Parameters: Type list
+      Result: Type
+      /// The type arguments of the function.
+      TypeArgs: Type list
+      /// Whether the function gets the value itself, which holds the captures of a closure.
+      TakesSelf: bool }
+
+/// Where a function is declared.
+type private Place =
+    | TopLevel
+    | InBlock of ImplementBlock
+    | InImplementation of Implementation
+    | InInterface of InterfaceInfo
+    | InFunction of LocalFunctions
+
 /// A way for control to leave a function with a value.
 type private Returned =
     | Value of Type * Pos
     /// `x?`, where `x` is an option
-    | Missing of Pos
+    | NoValue of Pos
     /// `x?`, where `x` is a result with this type of error
     | Failure of Type * Pos
 
@@ -219,7 +265,9 @@ type private Candidate =
       /// The arguments that are known already, such as the value before the dot.
       Given: TypedExpr list
       /// Type parameters that are known already.
-      Bound: (Type * Type) list }
+      Bound: Map<int, Type>
+      /// Type parameters of an `implement` block that `Bound` contains, and that the arguments decide.
+      Open: Type list }
 
 /// A candidate for the arguments of one call.
 type private Form =
@@ -234,10 +282,20 @@ type private Loop = { Id: LoopId; Label: string option }
 /// What the code around an expression means for it.
 type private Scope =
     { Variables: Map<string, Variable>
+      /// The closure that the code is in.
+      Closure: Captures option
+      Functions: Map<string, LocalFunctions>
       Loops: Loop list
       Unchecked: bool
       /// A deferred statement cannot leave itself.
       IsDeferred: bool }
+
+/// The variables that a closure captures, which are found while its body is checked.
+and private Captures =
+    { Outside: Scope
+      ByReference: string list
+      /// The name, the variable inside the closure, and its starting value outside.
+      Captured: ResizeArray<string * Variable * TypedExpr> }
 
 /// The value of some sequences is also the value of the function. Their `errdefer` statements depend on that value.
 let rec private markFunctionValue (e: TypedExpr) : TypedExpr =
@@ -254,7 +312,7 @@ let rec private markFunctionValue (e: TypedExpr) : TypedExpr =
     | Select arms -> { e with Kind = Select(arms |> List.map (fun arm -> { arm with Body = markFunctionValue arm.Body })) }
     | _ -> e
 
-type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as this =
+type private Checker(coreItems: Item list, items: Item list, options: Options, lineOf: Pos -> int) as this =
     let errors = ResizeArray<Diagnostic>()
     let functions = Dictionary<string, ResizeArray<Function>>()
     /// Every function of an `implement` block, by its name.
@@ -269,17 +327,42 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
     let types = Dictionary<string, DeclaredType>()
     let aliases = Dictionary<string, TypeParam list * TypeExpr>()
     let unfinishedAliases = HashSet<string>()
-    /// The type parameters that must implement `Equal`.
-    let comparable = HashSet<int>()
+    let interfaces = Dictionary<string, InterfaceInfo>()
+    let interfacesById = Dictionary<int, InterfaceInfo>()
+    /// The interfaces that declare a function or a member type, by its name.
+    let interfacesWith = Dictionary<string, ResizeArray<InterfaceInfo>>()
+    /// The interface that a function belongs to, by the id of the function.
+    let interfaceOf = Dictionary<int, InterfaceInfo>()
+    /// By the id of the interface.
+    let implementations = Dictionary<int, ResizeArray<Implementation>>()
+    let unfinished = HashSet<Implementation>()
+    /// The searches for an implementation that are going on. One of them can depend on itself.
+    let searches = HashSet<ImplementBlock * Type>()
+    /// What each type parameter must implement.
+    let requirements = Dictionary<int, Lazy<Bound list>>()
+    /// The types with type arguments that are written before all declarations are known.
+    let uses = ResizeArray<Pos * TypeId>()
+    let mutable knowsImplementations = false
+    let callables = Dictionary<int, Callable>()
+    /// The types of closures, functions, and formatted literals, by what they are made from.
+    let madeTypes = Dictionary<obj * Type list * string list, int>()
+    /// The functions that write formatted literals, by the id of the type.
+    let formatted = Dictionary<int, int>()
+    /// The variables that hold a pointer to a variable outside the closure.
+    let references = HashSet<int>()
+    /// The variables that are copies inside a closure.
+    let captures = HashSet<int>()
+    /// Arguments that were checked to find type arguments, so that they are not checked again.
+    let known = Dictionary<Expr, Scope * TypedExpr>(HashIdentity.Reference)
+    /// The functions of `core.cat`, which do not need a body.
+    let coreFunctions = HashSet<Function>(HashIdentity.Reference)
     let typePositions = Dictionary<string, Pos>()
-    let layouts = Layouts(fun id -> this.LoadLayout id)
+    let layouts = Layouts((fun id -> this.LoadLayout id), (fun args t -> this.Substitute args t))
     let unfinishedLayouts = HashSet<int>()
     /// The fields that are marked with `embed`, by the id of the struct.
     let embedded = Dictionary<int, int list>()
     /// The default values of fields, by the id of the struct, or of the enum and the number of the variant.
     let fieldDefaults = Dictionary<int * int, Expr option list>()
-    /// The types that implement `Equal`, and which of their type arguments must implement it too.
-    let withEquality = Dictionary<int, bool list>()
     let imported = HashSet<string>()
     let mutable stdIsImported = false
     let mutable nextId = 0
@@ -291,7 +374,75 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
     let mutable surrounding: Map<string, Variable> = Map.empty
     /// The type parameters that are in scope.
     let mutable typeNames: Map<string, Type> = Map.empty
+    /// The type parameters of the function whose body is being checked.
+    let mutable enclosing: Type list = []
     let returnTypes = ResizeArray<Returned>()
+
+    /// Replaces type parameters. A member type of a type that becomes known is replaced as well.
+    let substitute args t = substitute (fun t id name -> this.MemberType t id name) args t
+    let substituteBound args bound = substituteBound (fun t id name -> this.MemberType t id name) args bound
+
+    /// Whether a value converts without being asked to, because nothing can be lost.
+    let rec convertsTo from target =
+        match from, withoutConst target with
+        | from, target when from = target -> true
+        | NeverType, _ -> true
+        | IntegerType a, IntegerType b -> integerFits a b
+        | IntegerType a, FloatingType F32 -> a <> USize && bits a <= 16
+        | IntegerType a, FloatingType F64 -> a <> USize && bits a <= 32
+        | FloatingType F32, FloatingType F64 -> true
+        // Giving up the right to change something is always possible.
+        | PointerTo(a, _), PointerTo(b, true) -> a = b
+        | SliceOf(a, _), SliceOf(b, true) -> a = b
+        | PointerTo(t, isFixed), DynOf(bound, isConst) -> (isConst || not isFixed) && this.Meets bound t
+        | DynOf(a, _), DynOf(b, true) -> a = b
+        | from, JoinOf types -> membersOf from |> List.forall (fun t -> List.contains t types)
+        | Outcome(a, error), Outcome(b, (JoinOf _ as target)) when a = b && convertsTo error target -> true
+        | Optional(PointerTo(a, _)), Optional(PointerTo(b, true))
+        | Optional(SliceOf(a, _)), Optional(SliceOf(b, true)) when a = b -> true
+        // A value becomes the contents of `.Some` or `.Ok`.
+        | from, Optional t
+        | from, Outcome(t, _) -> convertsTo from t
+        | _ -> false
+
+    /// Whether an argument or a starting value of a type converts. Only there does a value become a `dyn const`, which
+    /// refers to a copy of it.
+    let startsAs from target =
+        convertsTo from target
+        || (match innermost target with
+            | DynOf(bound, true) -> this.Meets bound from
+            | _ -> false)
+
+    /// Finds type parameters: `pattern` contains them, and `actual` is the type of a value that has to convert to it.
+    let rec learn (wanted: Set<int>) (found: Dictionary<int, Type>) pattern actual =
+        let learn = learn wanted found
+
+        match pattern, actual with
+        | Parameter(id, _), _ when wanted.Contains id ->
+            if not (found.ContainsKey id) && actual <> NeverType then found[id] <- withoutConst actual
+        | Const p, a -> learn p (withoutConst a)
+        | PointerTo(p, _), PointerTo(a, _)
+        | SliceOf(p, _), SliceOf(a, _)
+        // An array literal can become a slice.
+        | SliceOf(p, _), ArrayOf(a, _)
+        | ArrayOf(p, _), ArrayOf(a, _) -> learn p a
+        | TupleOf ps, TupleOf types when ps.Length = types.Length -> List.iter2 learn ps types
+        | NamedStruct p, NamedStruct a
+        | NamedEnum p, NamedEnum a when p.Id = a.Id -> List.iter2 learn p.Args a.Args
+        | DynOf(p, _), DynOf(a, _) when p.Interface.Id = a.Interface.Id ->
+            List.iter2 learn p.Interface.Args a.Interface.Args
+            this.LearnMembers learn p (fun name -> List.tryFind (fst >> (=) name) a.Members |> Option.map snd)
+        // A pointer can become a `dyn` value, and so can another value if it is an argument.
+        | DynOf(p, _), PointerTo(t, _)
+        | DynOf(p, _), t -> this.LearnFromImplementation wanted found p t
+        | Optional p, a
+        | Outcome(p, _), a -> learn p a
+        | _ -> ()
+
+    let commonType a b =
+        if convertsTo a b then Some b
+        elif convertsTo b a then Some a
+        else None
 
     let newId () =
         nextId <- nextId + 1
@@ -301,6 +452,18 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         match mistake with
         | Failed d when not (errors.Contains d) -> errors.Add d
         | _ -> ()
+
+    /// Tries something that can fail, without reporting why.
+    let succeeds attempt =
+        let count = errors.Count
+
+        try
+            try
+                attempt () && errors.Count = count
+            with Failed _ | AlreadyReported ->
+                false
+        finally
+            errors.RemoveRange(count, errors.Count - count)
 
     /// Does something while other type parameters and another `Self` are in scope.
     let withTypeNames names self (action: unit -> 'a) : 'a =
@@ -314,7 +477,6 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             typeNames <- outerNames
             selfType <- outerSelf
 
-    let typed kind t pos : TypedExpr = { Kind = kind; Type = t; Pos = pos }
     let unitAt pos = typed UnitValue UnitType pos
 
     let newVariable (name: Name) t canChange : Variable =
@@ -338,6 +500,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             match e.Type, target with
             | NeverType, _ -> typed (Convert e) target e.Pos
             | _, JoinOf _ -> typed (IntoJoin e) target e.Pos
+            | PointerTo _, DynOf _ -> typed (IntoDyn e) target e.Pos
             | Outcome(t, error), Outcome(_, newError) when target = resultOf t newError ->
                 let v = newVariable { Text = "result"; Pos = e.Pos } e.Type false
                 let read = typed (Read v) v.Type e.Pos
@@ -362,6 +525,11 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                 | JoinOf types, _ when List.contains target types -> $". Write `as! {typeName target}` if it always holds one"
                 | PointerTo(a, _), _ when a = target -> ". Add `*` before it to read the value"
                 | _, PointerTo(b, _) when b = e.Type -> ". Add `&` before it to take its address"
+                | DynOf _, DynOf _ -> ""
+                | PointerTo(t, _), DynOf(bound, _) when not (this.Meets bound t) -> $", which does not implement `{boundName bound}`"
+                | PointerTo _, DynOf _ -> ". The pointer cannot change the value, so this needs a `dyn const`"
+                | t, DynOf(bound, _) when this.Meets bound t -> ". Store the value in a variable, and add `&` before the name"
+                | t, DynOf(bound, _) -> $", which does not implement `{boundName bound}`"
                 | _ -> ""
 
             fail e.Pos $"expected {typeName target}, but this is {typeName e.Type}{hint}"
@@ -390,20 +558,25 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
 
         if isFinite then typed (FloatValue digits) target pos else fail pos $"{text} does not fit in {typeName target}"
 
-    let emptyScope = { Variables = Map.empty; Loops = []; Unchecked = false; IsDeferred = false }
+    /// Every use makes a new object, which `known` depends on.
+    let emptyScope () =
+        { Variables = Map.empty
+          Closure = None
+          Functions = Map.empty
+          Loops = []
+          Unchecked = false
+          IsDeferred = false }
 
-    let rec hasEquality t =
-        match t with
-        | IntegerType _ | FloatingType _ | BoolType | CharType | StringType | UnitType | NeverType | PointerTo _ -> true
-        | SliceOf(t, _) | ArrayOf(t, _) -> hasEquality t
-        | TupleOf parts -> List.forall hasEquality parts
-        | NamedStruct id | NamedEnum id ->
-            match withEquality.TryGetValue id.Id with
-            | true, needed -> List.forall2 (fun needed t -> not needed || hasEquality t) needed id.Args
-            | _ -> false
-        | JoinOf types -> List.forall hasEquality types
-        | Parameter(id, _) -> comparable.Contains id
-        | Const t -> hasEquality t
+    let idOf t = (match t with Parameter(id, _) -> id | _ -> failwith "this is not a type parameter")
+
+    let isBuiltIn name (t: Type) = this.Meets { Interface = interfaces[name].Id; Members = [] } t
+    let hasEquality t = isBuiltIn "Equal" t
+
+    let rec hasVariable (scope: Scope) name =
+        scope.Variables.ContainsKey name
+        || (match scope.Closure with
+            | Some closure -> hasVariable closure.Outside name
+            | None -> false)
 
     /// The enum and its variant that `Direction.North` or `.North` names.
     let findVariant pos (id: TypeId) (name: Name) =
@@ -437,6 +610,8 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
     let obstacle (place: TypedExpr) =
         match permission place with
         | CanBeChanged -> None
+        | FixedVariable v when captures.Contains v.Id ->
+            Some $"`{v.Name}` is a copy inside the closure. Write `[&{v.Name}]` before the parameters to use the original"
         | FixedVariable v when v.IsGlobal -> Some $"`{v.Name}` is fixed. Declare it with `global var` to change it"
         | FixedVariable v -> Some $"`{v.Name}` is fixed. Declare it with `var` to change it"
         | BehindConst t -> Some $"this is behind a {typeName t}, so it cannot be changed"
@@ -448,14 +623,42 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
     /// A place for a value, so that a pointer can refer to it.
     let asPlace (e: TypedExpr) = if isPlace e then e else typed (Temporary e) e.Type e.Pos
 
-    let instances = Instances(fun id -> this.CheckedFunction id)
+    let core =
+        lazy
+            (let helper name = (this.FunctionsNamed $"core_{name}").Head.Id
+
+             let declared name =
+                 match types[name] with
+                 | EnumDeclaration(id, _, _) -> NamedEnum id
+                 | StructDeclaration(id, _, _) -> NamedStruct id
+
+             let dynamic name = DynOf({ Interface = interfaces[name].Id; Members = [] }, false)
+
+             { Derive.Layouts = layouts
+               Derive.Member = fun interfaceName name -> (this.InterfaceFunctions interfaces[interfaceName] name).Head.Id
+               Derive.Helper = helper
+               Derive.Substitute = substitute
+               Derive.Ordering = declared "Ordering"
+               Derive.Writer = dynamic "Writer"
+               Derive.Hasher = dynamic "Hasher"
+               Derive.Defaults = fun id variant -> this.DefaultValues id variant
+               Derive.NewId = newId })
+
+    let instances =
+        Instances
+            { Substitute = substitute
+              Find = fun id -> this.CheckedFunction id
+              Meaning = fun pos id typeArgs args -> this.Meaning pos id typeArgs args
+              CallValue = fun callee args result -> this.MeaningOfValue callee args result
+              Table = fun bound t -> this.TableFor bound t }
 
     let evaluator =
         lazy
             Evaluator(
                 { Layouts = layouts
                   Function = instances.Function
-                  Global = fun v -> this.TypedGlobalOf v |> Option.map (fun g -> { g with Start = instances.Expr g.Start }) },
+                  Global = fun v -> this.TypedGlobalOf v |> Option.map (fun g -> { g with Start = instances.Expr g.Start })
+                  Table = instances.Table },
                 options.EvaluationSteps
             )
 
@@ -503,19 +706,39 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         | PointerType inner -> PointerTo(target inner)
         | SliceType inner -> SliceOf(target inner)
         | ArrayType(length, element) -> ArrayOf(this.Resolve element, this.ArrayLength length)
-        | SelfType [] ->
-            match selfType with
-            | Some t -> t
-            | None -> fail t.Pos "`Self` is only allowed inside an `implement` block"
+        | PathType({ Text = name } :: (_ :: _ as members), []) when typeNames.ContainsKey name ->
+            members |> List.fold this.MemberNamed typeNames[name]
+        | SelfType members ->
+            match selfType, members with
+            | None, _ -> fail t.Pos "`Self` is only allowed inside an `implement` block or an interface"
+            | Some _, first :: rest when typeNames.ContainsKey $"Self.{first.Text}" ->
+                rest |> List.fold this.MemberNamed typeNames[$"Self.{first.Text}"]
+            | Some t, _ -> members |> List.fold this.MemberNamed t
         | ConstType inner -> Const(withoutConst (this.Resolve inner))
-        | DynType _ -> unsupported t.Pos "`dyn`"
+        | DynType inner ->
+            let written, isConst =
+                match inner.Kind with
+                | ConstType inner -> inner, true
+                | _ -> inner, false
+
+            let bound = this.ResolveBound written
+
+            if bound.Interface.Id <> functionInterface then
+                for name, _ in interfacesById[bound.Interface.Id].Members do
+                    if not (List.exists (fst >> (=) name.Text) bound.Members) then
+                        fail t.Pos $"a `dyn` type must state every member type, as in `dyn {bound.Interface.Name}<{name.Text} = i32>`"
+
+            // A call never changes the function that it calls, so every `dyn fn` is `const`.
+            DynOf(bound, isConst || bound.Interface.Id = functionInterface)
         | OptionType inner ->
             match this.Resolve inner with
             | Const _ -> fail inner.Pos "a type argument cannot be `const`. A copy of the value can change anyway"
             | t -> optionOf t
-        | FunctionType _ -> unsupported t.Pos "function types"
+        | FunctionType(Some _, _, _) -> unsupported t.Pos "C function types"
+        | FunctionType(None, _, _) ->
+            fail t.Pos "a function type is an interface, not the type of a value. Write `dyn fn(...)`, or use a type parameter that requires it"
         | JoinType parts -> joinOf (List.map this.Resolve parts)
-        | PathType _ | SelfType _ -> unsupported t.Pos "this type"
+        | PathType _ -> unsupported t.Pos "this type"
 
     member private this.NamedType pos name (args: Type list) =
         let declared, count =
@@ -531,6 +754,8 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                 | (true, StructDeclaration(id, _, _)), _ -> Some(NamedStruct { id with Args = args }), id.Args.Length
                 | (true, EnumDeclaration(id, _, _)), _ -> Some(NamedEnum { id with Args = args }), id.Args.Length
                 | _, (true, (parameters, _)) -> None, parameters.Length
+                | _ when interfaces.ContainsKey name ->
+                    fail pos $"`{name}` is an interface, not the type of a value. Write `dyn {name}`, or use a type parameter that requires it"
                 | _ -> fail pos $"there is no type `{name}`"
 
         if args.Length <> count then
@@ -538,6 +763,9 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             else fail pos $"""`{name}` needs {quantity count "type argument"}, but this has {args.Length}"""
 
         match declared with
+        | Some(NamedStruct id | NamedEnum id as t) when not id.Args.IsEmpty ->
+            if knowsImplementations then this.CheckUse(pos, id) else uses.Add((pos, id))
+            t
         | Some t -> t
         | None ->
             let parameters, meaning = aliases[name]
@@ -550,7 +778,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                 unfinishedAliases.Remove name |> ignore
 
     /// The type parameters of a declaration, and their names.
-    member private _.DeclareTypeParams (outer: Map<string, Type>) (parameters: TypeParam list) =
+    member private this.DeclareTypeParams (outer: Map<string, Type>) (parameters: TypeParam list) =
         for name, group in parameters |> List.groupBy (fun p -> p.Name.Text) do
             if group.Length > 1 then fail group[1].Name.Pos $"there are two type parameters `{name}`"
 
@@ -558,23 +786,23 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             parameters
             |> List.map (fun p ->
                 if outer.ContainsKey p.Name.Text then fail p.Name.Pos $"there are two type parameters `{p.Name.Text}`"
-                let id = newId ()
+                Parameter(newId (), p.Name.Text))
 
-                for required in p.Requires do
-                    match required.Kind with
-                    | PathType([ { Text = "Equal" } ], []) -> comparable.Add id |> ignore
-                    | _ -> unsupported required.Pos "this requirement"
+        let names = List.fold2 (fun names (p: TypeParam) t -> Map.add p.Name.Text t names) outer parameters declared
+        let self = selfType
 
-                Parameter(id, p.Name.Text))
+        // They can name each other, and interfaces that are not declared yet.
+        for p, t in List.zip parameters declared do
+            requirements.Add(idOf t, lazy (withTypeNames names self (fun () -> List.map this.ResolveBound p.Requires)))
 
-        declared, List.fold2 (fun names (p: TypeParam) t -> Map.add p.Name.Text t names) outer parameters declared
+        declared, names
 
     /// The type parameters of a type whose arguments are not written, as in `Pair { first: 1, second: 2 }`.
     member private _.OpenParameters t =
         match t with
         | NamedStruct id | NamedEnum id when not id.Args.IsEmpty ->
-            match types[id.Name] with
-            | StructDeclaration(declared, _, _) | EnumDeclaration(declared, _, _) when declared.Args = id.Args -> id.Args
+            match types.TryGetValue id.Name with
+            | true, (StructDeclaration(declared, _, _) | EnumDeclaration(declared, _, _)) when declared = id -> id.Args
             | _ -> []
         | _ -> []
 
@@ -598,7 +826,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             surrounding <- outer
 
     member private this.ArrayLength(e: Expr) : int =
-        let length = this.Outside(fun () -> withTypeNames Map.empty None (fun () -> this.Expect emptyScope (IntegerType USize) e))
+        let length = this.Outside(fun () -> withTypeNames Map.empty None (fun () -> this.Expect (emptyScope ()) (IntegerType USize) e))
 
         match evaluator.Value.Number(instances.Expr length) with
         | Ok n when n <= 2147483647I -> int n
@@ -610,7 +838,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
     /// The type that an expression names, unless a variable hides it.
     member private this.TypeNamed (scope: Scope) (e: Expr) : Type option =
         match e.Kind with
-        | Name name when not (scope.Variables.ContainsKey name) ->
+        | Name name when not (hasVariable scope name) ->
             match types.TryGetValue name with
             | _ when typeNames.ContainsKey name -> Some typeNames[name]
             // The type arguments are found from the context.
@@ -653,9 +881,727 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         | NamedStruct id ->
             match this.FindField id name.Text with
             | Some path -> path |> List.fold (fun value (i, t) -> placeOf (Part(value, i)) t pos) value
-            | None when this.HasMethod value.Type name.Text -> unsupported name.Pos "methods as values"
-            | None -> fail name.Pos $"`{id.Name}` has no field `{name.Text}`"
-        | t -> fail name.Pos $"{typeName t} has no field `{name.Text}`"
+            | None when this.HasMethod value.Type name.Text ->
+                fail name.Pos $"`{name.Text}` is a method. Call it, or write `{typeName value.Type}.{name.Text}` to use it as a value"
+            | None -> fail name.Pos $"`{id.Name}` has no field `{name.Text}`{variantHint name}"
+        | t -> fail name.Pos $"{typeName t} has no field `{name.Text}`{variantHint name}"
+
+    // --- Interfaces ---
+
+    member private _.Substitute args t = substitute args t
+
+    /// An interface as it is written in a requirement, or after `dyn`.
+    member private this.ResolveBound(t: TypeExpr) : Bound =
+        match t.Kind with
+        | PathType([ name ], args) when interfaces.ContainsKey name.Text ->
+            let i = interfaces[name.Text]
+
+            let resolve (t: TypeExpr) =
+                match this.Resolve t with
+                | Const _ -> fail t.Pos "a type argument cannot be `const`. Put `const` where the type is used, as in `[]const T`"
+                | t -> t
+
+            let positional, members = args |> List.partition _.Member.IsNone
+
+            if positional.Length <> i.Id.Args.Length then
+                fail t.Pos $"""`{name.Text}` needs {quantity i.Id.Args.Length "type argument"}, but this has {positional.Length}"""
+
+            for arg in members do
+                let name = arg.Member.Value
+
+                if not (i.Members |> List.exists (fun (other, _) -> other.Text = name.Text)) then
+                    fail name.Pos $"`{i.Name.Text}` has no member type `{name.Text}`"
+
+            { Interface = { i.Id with Args = positional |> List.map (fun arg -> resolve arg.Type) }
+              Members = members |> List.map (fun arg -> arg.Member.Value.Text, resolve arg.Type) |> List.sortBy fst }
+        | FunctionType(None, parameters, result) ->
+            let result = result |> Option.map this.ResolveVariable |> Option.defaultValue UnitType
+            functionBound (List.map this.ResolveVariable parameters) result
+        | PathType([ name ], _) when types.ContainsKey name.Text || aliases.ContainsKey name.Text || (numberType name.Text).IsSome ->
+            fail t.Pos $"`{name.Text}` is a type, not an interface"
+        | PathType([ name ], _) -> fail t.Pos $"there is no interface `{name.Text}`"
+        | _ -> fail t.Pos "this is not an interface"
+
+    /// What a type is known to implement because a declaration requires it.
+    member private _.RequiredOf t : Bound list =
+        match t with
+        | Parameter(id, _) ->
+            match requirements.TryGetValue id with
+            | true, bounds -> bounds.Value
+            | _ -> []
+        | MemberOf(t, id, name) ->
+            let i = interfacesById[id.Id]
+            let args = List.zip (i.Self :: i.Id.Args) (t :: id.Args) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
+            let _, required = i.Members |> List.find (fun (other, _) -> other.Text = name)
+            withTypeNames i.TypeNames (Some i.Self) (fun () -> required |> List.map this.ResolveBound) |> List.map (substituteBound args)
+        | _ -> []
+
+    member private _.Mentions (ids: Set<int>) t =
+        let rec mentions t =
+            match t with
+            | Parameter(id, _) -> ids.Contains id
+            | TupleOf types | JoinOf types -> List.exists mentions types
+            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> mentions t
+            | NamedStruct id | NamedEnum id -> List.exists mentions id.Args
+            | MemberOf(t, id, _) -> mentions t || List.exists mentions id.Args
+            | DynOf(bound, _) -> List.exists mentions bound.Interface.Args || List.exists (snd >> mentions) bound.Members
+            | _ -> false
+
+        mentions t
+
+    /// The interface with its arguments that an implementation is for.
+    member private this.BoundOf(implementation: Implementation) =
+        match implementation.Bound with
+        | Some bound -> bound
+        | None ->
+            let target, _, names = this.Target implementation.Block
+            let bound = withTypeNames names (Some target) (fun () -> this.ResolveBound implementation.Interface)
+
+            if not bound.Members.IsEmpty then
+                fail implementation.Interface.Pos "the member types belong in the block, as in `type Item = i32`"
+
+            implementation.Bound <- Some bound
+            bound
+
+    /// The member types that a written implementation states.
+    member private this.MemberTypes(implementation: Implementation) : Map<string, Type> =
+        match implementation.MemberTypes, implementation.Body with
+        | Some types, _ -> types
+        | None, Members members ->
+            let target, _, names = this.Target implementation.Block
+            if not (unfinished.Add implementation) then fail implementation.Block.Target.Pos "a member type depends on itself"
+
+            try
+                let types =
+                    members
+                    |> List.choose (function
+                        | TypeMember(name, _, Some t) -> Some(name.Text, withTypeNames names (Some target) (fun () -> this.ResolveVariable t))
+                        | _ -> None)
+                    |> Map.ofList
+
+                implementation.MemberTypes <- Some types
+                types
+            finally
+                unfinished.Remove implementation |> ignore
+        | None, _ -> Map.empty
+
+    /// The embedded field that an implementation with `via` uses: its number and its type.
+    member private this.FieldOf (implementation: Implementation) (field: Name) =
+        match this.Target implementation.Block with
+        | NamedStruct id, _, _ ->
+            let layout = layouts.Struct id
+
+            match layout |> List.tryFindIndex (fun f -> f.Name = field.Text) with
+            | Some i when List.contains i embedded[id.Id] -> i, withoutConst layout[i].Type
+            | Some _ -> fail field.Pos $"`{field.Text}` is not marked with `embed`"
+            | None -> fail field.Pos $"`{id.Name}` has no field `{field.Text}`"
+        | t, _, _ -> fail field.Pos $"{typeName t} has no fields"
+
+    /// Every way in which a type implements an interface, with any type arguments of the interface.
+    member private this.Matches (interfaceId: int) (t: Type) : Match list =
+        let nothing (_: string) : Type option = None
+        let builtIn = { Args = []; Open = []; Member = nothing; Reason = IsBuiltIn }
+        let isNamed name = interfaceId <> functionInterface && interfaces[name].Id.Id = interfaceId
+        let isAny names = List.exists isNamed names
+        let implementsIt t = not (this.Matches interfaceId t).IsEmpty
+        let is condition = if condition then [ builtIn ] else []
+        let forParts = [ "Equal"; "Comparable"; "Hash"; "Display"; "Default" ]
+
+        let known =
+            match t with
+            | Parameter _ | MemberOf _ ->
+                this.RequiredOf t
+                |> List.filter (fun bound -> bound.Interface.Id = interfaceId)
+                |> List.map (fun bound ->
+                    { Args = bound.Interface.Args
+                      Open = []
+                      Member = fun name -> bound.Members |> List.tryFind (fst >> (=) name) |> Option.map snd
+                      Reason = IsRequired })
+            | IntegerType _ -> is (isAny forParts)
+            | FloatingType _ -> is (isAny [ "Equal"; "Comparable"; "Display"; "Default" ])
+            | BoolType -> is (isAny [ "Equal"; "Hash"; "Display"; "Default" ])
+            | CharType -> is (isAny [ "Equal"; "Comparable"; "Hash"; "Display" ])
+            | StringType -> is (isAny forParts)
+            | PointerTo _ -> is (isAny [ "Equal"; "Hash" ])
+            | UnitType -> is (isAny forParts)
+            | TupleOf types -> is (isAny forParts && List.forall (withoutConst >> implementsIt) types)
+            | ArrayOf(element, _) when isAny [ "Iterable"; "IterableRef"; "IterableConstRef" ] ->
+                match element with
+                | Const _ when isNamed "IterableRef" -> []
+                | _ ->
+                    this.Matches interfaceId (SliceOf(withoutConst element, not (isNamed "IterableRef")))
+                    |> List.map (fun m -> { m with Reason = IsBuiltIn })
+            | ArrayOf(element, _) -> is (isAny [ "Equal"; "Hash"; "Display"; "Default" ] && implementsIt (withoutConst element))
+            | JoinOf types when interfaceId <> functionInterface ->
+                let i = interfacesById[interfaceId]
+
+                if isNamed "Equal" then
+                    is (List.forall implementsIt types)
+                elif not (this.IsWholeDynamic i false) then
+                    []
+                else
+                    let others = types.Tail |> List.map (this.Matches interfaceId)
+                    let members (m: Match) = i.Members |> List.map (fun (name, _) -> m.Member name.Text)
+
+                    this.Matches interfaceId types.Head
+                    |> List.filter (fun m ->
+                        others |> List.forall (List.exists (fun other -> other.Args = m.Args && members other = members m)))
+                    |> List.map (fun m -> { m with Reason = IsBuiltIn })
+            | DynOf(bound, isConst) when bound.Interface.Id = interfaceId ->
+                let member' name = bound.Members |> List.tryFind (fst >> (=) name) |> Option.map snd
+
+                if interfaceId = functionInterface || this.IsWholeDynamic interfacesById[interfaceId] isConst then
+                    [ { Args = bound.Interface.Args; Open = []; Member = member'; Reason = IsDynamic } ]
+                else
+                    []
+            | NamedStruct id when interfaceId = functionInterface && callables.ContainsKey id.Id ->
+                let c = callables[id.Id]
+                let args = List.zip c.TypeParameters id.Args |> Map.ofList
+                [ { builtIn with Args = c.Parameters @ [ c.Result ] |> List.map (substitute args); Reason = IsCallable } ]
+            | NamedStruct id when isNamed "Display" && formatted.ContainsKey id.Id -> [ { builtIn with Reason = IsFormatted id.Id } ]
+            | _ -> []
+
+        let written =
+            match implementations.TryGetValue interfaceId with
+            // A type parameter stands for some type, so a requirement says more than a block for many types.
+            | true, list when known.IsEmpty ->
+                [ for implementation in list do
+                      match this.Applies implementation.Block t with
+                      | Some args ->
+                          let _, parameters, _ = this.Target implementation.Block
+                          let bound = this.BoundOf implementation
+
+                          { Args = bound.Interface.Args |> List.map (substitute args)
+                            Open = parameters |> List.filter (fun p -> not (args.ContainsKey(idOf p)))
+                            Member =
+                              fun name ->
+                                  match implementation.Body with
+                                  | Via field ->
+                                      let _, inner = this.FieldOf implementation field
+                                      Some(this.MemberType (substitute args inner) (substituteBound args bound).Interface name)
+                                  | _ -> (this.MemberTypes implementation).TryFind name |> Option.map (substitute args)
+                            Reason = Declared(implementation, args) }
+                      | None -> () ]
+            | _ -> []
+
+        known @ written
+
+    /// The implementations of an interface with the given arguments that a type has.
+    member private this.Find (wanted: TypeId) t : Match list =
+        this.Matches wanted.Id t
+        |> List.choose (fun m ->
+            if m.Open.IsEmpty then
+                if m.Args = wanted.Args then Some m else None
+            else
+                match m.Reason with
+                | Declared(implementation, args) ->
+                    let ids = m.Open |> List.map idOf |> set
+                    let found = Dictionary()
+                    List.iter2 (learn ids found) m.Args wanted.Args
+                    let opened = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
+                    let all = Map.fold (fun all id t -> Map.add id t all) args opened
+
+                    if List.map (substitute opened) m.Args = wanted.Args && this.MeetsRequirements(ids, all) then
+                        Some { m with Args = wanted.Args; Open = []; Reason = Declared(implementation, all) }
+                    else
+                        None
+                | _ -> None)
+
+    /// The most specific ones. There are several if none of them is more specific than the others.
+    member private this.MostSpecific(matches: Match list) =
+        let isMoreSpecific a b =
+            match a.Reason, b.Reason with
+            | Declared(a, _), Declared(b, _) when a = b -> true
+            | Declared(a, _), Declared(b, _) -> this.Covers b a
+            | _ -> true
+
+        match matches with
+        | [] | [ _ ] -> matches
+        | _ ->
+            match matches |> List.filter (fun m -> matches |> List.forall (isMoreSpecific m)) with
+            | [] -> matches
+            | best -> best
+
+    /// Whether an implementation applies to every type that another one applies to.
+    member private this.Covers (general: Implementation) (special: Implementation) =
+        let target, _, _ = this.Target special.Block
+        let wanted = (this.BoundOf special).Interface
+
+        match this.Applies general.Block target with
+        | None -> false
+        | Some args ->
+            let bound = (this.BoundOf general).Interface
+            let _, parameters, _ = this.Target general.Block
+            let ids = parameters |> List.map idOf |> List.filter (fun id -> not (args.ContainsKey id)) |> set
+            let found = Dictionary()
+            let actual = bound.Args |> List.map (substitute args)
+            List.iter2 (learn ids found) actual wanted.Args
+            let opened = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
+            let all = Map.fold (fun all id t -> Map.add id t all) args opened
+            List.map (substitute opened) actual = wanted.Args && this.MeetsRequirements(ids, all)
+
+    member private this.Meets (bound: Bound) t =
+        let t = withoutConst t
+
+        t = NeverType
+        || (this.Find bound.Interface t
+            |> this.MostSpecific
+            |> List.exists (fun m -> bound.Members |> List.forall (fun (name, wanted) -> m.Member name = Some wanted)))
+
+    /// Whether type arguments implement what the type parameters require.
+    /// `args` can also give the type parameters of an enclosing block, which are not in `ids`.
+    member private this.MeetsRequirements(ids: Set<int>, args: Map<int, Type>) =
+        ids
+        |> Set.forall (fun id ->
+            match args.TryFind id with
+            | None -> true
+            | Some t ->
+                this.RequiredOf(Parameter(id, ""))
+                |> List.forall (fun bound ->
+                    let missing = ids |> Set.filter (args.ContainsKey >> not)
+                    let isOpen = bound.Interface.Args @ List.map snd bound.Members |> List.exists (this.Mentions missing)
+                    isOpen || this.Meets (substituteBound args bound) t))
+
+    /// Finds type parameters in the arguments and the member types of an interface that a type implements.
+    member private this.LearnFromImplementation wanted found (pattern: Bound) t =
+        let isOpen = pattern.Interface.Args @ List.map snd pattern.Members |> List.exists (this.Mentions wanted)
+
+        if isOpen && t <> NeverType then
+            match this.Matches pattern.Interface.Id t |> this.MostSpecific with
+            | [ m ] when m.Open.IsEmpty ->
+                List.iter2 (learn wanted found) pattern.Interface.Args m.Args
+                this.LearnMembers (learn wanted found) pattern m.Member
+            | _ -> ()
+
+    member private _.LearnMembers learn (pattern: Bound) (memberOf: string -> Type option) =
+        for name, p in pattern.Members do
+            memberOf name |> Option.iter (learn p)
+
+    /// Finds type parameters with the help of what the others require, as in `<T, I: Iterator<Item = T>>`.
+    /// `outer` are the ones that are known already.
+    member private this.LearnFromRequirements (outer: Map<int, Type>) ids (found: Dictionary<int, Type>) =
+        let mutable before = -1
+
+        while found.Count > before do
+            before <- found.Count
+
+            for id in ids do
+                match found.TryGetValue id with
+                | true, t ->
+                    for bound in this.RequiredOf(Parameter(id, "")) do
+                        this.LearnFromImplementation ids found (substituteBound outer bound) t
+                | _ -> ()
+
+    /// The member type of a type, which stays a `MemberOf` if the type is a type parameter.
+    member private this.MemberType t (id: TypeId) name =
+        this.Find id t
+        |> this.MostSpecific
+        |> List.tryPick (fun m -> m.Member name)
+        |> Option.defaultValue (MemberOf(t, id, name))
+
+    /// `T.Item`
+    member private this.MemberNamed t (name: Name) : Type =
+        let candidates =
+            [ if interfacesWith.ContainsKey name.Text then
+                  for i in interfacesWith[name.Text] do
+                      if i.Members |> List.exists (fun (other, _) -> other.Text = name.Text) then
+                          for args in this.Matches i.Id.Id t |> List.map _.Args |> List.distinct do
+                              { i.Id with Args = args } ]
+
+        match candidates with
+        | [ id ] -> this.MemberType t id name.Text
+        | [] -> fail name.Pos $"{typeName t} has no member type `{name.Text}`"
+        | _ -> fail name.Pos $"{typeName t} has several member types `{name.Text}`, because it implements several interfaces with one"
+
+    /// The functions of an interface with a name. One with default values stands for several.
+    member private this.InterfaceFunctions (i: InterfaceInfo) name : FunctionInfo list =
+        i.Functions |> List.filter (fun f -> f.Name.Text = name) |> List.collect (this.Signatures(InInterface i))
+
+    /// Whether a function of an interface can be called through a `dyn` value, or a `dyn const` value.
+    member private _.IsDynamic (info: FunctionInfo) isConst =
+        let self = idOf info.Owner.Value
+
+        /// Another value of the type `Self` would have an unknown type. A member type is known.
+        let rec mentionsSelf t =
+            match t with
+            | MemberOf(Parameter(id, _), interfaceId, _) when id = self -> List.exists mentionsSelf interfaceId.Args
+            | Parameter(id, _) -> id = self
+            | TupleOf types | JoinOf types -> List.exists mentionsSelf types
+            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t | MemberOf(t, _, _) -> mentionsSelf t
+            | NamedStruct id | NamedEnum id -> List.exists mentionsSelf id.Args
+            | DynOf(bound, _) -> bound.Interface.Args @ List.map snd bound.Members |> List.exists mentionsSelf
+            | _ -> false
+
+        info.IsMethod
+        && info.OwnTypeParameters = 0
+        && not (info.Parameters.Tail |> List.exists (snd >> mentionsSelf))
+        && not (mentionsSelf (this.ResultOf info.Name.Pos info))
+        && (not isConst || (match snd info.Parameters.Head with PointerTo(_, false) -> false | _ -> true))
+
+    /// Whether every function can be called through a `dyn` value. One with a body and type parameters is an ordinary
+    /// function for it.
+    member private this.IsWholeDynamic (i: InterfaceInfo) isConst =
+        i.Functions
+        |> List.collect (this.Signatures(InInterface i))
+        |> List.forall (fun info ->
+            this.IsDynamic info isConst
+            || (info.OwnTypeParameters > 0 && info.IsMethod && not info.Body.IsMissing))
+
+    /// The functions in the tables of a `dyn` type.
+    member private this.TableFunctions(i: InterfaceInfo) =
+        i.Functions |> List.collect (this.Signatures(InInterface i)) |> List.filter (fun info -> this.IsDynamic info false)
+
+    /// The functions of an interface that a type implements, as candidates for a call.
+    member private this.CandidatesOf (i: InterfaceInfo) t name : Candidate list =
+        let bind args = List.zip (i.Self :: i.Id.Args) (t :: args) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
+
+        let throughDyn =
+            match t with
+            | DynOf(bound, _) when bound.Interface.Id = i.Id.Id ->
+                [ for info in this.InterfaceFunctions i name do
+                      if this.IsDynamic info false then
+                          { Info = info; Given = []; Bound = bind bound.Interface.Args; Open = [] } ]
+            | _ -> []
+
+        let found =
+            [ for args, group in this.Matches i.Id.Id t |> List.groupBy (fun m -> m.Args, m.Open) do
+                  for info in this.InterfaceFunctions i name do
+                      if not (throughDyn |> List.exists (fun c -> c.Info.Id = info.Id)) then
+                          { Info = info; Given = []; Bound = bind (fst args); Open = snd args } ]
+
+        throughDyn @ found
+
+    member private this.InterfaceCandidates t name : Candidate list =
+        match interfacesWith.TryGetValue name with
+        | true, list -> [ for i in list do yield! this.CandidatesOf i t name ]
+        | _ -> []
+
+    /// The declaration of a function of an interface, for the functions that the compiler writes.
+    member private this.Declaration(info: FunctionInfo) : TypedFunction =
+        { Id = info.Id
+          Name = info.Name.Text
+          Pos = info.Name.Pos
+          TypeParameters = info.TypeParameters |> List.map idOf
+          Parameters = info.Parameters |> List.map (fun (name, t) -> newVariable name t false)
+          Result = this.ResultOf info.Name.Pos info
+          Body = None }
+
+    /// What a call of a function means for the actual types.
+    member private this.Meaning pos id (typeArgs: Type list) (args: TypedExpr list) : Meaning =
+        match interfaceOf.TryGetValue id with
+        | false, _ -> Ordinary args
+        | true, i ->
+            let info = infos[id]
+            let self = typeArgs.Head
+            let own = typeArgs |> List.skip (1 + i.Id.Args.Length)
+            let result = this.ResultOf pos info |> substitute (List.zip (List.map idOf info.TypeParameters) typeArgs |> Map.ofList)
+
+            /// The arguments for a function that expects a pointer to the `dyn` value.
+            let withPointer () =
+                match args.Head.Type, snd info.Parameters.Head with
+                | DynOf _, PointerTo(_, isConst) ->
+                    typed (AddressOf(typed (Temporary args.Head) self pos)) (PointerTo(self, isConst)) pos :: args.Tail
+                | _ -> args
+
+            match self with
+            | DynOf(bound, _) when bound.Interface.Id = i.Id.Id ->
+                if this.IsDynamic info false then
+                    let value = throughPointer args.Head
+                    let slot = this.TableFunctions i |> List.findIndex (fun other -> other.Id = id)
+                    Instead(typed (CallTable(value, slot, args.Tail)) result pos)
+                else
+                    Ordinary(withPointer ())
+            | _ ->
+                match this.Find { i.Id with Args = typeArgs.Tail |> List.take i.Id.Args.Length } self |> this.MostSpecific with
+                | [] -> fail pos $"{typeName self} does not implement `{i.Name.Text}`"
+                | [ { Reason = Declared(implementation, blockArgs) } ] ->
+                    match implementation.Body with
+                    | Members _ ->
+                        match (this.FunctionsOf implementation).TryFind id with
+                        | Some f ->
+                            let _, parameters, _ = this.Target implementation.Block
+                            Other(f.Id, (parameters |> List.map (fun p -> blockArgs[idOf p])) @ own, args)
+                        | None -> Ordinary args
+                    | Automatic -> Meaning.Written(fun () -> Derive.write core.Value i.Name.Text (this.Declaration info) typeArgs)
+                    | Via field ->
+                        let index, inner = this.FieldOf implementation field
+                        let inner = substitute blockArgs inner
+                        let part = typed (Part(throughPointer args.Head, index)) inner pos
+
+                        let receiver =
+                            match args.Head.Type with
+                            | PointerTo(_, isConst) -> typed (AddressOf part) (PointerTo(inner, isConst)) pos
+                            | _ -> part
+
+                        Other(id, inner :: typeArgs.Tail, receiver :: args.Tail)
+                | [ { Reason = IsBuiltIn } ] ->
+                    match self with
+                    | IntegerType _ | FloatingType _ | BoolType | CharType | StringType | PointerTo _ when i.Name.Text = "Equal" ->
+                        Instead(typed (Compare(Equal, args[0], args[1])) BoolType pos)
+                    | _ when not own.IsEmpty -> Ordinary args
+                    | _ -> Meaning.Written(fun () -> Derive.write core.Value i.Name.Text (this.Declaration info) typeArgs)
+                | [ { Reason = IsFormatted typeId } ] ->
+                    match self with
+                    | NamedStruct type' -> Other(formatted[typeId], type'.Args, args)
+                    | _ -> failwith "a formatted literal is a struct"
+                | [ _ ] -> failwith "the types of a copy are known"
+                | _ ->
+                    fail pos $"several implementations of `{i.Name.Text}` apply to {typeName self}, and none is more specific than the others"
+
+    member private _.MeaningOfValue (callee: TypedExpr) (args: TypedExpr list) result : TypedKind =
+        match callee.Type with
+        | NamedStruct id ->
+            let c = callables[id.Id]
+
+            let typeArgs = c.TypeArgs |> List.map (substitute (List.zip c.TypeParameters id.Args |> Map.ofList))
+
+            if c.TakesSelf then
+                CallFunction(c.Function, typeArgs, callee :: args)
+            else
+                let call = CallFunction(c.Function, typeArgs, args)
+                if isPlace callee || callee.Kind.IsBuild then call
+                else Sequence([ Evaluate callee ], typed call result callee.Pos)
+        | DynOf _ -> CallTable(callee, 0, args)
+        | t -> failwith $"{typeName t} cannot be called"
+
+    member private this.TableFor (bound: Bound) t : (unit -> TypedFunction) list =
+        match bound with
+        | FunctionBound(parameters, result) ->
+            let variable name t : Variable = { Id = newId (); Name = name; Type = t; CanChange = false; IsGlobal = false }
+
+            [ fun () ->
+                  let self = variable "self" (PointerTo(UnitType, true))
+                  let rest = parameters |> List.map (variable "value")
+                  let read (v: Variable) = typed (Read v) v.Type -1
+                  let value = typed (Follow(typed (CastAddress(read self)) (PointerTo(t, true)) -1)) t -1
+
+                  { Id = 0
+                    Name = "call"
+                    Pos = -1
+                    TypeParameters = []
+                    Parameters = self :: rest
+                    Result = result
+                    Body = Some(typed (CallValue(value, List.map read rest)) result -1) } ]
+        | _ ->
+            this.TableFunctions interfacesById[bound.Interface.Id]
+            |> List.map (fun info () -> Derive.throughTable core.Value (this.Declaration info) (t :: bound.Interface.Args))
+
+    /// The default values of the fields of an actual type.
+    member private this.DefaultValues (id: TypeId) variant : TypedExpr option list =
+        let layout = if (match types.TryGetValue id.Name with | true, StructDeclaration _ -> true | _ -> false) then layouts.Struct id else (layouts.Enum id |> List.item variant).Fields
+
+        match fieldDefaults.TryGetValue((id.Id, variant)) with
+        | true, defaults ->
+            let outer = enclosing
+            enclosing <- []
+
+            try
+                List.zip layout defaults
+                |> List.map (fun (f, value) ->
+                    value
+                    |> Option.map (fun value -> withTypeNames (this.TypeNamesOf id) None (fun () -> this.Expect (emptyScope ()) f.Type value)))
+            finally
+                enclosing <- outer
+        | _ -> layout |> List.map (fun _ -> None)
+
+    /// The functions of a written implementation, by the id of the function of the interface. This checks that they match.
+    member private this.FunctionsOf(implementation: Implementation) : Map<int, FunctionInfo> =
+        match implementation.Functions, implementation.Body with
+        | Some functions, _ -> functions
+        | None, Members members ->
+            let bound = this.BoundOf implementation
+            let i = interfacesById[bound.Interface.Id]
+            let target, _, _ = this.Target implementation.Block
+            let args = List.zip (i.Self :: i.Id.Args) (target :: bound.Interface.Args) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
+
+            let functions =
+                [ for m in members do
+                      match m with
+                      | FunctionMember(_, _, f) ->
+                          let info =
+                              match this.Signatures (InImplementation implementation) f with
+                              | [ info ] -> info
+                              | _ -> fail f.Name.Pos "a default value belongs in the interface, not in the implementation"
+
+                          let declared = this.InterfaceFunctions i f.Name.Text
+                          let ownOf (info: FunctionInfo) = info.TypeParameters |> List.skip (info.TypeParameters.Length - info.OwnTypeParameters)
+
+                          /// The types of the declaration in the interface, for this implementation.
+                          let expected (d: FunctionInfo) =
+                              let own = List.zip (ownOf d) (ownOf info) |> List.map (fun (p, t) -> idOf p, t)
+                              let args = own |> List.fold (fun args (id, t) -> Map.add id t args) args
+                              args, d.Parameters |> List.map (snd >> substitute args)
+
+                          let matching =
+                              declared
+                              |> List.filter (fun d ->
+                                  d.OwnTypeParameters = info.OwnTypeParameters
+                                  && d.IsMethod = info.IsMethod
+                                  && snd (expected d) = List.map snd info.Parameters)
+
+                          match matching, declared with
+                          | d :: _, _ ->
+                              if not d.Body.IsMissing && d.OwnTypeParameters > 0 then
+                                  fail f.Name.Pos $"`{f.Name.Text}` has type parameters and a body in `{i.Name.Text}`, so it cannot be replaced"
+
+                              let args, _ = expected d
+                              let result = this.ResultOf f.Name.Pos d |> substitute args
+
+                              match f.Result, info.Result with
+                              | Some written, Some t when t <> result ->
+                                  fail written.Pos $"`{f.Name.Text}` returns {typeName result} in `{i.Name.Text}`, but {typeName t} here"
+                              | _ -> info.Result <- Some result
+
+                              // The implementation cannot require more than the interface says.
+                              for own, t in List.zip (ownOf info) (ownOf d) do
+                                  for bound in this.RequiredOf own do
+                                      let back = List.zip (ownOf info) (ownOf d) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
+
+                                      if not (this.Meets (substituteBound back bound) t) then
+                                          fail f.Name.Pos $"`{typeName own}` requires `{boundName bound}` here, but not in `{i.Name.Text}`"
+
+                              d.Id, info
+                          | [], [] -> fail f.Name.Pos $"`{i.Name.Text}` has no function `{f.Name.Text}`"
+                          | [], d :: _ ->
+                              if d.OwnTypeParameters <> info.OwnTypeParameters then
+                                  fail f.Name.Pos $"""`{f.Name.Text}` has {quantity d.OwnTypeParameters "type parameter"} in `{i.Name.Text}`"""
+
+                              let types = snd (expected d) |> List.map typeName |> String.concat ", "
+                              let self = if d.IsMethod then ", and the first one is `self`" else ""
+                              fail f.Name.Pos $"the parameters of `{f.Name.Text}` must have the types ({types}), as in `{i.Name.Text}`{self}"
+                      | _ -> () ]
+
+            for (id, _), rest in List.zip functions (functions |> List.mapi (fun n _ -> List.skip (n + 1) functions)) do
+                match rest |> List.tryFind (fst >> (=) id) with
+                | Some(_, info) -> fail info.Name.Pos $"there are two functions `{info.Name.Text}` with these parameters"
+                | None -> ()
+
+            implementation.Functions <- Some(Map.ofList functions)
+            implementation.Functions.Value
+        | None, _ -> Map.empty
+
+    /// Checks the declaration of an implementation.
+    member private this.CheckImplementation(implementation: Implementation) =
+        let bound = this.BoundOf implementation
+        let pos = implementation.Block.Target.Pos
+        if bound.Interface.Id = functionInterface then fail implementation.Interface.Pos "only functions and closures implement a function type"
+        let i = interfacesById[bound.Interface.Id]
+        let target, parameters, _ = this.Target implementation.Block
+        let ids = parameters |> List.map idOf |> set
+
+        for p in parameters do
+            if not (this.Mentions (set [ idOf p ]) target) && not (bound.Interface.Args |> List.exists (this.Mentions(set [ idOf p ]))) then
+                let found = Dictionary()
+                learn ids found target target
+                this.LearnFromRequirements Map.empty ids found
+
+                if not (found.ContainsKey(idOf p)) then
+                    fail pos $"`{typeName p}` does not appear in {typeName target} or `{boundName bound}`, so a use could not tell what it is"
+
+        let isGiven =
+            match target with
+            | Parameter _ -> false
+            | _ -> this.Matches i.Id.Id target |> List.exists (fun m -> match m.Reason with Declared _ -> false | _ -> m.Args = bound.Interface.Args)
+
+        if isGiven then fail pos $"{typeName target} already implements `{boundName bound}`"
+
+        /// The implementations that come before this one, so that every pair is looked at once.
+        for other in implementations[i.Id.Id] |> Seq.takeWhile (fun other -> other <> implementation) do
+            match this.Covers other implementation, this.Covers implementation other with
+            | true, true -> fail pos $"{typeName target} implements `{boundName bound}` twice"
+            | false, false -> ()
+            | isSpecial, _ when not i.Members.IsEmpty ->
+                let special, general = if isSpecial then implementation, other else other, implementation
+                let t, _, _ = this.Target special.Block
+                let id = (this.BoundOf special).Interface
+                let matches = this.Find id t
+
+                let membersFrom source =
+                    matches
+                    |> List.tryFind (fun m -> match m.Reason with Declared(d, _) -> d = source | _ -> false)
+                    |> Option.map (fun m -> i.Members |> List.map (fun (name, _) -> m.Member name.Text))
+
+                if membersFrom special <> membersFrom general then
+                    fail pos $"a more specific implementation of `{i.Name.Text}` must have the same member types as the general one"
+            | _ -> ()
+
+        /// Every field of the type, with the default value of the ones that have one.
+        let fields () =
+            match target with
+            | NamedStruct id -> List.zip (layouts.Struct id) fieldDefaults[id.Id, 0]
+            | NamedEnum id ->
+                layouts.Enum id
+                |> List.mapi (fun n v ->
+                    let defaults = match fieldDefaults.TryGetValue((id.Id, n)) with | true, d -> d | _ -> v.Fields |> List.map (fun _ -> None)
+                    List.zip v.Fields defaults)
+                |> (if i.Name.Text = "Default" then List.truncate 1 else (fun all -> all))
+                |> List.concat
+            | t -> fail pos $"an implementation without a body is for a struct or an enum, but this is {typeName t}"
+
+        match implementation.Body with
+        | Automatic when not (List.contains i.Name.Text [ "Equal"; "Comparable"; "Hash"; "Display"; "Default" ]) ->
+            fail pos $"the compiler cannot write an implementation of `{i.Name.Text}`. Add a block with its functions"
+        | Automatic ->
+            let isMissing (f: FieldLayout, value: Expr option) =
+                not (i.Name.Text = "Default" && value.IsSome) && not (this.Meets bound (withoutConst f.Type))
+
+            match fields () |> List.tryFind isMissing with
+            | Some(f, _) ->
+                fail pos $"`{i.Name.Text}` cannot be automatic here, because the type of `{f.Name}` ({typeName f.Type}) does not implement it"
+            | None -> ()
+        | Via field ->
+            let _, inner = this.FieldOf implementation field
+
+            if not (this.Meets bound inner) then
+                fail field.Pos $"the type of `{field.Text}` ({typeName inner}) does not implement `{boundName bound}`"
+
+            for info in i.Functions |> List.collect (this.Signatures(InInterface i)) do
+                let isPassedOn = this.IsDynamic info false || (info.IsMethod && info.OwnTypeParameters > 0)
+
+                if not isPassedOn then
+                    fail field.Pos $"`{info.Name.Text}` cannot be passed on to `{field.Text}`, because it has another `Self` or no `self`"
+        | Members members ->
+            let written = this.MemberTypes implementation
+
+            for m in members do
+                match m with
+                | TypeMember(name, required, t) ->
+                    if not (i.Members |> List.exists (fun (other, _) -> other.Text = name.Text)) then
+                        fail name.Pos $"`{i.Name.Text}` has no member type `{name.Text}`"
+
+                    if t.IsNone || not required.IsEmpty then
+                        fail name.Pos $"an implementation states the type, as in `type {name.Text} = i32`"
+                | FunctionMember(a :: _, _, _) -> unsupported a.Name.Pos $"`@{a.Name.Text}`"
+                | _ -> ()
+
+            for name, _ in i.Members do
+                match written.TryFind name.Text with
+                | None -> fail pos $"this implementation of `{i.Name.Text}` does not state the type `{name.Text}`"
+                | Some t ->
+                    for required in this.RequiredOf(MemberOf(target, bound.Interface, name.Text)) do
+                        if not (this.Meets required t) then
+                            fail pos $"`{name.Text}` must implement `{boundName required}`, but {typeName t} does not"
+
+            let functions = this.FunctionsOf implementation
+
+            for f in i.Functions do
+                for info in this.Signatures (InInterface i) f do
+                    if info.Body.IsMissing && not (functions.ContainsKey info.Id) then
+                        fail pos $"this implementation of `{i.Name.Text}` has no function `{f.Name.Text}`"
+
+    /// Checks that the type arguments of a type implement what its declaration requires.
+    member private this.CheckUse(pos, id: TypeId) =
+        match types.TryGetValue id.Name with
+        | true, (StructDeclaration(declared, _, _) | EnumDeclaration(declared, _, _)) when declared <> id ->
+            let args = List.zip (List.map idOf declared.Args) id.Args |> Map.ofList
+
+            for p, t in List.zip declared.Args id.Args do
+                for bound in this.RequiredOf p do
+                    let bound = substituteBound args bound
+
+                    if not (this.Meets bound t) then
+                        fail pos $"`{id.Name}` needs a type that implements `{boundName bound}`, but {typeName t} does not"
+        | _ -> ()
 
     // --- Expressions ---
 
@@ -682,7 +1628,14 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         | String text -> typed (StringValue text) StringType e.Pos
         | Bool value -> typed (BoolValue value) BoolType e.Pos
         | Tuple [] -> unitAt e.Pos
-        | Name name -> this.ReadName scope e.Pos name
+        | Name name ->
+            match this.Variable scope e.Pos name with
+            | Some value -> value
+            | None when this.IsFunctionValue scope e ->
+                match expected with
+                | Some(DynOf(FunctionBound(types, _), _)) -> this.FunctionValue scope e (Some(List.map Some types))
+                | _ -> this.FunctionValue scope e None
+            | None -> this.ReadName e.Pos name
         | Unary(op, operand) -> this.Unary scope expected e.Pos op operand
         | Binary(op, left, right) -> this.Binary scope expected e.Pos op left right
         | Cast(value, t, isChecked) -> this.Cast scope e.Pos value t isChecked
@@ -712,14 +1665,14 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         | Continue label -> typed (ContinueLoop(findLoop scope e.Pos "continue" label)) NeverType e.Pos
         | Char value -> typed (CharValue value) CharType e.Pos
         | CString _ -> unsupported e.Pos "C strings"
-        | FString _ -> unsupported e.Pos "formatted literals"
+        | FString parts -> this.Formatted scope e parts
         | Uninit ->
             match expected with
             | Some t -> typed Uninitialized t e.Pos
             | None -> fail e.Pos "`uninit` needs a type, as in `var x: i32 = uninit`"
         | SelfValue ->
-            match scope.Variables.TryFind "self" with
-            | Some v -> placeOf (Read v) v.Type e.Pos
+            match this.Variable scope e.Pos "self" with
+            | Some value -> value
             | None -> fail e.Pos "`self` is only allowed in a function that has it as a parameter"
         | SelfTypeValue -> fail e.Pos "`Self` is a type, not a value"
         | Variant name -> this.ShortVariant scope expected e.Pos name None
@@ -748,15 +1701,18 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         | Index(value, { Kind = Range(start, stop, inclusive) }) -> this.Slice scope e.Pos value start stop inclusive
         | Index(value, index) ->
             let value = this.Infer scope None value
-            let index = this.Expect scope (IntegerType USize) index
 
             match value.Type with
-            | SliceOf(t, _) | ArrayOf(t, _) -> placeOf (Element(value, index, not scope.Unchecked)) t e.Pos
+            | SliceOf _ | ArrayOf _ when this.IsRange scope index -> this.SliceByValue scope e.Pos value index
+            | SliceOf(t, _) | ArrayOf(t, _) ->
+                let index = this.Expect scope (IntegerType USize) index
+                placeOf (Element(value, index, not scope.Unchecked)) t e.Pos
             | NeverType -> value
-            | PointerTo((ArrayOf _ | SliceOf _), _) -> fail e.Pos "`[]` does not work through a pointer. Write `(*p)[i]`"
+            | PointerTo(t, _) when this.HasElements t -> fail e.Pos "`[]` does not work through a pointer. Write `(*p)[i]`"
             | StringType -> fail e.Pos "a string has no `[]`. Use `bytes()`"
-            | t -> fail e.Pos $"{typeName t} has no elements"
-        | Range _ -> unsupported e.Pos "a range outside a `for` loop"
+            | _ -> this.Indexed scope expected e.Pos value index
+        | Range(Some start, Some stop, inclusive) -> this.RangeValue scope expected e.Pos start stop inclusive
+        | Range _ -> fail e.Pos "a range without a start or an end can only take a part of an array or a slice"
         | Fallback(value, otherwise) ->
             this.WithValue scope value "??" (fun _ _ has contents ->
                 let first, second = contents, this.Infer scope (Some(defaultArg expected contents.Type)) otherwise
@@ -778,10 +1734,25 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             unsupported name.Pos $"`{owner}.{name.Text}`"
         | Access(owner, name) when (this.VariantOwner scope owner name).IsSome ->
             this.BuildVariant scope e.Pos (this.VariantOwner scope owner name).Value expected name None
+        | Access(owner, _) when (this.TypeNamed scope owner).IsSome || this.IsInterface scope owner ->
+            match expected with
+            | Some(DynOf(FunctionBound(types, _), _)) -> this.FunctionValue scope e (Some(List.map Some types))
+            | _ -> this.FunctionValue scope e None
         | Access(value, name) -> this.Field (this.Infer scope None value) name e.Pos
         | StructValue(owner, fields) -> this.StructValue scope false expected e.Pos owner fields
-        | TypeArgs _ -> unsupported e.Pos "a type or a generic function as a value"
-        | Closure _ -> unsupported e.Pos "closures"
+        | TypeArgs _ when this.IsFunctionValue scope e -> this.FunctionValue scope e None
+        | TypeArgs _ -> fail e.Pos "this is a type, not a value"
+        | Closure(captures, parameters, body) ->
+            let types, result =
+                match expected with
+                | Some(DynOf(FunctionBound(types, result), _)) -> List.map Some types, Some result
+                | Some(NamedStruct id) when callables.ContainsKey id.Id ->
+                    let c = callables[id.Id]
+                    let args = List.zip c.TypeParameters id.Args |> Map.ofList
+                    c.Parameters |> List.map (substitute args >> Some), Some(substitute args c.Result)
+                | _ -> parameters |> List.map (fun _ -> None), None
+
+            this.Closure scope types result e captures parameters body
         | Elided -> fail e.Pos "`...` is only allowed in documentation"
 
     /// Looks at an option or a result: the value itself, its error if it is a result, whether it has a value, and that value.
@@ -815,13 +1786,13 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         let returned =
             match expectedResult, error with
             | None, None ->
-                returnTypes.Add(Missing pos)
+                returnTypes.Add(NoValue pos)
                 unitAt pos
             | None, Some error ->
                 returnTypes.Add(Failure(error.Type, pos))
                 unitAt pos
             | Some result, None ->
-                returnTypes.Add(Missing pos)
+                returnTypes.Add(NoValue pos)
 
                 let rec missing t =
                     match t with
@@ -844,11 +1815,42 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         typed (ReturnValue returned) NeverType pos
 
     /// Checks an expression that must have a type.
-    member private this.Expect scope target e : TypedExpr = convert (this.Infer scope (Some target) e) target
+    member private this.Expect scope target e : TypedExpr =
+        match this.Known scope e with
+        | Some value when value.Type = withoutConst target -> value
+        | _ -> convert (this.Infer scope (Some target) e) target
+
+    /// An argument that was checked already.
+    member private _.Known (scope: Scope) e : TypedExpr option =
+        match known.TryGetValue e with
+        | true, (other, value) when obj.ReferenceEquals(other, scope) -> Some value
+        | _ -> None
+
+    member private _.Remember scope e value = known[e] <- (scope, value)
+
+    /// Checks an argument without knowing its parameter.
+    member private this.InferArgument scope (e: Expr) : TypedExpr =
+        match this.Known scope e with
+        | Some value -> value
+        | None ->
+            let value = this.InferStart scope None e
+            known[e] <- (scope, value)
+            value
 
     /// Checks an argument, or the starting value of a variable. Only there does an array literal become a slice.
     member private this.ExpectStart scope target (e: Expr) : TypedExpr =
         match e.Kind, innermost target with
+        | _ when (match this.Known scope e with Some value -> value.Type = withoutConst target | None -> false) ->
+            (this.Known scope e).Value
+        | _, (DynOf(bound, true) as inner) when not (isShortVariant e) ->
+            // Only a closure or a function gets its type from a `dyn` type.
+            let value = this.InferStart scope (if this.IsFunctionValue scope e then Some target else None) e
+
+            if not (convertsTo value.Type target) && this.Meets bound value.Type then
+                let pointer = typed (AddressOf(typed (Temporary value) value.Type e.Pos)) (PointerTo(value.Type, true)) e.Pos
+                convert (convert pointer inner) target
+            else
+                convert value target
         | Array values, SliceOf(t, _) ->
             let array = this.ArrayValue scope (Some(ArrayOf(t, values.Length))) e.Pos values true
             let place = typed (Temporary array) array.Type e.Pos
@@ -877,9 +1879,16 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
 
     member private this.Slice scope pos value start stop inclusive =
         let value = this.Infer scope None value
-        let bound = Option.map (this.Expect scope (IntegerType USize))
-        let start, stop = bound start, bound stop
-        let take t = typed (TakeSlice(value, start, stop, inclusive, not scope.Unchecked)) t pos
+
+        match value.Type, start, stop with
+        | (NamedStruct _ | NamedEnum _ | Parameter _), Some start, Some stop when this.HasElements value.Type ->
+            this.Indexed scope None pos value { Kind = Range(Some start, Some stop, inclusive); Pos = start.Pos }
+        | _ ->
+            let bound = Option.map (this.Expect scope (IntegerType USize))
+            this.TakePart pos value (bound start) (bound stop) inclusive (not scope.Unchecked)
+
+    member private _.TakePart pos (value: TypedExpr) start stop inclusive isChecked =
+        let take t = typed (TakeSlice(value, start, stop, inclusive, isChecked)) t pos
 
         match value.Type with
         | SliceOf _ -> take value.Type
@@ -892,18 +1901,86 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         | StringType -> fail pos "a string has no `[]`. Use `bytes()`"
         | t -> fail pos $"{typeName t} has no elements"
 
-    member private this.ReadName (scope: Scope) pos name =
-        match scope.Variables.TryFind name with
-        | Some v -> placeOf (Read v) v.Type pos
-        | None when name = "_" -> fail pos "`_` is not a variable, so it cannot be read"
-        | None when globals.ContainsKey name ->
+    /// Whether an index is the value of a range, such as a variable that holds one.
+    member private this.IsRange scope (index: Expr) =
+        match index.Kind with
+        | Name _ | Access _ | Call _ ->
+            succeeds (fun () ->
+                match (this.Infer scope None index).Type with
+                | NamedStruct { Name = "Range" } -> true
+                | _ -> false)
+        | _ -> false
+
+    /// `items[range]`, where the range is not written there.
+    member private this.SliceByValue scope pos value index =
+        let whole = this.TakePart pos value None None false false
+        let items = newVariable { Text = "items"; Pos = pos } whole.Type false
+        let range = this.Infer scope None index
+        let r = newVariable { Text = "range"; Pos = pos } range.Type false
+        let number = match range.Type with NamedStruct { Args = [ t ] } -> t | _ -> failwith "checked by IsRange"
+        let field i t = typed (Part(typed (Read r) r.Type index.Pos, i)) t index.Pos
+        let bound i = Some(convert (field i number) (IntegerType USize))
+        let part inclusive = this.TakePart pos (typed (Read items) items.Type pos) (bound 0) (bound 1) inclusive (not scope.Unchecked)
+        let chosen = typed (Choose(field 2 BoolType, part true, part false)) whole.Type pos
+        typed (Sequence([ Declare(items, whole); Declare(r, range) ], chosen)) whole.Type pos
+
+    /// The two ends of a range, with one type.
+    member private this.RangeEnds scope pos expected start stop =
+        let start, stop = this.OperandValues scope expected start stop |> this.Combine pos Less
+
+        match start.Type with
+        | IntegerType _ | NeverType -> start, stop
+        | t -> fail pos $"a range needs integers, but these are {typeName t}"
+
+    member private this.RangeValue scope expected pos start stop inclusive =
+        let expected =
+            match expected |> Option.map innermost with
+            | Some(NamedStruct { Name = "Range"; Args = [ IntegerType _ as t ] }) -> Some t
+            | _ -> None
+
+        let start, stop =
+            match expected with
+            | Some t -> this.Expect scope t start, this.Expect scope t stop
+            | None -> this.RangeEnds scope pos None start stop
+
+        let t = this.NamedType pos "Range" [ start.Type ]
+        typed (Build(List.indexed [ start; stop; typed (BoolValue inclusive) BoolType pos ])) t pos
+
+    /// The value of a local variable. A closure that uses a variable from outside gets a copy of it, or a pointer to it.
+    member private this.Variable (scope: Scope) pos name : TypedExpr option =
+        let read (v: Variable) =
+            match v.Type with
+            | PointerTo(t, _) when references.Contains v.Id -> placeOf (Follow(typed (Read v) v.Type pos)) t pos
+            | t -> placeOf (Read v) t pos
+
+        match scope.Variables.TryFind name, scope.Closure with
+        | Some v, _ -> Some(read v)
+        | None, None -> None
+        | None, Some closure ->
+            match closure.Captured |> Seq.tryFind (fun (other, _, _) -> other = name) with
+            | Some(_, v, _) -> Some(read v)
+            | None ->
+                this.Variable closure.Outside pos name
+                |> Option.map (fun value ->
+                    let isReference = List.contains name closure.ByReference
+                    let value = if isReference && value.Type <> NeverType then addressOf value else value
+                    let v = newVariable { Text = name; Pos = pos } value.Type false
+                    (if isReference then references else captures).Add v.Id |> ignore
+                    closure.Captured.Add((name, v, value))
+                    read v)
+
+    member private this.ReadName pos name =
+        if name = "_" then
+            fail pos "`_` is not a variable, so it cannot be read"
+        elif globals.ContainsKey name then
             let g = this.Global pos globals[name]
             placeOf (Read g.Variable) g.Variable.Type pos
-        | None when functions.ContainsKey name || imported.Contains name -> unsupported pos "functions as values"
-        | None when (numberType name).IsSome -> fail pos $"`{name}` is a type, not a value"
-        | None when surrounding.ContainsKey name ->
+        elif (numberType name).IsSome || types.ContainsKey name then
+            fail pos $"`{name}` is a type, not a value"
+        elif surrounding.ContainsKey name then
             fail pos $"`{name}` is a local variable, so it cannot be used to compute something during compilation"
-        | None -> fail pos $"there is no variable `{name}`"
+        else
+            fail pos $"there is no variable `{name}`"
 
     member private this.Unary scope expected pos op operand =
         match op, operand.Kind with
@@ -939,11 +2016,14 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             | (Deref | UnaryOp.AddressOf), _ -> failwith "handled above"
             | Not, _ -> fail pos $"`!` needs a bool, but this is {typeName value.Type}"
             | BitNot, _ -> fail pos $"`~` needs an integer, but this is {typeName value.Type}"
-            | Negate, _ -> fail pos $"`-` needs a number, but this is {typeName value.Type}"
+            | Negate, t ->
+                match this.CandidatesOf interfaces["Neg"] t "neg" with
+                | [] -> fail pos $"`-` does not apply to {typeName t}, because it does not implement `Neg`"
+                | candidates ->
+                    this.CallOverloaded scope expected pos "-" (candidates |> List.map (fun c -> { c with Given = [ value ] })) [] []
 
-    /// Checks two operands and converts them to one type. A literal takes the type of the other operand.
-    member private this.Operands scope expected pos op (left: Expr) (right: Expr) =
-        let left, right =
+    /// Checks two operands. A literal takes the type of the other one.
+    member private this.OperandValues scope expected (left: Expr) (right: Expr) : TypedExpr * TypedExpr =
             match literalType left, literalType right with
             | Some a, Some b ->
                 let own = if a = f32Type || b = f32Type then f32Type else i32Type
@@ -965,6 +2045,8 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                 let left = this.Infer scope None left
                 left, this.Infer scope (Some left.Type) right
 
+    /// Converts two operands to one type.
+    member private _.Combine pos op (left: TypedExpr, right: TypedExpr) =
         match commonType left.Type right.Type with
         | Some t -> convert left t, convert right t
         | None ->
@@ -977,15 +2059,31 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             let right = this.Expect scope BoolType right
             typed (ShortCircuit((op = And), left, right)) BoolType pos
         | Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual ->
-            let left, right = this.Operands scope None pos op left right
+            let left, right = this.OperandValues scope None left right |> this.Combine pos op
+
+            let call name (function': string) result =
+                let id = (this.InterfaceFunctions interfaces[name] function').Head.Id
+                typed (CallFunction(id, [ left.Type ], [ left; right ])) result pos
 
             match left.Type, op with
             | NeverType, _ -> left
-            | (IntegerType _ | FloatingType _ | CharType), _ -> typed (Compare(op, left, right)) BoolType pos
-            | t, (Equal | NotEqual) when hasEquality t -> typed (Compare(op, left, right)) BoolType pos
+            | (IntegerType _ | FloatingType _ | CharType), _
+            | (BoolType | StringType | PointerTo _), (Equal | NotEqual) -> typed (Compare(op, left, right)) BoolType pos
+            | t, Equal when hasEquality t -> call "Equal" "equal" BoolType
+            | t, NotEqual when hasEquality t -> typed (NotValue(call "Equal" "equal" BoolType)) BoolType pos
             | t, (Equal | NotEqual) ->
                 fail pos $"values of type {typeName t} cannot be compared, because it does not implement `Equal`"
-            | t, _ -> fail pos $"values of type {typeName t} have no order, so `{operatorText op}` does not apply to them"
+            | t, _ when isBuiltIn "Comparable" t ->
+                let order = call "Comparable" "compare" core.Value.Ordering
+                let isOrder i = typed (HoldsVariant(order, i)) BoolType pos
+
+                match op with
+                | Less -> isOrder 0
+                | Greater -> isOrder 2
+                | LessEqual -> typed (NotValue(isOrder 2)) BoolType pos
+                | _ -> typed (NotValue(isOrder 0)) BoolType pos
+            | t, _ ->
+                fail pos $"values of type {typeName t} have no order, because it does not implement `Comparable`"
         | ShiftLeft | ShiftRight ->
             let left = this.Infer scope expected left
             let right = this.Infer scope None right
@@ -994,7 +2092,37 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             | IntegerType _, IntegerType _ -> typed (Arithmetic(op, left, right, Wraps, false)) left.Type pos
             | _ -> fail pos $"`{operatorText op}` needs integers, but these are {typeName left.Type} and {typeName right.Type}"
         | _ ->
-            let left, right = this.Operands scope expected pos op left right
+            let first, second = this.OperandValues scope expected left right
+
+            let interfaceName =
+                match op with
+                | Add -> Some("Add", "add")
+                | Sub -> Some("Sub", "sub")
+                | Mul -> Some("Mul", "mul")
+                | Div -> Some("Div", "div")
+                | Rem -> Some("Rem", "rem")
+                | _ -> None
+
+            let isBuiltIn t = isNumber t || t = NeverType
+
+            match interfaceName with
+            | Some(name, function') when not (isBuiltIn first.Type && isBuiltIn second.Type) ->
+                if first.Type = NeverType then first
+                elif second.Type = NeverType then second
+                else
+
+                match this.CandidatesOf interfaces[name] first.Type function' with
+                | [] when isBuiltIn first.Type ->
+                    fail pos $"`{operatorText op}` cannot combine {typeName first.Type} and {typeName second.Type}"
+                | [] ->
+                    fail pos $"`{operatorText op}` does not apply to {typeName first.Type}, because it does not implement `{name}`"
+                | candidates ->
+                    if not (isFlexible right || this.NeedsContext scope right) then known[right] <- (scope, second)
+                    let candidates = candidates |> List.map (fun c -> { c with Given = [ first ] })
+                    this.CallOverloaded scope expected pos (operatorText op) candidates [] [ right ]
+            | _ ->
+
+            let left, right = this.Combine pos op (first, second)
 
             match op, left.Type with
             | _, NeverType -> left
@@ -1017,6 +2145,14 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                 Some(Fits(read, target)), typed (CheckedCast(read, false)) target pos, $"the value does not fit in {typeName target}"
             | JoinOf types, _ when membersOf target |> List.forall (fun t -> List.contains t types) ->
                 Some(HoldsType(read, target)), typed (FromJoin read) target pos, $"the value does not hold a {typeName target}"
+            | DynOf(bound, isFixed), PointerTo(t, isConst) ->
+                if isFixed && not isConst then
+                    fail pos $"a dyn const value cannot be changed, so it can be cast only to *const {typeName t}"
+
+                if not (this.Meets bound t) then
+                    fail pos $"{typeName value.Type} never refers to a {typeName t}, which does not implement `{boundName bound}`"
+
+                Some(RefersTo(read, t)), typed (FromDyn read) target pos, $"the value is not a {typeName t}"
             | PointerTo(a, true), PointerTo(b, false) when a = b -> None, typed (CastAddress read) target pos, ""
             | PointerTo(_, true), PointerTo(b, false) ->
                 fail pos $"this cast would also remove `const`. Cast to *const {typeName b} first"
@@ -1226,7 +2362,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             both holds test, bindings, shape
 
         let literal (e: Expr) =
-            let value = this.Expect emptyScope subject.Type e
+            let value = this.Expect (emptyScope ()) subject.Type e
 
             match value.Kind with
             | BoolValue b -> value, Coverage.Built(Coverage.Truth b, [])
@@ -1436,7 +2572,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                     | Some(Choice2Of2 fields) -> this.FieldPairs layout.Fields fields
                     | _ -> []
 
-                let args = this.Solve scope pos parameters [] pairs (Some(NamedEnum id)) expected $"{id.Name}.{name.Text}"
+                let args = this.Solve scope pos Map.empty parameters [] pairs (Some(NamedEnum id)) expected $"{id.Name}.{name.Text}"
                 let id = { id with Args = id.Args |> List.map (substitute args) }
                 id, List.item i (layouts.Enum id)
 
@@ -1489,7 +2625,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             fail pos $"this `{owner}` has no value for {names}"
 
         values @ (rest |> List.map (fun (i, (f, value)) -> 
-            i, withTypeNames typeNames None (fun () -> this.Expect emptyScope f.Type value.Value)))
+            i, withTypeNames typeNames None (fun () -> this.Expect (emptyScope ()) f.Type value.Value)))
 
     /// The types of the fields that a struct value writes, with their values.
     member private _.FieldPairs (layout: FieldLayout list) fields =
@@ -1512,7 +2648,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                     | [] -> id
                     | parameters ->
                         let pairs = this.FieldPairs (layouts.Struct id) fields
-                        let args = this.Solve scope pos parameters [] pairs (Some(NamedStruct id)) expected id.Name
+                        let args = this.Solve scope pos Map.empty parameters [] pairs (Some(NamedStruct id)) expected id.Name
                         { id with Args = id.Args |> List.map (substitute args) }
 
                 let layout = layouts.Struct id
@@ -1538,11 +2674,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             | NameBinding name -> name
             | _ -> fail pos "the elements of a range are numbers, so the loop needs one name"
 
-        let start, stop = this.Operands scope None sequence.Pos Less start stop
-
-        match start.Type with
-        | IntegerType _ -> ()
-        | t -> fail sequence.Pos $"a range needs integers, but these are {typeName t}"
+        let start, stop = this.RangeEnds scope sequence.Pos None start stop
 
         let variable = newVariable name start.Type false
         let loop = { Id = newId (); Label = label |> Option.map _.Text }
@@ -1562,10 +2694,66 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                 let t = withoutConst t
                 t, isConst, typed (TakeSlice(place, None, None, false, false)) (SliceOf(t, isConst)) sequence.Pos
             | NeverType -> NeverType, false, sequence
-            | PointerTo((ArrayOf _ | SliceOf _), _) ->
+            | PointerTo(t, _) when this.CanLoop t ->
                 fail sequence.Pos "a loop does not work through a pointer. Add `*` before it"
-            | t -> unsupported sequence.Pos $"a loop over {typeName t}"
+            | t -> t, false, sequence
 
+        match sequence.Type with
+        | SliceOf _ | ArrayOf _ | NeverType -> this.ForElements scope pos label byRef binding sequence element isConst whole body
+        | _ -> this.ForIterator scope pos label byRef binding sequence body
+
+    /// Whether `for` works with a type.
+    member private _.CanLoop t =
+        not (this.Matches interfaces["Iterable"].Id.Id t).IsEmpty
+
+    /// A loop over the elements that an iterator gives.
+    member private this.ForIterator scope pos label byRef binding (sequence: TypedExpr) body =
+        let place = asPlace sequence
+        let canChange = isPlace sequence && (obstacle sequence).IsNone
+        let has name = not (this.Matches interfaces[name].Id.Id sequence.Type).IsEmpty
+
+        let interfaceName, function', isConst =
+            match byRef with
+            | false when has "Iterable" -> "Iterable", "iter", true
+            | false when sequence.Type = StringType ->
+                fail sequence.Pos "a loop over a string needs `.chars()` for its characters, or `.bytes()` for its bytes"
+            | false -> fail sequence.Pos $"a loop needs an array, a slice, or a type that implements `Iterable`, but this is {typeName sequence.Type}"
+            | true when canChange && has "IterableRef" -> "IterableRef", "iter_ref", false
+            | true when has "IterableConstRef" -> "IterableConstRef", "iter_const_ref", true
+            | true when has "IterableRef" ->
+                let reason = if isPlace sequence then (obstacle sequence).Value else "this value has no variable"
+                fail sequence.Pos $"{typeName sequence.Type} gives pointers only if it can be changed, but {reason}"
+            | true ->
+                fail sequence.Pos $"{typeName sequence.Type} computes its elements, or does not implement `IterableRef`, so there is nothing for `&` to point to"
+
+        let call name (function': string) self args =
+            let info = (this.InterfaceFunctions interfaces[name] function').Head
+            let result = this.ResultOf pos info |> substitute (Map.ofList [ idOf info.TypeParameters.Head, self ])
+            typed (CallFunction(info.Id, [ self ], args)) result pos
+
+        let start = call interfaceName function' sequence.Type [ typed (AddressOf place) (PointerTo(sequence.Type, isConst)) sequence.Pos ]
+        let iterator = newVariable { Text = "iterator"; Pos = pos } start.Type true
+        let address = typed (AddressOf(typed (Read iterator) iterator.Type pos)) (PointerTo(iterator.Type, false)) pos
+        let next = call "Iterator" "next" iterator.Type [ address ]
+
+        let element =
+            match next.Type with
+            | Optional t -> t
+            | _ -> failwith "`next` returns an option"
+
+        let step = newVariable { Text = "next"; Pos = pos } next.Type false
+        let readStep = typed (Read step) step.Type pos
+        let declared = this.Local false binding (typed (Contents(readStep, 0, 0)) element pos)
+        let loop = { Id = newId (); Label = label |> Option.map (fun (label: Name) -> label.Text) }
+        let inner = declared |> List.fold (fun scope (v, _) -> bind scope v) { scope with Loops = loop :: scope.Loops }
+        let body = typed (Sequence(List.map Declare declared, this.UnitBlock inner body)) UnitType pos
+        let leave = convert (typed (BreakLoop loop.Id) NeverType pos) UnitType
+        let has = typed (HoldsVariant(readStep, 0)) BoolType pos
+        let body = typed (Sequence([ Declare(step, next) ], typed (Choose(has, body, leave)) UnitType pos)) UnitType pos
+        let loop = typed (WhileLoop(loop.Id, typed (BoolValue true) BoolType pos, body)) UnitType pos
+        typed (Sequence([ Declare(iterator, start) ], loop)) UnitType pos
+
+    member private this.ForElements scope pos label byRef binding (sequence: TypedExpr) element isConst whole body =
         let slice = newVariable { Text = "elements"; Pos = pos } whole.Type false
         let index = newVariable { Text = "i"; Pos = pos } (IntegerType USize) false
         let readSlice = typed (Read slice) slice.Type sequence.Pos
@@ -1588,6 +2776,417 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             let loop = typed (RangeLoop(loop.Id, index, number 0I, length, false, body)) UnitType pos
             typed (Sequence([ Declare(slice, whole) ], loop)) UnitType pos
 
+    // --- Functions as values ---
+
+    /// Whether an expression names a function without calling it, or is a closure.
+    member private this.IsFunctionValue scope (e: Expr) =
+        match e.Kind with
+        | Closure _ -> true
+        | TypeArgs(inner, _) -> this.IsFunctionValue scope inner
+        | Name name -> not (hasVariable scope name) && not (globals.ContainsKey name) && (this.FunctionsIn scope name).IsSome
+        | Access({ Kind = Name owner }, _) when (numberType owner).IsSome -> false
+        | Access(owner, name) when (this.VariantOwner scope owner name).IsSome -> false
+        | Access(owner, _) -> (this.TypeNamed scope owner).IsSome || this.IsInterface scope owner
+        | _ -> false
+
+    /// Whether the type of an argument can only be found with the help of its parameter.
+    member private this.NeedsContext scope (arg: Expr) =
+        match arg.Kind with
+        | Uninit | Array [] -> true
+        | Call({ Kind = Name "default" }, []) -> true
+        | _ -> isShortVariant arg || this.IsFunctionValue scope arg
+
+    /// The name of an interface, as in `Damageable.damage(&player, 5)`.
+    member private _.IsInterface scope (e: Expr) =
+        match e.Kind with
+        | Name name -> interfaces.ContainsKey name && not (hasVariable scope name)
+        | _ -> false
+
+    /// The functions that a name can mean. The ones of a block hide the ones outside it.
+    member private this.FunctionsIn (scope: Scope) name : FunctionInfo list option =
+        match scope.Functions.TryFind name with
+        | Some local -> Some(local.Declarations |> List.collect (this.Signatures(InFunction local)))
+        | None when functions.ContainsKey name -> Some(this.FunctionsNamed name)
+        | None when imported.Contains name -> Some(this.FunctionsNamed $"core_{name}")
+        | None -> None
+
+    member private this.NamedCandidates (scope: Scope) name : Candidate list =
+        // A function in a block belongs to the same copy of the enclosing function as its caller.
+        let outer =
+            match scope.Functions.TryFind name with
+            | Some local -> local.TypeParameters |> List.map (fun p -> idOf p, p) |> Map.ofList
+            | None -> Map.empty
+
+        (this.FunctionsIn scope name).Value |> List.map (fun info -> { Info = info; Given = []; Bound = outer; Open = [] })
+
+    /// Makes a struct type for a closure or something like it. The same parts always give the same type, because an
+    /// expression can be checked several times.
+    member private _.MadeType (source: obj) (types: Type list) (names: string list) description (fields: (string * Type) list) : TypeId * bool =
+        let key = source, types @ enclosing, names
+
+        let id, isNew =
+            match madeTypes.TryGetValue key with
+            | true, id -> id, false
+            | _ ->
+                let id = newId ()
+                madeTypes.Add(key, id)
+                id, true
+
+        if isNew then
+            layouts.SetStruct(id, enclosing |> List.map idOf, fields |> List.map (fun (name, t) -> { Name = name; Type = t }: FieldLayout))
+            embedded.Add(id, [])
+
+        { Id = id; Name = description; Args = enclosing }, isNew
+
+    /// A function as a value. `expected` are the types of the parameters that the context needs, as far as they are known.
+    member private this.FunctionValue scope (e: Expr) (expected: Type option list option) : TypedExpr =
+        let callee, stated =
+            match e.Kind with
+            | TypeArgs(inner, args) -> inner, args |> List.map (this.TypeArgument scope)
+            | _ -> e, []
+
+        let name, candidates =
+            match callee.Kind with
+            | Name name -> name, this.NamedCandidates scope name
+            | Access(owner, name) -> name.Text, this.QualifiedCandidates scope owner name
+            | _ -> failwith "this is not a function"
+
+        /// The type arguments with which a function has the expected parameters.
+        let fit (c: Candidate) =
+            let info = c.Info
+            let wanted = (info.TypeParameters |> List.filter (fun p -> not (c.Bound.ContainsKey(idOf p)))) @ c.Open
+            let ids = wanted |> List.map idOf |> set
+            let found = Dictionary()
+            let parameters = info.Parameters |> List.map (snd >> substitute c.Bound)
+            let own = info.TypeParameters |> List.skip (info.TypeParameters.Length - info.OwnTypeParameters)
+            if stated.Length = own.Length then List.iter2 (fun p t -> found[idOf p] <- t) own stated
+
+            let isPossible =
+                (stated.IsEmpty || stated.Length = own.Length)
+                && (match expected with
+                    | Some types when types.Length <> parameters.Length -> false
+                    | Some types ->
+                        List.iter2 (fun p t -> Option.iter (learn ids found p) t) parameters types
+                        true
+                    | None -> true)
+
+            this.LearnFromRequirements c.Bound ids found
+            let args = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
+            let isWhole = ids |> Set.forall args.ContainsKey
+            let all = Map.fold (fun all id t -> Map.add id t all) (c.Bound |> Map.map (fun _ t -> substitute args t)) args
+
+            let matches =
+                match expected with
+                | Some types -> List.forall2 (fun p t -> t = None || t = Some(substitute all p)) (info.Parameters |> List.map snd) types
+                | None -> true
+
+            if isPossible && isWhole && matches && this.MeetsRequirements(ids, all) then Some(info, all) else None
+
+        let types () =
+            match expected with
+            | Some types when List.forall Option.isSome types ->
+                let types = types |> List.map (Option.get >> typeName) |> String.concat ", "
+                $" with the parameters ({types})"
+            | _ -> ""
+
+        match candidates |> List.choose fit with
+        | [ info, args ] ->
+            let id, isNew = this.MadeType info.Id (info.TypeParameters |> List.map (substitute args)) [] $"the function `{name}`" []
+
+            if isNew then
+                callables.Add(
+                    id.Id,
+                    { Function = info.Id
+                      TypeParameters = List.map idOf enclosing
+                      Parameters = info.Parameters |> List.map (snd >> substitute args)
+                      Result = this.ResultOf e.Pos info |> substitute args
+                      TypeArgs = info.TypeParameters |> List.map (substitute args)
+                      TakesSelf = false }
+                )
+
+            typed (Build []) (NamedStruct id) e.Pos
+        | [] when expected.IsNone && not candidates.IsEmpty ->
+            fail e.Pos $"the type arguments of `{name}` are not known here. Write them, as in `{name}<i32>`"
+        | [] -> fail e.Pos $"there is no function `{name}`{types ()}"
+        | _ -> fail e.Pos $"several functions `{name}` could be meant here, and the context does not select one"
+
+    /// A closure. The types of its parameters and of its result are the ones that the context needs, as far as they are known.
+    member private this.Closure scope (expected: Type option list) (result: Type option) (e: Expr) (byReference: Name list) parameters body : TypedExpr =
+        if expected.Length <> parameters.Length then
+            fail e.Pos $"""this closure has {quantity parameters.Length "parameter"}, but the function that it is used for has {expected.Length}"""
+
+        let types =
+            List.zip parameters expected
+            |> List.map (fun ((binding, written), expected) ->
+                match written, expected with
+                | Some t, _ -> this.ResolveIn scope t |> withoutConst
+                | None, Some t -> t
+                | None, None ->
+                    match binding with
+                    | NameBinding name -> fail name.Pos $"the type of `{name.Text}` is not known here. Write it, as in `({name.Text}: i32) => ...`"
+                    | _ -> fail e.Pos "the type of a parameter is not known here. Write it after the pattern")
+
+        for name in byReference do
+            if not (hasVariable scope name.Text) then fail name.Pos $"there is no local variable `{name.Text}`"
+
+        /// Checks the body, which happens twice if the type of the result is not known.
+        let check (result: Type option) =
+            let closure = { Outside = scope; ByReference = byReference |> List.map _.Text; Captured = ResizeArray() }
+            let inside = { emptyScope () with Closure = Some closure; Functions = scope.Functions; Unchecked = scope.Unchecked }
+
+            let variables, declared =
+                List.zip parameters types
+                |> List.map (fun ((binding, _), t) ->
+                    match binding with
+                    | NameBinding name ->
+                        let v = newVariable name t false
+                        v, [ v, None ]
+                    | _ ->
+                        let v = newVariable { Text = "_"; Pos = e.Pos } t false
+                        v, this.Local false binding (typed (Read v) t e.Pos) |> List.map (fun (v, value) -> v, Some value))
+                |> List.unzip
+
+            let declared = List.concat declared
+
+            for name, group in declared |> List.map (fun (v, _) -> v.Name) |> List.groupBy string do
+                if name <> "_" && group.Length > 1 then fail e.Pos $"there are two parameters `{name}`"
+
+            let inside = declared |> List.fold (fun scope (v, _) -> bind scope v) inside
+            let outerResult, outerReturns = expectedResult, returnTypes.ToArray()
+            expectedResult <- result
+            returnTypes.Clear()
+
+            try
+                let value =
+                    match result with
+                    | Some t -> this.Expect inside t body
+                    | None -> this.Infer inside None body
+
+                closure, variables, (declared |> List.choose (fun (v, value) -> value |> Option.map (fun value -> Declare(v, value)))), value, returnTypes.ToArray()
+            finally
+                expectedResult <- outerResult
+                returnTypes.Clear()
+                returnTypes.AddRange outerReturns
+
+        let result, (closure, variables, declared, value, _) =
+            match result with
+            | Some t -> t, check result
+            | None ->
+                let _, _, _, value, returns as found = check None
+                let t = this.InferredResult "this closure" value returns
+                t, (if returns.Length = 0 && value.Type = t then found else check (Some t))
+
+        let captured = List.ofSeq closure.Captured
+        let fields = captured |> List.map (fun (name, v, _) -> name, v.Type)
+        let names = List.map fst fields @ closure.ByReference
+        let id, _ = this.MadeType e (types @ [ result ] @ List.map snd fields) names "a closure" fields
+        let self = newVariable { Text = "self"; Pos = e.Pos } (NamedStruct id) false
+
+        let copies =
+            captured
+            |> List.mapi (fun i (_, v, _) -> Declare(v, typed (Part(typed (Read self) self.Type e.Pos, i)) v.Type e.Pos))
+
+        let function' =
+            match callables.TryGetValue id.Id with
+            | true, c -> c.Function
+            | _ ->
+                let number = newId ()
+
+                callables.Add(
+                    id.Id,
+                    { Function = number
+                      TypeParameters = List.map idOf enclosing
+                      Parameters = types
+                      Result = result
+                      TypeArgs = enclosing
+                      TakesSelf = true }
+                )
+
+                number
+
+        checkedFunctions[function'] <-
+            Some
+                { Id = function'
+                  Name = "closure"
+                  Pos = e.Pos
+                  TypeParameters = List.map idOf enclosing
+                  Parameters = self :: variables
+                  Result = result
+                  Body = Some(typed (Sequence(copies @ declared, markFunctionValue (convert value result))) result e.Pos) }
+
+        typed (Build(captured |> List.mapi (fun i (_, _, value) -> i, value))) (NamedStruct id) e.Pos
+
+    /// `f"..."`: a struct with a copy of each value, and a function that writes them.
+    member private this.Formatted scope (e: Expr) parts : TypedExpr =
+        let holes =
+            parts
+            |> List.choose (function
+                | Hole(value, format) -> Some(this.Infer scope None value, format)
+                | Text _ -> None)
+
+        let types = holes |> List.map (fun (value, _) -> value.Type)
+        let fields = types |> List.mapi (fun i t -> string i, t)
+        let id, _ = this.MadeType e types [] "a formatted literal" fields
+
+        // An earlier attempt can have found a mistake.
+        if not (formatted.ContainsKey id.Id) then
+            let display = (this.InterfaceFunctions interfaces["Display"] "display").Head
+            let self = newVariable { Text = "self"; Pos = e.Pos } (PointerTo(NamedStruct id, true)) false
+            let out = newVariable { Text = "out"; Pos = e.Pos } core.Value.Writer false
+            let readOut = typed (Read out) out.Type e.Pos
+            let mutable next = 0
+
+            let statements =
+                [ for part in parts do
+                      match part with
+                      | Text text ->
+                          let args = [ readOut; typed (StringValue text) StringType e.Pos ]
+                          Evaluate(typed (CallFunction(core.Value.Member "Writer" "write", [ out.Type ], args)) UnitType e.Pos)
+                      | Hole(written, format) ->
+                          let t = types[next]
+                          let place = typed (Part(typed (Follow(typed (Read self) self.Type e.Pos)) (NamedStruct id) e.Pos, next)) t written.Pos
+                          next <- next + 1
+
+                          match format with
+                          | _ when t = NeverType -> ()
+                          | None when isBuiltIn "Display" t ->
+                              let address = typed (AddressOf place) (PointerTo(t, true)) written.Pos
+                              Evaluate(typed (CallFunction(display.Id, [ t ], [ address; readOut ])) UnitType written.Pos)
+                          | None -> fail written.Pos $"{typeName t} does not implement `Display`, so it cannot be converted to text"
+                          | Some format -> Evaluate(this.FormattedValue place format readOut) ]
+
+            let number = newId ()
+            formatted.Add(id.Id, number)
+
+            checkedFunctions[number] <-
+                Some
+                    { Id = number
+                      Name = "display"
+                      Pos = e.Pos
+                      TypeParameters = List.map idOf enclosing
+                      Parameters = [ self; out ]
+                      Result = UnitType
+                      Body = Some(typed (Sequence(statements, unitAt e.Pos)) UnitType e.Pos) }
+
+        typed (Build(holes |> List.mapi (fun i (value, _) -> i, value))) (NamedStruct id) e.Pos
+
+    /// `{value:format}`
+    member private this.FormattedValue (value: TypedExpr) (text: string) out =
+        let pos = value.Pos
+        let m = System.Text.RegularExpressions.Regex.Match(text, @"^([<>^])?(0)?([1-9][0-9]*)?(?:\.([0-9]+))?([xb])?$")
+        let has (i: int) = m.Success && m.Groups[i].Success
+        let number i = if has i then (if m.Groups[i].Length > 6 then 1_000_000 else int m.Groups[i].Value) else 0
+
+        if not m.Success || text = "" || (has 2 && not (has 3)) || (has 1 && not (has 3)) || (has 1 && has 2) then
+            fail pos $"there is no format `{text}`. A format is an alignment (`<`, `>`, or `^`) or a `0`, a width, a number of decimal places such as `.2`, and `x` or `b`"
+
+        if number 3 > 10000 then fail pos "the largest width in a format is 10000"
+        if number 4 > 100 then fail pos "the largest number of decimal places in a format is 100"
+
+        let isFloat = (match value.Type with FloatingType _ -> true | _ -> false)
+        let isInteger = (match value.Type with IntegerType _ -> true | _ -> false)
+        if has 4 && not isFloat then fail pos $"a number of decimal places is for floating-point numbers, but this is {typeName value.Type}"
+        if has 5 && not isInteger then fail pos $"`{m.Groups[5].Value}` is for integers, but this is {typeName value.Type}"
+        if has 2 && not (isFloat || isInteger) then fail pos $"a width filled with zeros is for numbers, but this is {typeName value.Type}"
+
+        let target =
+            match value.Type with
+            | IntegerType t -> IntegerType(if isSigned t then I64 else U64)
+            | FloatingType _ | StringType | CharType -> value.Type
+            | t -> fail pos $"a format is only for numbers, strings, and characters, but this is {typeName t}"
+
+        let align =
+            match (if has 1 then m.Groups[1].Value else "") with
+            | "<" -> 0
+            | "^" -> 1
+            | ">" -> 2
+            | _ -> if isFloat || isInteger then 2 else 0
+
+        let struct' name = (match types[name] with StructDeclaration(id, _, _) -> NamedStruct id | EnumDeclaration(id, _, _) -> NamedEnum id)
+        let i32 (n: int) = typed (IntValue(bigint n)) i32Type pos
+
+        let format =
+            [ typed (IntValue(bigint (number 3))) (IntegerType USize) pos
+              typed (BuildVariant(align, [])) (struct' "core_Align") pos
+              typed (BoolValue(has 2)) BoolType pos
+              i32 (if not (has 5) then 10 elif m.Groups[5].Value = "x" then 16 else 2)
+              i32 (if has 4 then number 4 else -1) ]
+
+        let format = typed (Build(List.indexed format)) (struct' "core_Format") pos
+        let helper = this.FunctionsNamed "core_format" |> List.find (fun info -> snd info.Parameters.Head = target)
+        let value = if value.Type = target then value else typed (Wrap value) target pos
+        typed (CallFunction(helper.Id, [], [ value; format; out ])) UnitType pos
+
+    /// Calls a closure, or another value that implements a function type.
+    member private this.CallValue scope pos (callee: TypedExpr) (args: Expr list) =
+        match callee.Type, this.SignatureOf callee.Type with
+        | NeverType, _ -> callee
+        | PointerTo(t, _), None when (this.SignatureOf t).IsSome -> fail callee.Pos "a call does not work through a pointer. Write `(*f)(...)`"
+        | t, None -> fail callee.Pos $"{typeName t} cannot be called"
+        | _, Some(parameters, result) ->
+            if parameters.Length <> args.Length then
+                fail pos $"""this function takes {quantity parameters.Length "argument"}, but this call has {args.Length}"""
+
+            typed (CallValue(callee, List.map2 (this.ExpectStart scope) parameters args)) result pos
+
+    /// The types of the parameters and of the result, if a value of the type can be called.
+    member private this.SignatureOf t : (Type list * Type) option =
+        match this.Matches functionInterface t with
+        | [ m ] -> Some(List.take (m.Args.Length - 1) m.Args, List.last m.Args)
+        | _ -> None
+
+    // --- Indexes ---
+
+    /// Whether `[]` works with a type.
+    member private _.HasElements t =
+        match t with
+        | ArrayOf _ | SliceOf _ -> true
+        | _ -> [ "Index"; "IndexConst"; "Lookup" ] |> List.exists (fun name -> not (this.Matches interfaces[name].Id.Id t).IsEmpty)
+
+    /// `value[index]` for a type that implements one of the interfaces for it.
+    member private this.Indexed scope expected pos (value: TypedExpr) index =
+        let canChange = isPlace value && (obstacle value).IsNone
+        let candidates name function' = this.CandidatesOf interfaces[name] value.Type function'
+
+        let elements =
+            match candidates "Index" "index" with
+            | [] -> candidates "IndexConst" "index_const"
+            | list when canChange -> list
+            | _ ->
+                match candidates "IndexConst" "index_const" with
+                | [] when (candidates "Lookup" "lookup").IsEmpty ->
+                    let reason = if isPlace value then (obstacle value).Value else "this value has no variable"
+                    fail pos $"{typeName value.Type} does not implement `IndexConst`, so `[]` can change it, but {reason}"
+                | list -> list
+
+        match elements @ candidates "Lookup" "lookup" with
+        | [] -> fail pos $"{typeName value.Type} has no elements"
+        | found ->
+            let call = this.CallOverloaded scope expected pos "[]" (this.Adapt value found) [] [ index ]
+
+            match call.Type with
+            | PointerTo(t, _) -> placeOf (Follow call) t pos
+            | _ -> call
+
+    /// `target[index] = value` for a type that implements `Store`, or `None` if it means a place.
+    member private this.StoreAt scope pos (target: TypedExpr) index (value: Expr) =
+        let candidates name function' = this.CandidatesOf interfaces[name] target.Type function' |> this.Adapt target
+        let set args = this.CallOverloaded scope None pos "[]" (candidates "Store" "set") [] args
+
+        match this.CandidatesOf interfaces["Store"] target.Type "set" with
+        | [] -> None
+        | _ when not (isPlace target) -> fail pos "this value has no variable, so changing it would have no effect"
+        | _ when (obstacle target).IsSome -> fail pos (obstacle target).Value
+        | _ when (this.CandidatesOf interfaces["Index"] target.Type "index").IsEmpty -> Some(set [ index; value ])
+        | _ ->
+            let isStored = succeeds (fun () -> set [ index; value ] |> ignore; true)
+            let isPlace = succeeds (fun () -> this.CallOverloaded scope None pos "[]" (candidates "Index" "index") [] [ index ] |> ignore; true)
+
+            match isStored, isPlace with
+            | true, true -> fail pos $"this could mean `set` or `index` of {typeName target.Type}. Call one of them by its name"
+            | false, true -> None
+            | _ -> Some(set [ index; value ])
+
     // --- Calls ---
 
     member private this.Call scope expected pos callee args : TypedExpr =
@@ -1602,18 +3201,35 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             | TypeArgs(inner, args) -> inner, args |> List.map (fun arg -> this.TypeArgument scope arg)
             | _ -> callee, []
 
-        let candidate info = { Info = info; Given = []; Bound = [] }
+        let candidate info = { Info = info; Given = []; Bound = Map.empty; Open = [] }
 
         if not typeArgs.IsEmpty then
             match callee.Kind with
-            | Name name when functions.ContainsKey name || List.contains name [ "size_of"; "align_of" ] -> ()
+            | Name name when (this.FunctionsIn scope name).IsSome || List.contains name [ "size_of"; "align_of" ] -> ()
             | Access _ -> ()
             | _ -> fail callee.Pos "only a generic function or type takes type arguments"
 
         match callee.Kind with
-        | Name name when scope.Variables.ContainsKey name -> unsupported callee.Pos "calling a value"
-        | Name name when functions.ContainsKey name -> 
-            this.CallOverloaded scope expected pos name (this.FunctionsNamed name |> List.map candidate) typeArgs args
+        | Name name when hasVariable scope name -> this.CallValue scope pos (this.Infer scope None callee) args
+        | Name name when (this.FunctionsIn scope name).IsSome ->
+            this.CallOverloaded scope expected pos name (this.NamedCandidates scope name) typeArgs args
+        | Name "default" ->
+            if not args.IsEmpty then fail pos $"`default` takes no arguments, but this call has {args.Length}"
+
+            match expected with
+            | None -> fail pos "the type of this default value is not known here. Write the name of the type, as in `i32.default()`"
+            | Some NeverType -> typed UnitValue NeverType pos
+            | Some t when isBuiltIn "Default" t -> typed (CallFunction(core.Value.Member "Default" "default", [ t ], [])) t pos
+            | Some t ->
+                // The value can also be the contents of an option or a result.
+                let inner = innermost t
+
+                if inner <> t && isBuiltIn "Default" inner then
+                    typed (CallFunction(core.Value.Member "Default" "default", [ inner ], [])) inner pos
+                else
+                    fail pos $"{typeName t} does not implement `Default`"
+        // The parser marks parentheses around the callee.
+        | Tuple [ value ] -> this.CallValue scope pos (this.Infer scope None value) args
         | Name("size_of" | "align_of" as name) ->
             match typeArgs, args with
             | [ t ], [] -> typed (if name = "size_of" then SizeOf t else AlignmentOf t) (IntegerType USize) pos
@@ -1628,14 +3244,13 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                 | PointerTo(t, isConst) -> typed (SliceFrom(pointer, count)) (SliceOf(t, isConst)) pos
                 | t -> fail pointer.Pos $"`slice_from` needs a pointer, but this is {typeName t}"
             | _ -> fail pos $"`slice_from` takes 2 arguments, but this call has {args.Length}"
-        | Name name when globals.ContainsKey name -> unsupported callee.Pos "calling a value"
+        | Name name when globals.ContainsKey name -> this.CallValue scope pos (this.ReadName callee.Pos name) args
         | Variant name -> this.ShortVariant scope expected pos name (Some(Choice1Of2 args))
         | Access(owner, name) when (this.VariantOwner scope owner name).IsSome ->
             this.BuildVariant scope pos (this.VariantOwner scope owner name).Value expected name (Some(Choice1Of2 args))
-        | Name name when imported.Contains name -> this.CallStd scope pos name args
         | Access({ Kind = Name "std" }, name) when stdIsImported ->
             if not (stdFunctions.Contains name.Text) then unsupported name.Pos $"`std.{name.Text}`"
-            this.CallStd scope pos name.Text args
+            this.CallOverloaded scope expected pos name.Text (this.FunctionsNamed $"core_{name.Text}" |> List.map candidate) typeArgs args
         | Name "panic" -> typed (Panic(this.Expect scope StringType (one "panic"))) NeverType pos
         | Name("assert" | "debug_assert" as name) ->
             match args with
@@ -1654,16 +3269,25 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             match value.Type, (numberType owner).Value with
             | IntegerType _, (IntegerType _ as target) -> typed (Wrap value) target pos
             | from, target -> fail pos $"`wrap` converts between integers, but this is {typeName from} to {typeName target}"
-        | Access(owner, name) when (this.TypeNamed scope owner).IsSome ->
-            let t = (this.TypeNamed scope owner).Value
-
-            match this.MethodsOf t name.Text with
-            | [] -> fail name.Pos $"{typeName t} has no function `{name.Text}`"
-            | candidates -> this.CallOverloaded scope expected pos name.Text candidates typeArgs args
+        | Access(owner, name) when (this.TypeNamed scope owner).IsSome || this.IsInterface scope owner ->
+            this.CallOverloaded scope expected pos name.Text (this.QualifiedCandidates scope owner name) typeArgs args
         | Access(value, name) -> this.CallMethod scope expected pos (this.Infer scope None value) name typeArgs args
         | Name name when stdFunctions.Contains name -> fail callee.Pos $"`{name}` is not in scope. Add `import std.{{{name}}}`"
         | Name name -> fail callee.Pos $"there is no function `{name}`"
-        | _ -> unsupported callee.Pos "calling a value"
+        | _ -> this.CallValue scope pos (this.Infer scope None callee) args
+
+    /// The functions that `owner.name` can mean, where the owner is a type or an interface.
+    member private this.QualifiedCandidates scope owner (name: Name) : Candidate list =
+        match this.TypeNamed scope owner, owner.Kind with
+        | Some t, _ ->
+            match this.MethodsOf t name.Text with
+            | [] -> fail name.Pos $"{typeName t} has no function `{name.Text}`"
+            | candidates -> candidates
+        | None, Name i ->
+            match this.InterfaceFunctions interfaces[i] name.Text with
+            | [] -> fail name.Pos $"`{i}` has no function `{name.Text}`"
+            | infos -> infos |> List.map (fun info -> { Info = info; Given = []; Bound = Map.empty; Open = [] })
+        | _ -> failwith "this is neither a type nor an interface"
 
     /// `T(x)`, which is allowed only if it works for every value of the type of `x`.
     member private this.ConvertNumber scope pos name arg =
@@ -1685,20 +3309,6 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             let wrap = if isNumber value.Type && value.Type <> f32Type && value.Type <> FloatingType F64 then $", or `{name}.wrap(x)` to keep the low bits" else ""
             fail pos $"{typeName value.Type} might not fit in {name}. Write `x as! {name}` to stop the program if it does not{wrap}"
         | from, _ -> fail pos $"{typeName from} cannot be converted to {name}"
-
-    member private this.CallStd scope pos name args =
-        match args with
-        | [ arg ] ->
-            let value = this.Infer scope None arg
-
-            match value.Type with
-            | UnitType -> fail arg.Pos "() cannot be printed"
-            | NeverType -> value
-            | TupleOf _ | NamedStruct _ | NamedEnum _ | PointerTo _ | SliceOf _ | ArrayOf _ | JoinOf _ | Parameter _ ->
-                unsupported arg.Pos $"printing a value of type {typeName value.Type}"
-            | Const _ -> failwith "an expression has no `const` type"
-            | IntegerType _ | FloatingType _ | BoolType | CharType | StringType -> typed (Print(value, (name = "print_error"), (name <> "print_part"))) UnitType pos
-        | _ -> fail pos $"`{name}` takes 1 argument, but this call has {args.Length}"
 
     /// Calls a method on a value, or on what a pointer refers to.
     member private this.CallMethod scope expected pos (value: TypedExpr) (name: Name) typeArgs args =
@@ -1743,36 +3353,61 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                         embedded[id.Id] |> List.collect (fun i -> find (placeOf (Part(receiver, i)) fields[i].Type pos))
                     | _ -> []
 
-                (this.MethodsOf receiver.Type name.Text |> List.map (fun f -> f, receiver)) @ inherited
+                (this.BlockMethodsOf receiver.Type name.Text |> List.map (fun f -> f, receiver)) @ inherited
 
-            let found = find receiver
+            // A struct shares the methods of the structs that it embeds, but not the interfaces that they implement.
+            let found = find receiver @ (this.InterfaceCandidates receiver.Type name.Text |> List.map (fun f -> f, receiver))
+
+            let field =
+                match t with
+                | NamedStruct id when (this.FindField id name.Text).IsSome ->
+                    let field = this.Field receiver name pos
+                    if (this.SignatureOf field.Type).IsSome || found.IsEmpty then Some field else None
+                | _ -> None
+
+            match field with
+            | Some _ when not found.IsEmpty ->
+                fail pos $"`{name.Text}` could mean the method or the value in the field. Write `(x.{name.Text})(...)` to call the value"
+            | Some field -> this.CallValue scope pos field args
+            | None ->
 
             if found.IsEmpty then
                 match t with
-                | NamedStruct id when (this.FindField id name.Text).IsSome -> unsupported pos "calling a value"
-                | _ -> fail name.Pos $"{typeName t} has no method `{name.Text}`"
+                | DynOf(bound, _) when interfacesById.ContainsKey bound.Interface.Id
+                                       && not (this.InterfaceFunctions interfacesById[bound.Interface.Id] name.Text).IsEmpty ->
+                    fail name.Pos $"`{name.Text}` cannot be called through a `dyn` value, because it has another `Self`, no `self`, or type parameters"
+                | _ -> fail name.Pos $"{typeName t} has no method `{name.Text}`{variantHint name}"
 
             match found |> List.filter (fun (f, _) -> f.Info.IsMethod) with
             | [] -> fail name.Pos $"`{name.Text}` has no parameter `self`. Call it as `{typeName t}.{name.Text}(...)`"
             | methods ->
-                let adapted =
-                    methods
-                    |> List.choose (fun (f, receiver) ->
-                        match snd f.Info.Parameters.Head with
-                        | PointerTo(target, isConst) when Some target = f.Info.Owner ->
-                            let target = receiver.Type
-                            if isConst then Some { f with Given = [ convert (addressOf (asPlace receiver)) (PointerTo(target, true)) ] }
-                            elif isPlace receiver && (obstacle receiver).IsNone then Some { f with Given = [ addressOf receiver ] }
-                            else None
-                        | _ -> Some { f with Given = [ receiver ] })
+                match methods |> List.collect (fun (f, receiver) -> this.TryAdapt receiver f) with
+                | [] when (match receiver.Type with DynOf(_, true) -> true | _ -> false) ->
+                    fail pos $"`{name.Text}` can change its value, but this is behind a {typeName receiver.Type}"
+                | [] when not (isPlace receiver) ->
+                    fail pos $"`{name.Text}` can change its value, but this one has no variable. Store it with `var` first"
+                | [] -> fail pos $"`{name.Text}` can change its value, but {(obstacle receiver).Value}"
+                | adapted -> this.CallOverloaded scope expected pos name.Text adapted typeArgs args
 
-                if adapted.IsEmpty then
-                    if not (isPlace receiver) then
-                        fail pos $"`{name.Text}` can change its value, but this one has no variable. Store it with `var` first"
-                    else
-                        fail pos $"`{name.Text}` can change its value, but {(obstacle receiver).Value}"
+    /// Gives a method the value before the dot, or the address of it.
+    member private this.TryAdapt (receiver: TypedExpr) (f: Candidate) =
+        match receiver.Type, snd f.Info.Parameters.Head with
+        // The function finds the value through the `dyn` value, which does not have to be changed itself.
+        | DynOf(bound, isFixed), parameter when
+            (match interfaceOf.TryGetValue f.Info.Id with
+             | true, i -> i.Id.Id = bound.Interface.Id
+             | _ -> false)
+            ->
+            match parameter with
+            | PointerTo(_, false) when isFixed -> []
+            | _ -> [ { f with Given = [ receiver ] } ]
+        | target, PointerTo(self, isConst) when Some self = f.Info.Owner ->
+            if isConst then [ { f with Given = [ convert (addressOf (asPlace receiver)) (PointerTo(target, true)) ] } ]
+            elif isPlace receiver && (obstacle receiver).IsNone then [ { f with Given = [ addressOf receiver ] } ]
+            else []
+        | _ -> [ { f with Given = [ receiver ] } ]
 
-                this.CallOverloaded scope expected pos name.Text adapted typeArgs args
+    member private this.Adapt receiver candidates = candidates |> List.collect (this.TryAdapt receiver)
 
     member private this.TypeArgument scope (arg: TypeArg) =
         match this.ResolveIn scope arg.Type with
@@ -1781,8 +3416,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
 
     /// Finds type parameters that are not written. First come the ones that are known, then the arguments with a type of
     /// their own, then the type that the context expects, and last the arguments that could have several types.
-    member private this.Solve scope pos (wanted: Type list) (known: (Type * Type) list) (pairs: (Type * Expr) list) result expected what =
-        let idOf p = (match p with Parameter(id, _) -> id | _ -> failwith "this is not a type parameter")
+    member private this.Solve scope pos (outer: Map<int, Type>) (wanted: Type list) (known: (Type * Type) list) (pairs: (Type * Expr) list) result expected what =
         let ids = wanted |> List.map idOf |> Set.ofList
         let found = Dictionary<int, Type>()
 
@@ -1808,18 +3442,58 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                     | true, t -> found[id] <- commonType t value.Type |> Option.defaultValue t
                     | _ -> learn ids found pattern value.Type
 
-        let infer pairs = pairs |> List.map (fun (pattern, arg) -> pattern, this.InferStart scope None arg)
+            this.LearnFromRequirements outer ids found
 
-        let needsContext (arg: Expr) =
-            match arg.Kind with
-            | Uninit | Array [] -> true
-            | _ -> isShortVariant arg
+        let infer pairs = pairs |> List.map (fun (pattern, arg) -> pattern, this.InferArgument scope arg)
+        let solved () = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
 
-        let flexible, fixedTypes = pairs |> List.filter (snd >> needsContext >> not) |> List.partition (snd >> isFlexible)
+        /// The function type that a parameter needs.
+        let functionTypeOf pattern =
+            let bounds =
+                match pattern with
+                | Parameter(id, _) when ids.Contains id && not (found.ContainsKey id) ->
+                    this.RequiredOf pattern |> List.map (substituteBound outer)
+                | DynOf(bound, _) -> [ bound ]
+                | _ -> []
+
+            bounds |> List.tryPick (function FunctionBound(parameters, result) -> Some(parameters, result) | _ -> None)
+
+        /// Checks a closure, or selects a function, when the other arguments have decided what its parameters are.
+        let learnFromFunction (pattern, arg: Expr) =
+            match functionTypeOf pattern with
+            | None -> ()
+            | Some(parameters, result) ->
+                let ifKnown t =
+                    let t = substitute (solved ()) t
+                    if this.Mentions (ids |> Set.filter (found.ContainsKey >> not)) t then None else Some t
+
+                let types = parameters |> List.map ifKnown
+
+                let value: TypedExpr =
+                    match arg.Kind with
+                    | Closure(captures, own, body) -> this.Closure scope types (ifKnown result) arg captures own body
+                    | _ -> this.FunctionValue scope arg (Some types)
+
+                this.Remember scope arg value
+                this.SignatureOf value.Type
+                |> Option.iter (fun (actual, actualResult) ->
+                    if actual.Length = parameters.Length then List.iter2 (learn ids found) parameters actual
+                    learn ids found result actualResult)
+
+                match pattern with
+                | Parameter(id, _) -> found[id] <- value.Type
+                | _ -> ()
+
+                this.LearnFromRequirements outer ids found
+
+        let functions, others = pairs |> List.partition (fun (_, arg) -> this.IsFunctionValue scope arg)
+        let fixedTypes, flexible = others |> List.filter (snd >> this.NeedsContext scope >> not) |> List.partition (snd >> isFlexible >> not)
         if not wanted.IsEmpty then learnFrom (infer fixedTypes)
 
         match result, expected with
-        | Some pattern, Some expected -> learn ids found pattern expected
+        | Some pattern, Some expected ->
+            learn ids found pattern expected
+            this.LearnFromRequirements outer ids found
         | _ -> ()
 
         if found.Count < ids.Count then
@@ -1828,21 +3502,36 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             learnFrom (infer decimals)
             learnFrom (infer others)
 
+        if found.Count < ids.Count then List.iter learnFromFunction functions
+
         let example = wanted |> List.map (fun p -> if found.ContainsKey(idOf p) then typeName found[idOf p] else "i32") |> String.concat ", "
+        let args = solved ()
 
         for p in wanted do
-            match found.TryGetValue(idOf p) with
-            | true, t ->
-                if comparable.Contains(idOf p) && not (hasEquality t) then
-                    fail pos $"`{what}` needs a type that implements `Equal`, but {typeName t} does not"
-            | _ -> fail pos $"the type `{typeName p}` of `{what}` is not known here. Write the type arguments, as in `{what}<{example}>`"
+            if not (args.ContainsKey(idOf p)) then
+                fail pos $"the type `{typeName p}` of `{what}` is not known here. Write the type arguments, as in `{what}<{example}>`"
 
-        found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
+        for p in wanted do
+            for bound in this.RequiredOf p do
+                let t = args[idOf p]
+                let bound = bound |> substituteBound outer |> substituteBound args
+
+                if not (this.Meets bound t) then
+                    let reason =
+                        match t with
+                        | DynOf(own, _) when own.Interface.Id = bound.Interface.Id ->
+                            ", because not every function of the interface can be called through a `dyn` value"
+                        | _ -> ""
+
+                    fail pos $"`{what}` needs a type that implements `{boundName bound}`, but {typeName t} does not{reason}"
+
+        args
 
     /// Selects one of several functions with the same name.
     member private this.CallOverloaded scope expected pos name (candidates: Candidate list) (typeArgs: Type list) (args: Expr list) =
         /// The parameters that the written arguments belong to.
-        let rest (c: Candidate) = c.Info.Parameters |> List.skip c.Given.Length |> List.map snd
+        let rest (c: Candidate) =
+            c.Info.Parameters |> List.skip c.Given.Length |> List.map (snd >> substitute c.Bound)
 
         /// The ways to give the arguments to a function: as they are, or with the last ones as the elements of a slice.
         let forms (c: Candidate) =
@@ -1864,9 +3553,11 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             let c = form.Candidate
             let info = c.Info
 
-            if info.TypeParameters.IsEmpty then
+            let wanted = (info.TypeParameters |> List.filter (fun p -> not (c.Bound.ContainsKey(idOf p)))) @ c.Open
+
+            if wanted.IsEmpty then
                 if not typeArgs.IsEmpty then fail pos $"`{name}` has no type parameters"
-                Map.empty
+                c.Bound
             else
                 let own = info.TypeParameters |> List.skip (info.TypeParameters.Length - info.OwnTypeParameters)
 
@@ -1875,8 +3566,9 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
 
                 let stated = if typeArgs.IsEmpty then [] else List.zip own typeArgs
                 // The return type can depend on the body, which is checked only if it helps.
-                let result = if expected.IsSome then info.Result else None
-                this.Solve scope pos info.TypeParameters (c.Bound @ stated) (List.zip form.Wanted args) result expected name
+                let result = if expected.IsSome then info.Result |> Option.map (substitute c.Bound) else None
+                let found = this.Solve scope pos c.Bound wanted stated (List.zip form.Wanted args) result expected name
+                Map.fold (fun all id t -> Map.add id t all) (c.Bound |> Map.map (fun _ t -> substitute found t)) found
 
         let call (form: Form) (typeArgs: Map<int, Type>) (values: TypedExpr list) =
             let info = form.Candidate.Info
@@ -1921,24 +3613,12 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                 args
                 |> List.map (fun arg ->
                     match arg.Kind with
-                    | Array _ | Uninit -> None
-                    | _ when isShortVariant arg -> None
-                    | _ -> Some(this.InferStart scope None arg))
-
-            /// Tries something that can fail, without reporting why.
-            let succeeds attempt =
-                let count = errors.Count
-
-                try
-                    try
-                        attempt () && errors.Count = count
-                    with Failed _ | AlreadyReported ->
-                        false
-                finally
-                    errors.RemoveRange(count, errors.Count - count)
+                    | Array _ -> None
+                    | _ when this.NeedsContext scope arg -> None
+                    | _ -> Some(this.InferArgument scope arg))
 
             /// Whether an argument that depends on its context can have this type.
-            let adapts t arg = succeeds (fun () -> convertsTo (this.ExpectStart scope t arg).Type t)
+            let adapts t arg = succeeds (fun () -> startsAs (this.ExpectStart scope t arg).Type t)
 
             /// The parameters of a form that accepts the arguments.
             let accept canAdapt (form: Form) =
@@ -1952,7 +3632,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                         let t = substitute typeArgs t
 
                         match known with
-                        | Some value when convertsTo value.Type t -> true
+                        | Some value when startsAs value.Type t -> true
                         | Some _ -> canAdapt && isFlexible arg && adapts t arg
                         | None -> adapts t arg)
 
@@ -1975,9 +3655,19 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
 
             let isMoreSpecific (a: Form, _) (b: Form, _) =
                 let types (form: Form) =
-                    (form.Candidate.Info.Parameters |> List.take form.Candidate.Given.Length |> List.map snd) @ form.Wanted
+                    let c = form.Candidate
+                    let given = c.Info.Parameters |> List.take c.Given.Length |> List.map (snd >> substitute c.Bound)
 
-                let ids = b.Candidate.Info.TypeParameters |> List.choose (function Parameter(id, _) -> Some id | _ -> None)
+                    let given =
+                        match name, given with
+                        // Only the key selects between `lookup` and `index`, not whether the function can change the value.
+                        | "[]", PointerTo(t, _) :: rest -> PointerTo(t, true) :: rest
+                        | _ -> given
+
+                    given @ form.Wanted
+
+                let c = b.Candidate
+                let ids = c.Info.TypeParameters @ c.Open |> List.map idOf |> List.filter (fun id -> not (c.Bound.ContainsKey id))
                 let found = Dictionary()
                 List.iter2 (learn (set ids) found) (types b) (types a)
                 let args = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
@@ -1986,7 +3676,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                     match t, substitute args u with
                     // Only a literal is accepted by both, and the array accepts only the ones with its own length.
                     | ArrayOf(a, _), SliceOf(b, _) -> a = b
-                    | t, u -> convertsTo t u
+                    | t, u -> startsAs t u
 
                 List.forall2 fits (types a) (types b)
 
@@ -2019,6 +3709,27 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         let mutable value = None
         let last = statements.Length - 1
 
+        // The functions of a block are visible in all of it.
+        let local =
+            statements
+            |> List.choose (fun statement ->
+                match statement.Kind with
+                | LocalFunction([], f) -> Some f
+                | _ -> None)
+            |> List.groupBy _.Name.Text
+            |> List.map (fun (name, list) -> name, this.LocalFunctions list)
+
+        if not local.IsEmpty then
+            let visible = local |> List.fold (fun all (name, f) -> Map.add name f all) scope.Functions
+            for _, f in local do f.Visible <- visible
+            scope <- { scope with Functions = visible }
+
+            for _, f in local do
+                try
+                    f.Declarations |> List.collect (this.Signatures(InFunction f)) |> this.RequireDistinct
+                with Failed _ | AlreadyReported as mistake ->
+                    report mistake
+
         statements
         |> List.iteri (fun i statement ->
             try
@@ -2042,7 +3753,8 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                         result.Add(Declare(v, value))
                         scope <- bind scope v
                 | Assign(target, op, value) -> result.Add(this.Assign scope target op value)
-                | LocalFunction _ -> unsupported statement.Pos "functions inside functions"
+                | LocalFunction(a :: _, _) -> unsupported a.Name.Pos $"`@{a.Name.Text}`"
+                | LocalFunction([], _) -> ()
                 | Defer(onlyOnError, inner) ->
                     let scope = { scope with Loops = []; IsDeferred = true }
 
@@ -2121,7 +3833,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         | _ ->
             let whole = newVariable { Text = "_"; Pos = start.Pos } start.Type false
             let pattern = toPattern binding
-            let arm, _, shape = this.Arm emptyScope (typed (Read whole) whole.Type start.Pos) pattern
+            let arm, _, shape = this.Arm (emptyScope ()) (typed (Read whole) whole.Type start.Pos) pattern
 
             if start.Type <> NeverType && (Coverage.uncovered layouts start.Type [ shape ]).IsSome then
                 fail pattern.Pos "this pattern does not match every value. Use `if let` or `match`"
@@ -2131,6 +3843,29 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
     member private this.Assign scope (target: Expr) op (value: Expr) =
         match target.Kind, op with
         | Name "_", None -> Evaluate(this.Infer scope None value)
+        | Index(whole, index), _ when (match index.Kind with Range _ -> false | _ -> true) && this.HasStore scope whole ->
+            let whole = this.Infer scope None whole
+
+            match op with
+            | None ->
+                match this.StoreAt scope target.Pos whole index value with
+                | Some call -> Evaluate call
+                | None -> this.AssignPlace scope target op value
+            | Some op' when (this.CandidatesOf interfaces["Index"] whole.Type "index").IsEmpty ->
+                // `a[k] += v` means `a[k] = a[k] + v`, and `a[k]` is usually an option.
+                this.Infer scope None { target with Kind = Binary(op', target, value) } |> ignore
+                fail target.Pos "a compound assignment needs a place, but this type stores its elements with `set`"
+            | _ -> this.AssignPlace scope target op value
+        | _ -> this.AssignPlace scope target op value
+
+    /// Whether an assignment to an element can be a call of `Store.set`.
+    member private this.HasStore scope (whole: Expr) =
+        match (this.Infer scope None whole).Type with
+        | ArrayOf _ | SliceOf _ | NeverType -> false
+        | t -> not (this.CandidatesOf interfaces["Store"] t "set").IsEmpty
+
+    member private this.AssignPlace scope (target: Expr) op (value: Expr) =
+        match target.Kind, op with
         | _ when looksLikePlace target ->
             let place = this.Infer scope None target
 
@@ -2138,7 +3873,13 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                 // Something is wrong with the declaration, which has been reported.
                 Evaluate(this.Infer scope None value)
             elif not (isPlace place) then
-                fail target.Pos "this value has no variable, so changing it would have no effect"
+                match target.Kind with
+                | Index(whole, _) when not (this.CandidatesOf interfaces["Lookup"] (this.Infer scope None whole).Type "lookup").IsEmpty ->
+                    // `a[k] += v` means `a[k] = a[k] + v`, and `a[k]` is an option.
+                    op |> Option.iter (fun op -> this.Infer scope None { target with Kind = Binary(op, target, value) } |> ignore)
+                    let t = typeName (this.Infer scope None whole).Type
+                    fail target.Pos $"{t} does not implement `Store`, so its elements can only be read"
+                | _ -> fail target.Pos "this value has no variable, so changing it would have no effect"
             else
 
             match obstacle place, op with
@@ -2184,9 +3925,9 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                         let t = this.Resolve t
                         let unfinished = make t (unitAt g.Start.Pos)
                         g.Result <- Some unfinished
-                        { unfinished with Start = this.Outside(fun () -> this.ExpectStart emptyScope t g.Start) }
+                        { unfinished with Start = this.Outside(fun () -> this.ExpectStart (emptyScope ()) t g.Start) }
                     | None ->
-                        let start = this.Outside(fun () -> this.InferStart emptyScope None g.Start)
+                        let start = this.Outside(fun () -> this.InferStart (emptyScope ()) None g.Start)
                         make start.Type start
                 with Failed _ | AlreadyReported as mistake ->
                     report mistake
@@ -2203,7 +3944,8 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
     /// Checks something that is not part of the current function, so `return` in it does not belong to the function.
     member private _.Outside(check: unit -> TypedExpr) : TypedExpr =
         let outerResult, outerSelf, outerReturns = expectedResult, selfType, returnTypes.ToArray()
-        let outerNames = typeNames
+        let outerNames, outerEnclosing = typeNames, enclosing
+        enclosing <- []
         expectedResult <- None
         selfType <- None
         typeNames <- Map.empty
@@ -2214,13 +3956,14 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             if returnTypes.Count > 0 then
                 match returnTypes[0] with
                 | Value(_, pos) -> fail pos "`return` is only allowed inside a function"
-                | Missing pos | Failure(_, pos) -> fail pos "`?` is only allowed inside a function"
+                | NoValue pos | Failure(_, pos) -> fail pos "`?` is only allowed inside a function"
 
             result
         finally
             expectedResult <- outerResult
             selfType <- outerSelf
             typeNames <- outerNames
+            enclosing <- outerEnclosing
             returnTypes.Clear()
             returnTypes.AddRange outerReturns
 
@@ -2228,11 +3971,12 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
 
     member private this.CheckBody (f: FunctionInfo) (result: Type option) =
         let parameters = f.Parameters |> List.map (fun (name, t) -> newVariable name t false)
-        let scope = List.fold bind emptyScope parameters
+        let scope = List.fold bind { emptyScope () with Functions = f.Locals } parameters
 
         // Another function can be inferred while the body of this one is being checked.
         let outerResult, outerSelf, outerReturns = expectedResult, selfType, returnTypes.ToArray()
-        let outerNames = typeNames
+        let outerNames, outerEnclosing = typeNames, enclosing
+        enclosing <- f.TypeParameters
         expectedResult <- result
         selfType <- f.Owner
         typeNames <- f.TypeNames
@@ -2246,14 +3990,57 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                     let given = parameters |> List.map (fun p -> typed (Read p) p.Type value.Pos)
                     let last = this.ExpectStart scope (snd (List.last target.Parameters)) value
                     typed (CallFunction(target.Id, target.TypeParameters, given @ [ last ])) (this.ResultOf value.Pos target) value.Pos
+                | Missing | InRuntime -> failwith "this function has no body"
 
             parameters, body, returnTypes.ToArray()
         finally
             expectedResult <- outerResult
             selfType <- outerSelf
             typeNames <- outerNames
+            enclosing <- outerEnclosing
             returnTypes.Clear()
             returnTypes.AddRange outerReturns
+
+    /// The type that a body gives, from its value and from the places where it returns.
+    member private _.InferredResult name (body: TypedExpr) (returns: Returned[]) : Type =
+        let common a (t, pos) =
+            match commonType a t with
+            | Some t -> t
+            | None -> fail pos $"{name} returns {typeName t} here, but {typeName a} elsewhere"
+
+        let values =
+            (body.Type, body.Pos)
+            :: [ for r in returns do
+                     match r with
+                     | Value(t, pos) -> t, pos
+                     | _ -> () ]
+
+        let failures =
+            [ for r in returns do
+                  match r with
+                  | Failure(t, _) -> t
+                  | _ -> ()
+              for t, _ in values do
+                  match t with
+                  | Outcome(_, error) -> error
+                  | _ -> () ]
+
+        let successes =
+            values
+            |> List.map (fun (t, pos) ->
+                match t with
+                | Outcome(t, _) -> t, pos
+                | _ -> t, pos)
+
+        let success = List.fold common NeverType successes
+
+        let success =
+            match success with
+            | Optional _ -> success
+            | _ when returns |> Array.exists _.IsNoValue -> optionOf success
+            | _ -> success
+
+        if failures.IsEmpty then success else resultOf success (joinOf failures)
 
     /// The return type of a function, which is inferred from its body if it is not written.
     member private this.ResultOf pos (f: FunctionInfo) : Type =
@@ -2269,44 +4056,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                 try
                     let _, body, returns = this.CheckBody f None
 
-                    let common a (t, pos) =
-                        match commonType a t with
-                        | Some t -> t
-                        | None -> fail pos $"`{f.Name.Text}` returns {typeName t} here, but {typeName a} elsewhere"
-
-                    let values =
-                        (body.Type, body.Pos)
-                        :: [ for r in returns do
-                                 match r with
-                                 | Value(t, pos) -> t, pos
-                                 | _ -> () ]
-
-                    let failures =
-                        [ for r in returns do
-                              match r with
-                              | Failure(t, _) -> t
-                              | _ -> ()
-                          for t, _ in values do
-                              match t with
-                              | Outcome(_, error) -> error
-                              | _ -> () ]
-
-                    let successes =
-                        values
-                        |> List.map (fun (t, pos) ->
-                            match t with
-                            | Outcome(t, _) -> t, pos
-                            | _ -> t, pos)
-
-                    let success = List.fold common NeverType successes
-
-                    let success =
-                        match success with
-                        | Optional _ -> success
-                        | _ when returns |> Array.exists _.IsMissing -> optionOf success
-                        | _ -> success
-
-                    if failures.IsEmpty then success else resultOf success (joinOf failures)
+                    this.InferredResult $"`{f.Name.Text}`" body returns
                 with Failed _ | AlreadyReported as mistake ->
                     report mistake
                     NeverType
@@ -2333,7 +4083,15 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             if f.HasMistakes then
                 None
             else
-                let parameters, body, _ = this.CheckBody f (Some result)
+                // A requirement can have a mistake even if nothing depends on it.
+                for p in f.TypeParameters do this.RequiredOf p |> ignore
+
+                let parameters, body =
+                    match f.Body with
+                    | Missing | InRuntime -> f.Parameters |> List.map (fun (name, t) -> newVariable name t false), None
+                    | _ ->
+                        let parameters, body, _ = this.CheckBody f (Some result)
+                        parameters, Some(markFunctionValue (convert body result))
 
                 Some
                     { Id = f.Id
@@ -2342,15 +4100,22 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                       TypeParameters = f.TypeParameters |> List.choose (function Parameter(id, _) -> Some id | _ -> None)
                       Parameters = parameters
                       Result = result
-                      Body = markFunctionValue (convert body result) }
+                      Body = body }
         with Failed _ | AlreadyReported as mistake ->
             report mistake
             None
 
     // --- Declarations ---
 
+    member private _.LocalFunctions declarations : LocalFunctions =
+        { Declarations = declarations
+          TypeParameters = enclosing
+          TypeNames = typeNames
+          Self = selfType
+          Visible = Map.empty }
+
     /// The functions that a declaration stands for: itself, and one more for each default value.
-    member private this.Signatures (block: ImplementBlock option) (f: Function) : FunctionInfo list =
+    member private this.Signatures (place: Place) (f: Function) : FunctionInfo list =
         match signatures.TryGetValue f with
         | true, infos -> infos
         | _ ->
@@ -2358,17 +4123,27 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                 fail f.Name.Pos $"the parameters of `{f.Name.Text}` depend on the function itself"
 
             try
-                let owner, outerParameters, outerNames =
-                    match block with
-                    | None -> None, [], Map.empty
-                    | Some block ->
+                let owner, outerParameters, outerNames, locals =
+                    match place with
+                    | TopLevel -> None, [], Map.empty, Map.empty
+                    | InBlock block ->
                         let target, parameters, names = this.Target block
-                        Some target, parameters, names
+                        Some target, parameters, names, Map.empty
+                    | InImplementation implementation ->
+                        let target, parameters, names = this.Target implementation.Block
+                        let members = this.MemberTypes implementation
+                        Some target, parameters, Map.fold (fun names name t -> Map.add $"Self.{name}" t names) names members, Map.empty
+                    | InInterface i -> Some i.Self, i.Self :: i.Id.Args, i.TypeNames, Map.empty
+                    | InFunction local -> local.Self, local.TypeParameters, local.TypeNames, local.Visible
 
-                let parameters, names = this.DeclareTypeParams outerNames f.TypeParams
+                let parameters, names = withTypeNames outerNames owner (fun () -> this.DeclareTypeParams outerNames f.TypeParams)
 
-                let found =
-                    withTypeNames names owner (fun () -> this.MakeSignatures owner (outerParameters @ parameters) names f)
+                let found: FunctionInfo list =
+                    withTypeNames names owner (fun () -> this.MakeSignatures place owner (outerParameters @ parameters) names locals f)
+
+                match place with
+                | InInterface i -> for info in found do interfaceOf.Add(info.Id, i)
+                | _ -> ()
 
                 signatures[f] <- found
                 found
@@ -2382,18 +4157,22 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         | None ->
             let parameters, names = this.DeclareTypeParams Map.empty block.TypeParams
             let target = withTypeNames names None (fun () -> this.ResolveVariable block.Target)
-            let found = Dictionary()
-            let ids = parameters |> List.choose (function Parameter(id, _) -> Some id | _ -> None)
-            learn (set ids) found target target
-
-            for p, id in List.zip block.TypeParams ids do
-                if not (found.ContainsKey id) then
-                    fail p.Name.Pos $"`{p.Name.Text}` does not appear in {typeName target}, so a call could not tell what it is"
-
             block.Known <- Some(target, parameters, names)
             block.Known.Value
 
-    member private this.MakeSignatures owner typeParameters names (f: Function) =
+    /// Every type parameter of an anonymous block must follow from the type.
+    member private this.CheckBlock(block: ImplementBlock) =
+        let target, parameters, _ = this.Target block
+        let found = Dictionary()
+        let ids = parameters |> List.map idOf |> set
+        learn ids found target target
+        this.LearnFromRequirements Map.empty ids found
+
+        for p, id in List.zip block.TypeParams (List.map idOf parameters) do
+            if not (found.ContainsKey id) then
+                fail p.Name.Pos $"`{p.Name.Text}` does not appear in {typeName target}, so a call could not tell what it is"
+
+    member private this.MakeSignatures place owner typeParameters names locals (f: Function) =
         let parameters =
             f.Parameters
             |> List.mapi (fun i parameter ->
@@ -2432,7 +4211,11 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             if value.IsSome && nextValue.IsNone then
                 fail next.Pos $"`{next.Text}` needs a default value, because the parameter before it has one"
 
-        let result = f.Result |> Option.map this.ResolveVariable
+        let result =
+            match f.Result, f.Body with
+            | None, None -> Some UnitType
+            | written, _ -> written |> Option.map this.ResolveVariable
+
         let isMethod = (match f.Parameters with SelfParameter _ :: _ -> true | _ -> false)
 
         let rec make parameters body =
@@ -2444,6 +4227,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                   TypeParameters = typeParameters
                   OwnTypeParameters = f.TypeParams.Length
                   TypeNames = names
+                  Locals = locals
                   IsVariadic = (match List.tryLast f.Parameters with Some(Syntax.Parameter(_, true, _, _)) -> true | _ -> false)
                   Parameters = parameters |> List.map (fun (name, t, _) -> name, t)
                   Body = body
@@ -2459,49 +4243,67 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
 
         match f.Body with
         | Some block -> make parameters (Written block)
+        | None when (match place with InInterface _ -> true | _ -> false) -> make parameters Missing
+        | None when coreFunctions.Contains f -> make parameters InRuntime
         | None -> fail f.Name.Pos $"`{f.Name.Text}` has no body"
 
     member private this.FunctionsNamed name : FunctionInfo list =
-        functions[name] |> Seq.toList |> List.collect (this.Signatures None)
+        functions[name] |> Seq.toList |> List.collect (this.Signatures TopLevel)
 
-    /// Whether some `implement` block for a type declares a name. This does not need the parameters.
+    /// Whether some `implement` block or interface gives a type a function with this name.
     member private this.HasMethod t name =
-        match methods.TryGetValue name with
-        | true, list -> list |> Seq.exists (fun (block, _) -> (this.Applies block t).IsSome)
-        | _ -> false
+        (match methods.TryGetValue name with
+         | true, list -> list |> Seq.exists (fun (block, _) -> (this.Applies block t).IsSome)
+         | _ -> false)
+        || (match interfacesWith.TryGetValue name with
+            | true, list ->
+                list
+                |> Seq.exists (fun i ->
+                    i.Functions |> List.exists (fun f -> f.Name.Text = name) && not (this.Matches i.Id.Id t).IsEmpty)
+            | _ -> false)
 
-    /// The type arguments for which an `implement` block belongs to a type, or `None` if there are none.
-    member private this.Applies (block: ImplementBlock) t : (Type * Type) list option =
-        let target, parameters, _ = this.Target block
-        let ids = parameters |> List.choose (function Parameter(id, _) -> Some id | _ -> None)
-        let found = Dictionary()
-        learn (set ids) found target t
-        let args = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
-        let meetsRequirement id = not (comparable.Contains id) || (args.ContainsKey id && hasEquality args[id])
-
-        // The arguments of `List.new()` are still open. The block must leave them open too.
-        let openParameters = this.OpenParameters t
-
-        if substitute args target <> t then None
-        elif not openParameters.IsEmpty && args |> Map.exists (fun id t -> not (List.contains t openParameters)) then None
-        elif openParameters.IsEmpty && not (List.forall meetsRequirement ids) then None
+    /// The type arguments for which an `implement` block belongs to a type, or `None` if there are none. Some can be
+    /// missing if they do not follow from the type.
+    member private this.Applies (block: ImplementBlock) t : Map<int, Type> option =
+        if not (searches.Add((block, t))) then
+            None
         else
-            parameters
-            |> List.choose (function
-                | Parameter(id, _) as p when not (List.contains args[id] openParameters) -> Some(p, args[id])
-                | _ -> None)
-            |> Some
 
-    member private this.MethodsOf t name : Candidate list =
+        try
+            let target, parameters, _ = this.Target block
+            let ids = parameters |> List.map idOf |> set
+            let found = Dictionary()
+            learn ids found target t
+            let solved () = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
+
+            // The arguments of `List.new()` are still open. The block must leave them open too.
+            let openParameters = this.OpenParameters t
+
+            if substitute (solved ()) target <> t then
+                None
+            elif not openParameters.IsEmpty then
+                if found.Values |> Seq.exists (fun t -> not (List.contains t openParameters)) then None
+                else solved () |> Map.filter (fun _ t -> not (List.contains t openParameters)) |> Some
+            else
+                this.LearnFromRequirements Map.empty ids found
+                let args = solved ()
+                if this.MeetsRequirements(ids, args) then Some args else None
+        finally
+            searches.Remove((block, t)) |> ignore
+
+    /// The functions with a name that a type gets from blocks without an interface.
+    member private this.BlockMethodsOf t name : Candidate list =
         match methods.TryGetValue name with
         | true, list ->
             [ for block, f in list do
                   match this.Applies block t with
                   | Some bound ->
-                      for info in this.Signatures (Some block) f do
-                          { Info = info; Given = []; Bound = bound }
+                      for info in this.Signatures (InBlock block) f do
+                          { Info = info; Given = []; Bound = bound; Open = [] }
                   | None -> () ]
         | _ -> []
+
+    member private this.MethodsOf t name : Candidate list = this.BlockMethodsOf t name @ this.InterfaceCandidates t name
 
     member private _.RequireDistinct(infos: FunctionInfo list) =
         for i, info in List.indexed infos do
@@ -2517,11 +4319,11 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
 
                 f.Owner |> Option.map (substitute args), f.Parameters |> List.map (snd >> substitute args)
 
-            if infos |> List.take i |> List.exists (fun other -> types other = types info) then
+            if infos |> List.take i |> List.exists (fun other -> other.Name.Text = info.Name.Text && types other = types info) then
                 let types = info.Parameters |> List.map (snd >> typeName) |> String.concat ", "
                 fail info.Name.Pos $"there are two functions `{info.Name.Text}({types})`"
 
-    member private this.DeclareName(item: Item) =
+    member private this.DeclareName isCore (item: Item) =
         match item.Annotations with
         | a :: _ -> unsupported a.Name.Pos $"`@{a.Name.Text}`"
         | [] -> ()
@@ -2530,13 +4332,20 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
             if (numberType name.Text).IsSome || List.contains name.Text [ "bool"; "char"; "string"; "Never" ] then
                 fail name.Pos $"`{name.Text}` is a built-in type"
 
-            if types.ContainsKey name.Text || aliases.ContainsKey name.Text then
+            if types.ContainsKey name.Text || aliases.ContainsKey name.Text || interfaces.ContainsKey name.Text then
                 fail name.Pos $"`{name.Text}` is already declared"
 
         let declareType (name: Name) (typeParams: TypeParam list) make =
             checkTypeName name
             let parameters, _ = this.DeclareTypeParams Map.empty typeParams
-            types.Add(name.Text, make { Id = newId (); Name = name.Text; Args = parameters })
+
+            let id =
+                match name.Text with
+                | "Option" when isCore -> optionId
+                | "Result" when isCore -> resultId
+                | _ -> newId ()
+
+            types.Add(name.Text, make { Id = id; Name = name.Text; Args = parameters })
             typePositions.Add(name.Text, name.Pos)
 
         match item.Declaration with
@@ -2564,6 +4373,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         | FunctionItem f ->
             if not (functions.ContainsKey f.Name.Text) then functions[f.Name.Text] <- ResizeArray()
             functions[f.Name.Text].Add f
+            if isCore then coreFunctions.Add f |> ignore
         | Implement(typeParams, None, target, Members members) ->
             let block = { TypeParams = typeParams; Target = target; Known = None }
 
@@ -2574,7 +4384,8 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                     methods[f.Name.Text].Add((block, f))
                 | FunctionMember(a :: _, _, _) -> unsupported a.Name.Pos $"`@{a.Name.Text}`"
                 | TypeMember(name, _, _) -> fail name.Pos "a member type is only allowed in the implementation of an interface"
-        | Implement(_, Some { Kind = PathType([ { Text = "Equal" } ], []) }, _, Automatic) -> ()
+        // These are declared after every name is known.
+        | Implement(_, Some _, _, _) -> ()
         | Module _ -> unsupported item.Pos "nested modules"
         | TypeAlias(name, typeParams, t) ->
             checkTypeName name
@@ -2583,8 +4394,43 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                 if not p.Requires.IsEmpty then unsupported p.Name.Pos "requirements in a type alias"
 
             aliases.Add(name.Text, (typeParams, t))
-        | Interface _ -> unsupported item.Pos "interfaces"
-        | Implement _ -> unsupported item.Pos "this `implement` block"
+        | Interface(name, typeParams, members) ->
+            checkTypeName name
+            let self = Parameter(newId (), "Self")
+            let parameters, names = withTypeNames Map.empty (Some self) (fun () -> this.DeclareTypeParams Map.empty typeParams)
+            let id = { Id = newId (); Name = name.Text; Args = parameters }
+            requirements.Add(idOf self, lazy [ { Interface = id; Members = [] } ])
+
+            let i =
+                { Id = id
+                  Name = name
+                  Self = self
+                  TypeNames = names
+                  Members =
+                    members
+                    |> List.choose (function
+                        | TypeMember(name, required, t) ->
+                            if t.IsSome then fail name.Pos "an interface only names a member type. Each implementation states which type it is"
+                            Some(name, required)
+                        | _ -> None)
+                  Functions = members |> List.choose (function FunctionMember(_, _, f) -> Some f | _ -> None) }
+
+            for m in members do
+                match m with
+                | FunctionMember(a :: _, _, _) -> unsupported a.Name.Pos $"`@{a.Name.Text}`"
+                | _ -> ()
+
+            for name, group in i.Members |> List.map fst |> List.groupBy _.Text do
+                if group.Length > 1 then fail group[1].Pos $"there are two member types `{name}`"
+
+            interfaces.Add(name.Text, i)
+            interfacesById.Add(id.Id, i)
+            implementations.Add(id.Id, ResizeArray())
+
+            for name in (i.Members |> List.map (fun (name, _) -> name.Text)) @ (i.Functions |> List.map _.Name.Text) |> List.distinct do
+                if not (interfacesWith.ContainsKey name) then interfacesWith[name] <- ResizeArray()
+                interfacesWith[name].Add i
+        | Implement(_, None, _, _) -> unsupported item.Pos "this `implement` block"
         | Extern _ | ExternUnion _ -> unsupported item.Pos "`extern`"
         | ElidedItem -> fail item.Pos "`...` is only allowed in documentation"
 
@@ -2700,27 +4546,13 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         let check names owner index (layout: FieldLayout list) =
             for f, value in List.zip layout fieldDefaults[(owner, index)] do
                 match value with
-                | Some value -> withTypeNames names None (fun () -> this.Expect emptyScope f.Type value |> ignore)
+                | Some value -> withTypeNames names None (fun () -> this.Expect (emptyScope ()) f.Type value |> ignore)
                 | None -> ()
 
         match declared with
         | StructDeclaration(id, _, _) -> check (this.TypeNamesOf id) id.Id 0 (layouts.Struct id)
         | EnumDeclaration(id, _, _) ->
             (layouts.Enum id) |> List.iteri (fun i v -> if v.HasNames then check (this.TypeNamesOf id) id.Id i v.Fields)
-
-    member private this.CheckEquality(block: ImplementBlock) =
-        let target = block.Target
-        let resolved, _, _ = this.Target block
-
-        let fields =
-            match resolved with
-            | NamedStruct id -> (layouts.Struct id)
-            | NamedEnum id -> (layouts.Enum id) |> List.collect _.Fields
-            | t -> fail target.Pos $"{typeName t} already implements `Equal`"
-
-        match fields |> List.tryFind (fun f -> not (hasEquality f.Type)) with
-        | Some f -> fail target.Pos $"`Equal` cannot be automatic here, because the type of `{f.Name}` ({typeName f.Type}) does not implement it"
-        | None -> ()
 
     member this.Run() : Result<TypedProgram, Diagnostic list> =
         /// Reports the mistakes of each item, and goes on with the next one.
@@ -2734,23 +4566,29 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         let isClean () = errors.Count = 0
         let failed () = Error(errors |> Seq.sortBy _.Pos |> Seq.toList)
 
-        // Every program contains these two enums.
-        let name text : Name = { Text = text; Pos = 0 }
-        let typeParam text : TypeParam = { Name = name text; Requires = [] }
-        let variant text payload : EnumVariant = { Name = name text; Payload = payload }
-        let contents text = TuplePayload [ { Kind = PathType([ name text ], []); Pos = 0 } ]
-
-        let declareEnum (id: int) text parameters variants =
-            let parameters = List.map typeParam parameters
-            let args, _ = this.DeclareTypeParams Map.empty parameters
-            types.Add(text, EnumDeclaration({ Id = id; Name = text; Args = args }, parameters, variants))
-            withEquality.Add(id, args |> List.map (fun _ -> true))
-
-        declareEnum optionId "Option" [ "T" ] [ variant "Some" (contents "T"); variant "None" NoPayload ]
-        declareEnum resultId "Result" [ "T"; "E" ] [ variant "Ok" (contents "T"); variant "Err" (contents "E") ]
-
         // Each step needs the results of the ones before it, for every declaration of the file.
-        forEach items this.DeclareName
+        forEach coreItems (this.DeclareName true)
+        forEach items (this.DeclareName false)
+        let items = coreItems @ items
+
+        forEach items (fun item ->
+            match item.Declaration with
+            | Implement(typeParams, Some written, target, body) ->
+                let implementation =
+                    { Block = { TypeParams = typeParams; Target = target; Known = None }
+                      Interface = written
+                      Body = body
+                      Bound = None
+                      MemberTypes = None
+                      Functions = None }
+
+                match written.Kind with
+                | PathType([ name ], _) when interfaces.ContainsKey name.Text -> implementations[interfaces[name.Text].Id.Id].Add implementation
+                // This reports what is wrong.
+                | FunctionType _ -> fail written.Pos "only functions and closures implement a function type"
+                | _ -> this.ResolveBound written |> ignore
+            | _ -> ())
+
         if isClean () then forEach types.Values this.Layout
 
         if isClean () then
@@ -2769,34 +4607,26 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                     | EnumDeclaration _ -> ())
 
         if isClean () then
-            let equalities =
-                items
-                |> List.choose (fun item ->
-                    match item.Declaration with
-                    | Implement(typeParams, Some _, target, _) -> Some { TypeParams = typeParams; Target = target; Known = None }
-                    | _ -> None)
+            let all = [ for list in implementations.Values do yield! list ]
+            forEach requirements.Values (fun bounds -> bounds.Value |> ignore)
 
-            forEach equalities (fun block ->
-                match this.Target block with
-                | (NamedStruct id | NamedEnum id), parameters, _ ->
-                    if id.Args <> parameters then
-                        unsupported block.Target.Pos "an implementation of `Equal` for only some type arguments"
+            for i in interfaces.Values do
+                forEach i.Members (fun (name, _) -> this.RequiredOf(MemberOf(i.Self, i.Id, name.Text)) |> ignore)
+                forEach [ i ] (fun i -> i.Functions |> List.collect (this.Signatures(InInterface i)) |> this.RequireDistinct)
 
-                    let needed = parameters |> List.map (function Parameter(id, _) -> comparable.Contains id | _ -> false)
+            forEach all (fun implementation -> this.BoundOf implementation |> ignore)
+            knowsImplementations <- true
+            if isClean () then forEach uses this.CheckUse
+            if isClean () then forEach all this.CheckImplementation
 
-                    if not (withEquality.TryAdd(id.Id, needed)) then
-                        fail block.Target.Pos $"`{id.Name}` implements `Equal` twice"
-                | _ -> ())
-
-            forEach equalities this.CheckEquality
-
+        if isClean () then
             forEach items (fun item ->
                 match item.Declaration with
                 | FunctionItem f ->
-                    if types.ContainsKey f.Name.Text || aliases.ContainsKey f.Name.Text || globals.ContainsKey f.Name.Text then
+                    if types.ContainsKey f.Name.Text || aliases.ContainsKey f.Name.Text || globals.ContainsKey f.Name.Text || interfaces.ContainsKey f.Name.Text then
                         fail f.Name.Pos $"`{f.Name.Text}` is already declared"
 
-                | Global(_, NameBinding name, _, _) when types.ContainsKey name.Text ->
+                | Global(_, NameBinding name, _, _) when types.ContainsKey name.Text || interfaces.ContainsKey name.Text ->
                     fail name.Pos $"`{name.Text}` is already declared"
                 | _ -> ())
 
@@ -2804,6 +4634,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
 
             forEach methods (fun entry ->
                 for block, _ in entry.Value do
+                    this.CheckBlock block
                     let t, _, _ = this.Target block
 
                     match t with
@@ -2811,7 +4642,7 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
                         fail (snd entry.Value[0]).Name.Pos $"`{id.Name}` already has a variant `{entry.Key}`"
                     | _ -> ()
 
-                entry.Value |> Seq.toList |> List.collect (fun (block, f) -> this.Signatures (Some block) f) |> this.RequireDistinct)
+                entry.Value |> Seq.toList |> List.collect (fun (block, f) -> this.Signatures (InBlock block) f) |> this.RequireDistinct)
 
             forEach aliases (fun entry ->
                 let parameters, _ = entry.Value
@@ -2831,25 +4662,39 @@ type private Checker(items: Item list, options: Options, lineOf: Pos -> int) as 
         else
             forEach types.Values this.CheckDefaults
             let globals = globals.Values |> Seq.toList |> List.map (fun g -> this.Global g.Name.Pos g)
-            for id in Seq.toList infos.Keys do
-                this.CheckedFunction id |> ignore
+            let mutable unchecked = Seq.toList infos.Keys
+
+            // A body can contain functions of its own.
+            while not unchecked.IsEmpty do
+                let count = infos.Count
+                for id in unchecked do this.CheckedFunction id |> ignore
+                unchecked <- infos.Keys |> Seq.skip count |> Seq.toList
 
             let main = (this.FunctionsNamed "main").Head
+            let pos = main.Name.Pos
+            let run = typed (CallFunction(main.Id, [], [])) (defaultArg main.Result NeverType) pos
 
-            match main.Result with
-            | Some(UnitType | NeverType) | None -> ()
-            | Some(Outcome((UnitType | NeverType), (IntegerType _ | FloatingType _ | BoolType | CharType | StringType))) -> ()
-            | Some(Outcome((UnitType | NeverType), error)) ->
-                forEach [ main ] (fun main -> unsupported main.Name.Pos $"a `main` that can fail with {typeName error}")
-            | Some t ->
-                report (Failed { Pos = main.Name.Pos; Message = $"`main` returns {typeName t}, but it must return nothing or a Result<(), E>" })
+            let start =
+                match main.Result with
+                | Some(Outcome((UnitType | NeverType) as t, error)) ->
+                    if not (isBuiltIn "Display" error) then
+                        report (Failed { Pos = pos; Message = $"`main` can fail with {typeName error}, which does not implement `Display`" })
+
+                    let finish = (this.FunctionsNamed "core_finish").Head
+                    typed (CallFunction(finish.Id, [ t; error ], [ run ])) i32Type pos
+                | Some(UnitType | NeverType) | None -> run
+                | Some t ->
+                    report (Failed { Pos = pos; Message = $"`main` returns {typeName t}, but it must return nothing or a Result<(), E>" })
+                    run
 
             if isClean () then
-                let whole = [ for entry in infos do if entry.Value.TypeParameters.IsEmpty then entry.Key ]
-                instances.Program(whole, globals, layouts, main.Id) |> Result.mapError List.singleton
+                try
+                    instances.Program(globals, layouts, start) |> Result.mapError List.singleton
+                with Failed d ->
+                    Error [ d ]
             else
                 failed ()
 
-/// `lineOf` gives the line of a position.
-let check (options: Options) lineOf (items: Item list) : Result<TypedProgram, Diagnostic list> =
-    Checker(items, options, lineOf).Run()
+/// `coreItems` are the declarations of `core.cat`, and `lineOf` gives the line of a position.
+let check (options: Options) lineOf (coreItems: Item list) (items: Item list) : Result<TypedProgram, Diagnostic list> =
+    Checker(coreItems, items, options, lineOf).Run()
