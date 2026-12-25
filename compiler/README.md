@@ -1,0 +1,58 @@
+# The CatLang Compiler
+
+`catc` turns a CatLang program into C, and Clang turns that into an executable. It is written in F#, and needs the .NET 10 SDK and Clang.
+
+```text
+dotnet build compiler -c Release
+dotnet compiler/bin/Release/net10.0/catc.dll run tests/1-basics/hello.cat
+```
+
+Run `catc` without arguments for its other commands and options. The environment variable `CATC_CLANG` selects a different Clang.
+
+## Stages
+
+The compiler grows in stages. Each one ends with programs that run. The parser accepts the whole language already, and the type checker reports a feature of a later stage as "not supported yet".
+
+| Stage | Features | Done when |
+| --- | --- | --- |
+| 1. Basics (done) | functions, numbers, `bool`, `string` literals, `let` and `var`, blocks, `if`, `while`, `for` over ranges, conversions, runtime checks, `print` | small programs that compute and print run |
+| 2. Data | structs, tuples, enums, `match`, `if let`, `char`, overloading, default values of parameters, global variables, evaluation during compilation | a program can model a game's state |
+| 3. Memory | pointers, `const`, methods, embedding, arrays, slices, the functions of `string`, `defer`, `uninit` | a program can change data in place |
+| 4. Generics | type parameters, `Option`, `Result`, `?` `!` `??`, `errdefer`, `as`, type joins | errors work as specified |
+| 5. Interfaces | named interfaces, operators, automatic implementations, closures, iterators, `dyn`, formatted literals, specialization | `for` works over any type |
+| 6. Whole programs | modules, `private`, libraries, `extern "C"`, annotations, allocators | a program can open a raylib window |
+| 7. Standard library | `std`, written in CatLang | both programs in `examples/` run |
+
+## Source files
+
+They are listed in the order in which they run.
+
+| File | Purpose |
+| --- | --- |
+| `Syntax.fs` | the syntax tree |
+| `Lexer.fs` | text to tokens, including the rules for line ends |
+| `Combinators.fs` | parser combinators that work on tokens, and recovery after a mistake |
+| `Parser.fs` | tokens to the syntax tree, with the rules of [grammar.md](../docs/grammar.md) |
+| `Typed.fs` | the checked program |
+| `Checker.fs` | the syntax tree to the checked program |
+| `EmitC.fs` | the checked program to C |
+| `Program.fs` | the command line |
+| `runtime/runtime.c` | C code that is part of every program |
+
+## Tests
+
+```text
+python tools/run_tests.py            all tests
+python tools/run_tests.py loops      the tests with "loops" in their path
+```
+
+A test is a CatLang program in `tests/`, in the folder of the stage that it belongs to. Its comments say what must happen:
+
+| Comment | Meaning |
+| --- | --- |
+| `//> 42` | the program prints this line |
+| `// error: is fixed` | the compiler reports a mistake on this line, with this text in the message |
+| `// stops: division by zero` | the program stops on this line, with this text in the message |
+| `// options: --check-overflow` | extra options for the compiler, on the first line of the file |
+
+A program with mistakes must have exactly the ones in its comments. Every other program runs in a debug build and in a release build. The tests also parse `examples/` and the code blocks in `docs/`.

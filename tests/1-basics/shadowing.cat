@@ -1,0 +1,13 @@
+import std.{print}
+
+fn main() {
+    let x = 1
+    let x = x + 1
+    {
+        let x = "inner"
+        print(x)     //> inner
+    }
+    print(x)         //> 2
+    for x in 7..8 { print(x) }  //> 7
+    print(x)         //> 2
+}

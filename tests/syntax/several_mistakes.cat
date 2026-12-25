@@ -1,0 +1,15 @@
+fn first() {
+    let a = 1 let b = 2        // error: unexpected let
+    if (a) go()                // error: unexpected go
+    let c = 3
+}
+
+fn second() {
+    let fn = 1                 // error: unexpected fn
+    match a { case .A => y = 1 }  // error: unexpected =
+}
+
+let d = [1, 2
+}                              // error: unexpected }
+
+fn third() { let = 5 }         // error: unexpected =

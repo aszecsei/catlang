@@ -1,0 +1,10 @@
+import std.{print}
+
+fn nothing(u: ()) -> () { u }
+
+fn main() {
+    let u = nothing(())
+    print(u == ())          //> true
+    if true { return }
+    print("not reached")
+}

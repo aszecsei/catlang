@@ -1,0 +1,3 @@
+fn main() {
+    print("hello")             // error: `print` is not in scope. Add `import std.{print}`
+}

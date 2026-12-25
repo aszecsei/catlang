@@ -1,0 +1,18 @@
+import std.{print}
+
+fn main() {
+    print(1.0)                      //> 1.0
+    print(0.1 + 0.2)                //> 0.3
+    let exact: f64 = 0.1
+    print(exact + 0.2)              //> 0.30000000000000004
+    print(1.0 / 3.0)                //> 0.33333334
+    print(-0.001)                   //> -0.001
+    print(123456.75)                //> 123456.75
+    print(1.0e20)                   //> 1.0e20
+    print(1.5e-10)                  //> 1.5e-10
+    print(1.0 / 0.0)                //> inf
+    let nothing = 0.0 / 0.0
+    print(nothing)                  //> nan
+    print(nothing == nothing)       //> false
+    print(nothing != nothing)       //> true
+}

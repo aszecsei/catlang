@@ -1,0 +1,13 @@
+import std
+
+fn main() {
+    let name = "Tom"
+    std.print(name == "Tom")             //> true
+    std.print(name != "Tom")             //> false
+    std.print("tab\tquote\"slash\\")     //> tab	quote"slash\
+    std.print("\u{1F431} caf\u{E9} ??/") //> 🐱 café ??/
+    std.print_part("a")
+    std.print_part(1)
+    std.print_part(true)
+    std.print("")                        //> a1true
+}

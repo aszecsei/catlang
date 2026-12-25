@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>catc</AssemblyName>
+    <RootNamespace>CatLang</RootNamespace>
+    <!-- A match that forgets a case is an error. -->
+    <WarningsAsErrors>FS0025</WarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <TieredPGO>false</TieredPGO>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="src/Syntax.fs" />
+    <Compile Include="src/Lexer.fs" />
+    <Compile Include="src/Combinators.fs" />
+    <Compile Include="src/Parser.fs" />
+    <Compile Include="src/Typed.fs" />
+    <Compile Include="src/Checker.fs" />
+    <Compile Include="src/EmitC.fs" />
+    <Compile Include="src/Program.fs" />
+    <EmbeddedResource Include="runtime/runtime.c" LogicalName="runtime.c" />
+  </ItemGroup>
+
+</Project>

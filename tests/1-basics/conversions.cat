@@ -1,0 +1,23 @@
+import std.{print}
+
+fn half(x: f64) -> f64 { x / 2.0 }
+
+fn main() {
+    let small: u8 = 200
+    let big: i32 = small
+    print(big + small)              //> 400
+    print(half(big))                //> 100.0
+    print(i32(small) + small)       //> 400
+    print(small + small)            //> 144
+    print(f32(big) / 3.0)           //> 66.666664
+
+    print(u8.wrap(300))             //> 44
+    print(i8.wrap(200))             //> -56
+    print(u32.wrap(-1))             //> 4294967295
+    print(big as! u8)               //> 200
+    print(-2.9 as! i32)             //> -2
+    let length: usize = small
+    print(u64(length) + 1)          //> 201
+    let size: i64 = 255
+    print(size as! u8)              //> 255
+}

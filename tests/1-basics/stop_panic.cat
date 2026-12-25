@@ -1,0 +1,5 @@
+fn check(level: i32) -> i32 {
+    if level < 10 { level } else { panic("there is no such level") }  // stops: there is no such level
+}
+
+fn main() { _ = check(check(3) + 10) }

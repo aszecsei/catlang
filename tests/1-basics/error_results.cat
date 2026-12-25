@@ -1,0 +1,13 @@
+fn missing() -> i32 { }                        // error: expected i32, but this is ()
+
+fn endless(n: i32) { if n == 0 { 0 } else { endless(n - 1) } }  // error: the return type of `endless` depends on itself
+
+fn mixed(b: bool) {
+    if b { return "text" }                     // error: `mixed` returns string here, but i32 elsewhere
+    5
+}
+
+fn main() {
+    _ = missing() + mixed(true)
+    _ = endless(1)
+}

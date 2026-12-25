@@ -1,0 +1,6 @@
+fn main() {
+    break                      // error: `break` is only allowed inside a loop
+    outer: while true { }
+    while true { break outer } // error: there is no enclosing loop with the label `outer`
+    for i in 0.0..1.0 { _ = i }  // error: a range needs integers, but these are f32
+}

@@ -1,0 +1,4 @@
+fn main() {
+    let big = 300
+    _ = big as! u8           // stops: the value does not fit in u8
+}

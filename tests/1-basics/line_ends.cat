@@ -1,0 +1,14 @@
+import std.{print}
+
+fn main() {
+    let total = 10 -
+        3
+    print(total)            //> 7
+    let both = total > 5
+        && total < 10
+    print(both)             //> true
+    let sum = (1
+        + 2)
+    print(sum); print(sum)  //> 3
+    //> 3
+}

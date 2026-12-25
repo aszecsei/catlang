@@ -1,0 +1,7 @@
+fn main() {
+    let a = "no end            // error: this string does not end
+    let b = 'ab'               // error: a character literal holds exactly one character
+    let c = 12abc              // error: a number cannot be followed directly by a letter
+    let d = "\q"               // error: unknown escape sequence
+    let e = 0x                 // error: this number has no digits
+}

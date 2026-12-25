@@ -1,0 +1,5 @@
+fn main() {
+    assert(1 + 1 == 2, "arithmetic works")
+    debug_assert(true, "so does this")
+    assert(1 > 2, "one is not more than two")  // stops: one is not more than two
+}

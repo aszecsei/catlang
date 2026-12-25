@@ -1,0 +1,8 @@
+fn main() {
+    let speed = 5
+    speed = 6                  // error: `speed` is fixed
+    for i in 0..3 { i += 1 }   // error: `i` is fixed
+    step(1)
+}
+
+fn step(n: i32) { n = 2 }      // error: `n` is fixed

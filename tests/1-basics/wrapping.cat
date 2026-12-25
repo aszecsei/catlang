@@ -1,0 +1,28 @@
+import std.{print}
+
+fn main() {
+    var ammo: u8 = 0
+    ammo -= 1
+    print(ammo)               //> 255
+
+    var small: i8 = 127
+    small += 1
+    print(small)              //> -128
+
+    var big: i32 = 2147483647
+    big += 1
+    print(big)                //> -2147483648
+
+    let square: u16 = 65535
+    print(square * square)    //> 1
+
+    let least: i32 = -2147483648
+    print(-least)             //> -2147483648
+    print(least / -1)         //> -2147483648
+    print(least % -1)         //> 0
+
+    let hash: u32 = 4000000000
+    print(hash *% 3)          //> 3410065408
+    let long: i64 = -9223372036854775808
+    print(long -% 1)          //> 9223372036854775807
+}

@@ -1,0 +1,9 @@
+// options: --check-overflow
+import std.{print}
+
+fn main() {
+    var n: i32 = 2147483647
+    print(n +% 1)            //> -2147483648
+    print(unchecked { n + 1 } == n +% 1)  //> true
+    n += 1                   // stops: integer overflow
+}

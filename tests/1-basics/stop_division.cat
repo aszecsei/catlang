@@ -1,0 +1,8 @@
+import std.{print}
+
+fn main() {
+    let zero = 0
+    print("before")          //> before
+    print(1 / zero)          // stops: integer division by zero
+    print("after")
+}

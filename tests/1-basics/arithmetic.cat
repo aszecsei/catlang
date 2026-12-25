@@ -1,0 +1,20 @@
+import std.{print}
+
+fn main() {
+    print(7 + 3 * 2)          //> 13
+    print((7 + 3) * 2)        //> 20
+    print(7 / 2)              //> 3
+    print(-7 / 2)             //> -3
+    print(-7 % 3)             //> -1
+    print(7.0 / 2.0)          //> 3.5
+    print(7.5 % 2.0)          //> 1.5
+    print(0b1100 & 0b1010)    //> 8
+    print(0b1100 | 0b1010)    //> 14
+    print(0b1100 ^ 0b1010)    //> 6
+    print(~0)                 //> -1
+    print(1 << 10)            //> 1024
+    print(-16 >> 2)           //> -4
+    print(0xFF)               //> 255
+    print(1_000_000)          //> 1000000
+    print(6 & 3 == 2)         //> true
+}

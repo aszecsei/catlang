@@ -1,0 +1,16 @@
+import std.{print}
+
+fn main() {
+    let one: u32 = 1
+    let far = 40
+    print(one << 31)        //> 2147483648
+    print(one << far)       //> 0
+    print(one >> far)       //> 0
+    print(-8 >> far)        //> -1
+    print(one << -1)        //> 0
+    var bits: u8 = 0b1111_0000
+    bits <<= 2
+    print(bits)             //> 192
+    bits >>= 6
+    print(bits)             //> 3
+}

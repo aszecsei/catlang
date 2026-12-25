@@ -1,0 +1,11 @@
+fn five() -> i32 { 5 }
+
+fn main() {
+    let base = 10
+    five()                     // error: the value of this statement (i32) is not used
+    let wrong = base
+        - 3                    // error: the value of this statement (i32) is not used
+    if true { five() }         // error: the value of this statement (i32) is not used
+    while false { wrong }      // error: the value of this statement (i32) is not used
+    _ = five()
+}

@@ -1,0 +1,22 @@
+import std.{print}
+
+fn f(x: i32) -> i32 { x }
+
+fn main() {
+    let a: u8 = 300            // error: 300 does not fit in u8
+    let b: i32 = "text"        // error: expected i32, but this is string
+    let big = 1000
+    let c: u8 = big            // error: expected u8, but this is i32
+    let d: f32 = big           // error: Write `f32(...)` to round it
+    print(u8(big))             // error: i32 might not fit in u8
+    let e: u32 = 5
+    print(big + e)             // error: `+` cannot combine i32 and u32
+    print(f("x"))              // error: expected i32, but this is string
+    print(f(1, 2))             // error: `f` takes 1 argument, but this call has 2
+    if big { }                 // error: expected bool, but this is i32
+    print("a" < "b")           // error: values of type string have no order
+    print("a" + "b")           // error: `+` does not apply to string
+    print(-e)                  // error: u32 has no negative values
+    let g = if true { 1 } else { "one" }  // error: the branches of this `if` have different types
+    print(big + a + b + c + d + g)
+}

@@ -1,0 +1,27 @@
+import std.{print}
+
+fn say(text: string, value: i32) -> i32 {
+    print(text)
+    value
+}
+
+fn sum(a: i32, b: i32, c: i32) -> i32 { a + b + c }
+
+fn is_true(text: string) -> bool {
+    print(text)
+    true
+}
+
+fn main() {
+    print(sum(say("a", 1), say("b", 2), say("c", 3)))
+    //> a
+    //> b
+    //> c
+    //> 6
+
+    var x = 1
+    print(x + { x = 10; x } + x)       //> 21
+
+    _ = is_true("left") || is_true("not reached")    //> left
+    _ = !is_true("left") && is_true("not reached")   //> left
+}

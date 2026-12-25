@@ -1,0 +1,11 @@
+import std.{print}
+
+fn main() {
+    print(missing)             // error: there is no variable `missing`
+    absent()                   // error: there is no function `absent`
+    let x: Cat = 5             // error: there is no type `Cat`
+    print(x)
+    print(_)                   // error: `_` is not a variable
+    { let inner = 1; print(inner) }
+    print(inner)               // error: there is no variable `inner`
+}

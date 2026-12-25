@@ -244,6 +244,13 @@ A [cast](#casts) from a floating-point type to an integer type drops the fractio
 
 A numeric literal takes the type that its context requires. A literal that the type cannot represent, such as `300` for a `u8`, is a compile error.
 
+An integer literal can also stand for a floating-point value, if the type represents it exactly:
+
+```
+let x: f32 = 1            // 1.0
+let y: f32 = 16777217     // error: the nearest f32 is 16777216
+```
+
 If the context does not require a type, an integer literal has the type `i32` and a floating-point literal has the type `f32`:
 
 ```
@@ -875,6 +882,8 @@ interface Writer { fn write(self: *Self, text: string) }
 interface Hash { fn hash(self: *const Self, hasher: dyn Hasher) }
 interface Hasher { fn write_bytes(self: *Self, bytes: []const u8) }
 ```
+
+A floating-point number is written with the fewest digits that identify it among the values of its type, and always with a `.`. Very large and very small numbers have an exponent: `1.0`, `0.1`, `1.0e20`.
 
 For example, an implementation of `Display` can use a formatted literal:
 
@@ -1818,6 +1827,16 @@ A pointer cast checks only what the table shows. It cannot check that the memory
 
 `offset` and `slice_from` are not checked. The arithmetic operators do not work on pointers.
 
+### Evaluation Order
+
+The parts of an expression are evaluated from left to right: the left operand of an operator before the right one, and the arguments of a call in the order in which they are written.
+
+```
+draw(next_id(), next_id())  // the first argument gets the first id
+```
+
+`&&`, `||`, and `??` evaluate their right operand only if it is needed.
+
 ### Operators
 
 An arithmetic operator on a type that is not a built-in numeric type is shorthand for a method call. Each such operator has an interface, and a type supports the operator by implementing that interface. The interfaces are `Add` (`+`), `Sub` (`-`), `Mul` (`*`), `Div` (`/`), and `Rem` (`%`). The type parameter of each is the type of the other operand, and its member type `Result` is the type of the result.
@@ -1840,6 +1859,21 @@ let next = position.add(velocity.mul(dt))
 A type can implement the interface of an operator several times, for different types of the other operand. The operand types select the implementation, as they do for any [overloaded function](#function-overloading).
 
 A program cannot define new operators, or change what an operator does for the built-in numeric types. The operators `&&`, `||`, `??`, and assignment have no interfaces, because they control what is evaluated or stored. The one exception is assignment to an element, such as `x[key] = value` (see [Indexing](#indexing)). `a += b` means `a = a + b`, and the other compound assignments follow the same pattern.
+
+#### Negation and Shifts
+
+`-x` is a compile error if the type of `x` is unsigned, because the result could not be negative.
+
+The right operand of `<<` and `>>` can have any integer type, and the result has the type of the left operand. A shift by at least as many bits as the type has moves every bit out. The result is then 0, or -1 if a negative number is shifted to the right:
+
+```
+let one: u32 = 1
+one << 31    // 2147483648
+one << 32    // 0
+-8 >> 40     // -1
+```
+
+A negative number as the right operand counts as a shift by more bits than the type has.
 
 #### Precedence
 
@@ -1974,7 +2008,7 @@ The checked operations are:
 - integer division by zero
 - integer overflow, only if the program is compiled with `--check-overflow` (see [Integer Overflow](#integer-overflow))
 
-When a failed check stops the program, deferred statements do not run, because the state of the program can no longer be trusted.
+A program that is stopped in this way ends with the exit code 2. When a failed check stops the program, deferred statements do not run, because the state of the program can no longer be trusted.
 
 #### Stopping the Program
 
@@ -2406,6 +2440,18 @@ An index outside a list is almost always a bug, while a key that is missing from
 Assignment to a missing key adds it, because the program has asked for the value to be stored. The cost is that `=` after `[]` can be a function call, which can allocate memory.
 
 A type that supports both meanings follows the rule for overloaded functions. A ban on such types would be a separate rule, and would reject a generic type such as `OrderedMap<K, V>` because of the one key type that is ambiguous. The cost is that the conflict is found where `[]` is used, not where the type is defined.
+
+### Evaluation from left to right
+
+A fixed order means that a program does the same thing with every compiler and in every build. C leaves the order open so that compilers can choose a faster one, but this seldom matters for speed, and the resulting bugs are hard to find.
+
+### Shifts by too many bits
+
+Processors disagree about a shift by more bits than the type has, and C leaves it undefined. In CatLang, one large shift gives the same result as several small ones. The cost is a check for a shift by an amount that is not known during compilation.
+
+### An exit code for stopped programs
+
+A failure that `main` returns is an ordinary result, and a failed check is a bug. The exit codes 1 and 2 let a script tell them apart.
 
 ### Strings as views
 

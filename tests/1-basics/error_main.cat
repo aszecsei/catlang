@@ -1,0 +1,1 @@
+fn main() { 5 }                // error: `main` returns i32, but it must return nothing

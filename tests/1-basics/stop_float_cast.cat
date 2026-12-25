@@ -1,0 +1,7 @@
+import std.{print}
+
+fn main() {
+    let edge: f64 = 2147483647.9
+    print(edge as! i32)      //> 2147483647
+    print((edge + 1.0) as! i32)  // stops: the value does not fit in i32
+}

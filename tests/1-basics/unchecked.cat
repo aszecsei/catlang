@@ -1,0 +1,6 @@
+import std.{print}
+
+fn main() {
+    let d = 5
+    print(unchecked { 100 / d })   //> 20
+}
