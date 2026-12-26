@@ -27,7 +27,7 @@ These modules are possible later additions to `std`:
 
 | Module | Contents |
 | --- | --- |
-| `std.terminal` | reading single keys in a terminal, including the arrow keys, without waiting for Enter. Its [design](#terminal) has started |
+| `std.terminal` | reading single keys in a terminal without waiting for Enter, and drawing on its screen. Its [design](#terminal) has started |
 | `std.crypto` | secure random numbers |
 
 ## Conventions
@@ -540,7 +540,7 @@ The specification describes how to write [code for some platforms](spec.md#platf
 
 ## Terminal
 
-The module `std.terminal` is for programs that react to single keys in a terminal, such as a menu, an editor, or a game without a window. It is still being designed, and is not implemented yet.
+The module `std.terminal` is for programs that react to single keys and draw on the whole screen of a terminal, such as a menu, an editor, or a game without a window. It is still being designed, and is not implemented yet.
 
 ### Opening the terminal
 
@@ -575,7 +575,7 @@ defer terminal.close()
 - Only one `Terminal` can be open at a time. Opening a second one is a bug, and stops the program.
 - Ctrl+C still ends the program.
 
-The settings belong to the terminal and not to the program, so they would stay changed after the program has ended. The library therefore also restores them when the program ends without `close`, such as after a failed check or Ctrl+C. It cannot do so if the system ends the program by force.
+The settings belong to the terminal and not to the program, so they would stay changed after the program has ended. The same is true of the style, the cursor, and the text that was on the screen before. `close` restores all of them. The library also does so when the program ends without `close`, such as after a failed check or Ctrl+C. It cannot do so if the system ends the program by force.
 
 ### Reading keys
 
@@ -677,6 +677,42 @@ while let event = terminal.try_read_key()? {
 ```
 
 If the user changes to another window while a key is held, its release might never arrive.
+
+### Drawing
+
+```
+struct Style { ... }  // colors, bold, underlined, and reversed
+
+implement Terminal {
+    fn size(self: *const Self) -> Result<(usize, usize), IoError>  // columns and rows
+
+    fn clear(self: *Self)
+    fn move_to(self: *Self, column: usize, row: usize)
+    fn set_style(self: *Self, style: Style)
+    fn show_cursor(self: *Self, is_visible: bool)
+    fn write(self: *Self, value: dyn const Display)
+
+    fn flush(self: *Self) -> Result<(), IoError>
+}
+```
+
+The column and the row of the top left corner are 0. `write` starts at the cursor, uses the style that was set last, and moves the cursor to the end of the text.
+
+These functions only collect what they do. `flush` sends all of it to the terminal at once, so the user never sees a half-drawn screen:
+
+```
+terminal.clear()
+terminal.move_to(10, 5)
+terminal.set_style(Style { color: .Red, is_bold: true })
+terminal.write(f"Score {score}")
+terminal.flush()?
+```
+
+`read_key` calls `flush` before it waits, so a program that waits for a key after drawing does not need to. `try_read_key` does not.
+
+`print` does not know about the collected output, so its text can appear in the wrong place. While a terminal is open, a program uses `write` instead.
+
+The library does not remember what is on the screen. One that does, and that sends only the changes, can be built on these functions.
 
 ## Numbers
 
