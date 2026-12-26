@@ -1,0 +1,13 @@
+interface Named { fn name(self: *const Self) -> string }
+interface Widget: Named {}
+struct Button {}
+implement Named for Button { fn name(self: *const Self) -> string { "b" } }
+implement Widget for Button {}
+
+fn main() {
+    var button = Button {}
+    var widget: dyn Widget = &button
+    let direct: dyn Named = widget   // error: expected dyn Named
+    let named: dyn Named = &widget
+    _ = named.name()
+}

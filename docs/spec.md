@@ -1274,6 +1274,14 @@ A function that takes another `Self` or returns one, such as `Comparable.compare
 
 A `dyn` value can also call the functions of every interface that its interface [requires](#required-interfaces), and implements these interfaces under the same condition. `dyn Widget` implements `Widget` only if this condition is true for everything that `Widget` requires. The type must know every member type, so an interface such as `interface Reader: Iterator` cannot be used with `dyn`, but `interface Reader: Iterator<Item = u8>` can.
 
+A `dyn` value does not convert directly to the `dyn` type of a required interface, because its table is for its own interface. A reference to the `dyn` value converts, since the value implements the required interface. The new value then refers to the variable that holds the first one, so that variable must stay alive:
+
+```
+let widget: dyn Widget = &button
+let named: dyn Named = widget   // error
+let named: dyn Named = &widget  // allowed: each call goes through both tables
+```
+
 An interface name without `dyn` is not the type of a value. It can only state a requirement on a type parameter.
 
 ### Option
