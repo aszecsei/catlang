@@ -1,0 +1,20 @@
+// Random numbers that nobody can predict. docs/std.md describes this module.
+
+import random.{RandomSource}
+
+@link("cat_system")
+extern "C" {
+    private fn cat_sys_secure_random(result: *u64) -> bool
+}
+
+/// Every number comes from the operating system, so there is nothing to store.
+struct SecureRandom {}
+
+implement RandomSource for SecureRandom {
+    fn next_bits(self: *Self) -> u64 {
+        var result: u64 = 0
+        // Weaker numbers would be a danger that nobody notices.
+        if !cat_sys_secure_random(&result) { panic("the system has no secure random numbers") }
+        result
+    }
+}

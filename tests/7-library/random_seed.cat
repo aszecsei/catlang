@@ -1,0 +1,67 @@
+// The numbers for a seed are the same on every platform and in every version of the library. Never change this output.
+import std.{Random, RandomNumber, print}
+
+fn show<T: RandomNumber + Display>(seed: u64, values: Range<T>) {
+    var rng = Random.from_seed(seed)
+    print(f"{rng.range(values)} {rng.range(values)} {rng.range(values)}")
+}
+
+fn main() {
+    show(1, i8(-100)..100)
+    show(2, i16(-30000)..=30000)
+    show(3, -5..=5)
+    show(4, i64.MIN..=i64.MAX)
+    show(5, u8(0)..=255)
+    show(6, u16(10)..20)
+    show(7, u32(0)..4000000000)
+    show(8, u64(1)..=0xFFFFFFFFFFFFFFFF)
+    show(9, usize(0)..1000)
+
+    var rng = Random.from_seed(1234)
+    print(f"{rng.float()} {rng.float()} {rng.float()}")
+    print(f"{rng.chance(0.5)} {rng.chance(0.5)} {rng.chance(0.5)} {rng.chance(0.5)}")
+    var letters = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+    print(f"{rng.pick(letters[..])!}{rng.pick(letters[..])!}{rng.pick(letters[..])!}")
+    rng.shuffle(letters[..])
+    for letter in letters { print(letter) }
+    print(rng.range(0..1000000))
+
+    var bytes: [11]u8 = default()
+    rng = Random.from_seed(0)
+    rng.fill(bytes[..])
+    // The first eight are the parts of 11091344671253066420, starting with the lowest.
+    for byte in bytes { print(byte) }
+
+    //> 57 22 0
+    //> 12397 -19395 -12530
+    //> 5 -1 5
+    //> -4363891673084970477 7591394964634960684 -1044694409984318850
+    //> 105 220 174
+    //> 11 13 10
+    //> 2828475994 2334782674 2492639638
+    //> 15145412344303851200 11155022229840642351 11038533911251709959
+    //> 840 785 767
+    //> 0.045582116 0.8428688 0.69090044
+    //> false true false true
+    //> aga
+    //> a
+    //> d
+    //> g
+    //> b
+    //> c
+    //> f
+    //> h
+    //> e
+    //> 40015
+    //> 180
+    //> 242
+    //> 117
+    //> 203
+    //> 54
+    //> 95
+    //> 236
+    //> 153
+    //> 42
+    //> 69
+    //> 86
+}

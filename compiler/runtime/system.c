@@ -54,6 +54,14 @@ uint64_t cat_sys_random(void) {
     return (uint64_t)high << 32 | low;
 }
 
+/* False if the system cannot provide secure numbers. */
+bool cat_sys_secure_random(uint64_t *result) {
+    unsigned low, high;
+    if (rand_s(&low) != 0 || rand_s(&high) != 0) return false;
+    *result = (uint64_t)high << 32 | low;
+    return true;
+}
+
 static FILE *cat_open(const char *path, bool is_for_writing) {
     int length = MultiByteToWideChar(65001 /* CP_UTF8 */, 0, path, -1, NULL, 0);
     wchar_t *wide = malloc((length + 1) * sizeof(wchar_t));
@@ -132,6 +140,7 @@ const uint8_t *cat_sys_argument(size_t index) {
 #else
 
 #include <pthread.h>
+#include <sys/random.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -187,6 +196,9 @@ uint64_t cat_sys_random(void) {
     }
     return result;
 }
+
+/* False if the system cannot provide secure numbers. */
+bool cat_sys_secure_random(uint64_t *result) { return getentropy(result, sizeof *result) == 0; }
 
 static FILE *cat_open(const char *path, bool is_for_writing) { return fopen(path, is_for_writing ? "wb" : "rb"); }
 

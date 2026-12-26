@@ -17,18 +17,12 @@ The library covers what programs of any kind need:
 | System | files, printing, reading input, command-line arguments, time, the platform |
 | Terminal | reading single keys without waiting for Enter, and drawing on the whole screen |
 | Threads | threads and locks |
-| Numbers | math functions, random numbers, `OrderedFloat` |
+| Numbers | math functions, random numbers, secure random numbers, `OrderedFloat` |
 | C | names for the types of C |
 
 Vectors, matrices, quaternions, and colors are not part of `std`. A second library that is provided with the language contains them, so that game libraries can share these types, and programs that do not need them do not depend on them. It has its [own document](math.md).
 
 Windows, graphics, sound, and input are left to other libraries, because they change quickly and differ between platforms.
-
-This module is a possible later addition to `std`:
-
-| Module | Contents |
-| --- | --- |
-| `std.crypto` | [secure random numbers](#secure-random-numbers). They are designed, but not implemented yet |
 
 ## Conventions
 
@@ -829,6 +823,7 @@ if let enemy = rng.pick(enemies.items()) { taunt(enemy) }
 | `rng.chance(p)` | `true` with the probability `p` |
 | `rng.pick(items)` | a copy of one element, or `.None` if there are no elements |
 | `rng.shuffle(items)` | nothing; it changes the order of the elements |
+| `rng.fill(bytes)` | nothing; it replaces every byte with a random one |
 
 `range` works for every type that implements the interface `RandomNumber`, which are the integers. A range without any numbers, such as `5..5`, stops the program.
 
@@ -839,8 +834,6 @@ A copy of a `Random` gives the same numbers as the original, so a function that 
 `Random` is not suitable for passwords, keys, or anything else that must not be guessed. [`SecureRandom`](#secure-random-numbers) is for that.
 
 #### Other generators
-
-This section is a design, and is not implemented yet.
 
 A generator only has to provide random bits. Every type that does so has the functions above, except for `from_seed` and `from_system`:
 
@@ -874,8 +867,6 @@ fn deal<R: RandomSource>(rng: *R, deck: *List<Card>) { rng.shuffle(deck.items())
 ```
 
 ### Secure random numbers
-
-This section is a design, and is not implemented yet.
 
 The module `std.crypto` contains a generator whose numbers nobody can predict, for keys, passwords, invitation codes, or a fair card game:
 

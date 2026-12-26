@@ -4,6 +4,7 @@
 // from `std`.
 
 export import c
+export import crypto
 export import platform
 export import terminal
 export import output.{stdout, stderr, print, print_part, print_error}
@@ -15,7 +16,7 @@ export import arena.{Arena}
 export import pool.{Pool, Handle, PoolIter, PoolRefIter, PoolConstRefIter, PoolEntries, PoolConstEntries}
 export import text.{Lines, Split, StringBuilder}
 export import math.{min, max, clamp, lerp, OrderedFloat}
-export import random.{Random, RandomNumber}
+export import random.{Random, RandomNumber, RandomSource}
 export import system.{
     Args, args, program_path, Instant, Duration, sleep, unix_time, IoError, read_file, write_file,
     read_line, read_char, read_input

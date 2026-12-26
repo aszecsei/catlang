@@ -1,0 +1,44 @@
+import std.{RandomSource, print}
+import std.crypto.{SecureRandom}
+
+/// A generator of the program, which has the same functions.
+struct Counter { value: u64 }
+implement RandomSource for Counter {
+    fn next_bits(self: *Self) -> u64 {
+        self.value += 1
+        self.value
+    }
+}
+
+fn roll<R: RandomSource>(rng: *R) -> i32 { rng.range(1..=6) }
+
+fn main() {
+    var counter = Counter { value: 11 }
+    let items = [7, 8, 9]
+    print(f"{roll(&counter)} {roll(&counter)} {counter.pick(items[..])!}")  //> 1 2 9
+
+    var secure = SecureRandom {}
+    var copy = secure
+    print(secure.next_bits() == copy.next_bits())  //> false
+
+    var counts: [6]i32 = default()
+    for _ in 0..6000 { counts[(roll(&secure) - 1) as! usize] += 1 }
+    var failures = 0
+    // A fair die fails this less than once in a billion runs.
+    for n in counts { if n < 800 || n > 1200 { failures += 1 } }
+    print(failures)                           //> 0
+
+    // Every byte is replaced, also at the end. It is practically impossible that one is 0 in all 20 attempts.
+    var seen: [13]u8 = default()
+    for _ in 0..20 {
+        var token: [13]u8 = default()
+        secure.fill(token[..])
+        for i in 0..token.len() { seen[i] = seen[i] | token[i] }
+    }
+    print(seen[..].iter().any(byte => byte == 0))  //> false
+    secure.fill(seen[..0])
+
+    var cards = [1, 2, 3, 4, 5]
+    secure.shuffle(cards[..])
+    print(cards[..].iter().fold(0, (sum, card) => sum + card))  //> 15
+}
