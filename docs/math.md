@@ -150,14 +150,20 @@ let aim = Vec2.from_angle(90.0.to_radians())  // points along the y axis
 A matrix describes how to move, turn, and scale points:
 
 ```
+@layout(c) struct Mat3<T> { x: Vec3<T>, y: Vec3<T>, z: Vec3<T> }
 @layout(c) struct Mat4<T> { x: Vec4<T>, y: Vec4<T>, z: Vec4<T>, w: Vec4<T> }
 ```
 
-Each field is a column. The columns `x`, `y`, and `z` are the results for the three axes, and `w` is the result for the origin.
+| Type | Short name for `f32` | Used for |
+| --- | --- | --- |
+| `Mat3` | `Mat3f` | moving, turning, and scaling in 2D. Turning and scaling in 3D |
+| `Mat4` | `Mat4f` | moving, turning, and scaling in 3D. Projections |
+
+Each field is a column. The last column of a matrix that moves points is the result for the origin, and the other columns are the results for the axes.
 
 ### Multiplication
 
-Here `m` and `n` are matrices, and `v` is a vector:
+Here `m` and `n` are matrices of the same size, and `v` is a vector with as many components as `m` has columns:
 
 | Expression | Result |
 | --- | --- |
@@ -174,13 +180,13 @@ Unlike for vectors, `*` does not work on each component.
 
 ### Points and directions
 
-A `Mat4` has four columns, but positions and directions are usually a `Vec3`. These functions apply a matrix to one. Each gives a `Vec3`:
+A matrix that moves points has one column more than the points have components. These functions apply a `Mat4` to a `Vec3`, or a `Mat3` to a `Vec2`. The result has the same type as the argument:
 
 | Function | Meaning |
 | --- | --- |
 | `m.transform_point(p)` | moves, turns, and scales a point, such as a position |
 | `m.transform_direction(d)` | turns and scales a direction, such as a velocity, but does not move it |
-| `m.project_point(p)` | the same as `transform_point`, and then divides by the fourth component |
+| `m.project_point(p)` | the same as `transform_point`, and then divides by the fourth component. Only for a `Mat4` |
 
 ```
 let muzzle = model.transform_point(Vec3 { x: 0.0, y: 0.0, z: 2.0 })
@@ -189,7 +195,7 @@ let aim = model.transform_direction(Vec3 { x: 0.0, y: 0.0, z: 1.0 }).normalize()
 
 Use `project_point` for a matrix with a perspective projection. Other matrices do not change the fourth component of a point, which is 1. A point at the same depth as the camera has the fourth component 0, so its result is not a usable position.
 
-`m * p` is a compile error if `p` is a `Vec3`, because it does not say which of these is meant. A program that needs all four components can add the last one itself, as 1 for a point and 0 for a direction:
+A `Mat4` multiplied by a `Vec3` is a compile error, and so is a `Mat3` multiplied by a `Vec2`, because `*` does not say which of these is meant. A program that needs all components of the result can add the last one itself, as 1 for a point and 0 for a direction:
 
 ```
 let clip = projection * view * position.extend(1.0)
@@ -197,7 +203,7 @@ let clip = projection * view * position.extend(1.0)
 
 ### Matrices in shaders
 
-A matrix is stored column by column. GLSL and HLSL read matrices in this order by default, so a program can give them a matrix without changing it:
+A matrix is stored column by column. GLSL and HLSL read matrices in this order by default, so a program can give them a `Mat4f` without changing it:
 
 | Language | `m * v` in a shader |
 | --- | --- |
@@ -205,6 +211,8 @@ A matrix is stored column by column. GLSL and HLSL read matrices in this order b
 | HLSL | `mul(m, v)` |
 
 An HLSL shader that uses `mul(v, m)` needs the transposed matrix. The same is true of a C library that stores its matrices row by row.
+
+A `Mat3f` has no space between its columns. In uniform and constant buffers, GLSL and HLSL usually start each column at a multiple of 16 bytes, so a program should put a `Mat4f` there instead.
 
 ## Rationale
 
@@ -228,4 +236,8 @@ OpenGL, GLSL, and most texts about mathematics write `m * v`, so formulas can be
 
 ### Points and directions have their own functions
 
-A matrix moves points but not directions, and a `Vec3` can be either. If `m * p` always treated a `Vec3` as a point, a direction would silently get a wrong result that depends on the position of the object. The cost is that the functions have longer names than an operator.
+A matrix moves points but not directions, and a vector can be either. If `m * p` always treated a `Vec3` as a point, a direction would silently get a wrong result that depends on the position of the object. The cost is that the functions have longer names than an operator.
+
+### No `Mat2`
+
+A `Mat2` can turn and scale in 2D, but not move. The operators and `rotate` of `Vec2` cover most of these uses, and a `Mat3` covers the rest. It can be added later without changing existing programs.
