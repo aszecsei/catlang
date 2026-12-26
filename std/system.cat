@@ -1,8 +1,10 @@
-// Command-line arguments, time, and files.
+// Command-line arguments, time, files, and input.
 
 import list.{List}
 import math.{min}
 import text
+import text.{StringBuilder}
+import threads.{Mutex}
 
 // The compiler adds the file runtime/system.c to a program that uses one of these.
 @link("cat_system")
@@ -17,6 +19,7 @@ extern "C" {
     private fn cat_sys_write(file: *(), bytes: *const u8, size: usize) -> i32
     private fn cat_sys_close(file: *()) -> i32
     private fn cat_sys_error_kind(code: i32) -> i32
+    private fn cat_sys_read_input(buffer: *u8, size: usize, count: *usize) -> i32
 }
 
 // --- Command-line arguments ---
@@ -152,4 +155,115 @@ fn write_file(path: string, bytes: []const u8) -> Result<(), IoError> {
     let written = cat_sys_write(file, bytes.ptr(), bytes.len())
     let closed = cat_sys_close(file)
     check_io(if written != 0 { written } else { closed })
+}
+
+// --- Input ---
+
+// Every function uses this buffer, so that a program can mix them.
+private global var input: [4096]u8 = default()
+private global var input_start: usize = 0
+private global var input_end: usize = 0
+private global var input_lock = Mutex.init()
+
+private let LINE_FEED: u8 = 10
+private let CARRIAGE_RETURN: u8 = 13
+
+/// Whether there is another byte. This waits for one if the buffer is empty.
+private fn has_input() -> Result<bool, IoError> {
+    if input_start == input_end {
+        input_start = 0
+        input_end = 0
+        check_io(cat_sys_read_input(&input[0], input.len(), &input_end))?
+    }
+    input_start < input_end
+}
+
+/// The next character, and how many bytes it has. There must be a byte in the buffer.
+private fn next_char() -> Result<(char, usize), IoError> {
+    var bytes: [4]u8 = default()
+    bytes[0] = input[input_start]
+    input_start += 1
+    let size: usize = match bytes[0] {
+        case 0xC2..=0xDF => 2
+        case 0xE0..=0xEF => 3
+        case 0xF0..=0xF4 => 4
+        default => 1
+    }
+    var count: usize = 1
+    while count < size && has_input()? && input[input_start] & 0xC0 == 0x80 {
+        bytes[count] = input[input_start]
+        input_start += 1
+        count += 1
+    }
+    let text = string.from_utf8(bytes[..count]) ?? "\u{FFFD}"
+    var chars = text.chars()
+    (chars.next()!, count)
+}
+
+fn read_line(line: *StringBuilder) -> Result<?string, IoError> {
+    input_lock.lock()
+    defer input_lock.unlock()
+
+    line.clear()
+    if !has_input()? { return .None }
+
+    // It is a part of the line only if no line feed follows it.
+    var has_return = false
+    while has_input()? {
+        if input[input_start] == LINE_FEED {
+            input_start += 1
+            return line.text()
+        }
+        if has_return { line.write("\u{D}") }
+
+        let waiting: []const u8 = input[input_start..input_end]
+        var length: usize = 0
+        while length < waiting.len() && waiting[length] != LINE_FEED { length += 1 }
+        has_return = waiting[length - 1] == CARRIAGE_RETURN
+        let count = if has_return { length - 1 } else { length }
+
+        if let text = string.from_utf8(waiting[..count]) {
+            line.write(text)
+            input_start += count
+        } else {
+            var done: usize = 0
+            while done < count {
+                let (c, size) = next_char()?
+                c.display(line)
+                done += size
+            }
+        }
+        if has_return { input_start += 1 }
+    }
+    if has_return { line.write("\u{D}") }
+    line.text()
+}
+
+fn read_char() -> Result<?char, IoError> {
+    input_lock.lock()
+    defer input_lock.unlock()
+
+    if !has_input()? { return .None }
+    let (c, _) = next_char()?
+    if c == '\u{D}' && has_input()? && input[input_start] == LINE_FEED {
+        input_start += 1
+        return '\n'
+    }
+    c
+}
+
+fn read_input(a: dyn Allocator = default()) -> Result<[]u8, IoError> {
+    input_lock.lock()
+    defer input_lock.unlock()
+
+    var bytes = List<u8>.init()
+    defer bytes.free()
+    while has_input()? {
+        for i in input_start..input_end { bytes.push(input[i]) }
+        input_start = input_end
+    }
+
+    let result = a.create_slice_uninit<u8>(bytes.len())
+    for i in 0..bytes.len() { result[i] = bytes[i] }
+    result
 }

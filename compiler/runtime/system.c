@@ -19,6 +19,9 @@ __declspec(dllimport) int __stdcall MultiByteToWideChar(unsigned, unsigned long,
 __declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned, unsigned long, const wchar_t *, int, char *, int, const char *, int *);
 __declspec(dllimport) wchar_t *__stdcall GetCommandLineW(void);
 __declspec(dllimport) wchar_t **__stdcall CommandLineToArgvW(const wchar_t *, int *);
+__declspec(dllimport) void *__stdcall GetStdHandle(unsigned long);
+__declspec(dllimport) int __stdcall GetConsoleMode(void *, unsigned long *);
+__declspec(dllimport) int __stdcall ReadConsoleW(void *, void *, unsigned long, unsigned long *, void *);
 errno_t rand_s(unsigned *);
 
 static void cat_wait(uint32_t *address, uint32_t old) { WaitOnAddress(address, &old, sizeof old, 0xFFFFFFFF); }
@@ -62,6 +65,34 @@ static FILE *cat_open(const char *path, bool is_for_writing) {
     free(wide);
     errno = error;
     return file;
+}
+
+/* Reads some bytes, and waits until there are any. `count` is 0 at the end of the input. */
+static int32_t cat_read_input(uint8_t *buffer, size_t size, size_t *count) {
+    void *console = GetStdHandle((unsigned long)-10);
+    unsigned long mode;
+    if (!GetConsoleMode(console, &mode)) {
+        _setmode(0, _O_BINARY);
+        int result = _read(0, buffer, size > 65536 ? 65536 : (unsigned)size);
+        if (result < 0) return errno ? errno : EIO;
+        *count = result;
+        return 0;
+    }
+    /* A console gives UTF-16. The first half of a character can come without the second one. */
+    static wchar_t half;
+    wchar_t wide[1024];
+    while (!*count) {
+        unsigned long start = half != 0, length = 0;
+        if (start) wide[0] = half;
+        half = 0;
+        if (!ReadConsoleW(console, wide + start, (size / 3 < 1024 ? size / 3 : 1024) - start, &length, NULL)) return EIO;
+        /* Ctrl+Z at the start of a line ends the input. */
+        if (!length || wide[start] == 26) return 0;
+        length += start;
+        if (wide[length - 1] >= 0xD800 && wide[length - 1] < 0xDC00) half = wide[--length];
+        if (length) *count = WideCharToMultiByte(65001, 0, wide, length, (char *)buffer, (int)size, NULL, NULL);
+    }
+    return 0;
 }
 
 typedef struct {
@@ -116,6 +147,15 @@ static void cat_wait(uint32_t *address, uint32_t old) { syscall(SYS_futex, addre
 static void cat_wake_one(uint32_t *address) { syscall(SYS_futex, address, FUTEX_WAKE_PRIVATE, 1); }
 static void cat_wake_all(uint32_t *address) { syscall(SYS_futex, address, FUTEX_WAKE_PRIVATE, INT32_MAX); }
 #endif
+
+/* Reads some bytes, and waits until there are any. `count` is 0 at the end of the input. */
+static int32_t cat_read_input(uint8_t *buffer, size_t size, size_t *count) {
+    ssize_t result;
+    do result = read(0, buffer, size); while (result < 0 && errno == EINTR);
+    if (result < 0) return errno;
+    *count = result;
+    return 0;
+}
 
 static uint32_t cat_thread_id(void) {
     static uint32_t last;
@@ -229,4 +269,11 @@ void cat_sys_mutex_lock(uint32_t *state, uint32_t *owner) {
 void cat_sys_mutex_unlock(uint32_t *state, uint32_t *owner) {
     __atomic_store_n(owner, 0, __ATOMIC_RELAXED);
     if (__atomic_exchange_n(state, 0, __ATOMIC_RELEASE) == 2) cat_wake_one(state);
+}
+
+int32_t cat_sys_read_input(uint8_t *buffer, size_t size, size_t *count) {
+    /* A question has to be visible before the program waits for the answer. */
+    fflush(stdout);
+    *count = 0;
+    return cat_read_input(buffer, size, count);
 }

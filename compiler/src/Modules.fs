@@ -113,7 +113,7 @@ let private builtInFunctions = set [ "size_of"; "align_of"; "slice_from"; "panic
 
 /// Names of the standard library, for a hint if the program uses one without an import.
 let private stdNames =
-    [ "print"; "print_part"; "print_error"; "stdout"; "stderr"; "args"; "read_file"; "write_file"; "sleep"
+    [ "print"; "print_part"; "print_error"; "stdout"; "stderr"; "args"; "read_line"; "read_char"; "read_input"; "read_file"; "write_file"; "sleep"
       "min"; "max"; "clamp"; "lerp"; "List"; "HashMap"; "HashSet"; "Arena"; "Pool"; "Handle"; "StringBuilder"
       "Random"; "OrderedFloat"; "Instant"; "Duration"; "Mutex"; "Thread"; "Condition"; "IoError" ]
 

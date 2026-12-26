@@ -1,0 +1,17 @@
+import std.{IoError, StringBuilder, print, read_line}
+
+//< one
+//< two\r\
+
+fn main() -> Result<(), IoError> {
+    var line = StringBuilder.init()
+    defer line.free()
+    var count: usize = 0
+    while let text = read_line(&line)? {
+        count += text.bytes().len()
+        print(text.trim())
+    }
+    //> one
+    //> two
+    print(count)                              //> 7
+}

@@ -3,6 +3,8 @@
 Comments in a program say what must happen:
 
     //> text             the program prints this line; they are compared in order
+    //< text             the program receives this line as input. It can contain escapes, such as `\\xC3`, and a line that
+                         ends with `\\` has no line end
     // error: text       the compiler reports a mistake on this line that contains the text
     // warning: text     the compiler reports a warning on this line that contains the text
     // stops: text       the program stops at this line, with a message that contains the text
@@ -33,8 +35,8 @@ CATC = ROOT / "compiler/bin/Release/net10.0/catc.dll"
 SECONDS = 60
 
 
-def run(*args):
-    done = subprocess.run([str(a) for a in args], capture_output=True, timeout=SECONDS, stdin=subprocess.DEVNULL)
+def run(*args, given=b""):
+    done = subprocess.run([str(a) for a in args], capture_output=True, timeout=SECONDS, input=given)
     return done.returncode, done.stdout.decode("utf-8"), done.stderr.decode("utf-8", "replace")
 
 
@@ -43,6 +45,16 @@ def marked(files, mark):
     pattern = re.compile(r"//\s?" + re.escape(mark) + r" ?(.*)$")
     return [((name, i), m[1].rstrip())
             for name, lines in files for i, line in enumerate(lines, 1) if (m := pattern.search(line))]
+
+
+def input_from(lines):
+    """The bytes that the `//<` comments stand for."""
+    given = b""
+    for _, text in marked(lines, "<"):
+        has_end = not text.endswith("\\")
+        text = text if has_end else text[:-1]
+        given += text.encode("utf-8").decode("unicode_escape").encode("latin-1") + (b"\n" if has_end else b"")
+    return given
 
 
 def place(line):
@@ -77,8 +89,8 @@ def check_errors(path, options, errors, warnings):
     return problems
 
 
-def check_run(path, options, printed, stops, fails, warnings, leaks=()):
-    code, stdout, stderr = run("dotnet", CATC, "run", path, *options)
+def check_run(path, options, given, printed, stops, fails, warnings, leaks=()):
+    code, stdout, stderr = run("dotnet", CATC, "run", path, *options, given=given)
     problems = compare_reports("warning", stderr, warnings)
     # The rest of the output is from the program. A warning also shows its line and a marker.
     stderr = re.sub(r"^.*?:\d+:\d+: warning: .*\r?\n.*\r?\n.*\r?\n", "", stderr, flags=re.M)
@@ -126,10 +138,11 @@ def check(path, lines, options, errors):
             return check_errors(path, options, errors, warnings)
         printed, stops, fails = marked(lines, ">"), marked(lines, "stops:"), marked(lines, "fails:")
         debug_stops, leaks = marked(lines, "debug stops:"), marked(lines, "leaks:")
-        problems = [f"debug build: {problem}" for problem in check_run(path, options, printed, stops or debug_stops, fails, warnings, leaks)]
+        given = input_from(lines)
+        problems = [f"debug build: {problem}" for problem in check_run(path, options, given, printed, stops or debug_stops, fails, warnings, leaks)]
         # What a release build does after a mistake that only a debug build detects is undefined.
         if not debug_stops:
-            problems += [f"release build: {problem}" for problem in check_run(path, ["--release"] + options, printed, stops, fails, warnings)]
+            problems += [f"release build: {problem}" for problem in check_run(path, ["--release"] + options, given, printed, stops, fails, warnings)]
         return problems
     except subprocess.TimeoutExpired:
         return [f"took longer than {SECONDS} seconds"]

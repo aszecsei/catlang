@@ -1,0 +1,36 @@
+import std.{IoError, StringBuilder, print, read_char, read_input, read_line}
+
+//< Tom
+//< caf\xC3\xA9\r
+//<
+//< a\rb\r\r
+//< bad \xFF\xC3 \xE2\x82
+//< x\xE2\x82\xAC\r
+//< \xC3(
+//< rest \xFF
+//< end\
+
+fn main() -> Result<(), IoError> {
+    var line = StringBuilder.init()
+    defer line.free()
+
+    print(read_line(&line)?)                  //> Some(Tom)
+    print(read_line(&line)?)                  //> Some(café)
+    print(line.text() == "café")              //> true
+    print(read_line(&line)?)                  //> Some()
+    print((read_line(&line)?)! == "a\u{D}b\u{D}")  //> true
+    print((read_line(&line)?)! == "bad \u{FFFD}\u{FFFD} \u{FFFD}")  //> true
+
+    print(read_char()?)                       //> Some(x)
+    print(read_char()?)                       //> Some(€)
+    print(read_char()? == '\n')               //> true
+    print(read_char()? == '\u{FFFD}')         //> true
+    print(read_line(&line)?)                  //> Some(()
+
+    let bytes = read_input()?
+    let a: dyn Allocator = default()
+    defer a.free_slice(bytes)
+    print(f"{bytes.len()} {bytes[5]}")        //> 10 255
+    print(read_line(&line)?)                  //> None
+    print(read_char()?)                       //> None
+}

@@ -73,6 +73,7 @@ A test is a CatLang program in `tests/`, in the folder of the stage that it belo
 | Comment | Meaning |
 | --- | --- |
 | `//> 42` | the program prints this line |
+| `//< 42` | the program receives this line as input. It can contain escapes such as `\xC3`, and has no line end if it ends with `\` |
 | `// error: is fixed` | the compiler reports a mistake on this line, with this text in the message |
 | `// warning: could also be` | the compiler reports a warning on this line, with this text in the message |
 | `// stops: division by zero` | the program stops on this line, with this text in the message |
