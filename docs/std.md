@@ -758,7 +758,10 @@ implement Terminal {
 
 A menu needs only `.Buttons`, and an editor `.Drags`. `.Everything` sends an event for every character that the mouse crosses, so it is for programs that show what is under the mouse. Each call replaces the choice of the one before, and `.Nothing` lets the user select text again. Closing the terminal turns the reports off, as does every other end of the program that restores the terminal.
 
-`report_mouse` does not tell whether it worked, because a terminal does not always say whether it supports a mouse. A program therefore offers keys for the same actions.
+The mouse is best as a convenience, next to keys that can do everything important:
+
+- Some terminals have no mouse support, and `report_mouse` cannot tell, because a terminal does not always say so.
+- Over a slow connection, the code for a mouse event can arrive in parts. The library then does not recognize it, and the rest of it can appear as typed characters.
 
 ### Drawing
 
