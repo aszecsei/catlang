@@ -839,7 +839,7 @@ implement<T> List<T> { ... }
 
 Every type parameter is declared in this way. Any other name in a type refers to an existing type, so a misspelled name is a compile error.
 
-The compiler checks a generic definition once, on its own, using only the requirements it declares. A use of the definition with a type that does not meet those requirements is an error at the point of use.
+Except for a [type alias](#type-aliases), the compiler checks a generic definition once, on its own, using only the requirements it declares. A use of the definition with a type that does not meet those requirements is an error at the point of use.
 
 The compiler makes a separate copy of a generic function for each combination of type arguments that the program uses. Functions that the copy calls through its interface requirements are therefore known during compilation, and can be inlined.
 
@@ -853,12 +853,21 @@ A shared copy finds the functions of an interface in a table, as a `dyn` value d
 
 ```
 type Position = (f32, f32)
-type Counts<T: Hash + Equal> = HashMap<T, u32>
+type Counts<T> = HashMap<T, u32>
 ```
 
 An alias is not a new type. A `Position` is a `(f32, f32)`, so each can be used where the other is expected. An alias cannot refer to itself.
 
-An alias with type parameters is a [generic definition](#generics), so it states what it requires of them. `type Counts<T> = HashMap<T, u32>` is a compile error, because `HashMap` needs more of `T` than the alias does.
+An alias with type parameters accepts any type arguments that its meaning accepts. Unlike other [generic definitions](#generics), it does not have to state what it requires of them. An alias can still state requirements, for its readers or to accept fewer types. A type argument that does not fit is an error where the program uses the alias:
+
+```
+let a = Counts<string>.init()
+let b = Counts<f32>.init()  // error: f32 does not implement Hash
+```
+
+A function or a struct that uses an alias has to state its own requirements, as in `fn total<T: Hash + Equal>(counts: *const Counts<T>)`.
+
+If the meaning is wrong for every type argument, such as `HashMap<f32, T>`, the declaration of the alias is an error.
 
 ### Interfaces
 
@@ -2661,6 +2670,10 @@ Whether a program has a value or a pointer to it seldom matters to a reader who 
 Separate copies give the fastest code, and make the cost of generic code predictable. If the compiler chose between separate and shared copies on its own, performance would depend on a decision that is not visible in the code. The cost is larger programs and longer compile times, so a function can request a shared copy with an annotation.
 
 This differs from `dyn`, which allows values of different types to be used together. A shared copy still works with one type at a time.
+
+### Aliases without requirements
+
+The body of a function is hidden from its callers, so the signature has to state what the function needs. Otherwise, a change in the body could cause errors in other modules. The fields of a struct are visible, but its `implement` blocks can be in other places, and they need to know what its type parameters can do. An alias has neither problem. It defines nothing new, and its meaning is in the same line, so a requirement would only repeat it. The cost is an exception to the rule for generic definitions.
 
 ### Annotations and keywords
 

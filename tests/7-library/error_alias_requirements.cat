@@ -1,8 +1,15 @@
 import std.{HashMap, List}
 
-type Counts<T: Hash + Equal> = HashMap<T, i32>
+type Counts<T> = HashMap<T, i32>
+type Groups<T> = List<Counts<T>>
+type Lists<T> = HashMap<List<T>, i32>
+type Shown<T: Display> = ?T
 struct NoHash { x: i32 }
 
-struct Bad { counts: Counts<NoHash> }         // error: `Counts` needs a type that implements `Hash`, but NoHash does not
+struct A { counts: Counts<NoHash> }           // error: `Counts` needs a type that implements `Hash` (because of `HashMap`), but NoHash does not
+struct B { shown: Shown<NoHash> }             // error: `Shown` needs a type that implements `Display`, but NoHash does not
+struct C<T> { counts: Counts<T> }             // error: `Counts` needs a type that implements `Hash` (because of `HashMap`), but T does not
+struct D { groups: Groups<NoHash> }           // error: `Groups` needs a type that implements `Hash` (because of `HashMap`), but NoHash does not
+struct E { lists: Lists<NoHash> }             // error: `Lists` needs a type that implements `Hash` (because of `HashMap`), but List<NoHash> does not
 
 fn main() {}

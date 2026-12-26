@@ -1,7 +1,8 @@
 import std.{HashMap, List, print}
 
-type Counts<T: Hash + Equal> = HashMap<T, i32>
-type CountsOf<T: Hash + Equal> = List<Counts<T>>
+// The first two accept what their meaning accepts. The others also state it.
+type Counts<T> = HashMap<T, i32>
+type CountsOf<T> = List<Counts<T>>
 type Pairs<A, B: Display> = List<(A, B)>
 type Largest<T: Comparable + Hash + Equal> = Counts<T>
 

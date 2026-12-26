@@ -204,6 +204,15 @@ type private GlobalInfo =
       mutable Result: TypedGlobal option
       mutable IsBeingInferred: bool }
 
+/// A place that gives type arguments to a type or an alias, which can have requirements for them.
+type private TypeUse =
+    { Pos: Pos
+      Name: string
+      Declared: Type list
+      Args: Type list
+      /// The alias that the program wrote here, if its meaning contains this use.
+      Alias: string option }
+
 type private DeclaredType =
     | StructDeclaration of TypeId * TypeParam list * Field list
     | EnumDeclaration of TypeId * TypeParam list * EnumVariant list
@@ -373,10 +382,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// What each type parameter must implement.
     let requirements = Dictionary<int, Lazy<Bound list>>()
     /// The types with type arguments that are written before all declarations are known.
-    let uses = ResizeArray<Pos * TypeId>()
-    let aliasUses = ResizeArray<Pos * string * Type list>()
-    /// The meaning of an alias is checked once, for any type arguments that it accepts.
-    let mutable isInAlias = false
+    let uses = ResizeArray<TypeUse>()
+    /// The place that uses an alias whose meaning is being resolved, and the name of the alias.
+    let mutable usedAlias: (Pos * string) option = None
+    /// The type parameters of the alias whose declaration is being checked. They can still stand for any type.
+    let mutable aliasParameters: Set<int> = Set.empty
     let mutable knowsImplementations = false
     let callables = Dictionary<int, Callable>()
     /// The types of closures, functions, and formatted literals, by what they are made from.
@@ -839,29 +849,33 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         match declared with
         | Some(NamedStruct id | NamedEnum id as t) when not id.Args.IsEmpty ->
-            if isInAlias then ()
-            elif knowsImplementations then this.CheckUse(pos, id)
-            else uses.Add((pos, id))
+            match types[id.Name] with
+            | StructDeclaration(declared, _, _) | EnumDeclaration(declared, _, _) -> this.Use pos id.Name declared.Args id.Args
 
             t
         | Some t -> t
         | None ->
             let parameters, declared, meaning = aliases[name]
 
-            if not isInAlias && args <> declared then
-                if knowsImplementations then this.CheckAliasUse(pos, name, args) else aliasUses.Add((pos, name, args))
-
+            this.Use pos name declared args
             if not (unfinishedAliases.Add name) then fail pos $"the type `{name}` refers to itself"
 
-            let outer = isInAlias
-            isInAlias <- outer || args <> declared
+            let outer = usedAlias
+            if outer.IsNone && args <> declared then usedAlias <- Some(pos, name)
 
             try
                 withTypeNames (List.zip (parameters |> List.map (fun p -> p.Name.Text)) args |> Map.ofList) None (fun () ->
                     this.Resolve meaning)
             finally
-                isInAlias <- outer
+                usedAlias <- outer
                 unfinishedAliases.Remove name |> ignore
+
+    /// Checks type arguments, or remembers them until the implementations are known.
+    member private this.Use pos name declared args =
+        if args <> declared then
+            let pos, alias = match usedAlias with Some(pos, alias) -> pos, Some alias | None -> pos, None
+            let typeUse = { Pos = pos; Name = name; Declared = declared; Args = args; Alias = alias }
+            if knowsImplementations then this.CheckUse typeUse else uses.Add typeUse
 
     /// The type parameters of a declaration, and their names.
     member private this.DeclareTypeParams (outer: Map<string, Type>) (parameters: TypeParam list) =
@@ -1788,28 +1802,25 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         fail pos $"this implementation of `{i.Name.Text}` has no function `{f.Name.Text}`"
 
     /// Checks that the type arguments of a type implement what its declaration requires.
-    member private this.CheckUse(pos, id: TypeId) =
-        match types.TryGetValue id.Name with
-        | true, (StructDeclaration(declared, _, _) | EnumDeclaration(declared, _, _)) when declared <> id ->
-            this.CheckTypeArguments pos id.Name declared.Args id.Args
-        | _ -> ()
+    member private this.CheckUse(typeUse: TypeUse) =
+        let meaning = List.zip (List.map idOf typeUse.Declared) typeUse.Args |> Map.ofList
 
-    member private this.CheckAliasUse(pos, name, args) =
-        let _, declared, _ = aliases[name]
-        this.CheckTypeArguments pos name declared args
+        for p, t in List.zip typeUse.Declared typeUse.Args do
+            // Whether an alias accepts a type is known only where the program uses the alias.
+            if aliasParameters.IsEmpty || not (this.Mentions aliasParameters t) then
+                for bound in this.RequiredOf p do
+                    let bound = substituteBound meaning bound
 
-    member private this.CheckTypeArguments pos name (declared: Type list) (args: Type list) =
-        let meaning = List.zip (List.map idOf declared) args |> Map.ofList
+                    if not (this.Meets bound t) then
+                        if boundName bound = "core_AtomicValue" then
+                            fail typeUse.Pos $"an `Atomic` can hold an integer, a bool, or a pointer, but not {typeName t}"
 
-        for p, t in List.zip declared args do
-            for bound in this.RequiredOf p do
-                let bound = substituteBound meaning bound
+                        let owner, reason =
+                            match typeUse.Alias with
+                            | Some alias when alias <> typeUse.Name -> alias, $" (because of `{typeUse.Name}`)"
+                            | _ -> typeUse.Name, ""
 
-                if not (this.Meets bound t) then
-                    if boundName bound = "core_AtomicValue" then
-                        fail pos $"an `Atomic` can hold an integer, a bool, or a pointer, but not {typeName t}"
-
-                    fail pos $"`{name}` needs a type that implements `{boundName bound}`, but {typeName t} does not"
+                        fail typeUse.Pos $"`{owner}` needs a type that implements `{boundName bound}`{reason}, but {typeName t} does not"
 
     // --- Expressions ---
 
@@ -5079,6 +5090,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     report mistake
 
         let isClean () = errors.Count = 0
+        /// These are reported together with the ones in signatures, so that they do not hide them.
+        let aliasMistakes = ResizeArray<exn>()
         let mainName = defaultArg program.Main ""
         let failed () = Error(errors |> Seq.sortBy _.Pos |> Seq.toList)
 
@@ -5147,8 +5160,19 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             forEach all (fun implementation -> this.BoundOf implementation |> ignore)
             knowsImplementations <- true
             if isClean () then
-                forEach aliasUses this.CheckAliasUse
-                forEach uses this.CheckUse
+                forEach aliases (fun entry ->
+                    let _, parameters, meaning = entry.Value
+                    aliasParameters <- parameters |> List.map idOf |> set
+
+                    try
+                        try
+                            this.NamedType meaning.Pos entry.Key parameters |> ignore
+                        with Failed _ | AlreadyReported as mistake ->
+                            aliasMistakes.Add mistake
+                    finally
+                        aliasParameters <- Set.empty)
+
+            if isClean () && aliasMistakes.Count = 0 then forEach uses this.CheckUse
             if isClean () then forEach all this.CheckImplementation
 
         if isClean () then
@@ -5178,9 +5202,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                 entry.Value |> Seq.toList |> List.collect (fun (block, f) -> this.Signatures (InBlock block) f) |> this.RequireDistinct)
 
-            forEach aliases (fun entry ->
-                let _, parameters, meaning = entry.Value
-                this.NamedType meaning.Pos entry.Key parameters |> ignore)
+        forEach aliasMistakes raise
 
         if isClean () then
             match functions.TryGetValue mainName with

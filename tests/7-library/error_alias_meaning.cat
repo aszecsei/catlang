@@ -1,8 +1,11 @@
 import std.{HashMap, List}
 
-type Counts<T: Hash + Equal> = HashMap<T, i32>
-type Missing<T> = HashMap<T, i32>             // error: `HashMap` needs a type that implements `Hash`, but T does not
-type Partly<T: Equal> = List<Counts<T>>       // error: `Counts` needs a type that implements `Hash`, but T does not
-fn f<T: Equal>(counts: *Counts<T>) {}         // error: `Counts` needs a type that implements `Hash`, but T does not
+type Counts<T> = HashMap<T, i32>
+type Groups<T> = List<Counts<T>>
+
+// No type argument could make these work.
+type Bad<T> = HashMap<f32, T>                 // error: `HashMap` needs a type that implements `Hash`, but f32 does not
+type AlsoBad<T> = (T, Groups<f32>)            // error: `Groups` needs a type that implements `Hash` (because of `HashMap`), but f32 does not
+type Worse = Counts<f32>                      // error: `Counts` needs a type that implements `Hash` (because of `HashMap`), but f32 does not
 
 fn main() {}
