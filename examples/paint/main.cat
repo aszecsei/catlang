@@ -1,0 +1,111 @@
+// Drawing in a terminal. The left button paints, the right one erases, and the wheel or a click on the palette selects a
+// color. The keys 1 to 8 select one too. C clears the picture, and Q or Escape ends the program.
+
+import std.{HashMap, IoError, max}
+import std.terminal.{MouseEvent, Style, Terminal, TextColor}
+
+let COLORS: [8]TextColor = [
+    .Rgb(235, 235, 235), .Rgb(220, 70, 60), .Rgb(235, 150, 50), .Rgb(240, 215, 80),
+    .Rgb(100, 185, 90), .Rgb(70, 170, 200), .Rgb(80, 100, 210), .Rgb(170, 90, 190)
+]
+/// The columns of each color in the palette, which is the top row.
+let COLOR_WIDTH = 4
+
+struct Picture {
+    /// The painted characters, by column and row. The others are empty.
+    cells: HashMap<(i32, i32), TextColor>
+    color: usize = 1
+    /// Where the mouse was when a button was held.
+    last: (i32, i32) = (0, 0)
+}
+
+fn main() -> Result<(), IoError> {
+    Terminal.with(terminal => {
+        var picture = Picture { cells: HashMap.init() }
+        defer picture.cells.free()
+
+        terminal.report_mouse(.Drags)
+        terminal.show_cursor(false)
+        picture.draw(terminal)?
+
+        while let event = terminal.read_event()? {
+            match event {
+                case .Mouse(mouse) => picture.handle(terminal, mouse)
+                case .Resized => { picture.draw(terminal)? }
+                case .Key(key) => match key.key {
+                    case .Char('q') | .Escape => { break }
+                    case .Char('c') => {
+                        picture.cells.clear()
+                        picture.draw(terminal)?
+                    }
+                    case .Char(c) if c >= '1' && c <= '8' => picture.select(terminal, (u32(c) - 49) as! usize)
+                    default => {}
+                }
+            }
+        }
+    })?
+}
+
+implement Picture {
+    fn handle(self: *Self, terminal: *Terminal, mouse: MouseEvent) {
+        let place = (mouse.column as! i32, mouse.row as! i32)
+        if let .Pressed(_) = mouse.kind { self.last = place }
+        match mouse.kind {
+            case .Pressed(.Left) if place.1 == 0 && place.0 < 8 * COLOR_WIDTH => self.select(terminal, (place.0 / COLOR_WIDTH) as! usize)
+            case .Scrolled(.Up) => self.select(terminal, (self.color + 7) % 8)
+            case .Scrolled(.Down) => self.select(terminal, (self.color + 1) % 8)
+            default => {}
+        }
+        match mouse.kind {
+            case .Pressed(.Left) | .Moved(.Some(.Left)) => self.line_to(terminal, place, COLORS[self.color])
+            case .Pressed(.Right) | .Moved(.Some(.Right)) => self.line_to(terminal, place, .Default)
+            default => {}
+        }
+    }
+
+    /// A fast mouse skips characters, so this fills everything since the last place.
+    fn line_to(self: *Self, terminal: *Terminal, end: (i32, i32), color: TextColor) {
+        let (x, y) = self.last
+        let (width, height) = (end.0 - x, end.1 - y)
+        let steps = max(width.abs(), height.abs())
+        for i in 0..=steps {
+            let place = if steps == 0 { end } else { (x + width * i / steps, y + height * i / steps) }
+            if place.1 == 0 { continue }
+            if color == .Default { _ = self.cells.remove(place) } else { self.cells.set(place, color) }
+            draw_cell(terminal, place, color)
+        }
+        self.last = end
+    }
+
+    fn select(self: *Self, terminal: *Terminal, color: usize) {
+        self.color = color
+        self.draw_palette(terminal)
+    }
+
+    fn draw(self: *const Self, terminal: *Terminal) -> Result<(), IoError> {
+        terminal.set_style(Style {})
+        terminal.clear()
+        self.draw_palette(terminal)
+        // The window can be smaller than the picture now.
+        let (columns, rows) = terminal.size()?
+        for (place, color) in self.cells.entries() {
+            if place.0 < columns as! i32 && place.1 < rows as! i32 { draw_cell(terminal, place, *color) }
+        }
+    }
+
+    fn draw_palette(self: *const Self, terminal: *Terminal) {
+        terminal.move_to(0, 0)
+        for i in 0..COLORS.len() {
+            terminal.set_style(Style { color: .Black, background: COLORS[i] })
+            terminal.write(if i == self.color { " ** " } else { "    " })
+        }
+        terminal.set_style(Style {})
+        terminal.write("  C: clear, Q: quit")
+    }
+}
+
+fn draw_cell(terminal: *Terminal, place: (i32, i32), color: TextColor) {
+    terminal.move_to(place.0 as! usize, place.1 as! usize)
+    terminal.set_style(Style { background: color })
+    terminal.write(" ")
+}

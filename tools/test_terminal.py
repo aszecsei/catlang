@@ -286,6 +286,69 @@ def test_windows_releases(program):
     keys(program, "releases", parts, expected, env={"WT_SESSION": "test"})
 
 
+def mouse(code, column, row, is_down=True):
+    return f"\x1b[<{code};{column};{row}{'M' if is_down else 'm'}".encode()
+
+
+# F1 to F4 select what the program wants to know.
+F1, F2, F3, F4 = b"\x1bOP", b"\x1bOQ", b"\x1bOR", b"\x1bOS"
+MOUSE = [
+    (mouse(0, 1, 1) + mouse(0, 1, 1, False), ["Pressed(Left) 0 0", "Released(Left) 0 0"]),
+    (mouse(2, 80, 24) + mouse(2, 80, 24, False), ["Pressed(Right) 79 23", "Released(Right) 79 23"]),
+    (mouse(1, 5, 6) + mouse(1, 5, 6, False), ["Pressed(Middle) 4 5", "Released(Middle) 4 5"]),
+    # Windows joins movements that follow each other at once.
+    (mouse(35, 7, 8), ["Moved(None) 6 7"]), (mouse(35, 8, 8), ["Moved(None) 7 7"]),
+    # The mouse is still on the same character.
+    (mouse(35, 8, 8), []),
+    (mouse(0, 8, 8) + mouse(32, 9, 8) + mouse(0, 9, 8, False), ["Pressed(Left) 7 7", "Moved(Some(Left)) 8 7", "Released(Left) 8 7"]),
+    (mouse(64, 3, 4) + mouse(65, 3, 4), ["Scrolled(Up) 2 3", "Scrolled(Down) 2 3"]),
+    (mouse(16, 3, 4) + mouse(16, 3, 4, False), ["Ctrl+Pressed(Left) 2 3", "Ctrl+Released(Left) 2 3"]),
+    (mouse(8, 3, 4) + mouse(8, 3, 4, False), ["Alt+Pressed(Left) 2 3", "Alt+Released(Left) 2 3"]),
+    (b"a", ["Char(a)"]),
+    (F3, ["Function(3)"]), (mouse(35, 1, 1), []),
+    (mouse(0, 1, 1) + mouse(32, 2, 1) + mouse(0, 2, 1, False), ["Pressed(Left) 0 0", "Moved(Some(Left)) 1 0", "Released(Left) 1 0"]),
+    (F2, ["Function(2)"]), (mouse(35, 5, 5), []),
+    (mouse(0, 1, 1) + mouse(32, 2, 1) + mouse(0, 2, 1, False), ["Pressed(Left) 0 0", "Released(Left) 1 0"]),
+    (mouse(64, 3, 4), ["Scrolled(Up) 2 3"]),
+    (F1, ["Function(1)"]), (mouse(0, 1, 1) + mouse(0, 1, 1, False) + mouse(64, 1, 1), []),
+    (F4, ["Function(4)"]), (mouse(35, 2, 2), ["Moved(None) 1 1"]),
+]
+UNIX_MOUSE = [
+    (mouse(4, 3, 4) + mouse(4, 3, 4, False), ["Shift+Pressed(Left) 2 3", "Shift+Released(Left) 2 3"]),
+    (mouse(66, 3, 4) + mouse(67, 3, 4), ["Scrolled(Left) 2 3", "Scrolled(Right) 2 3"]),
+    (mouse(128, 3, 4) + mouse(160, 4, 4) + mouse(129, 4, 4, False), ["Pressed(Back) 2 3", "Moved(Some(Back)) 3 3", "Released(Forward) 3 3"]),
+    (mouse(0, 300, 200), ["Pressed(Left) 299 199"]),
+    # Unknown buttons, an impossible position, the form of very old terminals, and a code in two parts.
+    (mouse(130, 3, 4) + mouse(256, 3, 4) + mouse(0, 0, 4) + b"\x1b[M !!", []), (lambda s: [s.send(b"\x1b[<0;1"), time.sleep(0.005), s.send(b"1;4M")], ["Pressed(Left) 10 3"]),
+]
+
+
+def test_mouse(program):
+    parts, expected = sent(MOUSE + ([] if IS_WINDOWS else UNIX_MOUSE))
+    keys(program, "mouse", parts, expected + END)
+
+
+def test_mouse_codes(program):
+    """The terminal gets the code for each level, and does not report the mouse afterwards."""
+    def after(act, code):
+        session = Session([program, "mouse", os.devnull])
+        wait_for(session, b"ready")
+        act(session)
+        expect("exit code", session.finish(), code)
+        seen = session.seen
+        if not seen.rindex(b"\x1b[?1003l") > seen.rindex(b"\x1b[?1003h") or seen.rindex(b"\x1b[?1006l") < seen.rindex(b"\x1b[?1006h"):
+            raise AssertionError(f"the terminal still reports the mouse: {seen!r}")
+        check_restored(session, b"")
+        return [int(code) for code in re.findall(rb"\x1b\[\?(100[0-3])h", seen)]
+
+    def levels(session):
+        for key in (F2, F3, F1, F4, b"\x1b[24~"):
+            session.send(key)
+            time.sleep(0.05)
+    expect("levels", after(levels, 0), [1003, 1000, 1002, 1003])
+    expect("levels", after(lambda s: s.send(b"\x03"), -signal.SIGINT), [1003])
+
+
 def test_again(program):
     keys(program, "again", [b"a"], ["Char(a)"] + END)
 
@@ -369,17 +432,17 @@ def test_modes(program):
     """The settings of a console on Windows are the same after every kind of end."""
     script = ("import ctypes,subprocess,sys\nk=ctypes.windll.kernel32\n"
               "def m():\n r=[]\n for h in (-10,-11):\n  n=ctypes.c_ulong(); k.GetConsoleMode(k.GetStdHandle(h),ctypes.byref(n)); r.append(n.value)\n return r\n"
-              "a=m()\nfor x in ('draw','forget','stop','fail'):\n subprocess.run([sys.argv[1],x]); print('MODES',x,a==m(),flush=True)\n")
+              "a=m()\nfor x in ('draw','unmouse','forget','stop','fail'):\n subprocess.run([sys.argv[1],x]); print('MODES',x,a==m(),flush=True)\n")
     session = Session([sys.executable, "-c", script, program])
     expect("exit code", session.finish(), 0)
-    for mode in ("draw", "forget", "stop", "fail"):
+    for mode in ("draw", "unmouse", "forget", "stop", "fail"):
         if f"MODES {mode} True".encode() not in session.seen:
             raise AssertionError(f"the settings are different after `{mode}`: {session.seen!r}")
 
 
-BOTH = [test_keys, test_poll, test_resize, test_no_releases, test_again, test_stop, test_twice, test_forget, test_fail, test_interrupt]
+BOTH = [test_keys, test_poll, test_resize, test_no_releases, test_again, test_stop, test_twice, test_forget, test_fail, test_interrupt, test_mouse]
 TESTS = BOTH + ([test_windows_releases, test_draw_windows, test_modes] if IS_WINDOWS else
-                [test_kitty, test_releases, test_end, test_interrupt_kitty, test_terminate, test_draw])
+                [test_kitty, test_releases, test_end, test_interrupt_kitty, test_terminate, test_draw, test_mouse_codes])
 
 
 def main():

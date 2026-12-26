@@ -1,7 +1,7 @@
 // What tools/test_terminal.py runs. The first argument selects what happens, and the second one is a file for the results.
 
 import std.{IoError, StringBuilder, args, print, write_file}
-import std.terminal.{KeyEvent, Style, Terminal, TerminalEvent}
+import std.terminal.{KeyEvent, MouseEvent, Style, Terminal, TerminalEvent}
 
 fn main() -> Result<(), IoError> {
     print("before")
@@ -11,6 +11,11 @@ fn main() -> Result<(), IoError> {
     match mode {
         case "keys" => Terminal.with(terminal => record(terminal, file, false))?
         case "releases" => Terminal.with(terminal => record(terminal, file, true))?
+        case "mouse" => Terminal.with(terminal => {
+            terminal.report_mouse(.Everything)
+            record(terminal, file, false)?
+        })?
+        case "unmouse" => Terminal.with(terminal => { terminal.report_mouse(.Everything) })?
         case "poll" => Terminal.with(terminal => poll(terminal, file))?
         case "draw" => Terminal.with(terminal => draw(terminal, file == "wait"))?
         case "again" => {
@@ -49,6 +54,9 @@ fn show(terminal: *Terminal, text: string) -> Result<(), IoError> {
 fn describe(event: TerminalEvent, out: *StringBuilder) {
     match event {
         case .Resized => out.write("Resized\n")
+        case .Mouse(MouseEvent { kind, column, row, ctrl, alt, shift }) => {
+            f"{if ctrl { "Ctrl+" } else { "" }}{if alt { "Alt+" } else { "" }}{if shift { "Shift+" } else { "" }}{kind} {column} {row}\n".display(out)
+        }
         case .Key(key) => {
             if key.ctrl { out.write("Ctrl+") }
             if key.alt { out.write("Alt+") }
@@ -67,7 +75,14 @@ fn record(terminal: *Terminal, file: string, wants_releases: bool) -> Result<(),
     terminal.write("ready")
     while let event = terminal.read_event()? {
         describe(event, &log)
-        if let .Key(KeyEvent { key: .Function(12), kind: .Pressed }) = event { break }
+        match event {
+            case .Key(KeyEvent { key: .Function(12), kind: .Pressed }) => { break }
+            case .Key(KeyEvent { key: .Function(1) }) => terminal.report_mouse(.Nothing)
+            case .Key(KeyEvent { key: .Function(2) }) => terminal.report_mouse(.Buttons)
+            case .Key(KeyEvent { key: .Function(3) }) => terminal.report_mouse(.Drags)
+            case .Key(KeyEvent { key: .Function(4) }) => terminal.report_mouse(.Everything)
+            default => {}
+        }
     }
     let (columns, rows) = terminal.size()?
     f"{columns} {rows}\n".display(&log)

@@ -536,7 +536,7 @@ The specification describes how to write [code for some platforms](spec.md#platf
 
 ## Terminal
 
-The module `std.terminal` is for programs that react to single keys and draw on the whole screen of a terminal, such as a menu, an editor, or a game without a window. The program `examples/snake` uses it.
+The module `std.terminal` is for programs that react to single keys and draw on the whole screen of a terminal, such as a menu, an editor, or a game without a window. The programs `examples/snake` and `examples/paint` use it.
 
 ### Opening the terminal
 
@@ -677,7 +677,7 @@ If the user changes to another window while a key is held, its release might nev
 ### Other events
 
 ```
-enum TerminalEvent { Key(KeyEvent), Resized }
+enum TerminalEvent { Key(KeyEvent), Mouse(MouseEvent), Resized }
 
 implement Terminal {
     fn read_event(self: *Self) -> Result<?TerminalEvent, IoError>
@@ -685,7 +685,7 @@ implement Terminal {
 }
 ```
 
-These functions are like `read_key` and `try_read_key`, but they also report what is not a key. `Resized` means that the size of the window has changed, so a program that waits can draw again:
+These functions are like `read_key` and `try_read_key`, but they also report what is not a key. [`Mouse`](#the-mouse) arrives only if the program asks for it. `Resized` means that the size of the window has changed, so a program that waits can draw again:
 
 ```
 while let event = terminal.read_event()? {
@@ -693,21 +693,18 @@ while let event = terminal.read_event()? {
         case .Resized => { draw(terminal)? }
         case .Key(KeyEvent { key: .Escape }) => { break }
         case .Key(key) => { handle(key) }
+        case .Mouse(_) => {}
     }
 }
 ```
 
 `Resized` does not contain the new size, which `size` gives. Several changes that follow each other can arrive as one event.
 
-`read_key` and `try_read_key` skip these events. Later versions can add other events, such as [the mouse](#the-mouse). A `match` with an arm for every event, as above, is then a compile error that shows where the new event is missing. One that handles only some events and has a `default` arm is not affected.
+`read_key` and `try_read_key` skip these events. Later versions can add other events. A `match` with an arm for every event, as above, is then a compile error that shows where the new event is missing. One that handles only some events and has a `default` arm is not affected.
 
 #### The mouse
 
-This section is a design, and is not implemented yet.
-
 ```
-enum TerminalEvent { Key(KeyEvent), Mouse(MouseEvent), Resized }
-
 struct MouseEvent {
     kind: MouseKind
     column: usize, row: usize
@@ -728,9 +725,10 @@ implement Equal for MouseEvent
 implement Equal for MouseKind
 implement Equal for MouseButton
 implement Equal for ScrollDirection
+implement Equal for MouseReports
 ```
 
-The column and the row are those of the character under the mouse, counted as in [`move_to`](#drawing). A pattern names only what matters:
+The column and the row are those of the character under the mouse, counted as in [`move_to`](#drawing). `Moved` arrives when the mouse reaches another character, and movements that follow each other quickly can arrive as one event, so a program that draws a line connects the places. If several buttons are held, `Moved` names only one of them. A pattern names only what matters:
 
 ```
 match event {

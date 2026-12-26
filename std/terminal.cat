@@ -1,8 +1,8 @@
-// Keys and drawing in a terminal. docs/std.md describes this module.
+// Keys, the mouse, and drawing in a terminal. docs/std.md describes this module.
 //
 // runtime/system.c changes the settings of the terminal, and gives the input as bytes in the form that terminals use. This
 // file decodes them. It understands the keyboard protocol of kitty, https://sw.kovidgoyal.net/kitty/keyboard-protocol/, and
-// the older forms of other terminals.
+// the older forms of other terminals. For the mouse, it understands the form that terminals call SGR.
 
 import system.{Instant, IoError}
 import text
@@ -16,6 +16,7 @@ extern "C" {
     private fn cat_sys_terminal_read(buffer: *u8, size: usize, count: *usize, is_resized: *bool, milliseconds: i32) -> i32
     private fn cat_sys_terminal_write(bytes: *const u8, size: usize) -> i32
     private fn cat_sys_terminal_report_releases() -> bool
+    private fn cat_sys_terminal_report_mouse(level: i32)
     private fn cat_sys_terminal_colors() -> i32
 }
 
@@ -44,14 +45,45 @@ struct KeyEvent {
     ctrl: bool = false, alt: bool = false, shift: bool = false, super: bool = false
     kind: KeyKind = .Pressed
 }
-enum TerminalEvent { Key(KeyEvent), Resized }
+
+enum MouseButton { Left, Middle, Right, Back, Forward }
+enum ScrollDirection { Up, Down, Left, Right }
+enum MouseKind {
+    Pressed(MouseButton)
+    Released(MouseButton)
+    Moved(?MouseButton)  // the button that is held
+    Scrolled(ScrollDirection)
+}
+struct MouseEvent {
+    kind: MouseKind
+    column: usize, row: usize
+    ctrl: bool = false, alt: bool = false, shift: bool = false
+}
+/// What `report_mouse` asks for.
+enum MouseReports {
+    Nothing
+    Buttons     // buttons and the wheel
+    Drags       // also movement while a button is held
+    Everything  // also movement without a button
+}
+
+enum TerminalEvent { Key(KeyEvent), Mouse(MouseEvent), Resized }
 
 implement Equal for Key
 implement Equal for KeyKind
 implement Equal for KeyEvent
+implement Equal for MouseButton
+implement Equal for ScrollDirection
+implement Equal for MouseKind
+implement Equal for MouseEvent
+implement Equal for MouseReports
 implement Display for Key
 implement Display for KeyKind
 implement Display for KeyEvent
+implement Display for MouseButton
+implement Display for ScrollDirection
+implement Display for MouseKind
+implement Display for MouseEvent
 
 // --- Styles ---
 
@@ -85,6 +117,9 @@ struct Terminal {
     private has_releases: bool
     /// The number of a key that is held, and the code point of its character. Shift can be released before the key.
     private held: [16](u32, u32)
+    private mouse: MouseReports
+    /// Some terminals report a movement again although the mouse is still on the same character.
+    private last_move: ?MouseEvent
     private is_open: bool
 }
 
@@ -104,7 +139,7 @@ implement Terminal {
         check(code)?
         return .Ok(Terminal {
             output: StringBuilder.init(), input: default(), start: 0, end: 0, arrived: Instant.now()
-            has_ended: false, is_resized: false, has_releases: false, held: default(), is_open: true
+            has_ended: false, is_resized: false, has_releases: false, held: default(), mouse: .Nothing, last_move: .None, is_open: true
         })
     }
 
@@ -147,6 +182,19 @@ implement Terminal {
         self.has_releases
     }
 
+    fn report_mouse(self: *Self, reports: MouseReports) {
+        self.require_open()
+        if self.mouse == reports { return }
+        self.mouse = reports
+        self.last_move = .None
+        cat_sys_terminal_report_mouse(match reports {
+            case .Nothing => 0
+            case .Buttons => 1
+            case .Drags => 2
+            case .Everything => 3
+        })
+    }
+
     private fn next_event(self: *Self, waits: bool) -> Result<?TerminalEvent, IoError> {
         self.require_open()
         while true {
@@ -163,6 +211,10 @@ implement Terminal {
                 match found {
                     case .Key(key) => {
                         if let event = self.complete(key) { return .Ok(TerminalEvent.Key(event)) }
+                        continue
+                    }
+                    case .Mouse(event) => {
+                        if self.wants(event) { return .Ok(TerminalEvent.Mouse(event)) }
                         continue
                     }
                     case .Nothing => { continue }
@@ -191,6 +243,17 @@ implement Terminal {
             }
         }
         panic("this loop ends only with a result")
+    }
+
+    /// Whether the program sees an event. Windows always reports everything, and events can still arrive after a change.
+    private fn wants(self: *Self, event: MouseEvent) -> bool {
+        if let .Moved(button) = event.kind {
+            if self.last_move == event { return false }
+            self.last_move = event
+            return self.mouse == .Everything || self.mouse == .Drags && button != .None
+        }
+        self.last_move = .None
+        self.mouse != .Nothing
     }
 
     /// What the program sees of a key.
@@ -286,7 +349,8 @@ implement Terminal {
 private struct DecodedKey { event: KeyEvent, code: u32 = 0 }
 private enum Decoded {
     Key(DecodedKey)
-    /// Something that is not a key, or that is not known.
+    Mouse(MouseEvent)
+    /// Something else, or something that is not known.
     Nothing
     /// More bytes have to follow.
     Unfinished
@@ -299,7 +363,7 @@ private fn is_upper(c: char) -> bool { c >= 'A' && c <= 'Z' }
 private fn to_upper(c: char) -> char { if c >= 'a' && c <= 'z' { (u32(c) - 32) as! char } else { c } }
 private fn to_lower(c: char) -> char { if is_upper(c) { (u32(c) + 32) as! char } else { c } }
 
-/// The first key in some bytes, and how many bytes belong to it. If `is_over`, no more bytes belong to the last one.
+/// The first key or mouse event in some bytes, and how many bytes belong to it. If `is_over`, no more bytes belong to the last one.
 private fn decode(bytes: []const u8, is_over: bool) -> (Decoded, usize) {
     if bytes[0] != ESCAPE { return decode_character(bytes, is_over) }
     if bytes.len() == 1 { return if is_over { (plain(.Escape), 1) } else { (.Unfinished, 0) } }
@@ -319,7 +383,7 @@ private fn decode(bytes: []const u8, is_over: bool) -> (Decoded, usize) {
     let (found, size) = decode(bytes[1..], is_over)
     match found {
         case .Key(key) => (.Key(with_alt(key)), size + 1)
-        case .Nothing => (.Nothing, size + 1)
+        case .Mouse(_) | .Nothing => (found, size + 1)
         case .Unfinished => (.Unfinished, 0)
     }
 }
@@ -450,6 +514,12 @@ private fn decode_sequence(bytes: []const u8, is_over: bool) -> (Decoded, usize)
         return if n >= 65 && n <= 69 { (plain(.Function(n - 64)), 4) } else { (.Nothing, 3) }
     }
 
+    // Very old terminals use this form for the mouse. The three characters after it are not keys.
+    if bytes.len() > 2 && bytes[2] == 77 {
+        if bytes.len() >= 6 { return (.Nothing, 6) }
+        return if is_over { (.Nothing, bytes.len()) } else { (.Unfinished, 0) }
+    }
+
     while i < bytes.len() && bytes[i] >= 32 && bytes[i] < 64 {
         match char(bytes[i]) {
             case '0'..='9' => {
@@ -475,10 +545,13 @@ private fn decode_sequence(bytes: []const u8, is_over: bool) -> (Decoded, usize)
     }
     if bytes[i] < 64 || bytes[i] > 126 { return (.Nothing, i) }
     let size = i + 1
+    let last = char(bytes[i])
+    if bytes[2] == 60 && (last == 'M' || last == 'm') {
+        return (decode_mouse(numbers[0][0], numbers[1][0], numbers[2][0], last == 'M'), size)
+    }
     // An answer of the terminal.
     if bytes[2] >= 60 && bytes[2] <= 63 { return (.Nothing, size) }
 
-    let last = char(bytes[i])
     let code = if last == '~' && numbers[0][0] == 27 { numbers[2][0] } else { numbers[0][0] }
     let key: ?Key = match last {
         case 'u' => protocol_key(code)
@@ -509,6 +582,35 @@ private fn decode_sequence(bytes: []const u8, is_over: bool) -> (Decoded, usize)
         }
     }
     (.Key(DecodedKey { event: event, code: code }), size)
+}
+
+/// `ESC [ <`, three numbers, and `M` or `m`, which means that a button was released. The first number contains the button, the
+/// keys that are held, and whether it is a movement. The top left corner is 1, 1.
+private fn decode_mouse(code: u32, column: u32, row: u32, is_down: bool) -> Decoded {
+    if column == 0 || row == 0 || code > 255 { return .Nothing }
+    let button: ?MouseButton = match code & 0b11000011 {
+        case 0 => .Left
+        case 1 => .Middle
+        case 2 => .Right
+        case 128 => .Back
+        case 129 => .Forward
+        default => .None
+    }
+    let kind: MouseKind = match code & 0b11100011 {
+        case 64 => .Scrolled(.Up)
+        case 65 => .Scrolled(.Down)
+        case 66 => .Scrolled(.Left)
+        case 67 => .Scrolled(.Right)
+        case 35 => .Moved(.None)
+        default => {
+            if button == .None { return .Nothing }
+            if code & 32 != 0 { .Moved(button) } else if is_down { .Pressed(button!) } else { .Released(button!) }
+        }
+    }
+    return .Mouse(MouseEvent {
+        kind: kind, column: (column - 1) as! usize, row: (row - 1) as! usize
+        ctrl: code & 16 != 0, alt: code & 8 != 0, shift: code & 4 != 0
+    })
 }
 
 // --- Colors ---

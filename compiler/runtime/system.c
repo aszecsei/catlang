@@ -347,6 +347,8 @@ static void *cat_console_in, *cat_console_out;
 static unsigned long cat_old_in, cat_old_out;
 static size_t cat_columns, cat_rows;
 static unsigned(__stdcall *cat_map_key)(unsigned, unsigned);
+/* Ctrl+C still ends the program, changes of the size are events, and text can be selected as before. */
+#define CAT_CONSOLE_INPUT (0x1 | 0x8 | (cat_old_in & 0xC0))
 
 static int32_t cat_write_terminal(const char *bytes, size_t size) {
     while (size) {
@@ -410,8 +412,7 @@ int32_t cat_sys_terminal_open(void) {
         cat_other_filter = (long(__stdcall *)(void *))SetUnhandledExceptionFilter(cat_on_crash);
 #endif
     }
-    /* Ctrl+C still ends the program, changes of the size are events, and text can be selected as before. */
-    if (!SetConsoleMode(cat_console_in, 0x1 | 0x8 | (cat_old_in & 0xC0))) return EIO;
+    if (!SetConsoleMode(cat_console_in, CAT_CONSOLE_INPUT)) return EIO;
     /* Without the codes of terminals, a console is too old. */
     if (!SetConsoleMode(cat_console_out, cat_old_out | 0x1 | 0x4)) {
         SetConsoleMode(cat_console_in, cat_old_in);
@@ -486,10 +487,67 @@ static size_t cat_write_key(cat_console_event *event, uint8_t *buffer, size_t si
     return length;
 }
 
+static unsigned long cat_held_buttons;
+
+/* The bytes that the longest result of cat_write_mouse needs. */
+enum { CAT_MOUSE_SIZE = 128 };
+
+/* Writes what the mouse did in the form that terminals use, and gives the number of bytes. */
+static size_t cat_write_mouse(cat_console_event *event, char *buffer) {
+    /* The codes for the bits of the buttons: left, right, middle, back, and forward. */
+    static const unsigned codes[] = {0, 2, 1, 128, 129};
+    static int wheels[2];
+    int x = (int16_t)(event->as.other[0] & 0xFFFF), y = (int16_t)(event->as.other[0] >> 16);
+    unsigned long buttons = event->as.other[1], state = event->as.other[2], flags = event->as.other[3];
+    unsigned modifiers = ((state & 0x10) != 0) << 2 | ((state & 0x3) != 0) << 3 | ((state & 0xC) != 0) << 4;
+    size_t length = 0;
+
+    cat_console_info info;
+    if (!GetConsoleScreenBufferInfo(cat_console_out, &info)) return 0;
+    /* While a button is held, the mouse can leave the window. */
+    x = x < info.left ? 1 : x > info.right ? info.right - info.left + 1 : x - info.left + 1;
+    y = y < info.top ? 1 : y > info.bottom ? info.bottom - info.top + 1 : y - info.top + 1;
+
+    if (flags & 0xC) {
+        bool is_horizontal = (flags & 0x8) != 0;
+        int *turned = &wheels[is_horizontal], change = (int16_t)(buttons >> 16);
+        if ((change < 0) != (*turned < 0)) *turned = 0;
+        *turned += change;
+        /* A step is 120, but some wheels report smaller parts. */
+        for (int steps = 0; steps < 5 && (*turned >= 120 || *turned <= -120); steps++) {
+            unsigned code = is_horizontal ? (*turned > 0 ? 67 : 66) : (*turned > 0 ? 64 : 65);
+            *turned += *turned > 0 ? -120 : 120;
+            length += snprintf(buffer + length, CAT_MOUSE_SIZE - length, "\x1b[<%u;%d;%dM", code | modifiers, x, y);
+        }
+        return length;
+    }
+
+    buttons &= 0x1F;
+    int held = -1;
+    for (int i = 0; i < 5; i++) {
+        bool is_down = buttons >> i & 1;
+        if (is_down && held < 0) held = i;
+        if (is_down != (cat_held_buttons >> i & 1))
+            length += snprintf(buffer + length, CAT_MOUSE_SIZE - length, "\x1b[<%u;%d;%d%c", codes[i] | modifiers, x, y, is_down ? 'M' : 'm');
+    }
+    cat_held_buttons = buttons;
+    if (flags & 0x1)
+        length += snprintf(buffer + length, CAT_MOUSE_SIZE - length, "\x1b[<%u;%d;%dM", 32 | (held < 0 ? 3 : codes[held]) | modifiers, x, y);
+    return length;
+}
+
+/* The console has no levels, so std/terminal.cat leaves out what the program does not want. */
+void cat_sys_terminal_report_mouse(int32_t level) {
+    cat_held_buttons = 0;
+    /* A console that selects text with the mouse does not report it. */
+    SetConsoleMode(cat_console_in, level ? 0x1 | 0x8 | 0x10 | 0x80 : CAT_CONSOLE_INPUT);
+}
+
 /* Waits until there are bytes, the size has changed, or the time is over. A negative time is no limit. */
 int32_t cat_sys_terminal_read(uint8_t *buffer, size_t size, size_t *count, bool *is_resized, int32_t milliseconds) {
     int64_t end = cat_sys_clock() + (int64_t)milliseconds * 1000000;
     static unsigned repeats;
+    static bool has_mouse;
     static cat_console_event event;
     *count = 0;
     *is_resized = false;
@@ -498,14 +556,19 @@ int32_t cat_sys_terminal_read(uint8_t *buffer, size_t size, size_t *count, bool 
             repeats--;
             *count += cat_write_key(&event, buffer + *count, size - *count);
         }
+        if (has_mouse && size - *count >= CAT_MOUSE_SIZE) {
+            has_mouse = false;
+            *count += cat_write_mouse(&event, (char *)buffer + *count);
+        }
         int64_t left = milliseconds < 0 ? 0 : (end - cat_sys_clock() + 999999) / 1000000;
         bool has_result = *count || *is_resized;
-        if (repeats) return 0;
+        if (repeats || has_mouse) return 0;
         unsigned long state = WaitForSingleObject(cat_console_in, has_result ? 0 : milliseconds < 0 ? 0xFFFFFFFF : left > 0 ? (unsigned long)left : 0);
         if (state == 258 /* WAIT_TIMEOUT */) return 0;
         unsigned long length = 0;
         if (state != 0 || !ReadConsoleInputW(cat_console_in, &event, 1, &length)) return has_result ? 0 : CAT_INPUT_ENDED;
         if (event.type == 1) repeats = event.as.key.repeat ? event.as.key.repeat : 1;
+        if (event.type == 2) has_mouse = true;
         /* Without the focus, a console does not notice that a key is released. */
         if (event.type == 16) memset(cat_is_held, 0, sizeof cat_is_held);
         if (event.type == 4) {
@@ -563,7 +626,8 @@ static bool cat_input_has_ended, cat_size_has_changed;
 static int cat_has_protocol;
 
 /* Used by the handlers of signals too, so it can only call functions that are allowed there. */
-static uint32_t cat_uses_protocol;
+static uint32_t cat_uses_protocol, cat_uses_mouse;
+#define CAT_MOUSE_OFF "\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l"
 
 static int32_t cat_write_all(const char *bytes, size_t size) {
     while (size) {
@@ -590,6 +654,7 @@ static int32_t cat_write_terminal(const char *bytes, size_t size) {
 static void cat_restore_terminal(void) {
     if (!__atomic_exchange_n(&cat_terminal_open, 0, __ATOMIC_ACQ_REL)) return;
     if (__atomic_exchange_n(&cat_uses_protocol, 0, __ATOMIC_ACQ_REL)) cat_write_all("\x1b[<u", 4);
+    if (__atomic_exchange_n(&cat_uses_mouse, 0, __ATOMIC_ACQ_REL)) cat_write_all(CAT_MOUSE_OFF, sizeof CAT_MOUSE_OFF - 1);
     cat_write_all(CAT_LEAVE_SCREEN, sizeof CAT_LEAVE_SCREEN - 1);
     tcsetattr(0, TCSAFLUSH, &cat_old_settings);
 }
@@ -819,6 +884,19 @@ bool cat_sys_terminal_report_releases(void) {
     if (!cat_wait_for_answer(1000)) return false;
     /* 31 are all abilities of the protocol. Only with them are released letters reported. */
     return cat_write_terminal("\x1b[=31;1u", 8) == 0;
+}
+
+/* 1 for the buttons, 2 also for movement while one is held, 3 for every movement, and 0 for nothing. */
+void cat_sys_terminal_report_mouse(int32_t level) {
+    static const char *const codes[] = {
+        CAT_MOUSE_OFF,
+        CAT_MOUSE_OFF "\x1b[?1000h\x1b[?1006h",
+        CAT_MOUSE_OFF "\x1b[?1002h\x1b[?1006h",
+        CAT_MOUSE_OFF "\x1b[?1003h\x1b[?1006h",
+    };
+    if (level) __atomic_store_n(&cat_uses_mouse, 1, __ATOMIC_RELEASE);
+    cat_write_terminal(codes[level], strlen(codes[level]));
+    if (!level) __atomic_store_n(&cat_uses_mouse, 0, __ATOMIC_RELEASE);
 }
 
 /* 3 if a terminal has exact colors, 2 if it has 256, and 1 if it has 16. */
