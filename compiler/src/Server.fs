@@ -16,6 +16,7 @@ open CatLang.Symbols
 open CatLang.Lexer
 open CatLang.Analysis
 open CatLang.Cursor
+open CatLang.References
 
 /// How long nobody must type before the server looks for mistakes, in milliseconds.
 let private pause = 200
@@ -358,9 +359,19 @@ type private Known =
       /// The names in a file, by the path of the file.
       Names: Dictionary<string, SortedDictionary<int, Symbol>> }
 
+/// A request that has no answer, with the reason for the user.
+exception private Refused of string
+
+/// The editor no longer needs the answer.
+exception private Cancelled
+
 let private mainFunction = Regex(@"^[ \t]*fn\s+main\s*\(", RegexOptions.Multiline)
 
-type private Server(options: Checker.Options, platform: string, libraries: (string * string) list, output: Stream) =
+/// The platforms that a search checks if code for them is left out on this one.
+let private platforms = [ "windows"; "linux"; "macos" ]
+
+/// `isCancelled` tells whether the editor cancelled something, by the number of a request or the name of a progress.
+type private Server(options: Checker.Options, platform: string, libraries: (string * string) list, output: Stream, isCancelled: string -> bool) =
     let documents = Dictionary<string, Document>(comparer)
     let programs = Dictionary<Modules.Target, Known>()
     /// The files for which the editor shows mistakes.
@@ -385,10 +396,26 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
         | true, document -> document.Text
         | _ -> readSource path
 
-    let sources folder =
-        if Directory.Exists folder then Directory.GetFiles(folder, "*.cat") |> Array.toList else []
+    /// What a search found out about the files, which do not change until it ends.
+    let mutable remembered: (Dictionary<string, string list> * Dictionary<string, bool>) option = None
 
-    let hasMain path = mainFunction.IsMatch(readFile path)
+    let sources folder =
+        let find () = if Directory.Exists folder then Directory.GetFiles(folder, "*.cat") |> Array.toList else []
+
+        match remembered with
+        | Some(found, _) ->
+            if not (found.ContainsKey folder) then found[folder] <- find ()
+            found[folder]
+        | None -> find ()
+
+    let hasMain path =
+        let find () = mainFunction.IsMatch(readFile path)
+
+        match remembered with
+        | Some(_, found) ->
+            if not (found.ContainsKey path) then found[path] <- find ()
+            found[path]
+        | None -> find ()
 
     /// The folder above, and the ones above it, from the inside out.
     let rec above (folder: string) = seq { if not (String.IsNullOrEmpty folder) then yield folder; yield! above (Path.GetDirectoryName folder) }
@@ -537,6 +564,7 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
     // --- The cursor ---
 
     let mutable canInsertSnippets = false
+    let mutable canShowProgress = false
     /// A command of the editor that opens the hint about parameters.
     let mutable hintCommand: string option = None
     /// The offers of the last list, whose details the editor asks for one by one.
@@ -718,12 +746,6 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
             item
         | _ -> item.DeepClone()
 
-    // --- Requests ---
-
-    let documentOf (parameters: JsonNode) =
-        pathOf (text parameters["textDocument"].["uri"])
-        |> Option.bind (fun path -> match documents.TryGetValue path with | true, document -> Some document | _ -> None)
-
     /// The symbol at the position of a request, with where its name starts, and the file and the offset of its declaration.
     let symbolAt (document: Document) (parameters: JsonNode) =
         let starts = lineStarts document.Text
@@ -740,6 +762,369 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
                     let file, declared = declaration known symbol
                     Some(symbol, offset, file, declared)
                 | _ -> None)
+
+    // --- References ---
+
+    let showMessage (message: string) = notify "window/showMessage" (object [ "type", json 3; "message", json message ])
+
+    /// The name of a file for the editor. It has its own way to write the names of the files that it opened.
+    let uriFor path = match documents.TryGetValue path with | true, document -> document.Uri | _ -> uriOf path
+
+    /// The files in a folder that belong to its user. What Git ignores is a product, such as the copy of `std` next to the
+    /// compiler.
+    let filesIn (folder: string) : string list =
+        let fromGit () =
+            let start = Diagnostics.ProcessStartInfo("git", RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true, UseShellExecute = false)
+            for argument in [ "-C"; folder; "ls-files"; "-z"; "-co"; "--exclude-standard"; "--"; "*.cat" ] do start.ArgumentList.Add argument
+            start.StandardOutputEncoding <- UTF8Encoding false
+            use git = Diagnostics.Process.Start start
+            git.StandardInput.Close()
+            git.ErrorDataReceived.Add ignore
+            git.BeginErrorReadLine()
+            let names = git.StandardOutput.ReadToEnd()
+            git.WaitForExit()
+            if git.ExitCode <> 0 then None
+            else Some [ for name in names.Split('\000', StringSplitOptions.RemoveEmptyEntries) do Path.GetFullPath(Path.Combine(folder, name)) ]
+
+        let rec walk (folder: string) : string list =
+            [ yield! Directory.GetFiles(folder, "*.cat")
+              for inner in Directory.GetDirectories folder do
+                  let name = Path.GetFileName inner
+                  let isLink = File.GetAttributes(inner).HasFlag FileAttributes.ReparsePoint
+                  if not (name.StartsWith '.' || name = "node_modules" || isLink) then yield! walk inner ]
+
+        (try fromGit () with _ -> None)
+        |> Option.defaultWith (fun () -> walk folder)
+        |> List.filter File.Exists
+
+    /// Shows how far a search is, if it takes longer than a moment.
+    let withProgress title (action: (int -> int -> unit) -> 'a) : 'a =
+        let watch = Diagnostics.Stopwatch.StartNew()
+        let token = $"catc {Guid.NewGuid()}"
+        let mutable isShown = false
+        let progress value = notify "$/progress" (object [ "token", json token; "value", object value ])
+
+        let step finished all =
+            if isCancelled token then raise Cancelled
+
+            if canShowProgress && all > 0 && (isShown || watch.ElapsedMilliseconds > 700L) then
+                if not isShown then
+                    isShown <- true
+                    send (object [ "jsonrpc", json "2.0"; "id", json token; "method", json "window/workDoneProgress/create"; "params", object [ "token", json token ] ])
+                    progress [ "kind", json "begin"; "title", json title; "cancellable", json true ]
+
+                progress [ "kind", json "report"; "message", json $"{finished} of {all} programs"; "percentage", json (100 * finished / all) ]
+
+        try action step
+        finally if isShown then progress [ "kind", json "end" ]
+
+    let analyzeFor platform target =
+        let recorder = Recorder(true, false)
+        recorder.FindsUses <- true
+        analyze recorder options platform target libraries readFile
+
+    let folderOf target =
+        match target with
+        | Modules.LibraryAt folder -> folder
+        | Modules.ProgramAt path -> if Directory.Exists path then path else Path.GetDirectoryName path
+
+    /// Whether a file is in a folder or in one below it.
+    let isInside (folder: string) (path: string) = (keyOf path).StartsWith(keyOf folder + string Path.DirectorySeparatorChar)
+
+    /// Finds a name in every program where it can occur. The result is what the programs contain, the place of the name, the
+    /// programs with their platforms, the files that belong to the user, and the places where the meaning is unknown.
+    let search (document: Document) offset requestId title =
+        let name = document.Text.Substring(offset, endOfName document.Text offset - offset)
+        let own = targetOf document.Path
+        let world = World()
+        let programs = ResizeArray<Modules.Target * string>()
+        let isCoreText = isCore document.Text
+        let spot = { File = keyOf (if isCoreText then (coreFile platform).Path else document.Path); Offset = offset }
+
+        let add target platform =
+            world.Add(analyzeFor platform target, platform)
+            programs.Add((target, platform))
+
+        let known () = world.Imports.ContainsKey spot || not (world.UsesAt spot).IsEmpty
+        let others = platforms |> List.filter ((<>) platform)
+        add own platform
+
+        // The name can be in code for another platform.
+        for other in others do
+            if not (known ()) && writtenNames document.Text name |> List.contains offset then add own other
+
+        match wantedAt world spot with
+        | None -> None
+        | Some _ ->
+            let roots = if folders.IsEmpty then [ folderOf own ] else folders
+            let files = roots |> List.collect filesIn |> List.append (documents.Keys |> Seq.filter (fun path -> roots |> List.exists (fun root -> isInside root path)) |> Seq.toList)
+            // Programs contain the core that is next to the compiler, and a source text of it is the same.
+            let files = files |> List.distinctBy keyOf |> List.filter (fun path -> not (isCore (readFile path)))
+            let mine = files |> List.map keyOf |> HashSet
+
+            let meaning = world.UsesAt spot |> List.tryFind (fun u -> u.Symbol.Kind <> FieldSymbol) |> Option.orElse (List.tryHead (world.UsesAt spot))
+
+            /// Only the program itself can use a name that belongs to a function.
+            let isLocal =
+                match meaning with
+                | Some { Symbol = { Kind = VariableSymbol | ParameterSymbol | TypeParameterSymbol; IsGlobal = false } } -> true
+                | _ -> false
+
+            let isHidden = isCalledByLanguage name && not isLocal
+
+            let withName =
+                if isLocal then [] else files |> List.filter (fun path -> isHidden || containsWord (readFile path) name)
+
+            let targets =
+                withName
+                |> List.map (fun path -> try Some(targetOf path) with _ -> None)
+                |> List.choose id
+                |> List.distinct
+                |> List.filter ((<>) own)
+
+            withProgress title (fun step ->
+                targets
+                |> List.iteri (fun i target ->
+                    if isCancelled requestId then raise Cancelled
+                    step i targets.Length
+                    add target platform)
+
+                /// The places in a file where the name has no known meaning.
+                let unclearIn path =
+                    let file = keyOf path
+
+                    [ for offset in writtenNames (readFile path) name do
+                          let spot = { File = file; Offset = offset }
+
+                          if (world.UsesAt spot).IsEmpty && not (world.Imports.ContainsKey spot)
+                             && not (world.Hidden |> Seq.exists (fun struct (other, isBefore, _, _) -> other = spot && not isBefore)) then
+                              path, offset ]
+
+                /// The declaration at the top of a file around an offset.
+                let around (text: string) offset =
+                    let starts = Parser.parseFile 0 text |> fst |> List.map _.Pos
+                    let first = starts |> List.filter (fun start -> start <= offset) |> List.fold max 0
+                    let last = starts |> List.filter (fun start -> start > offset) |> List.fold min text.Length
+                    first, last
+
+                let unclear () =
+                    if isLocal then
+                        let first, last = around document.Text offset
+                        unclearIn document.Path |> List.filter (fun (_, offset) -> offset >= first && offset < last)
+                    else files |> List.filter (fun path -> containsWord (readFile path) name) |> List.collect unclearIn
+
+                /// Whether a program can use the function on another platform without its name.
+                let hasPlatformCode target =
+                    isHidden && files |> List.exists (fun path ->
+                        isInside (folderOf target) path && (containsWord (readFile path) "only" || (Path.GetFileNameWithoutExtension path).Contains '.'))
+
+                // Code for other platforms is only worth a check where the name is unclear.
+                let missing = unclear () |> List.map fst |> List.distinct
+
+                let again =
+                    own :: targets
+                    |> List.distinct
+                    |> List.filter (fun target ->
+                        hasPlatformCode target
+                        || missing |> List.exists (fun path ->
+                            match target with
+                            | Modules.ProgramAt file when File.Exists file -> keyOf file = keyOf path || isInside (folderOf target) path
+                            | _ -> isInside (folderOf target) path))
+                    |> List.collect (fun target -> [ for other in others do if not (programs.Contains((target, other))) then target, other ])
+
+                again
+                |> List.iteri (fun i (target, other) ->
+                    if isCancelled requestId then raise Cancelled
+                    step i again.Length
+                    add target other)
+
+                Some(world, spot, name, Seq.toList programs, mine, isLocal, unclear ()))
+
+    /// Runs a search, during which files are read only once to find the programs.
+    let searching (action: unit -> 'a) : 'a =
+        remembered <- Some(Dictionary(), Dictionary())
+        try action ()
+        finally remembered <- None
+
+    /// Where a name has no known meaning, for a message.
+    let describePlaces (places: (string * int) list) =
+        let path, offset = places.Head
+        let others = if places.Length = 1 then "" elif places.Length = 2 then ", and in one more place" else $", and in {places.Length - 1} more places"
+        $"{Path.GetFileName path}, line {lineOf (readFile path) offset}{others}"
+
+    /// The library that programs use instead of the one that contains a file, if the file is in the source text of `std` or
+    /// `math`. Programs use the copies next to the compiler.
+    let replacedLibrary (path: string) =
+        match targetOf path with
+        | Modules.LibraryAt folder ->
+            let name = Path.GetFileName folder
+            let given = libraries |> List.tryFind (fun (other, _) -> other = name) |> Option.map snd
+            let used = given |> Option.defaultValue (Path.Combine(AppContext.BaseDirectory, name))
+            if (name = "std" || name = "math") && keyOf used <> keyOf folder then Some name else None
+        | _ -> None
+
+    let references (document: Document) (parameters: JsonNode) requestId : JsonNode option =
+        let offset = startOfName document.Text (offsetOf document parameters)
+        let isCoreText = isCore document.Text
+
+        searching (fun () ->
+            search document offset requestId "Finding references"
+            |> Option.map (fun (world, spot, name, _, mine, isLocal, unclear) ->
+                let wanted = (wantedAt world spot).Value
+
+                let isWithDeclaration =
+                    match parameters["context"] with
+                    | null -> true
+                    | context when isNull context["includeDeclaration"] -> true
+                    | context -> context["includeDeclaration"].GetValue<bool>()
+
+                match unclear with
+                | [] ->
+                    if not isLocal then
+                        replacedLibrary document.Path
+                        |> Option.iter (fun library -> showMessage $"Programs use the copy of `{library}` next to the compiler, so their uses are not in this list.")
+                | places -> showMessage $"It is unknown what `{name}` means in {describePlaces places}. The list does not contain this."
+
+                let found = usesOf world wanted |> List.filter (fun (spot, _) -> isWithDeclaration || not (wanted.Declared.Contains spot))
+
+                array [
+                    // The files of the user come first.
+                    for file, uses in found |> List.groupBy (fun (spot, _) -> spot.File) |> List.sortBy (fun (file, _) -> not (mine.Contains file), file) do
+                        let source = world.Files[file]
+
+                        if File.Exists source.Path then
+                            let path = Path.GetFullPath source.Path
+                            let uri = if isCoreText && source.Path = (coreFile platform).Path then document.Uri else uriFor path
+                            let starts, tokens = lineStarts source.Text, allTokens source.Text
+
+                            for first, last in uses |> List.map (fun (spot, isBefore) -> rangeOf tokens (spot.Offset, isBefore)) |> List.distinct |> List.sort do
+                                object [ "uri", json uri; "range", range starts first last ]
+                ]))
+
+    // --- Rename ---
+
+    /// Why the thing at a place cannot have another name, whatever the name is.
+    let refusal (world: World) (spot: Spot) name (mine: HashSet<string>) isLocal =
+        let uses = world.UsesAt spot
+
+        match uses |> List.tryFind (fun u -> u.Symbol.Kind <> FieldSymbol) |> Option.orElse (List.tryHead uses) with
+        | Some { Symbol = { Kind = ModuleSymbol } } -> Some $"`{name}` is a module, whose name is the one of a file or a folder"
+        | _ ->
+            let wanted = (wantedAt world spot).Value
+            let family = world.Family(Seq.toList wanted.Declared)
+
+            let isForC (declared: Spot) =
+                match world.Files.TryGetValue declared.File with
+                | true, file ->
+                    Parser.parseFile 0 file.Text
+                    |> fst
+                    |> List.exists (fun item ->
+                        match item.Declaration with
+                        | Extern(_, members) -> members |> List.exists (function FunctionMember(_, _, f) -> f.Name.Pos = declared.Offset | _ -> false)
+                        | _ -> false)
+                | _ -> false
+
+            match world.Imports.TryGetValue spot with
+            | true, import when import.Meanings.Length > 1 ->
+                Some $"this imports {import.Meanings.Length} functions `{name}`. Rename one of them at its declaration or at a call"
+            | _ ->
+
+            match family |> Seq.tryFind (fun declared -> declared.Offset < 0 || not (mine.Contains declared.File)) with
+            | Some declared when declared.Offset < 0 -> Some $"`{name}` is a part of the language"
+            | Some declared ->
+                let path = world.Files[declared.File].Path
+                let what = if (Path.GetFileName path) = "core.cat" then "the language itself" else $"`{path}`, which is not in the open folder"
+                Some $"`{name}` is declared in {what}"
+            | None when name = "main" && uses |> List.exists (fun u -> u.Symbol.Kind = FunctionSymbol) -> Some "a program starts with the function `main`"
+            | None when not isLocal && (replacedLibrary world.Files[spot.File].Path).IsSome ->
+                let library = (replacedLibrary world.Files[spot.File].Path).Value
+                Some $"programs use the copy of `{library}` next to the compiler, so their uses of `{name}` would stay as they are"
+            | None when family |> Seq.exists isForC -> Some $"`{name}` is a function for C, which knows it by this name"
+            | None -> None
+
+    let prepareRename (document: Document) parameters : JsonNode option =
+        symbolAt document parameters
+        |> Option.map (fun (symbol, offset, _, _) ->
+            if symbol.Kind = ModuleSymbol then raise (Refused $"`{symbol.Name}` is a module, whose name is the one of a file or a folder")
+            if symbol.Pos = nowhere || symbol.Pos < 0 && not (isCore document.Text) then raise (Refused $"`{symbol.Name}` is a part of the language")
+            object [ "range", range (lineStarts document.Text) offset (endOfName document.Text offset); "placeholder", json symbol.Name ])
+
+    let rename (document: Document) (parameters: JsonNode) requestId : JsonNode option =
+        let offset = startOfName document.Text (offsetOf document parameters)
+        let newName = text parameters["newName"]
+
+        match tokensOf newName with
+        | [| { Kind = NameToken; Text = found }; { Kind = End } |] when found = newName && newName <> "_" && newName <> cursorName -> ()
+        | _ -> raise (Refused $"`{newName}` cannot be a name")
+
+        if newName.StartsWith "core_" then raise (Refused "names that start with `core_` belong to the language")
+
+        searching (fun () ->
+            match search document offset requestId $"Renaming to `{newName}`" with
+            | None -> raise (Refused "this has no name that can change, or its meaning is unknown")
+            | Some(_, _, name, _, _, _, _) when name = newName -> Some(object [ "changes", object [] ])
+            | Some(world, spot, name, programs, mine, isLocal, unclear) ->
+                refusal world spot name mine isLocal |> Option.iter (fun reason -> raise (Refused reason))
+
+                match unclear with
+                | [] -> ()
+                | places -> raise (Refused $"it is unknown what `{name}` means in {describePlaces places}")
+
+                let family = world.Family(Seq.toList (wantedAt world spot).Value.Declared)
+                let edits = editsFor world family name newName
+
+                for file in edits.Keys do
+                    if not (mine.Contains file) then raise (Refused $"`{world.Files[file].Path}` uses `{name}`, but is not in the open folder")
+
+                // The change happens in a copy first, where every name must keep its meaning.
+                let before = Dictionary documents
+
+                let after =
+                    try
+                        for entry in edits do
+                            let source = world.Files[entry.Key]
+                            let path = Path.GetFullPath source.Path
+                            documents[path] <- { Uri = uriFor path; Path = path; Text = apply source.Text entry.Value }
+
+                        let after = World()
+
+                        withProgress $"Checking `{newName}`" (fun step ->
+                            programs
+                            |> List.iteri (fun i (target, platform) ->
+                                if isCancelled requestId then raise Cancelled
+                                step i programs.Length
+                                after.Add(analyzeFor platform target, platform)))
+
+                        after
+                    finally
+                        documents.Clear()
+                        for entry in before do documents[entry.Key] <- entry.Value
+
+                match firstDifference world after edits with
+                | Some(_, reason) -> raise (Refused reason)
+                | None -> ()
+
+                Some(object [
+                    "changes",
+                    object [
+                        for entry in edits do
+                            let source = world.Files[entry.Key]
+                            let path = Path.GetFullPath source.Path
+                            let starts = lineStarts source.Text
+
+                            uriFor path,
+                            array [
+                                for edit in entry.Value |> Seq.sortBy _.Offset do
+                                    object [ "range", range starts edit.Offset (edit.Offset + edit.Length); "newText", json edit.Text ]
+                            ]
+                    ]
+                ]))
+
+    // --- Requests ---
+
+    let documentOf (parameters: JsonNode) =
+        pathOf (text parameters["textDocument"].["uri"])
+        |> Option.bind (fun path -> match documents.TryGetValue path with | true, document -> Some document | _ -> None)
 
     let hover document parameters =
         symbolAt document parameters
@@ -880,8 +1265,11 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
             object [
                 // The editor sends the whole text after a change.
                 "textDocumentSync", object [ "openClose", json true; "change", json 1 ]
+                "workspace", object [ "workspaceFolders", object [ "supported", json true; "changeNotifications", json true ] ]
                 "hoverProvider", json true
                 "definitionProvider", json true
+                "referencesProvider", json true
+                "renameProvider", object [ "prepareProvider", json true ]
                 "documentSymbolProvider", json true
                 "completionProvider", object [ "triggerCharacters", array [ json "."; json "@" ]; "resolveProvider", json true ]
                 "signatureHelpProvider", object [ "triggerCharacters", array [ json "("; json "," ] ]
@@ -895,17 +1283,18 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
             "serverInfo", object [ "name", json "catc" ]
         ]
 
-    let setFolders (parameters: JsonNode) =
-        let ofUri (node: JsonNode) = if isNull node then None else pathOf (text node)
+    let foldersIn (given: JsonNode) =
+        given.AsArray() |> Seq.choose (fun folder -> pathOf (text folder["uri"])) |> Seq.map Path.TrimEndingDirectorySeparator |> Seq.toList
 
+    let setFolders (parameters: JsonNode) =
         folders <-
-            (match parameters["workspaceFolders"] with
-             | :? JsonArray as given -> given |> Seq.choose (fun f -> ofUri f["uri"]) |> Seq.toList
-             | _ -> ofUri parameters["rootUri"] |> Option.toList)
-            |> List.map Path.TrimEndingDirectorySeparator
+            match parameters["workspaceFolders"], parameters["rootUri"] with
+            | (:? JsonArray as given), _ -> foldersIn given
+            | _, null -> []
+            | _, root -> pathOf (text root) |> Option.map Path.TrimEndingDirectorySeparator |> Option.toList
 
     /// The answer to a request, or `None` for a method that the server does not have.
-    let answer name (parameters: JsonNode) : JsonNode option =
+    let answer name (parameters: JsonNode) requestId : JsonNode option =
         let about (find: Document -> JsonNode option) = documentOf parameters |> Option.bind find |> Option.toObj |> Some
 
         match name with
@@ -915,11 +1304,16 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
             let find (names: string list) = names |> List.fold (fun (node: JsonNode) name -> if isNull node then null else node[name]) parameters
             let snippets = find [ "capabilities"; "textDocument"; "completion"; "completionItem"; "snippetSupport" ]
             canInsertSnippets <- not (isNull snippets) && snippets.GetValue<bool>()
+            let progress = find [ "capabilities"; "window"; "workDoneProgress" ]
+            canShowProgress <- not (isNull progress) && progress.GetValue<bool>()
             hintCommand <- find [ "initializationOptions"; "hintCommand" ] |> Option.ofObj |> Option.map text
             Some capabilities
         | "shutdown" -> Some null
         | "textDocument/hover" -> about (fun document -> hover document parameters)
         | "textDocument/definition" -> about (fun document -> definition document parameters)
+        | "textDocument/references" -> about (fun document -> references document parameters requestId)
+        | "textDocument/prepareRename" -> about (fun document -> prepareRename document parameters)
+        | "textDocument/rename" -> about (fun document -> rename document parameters requestId)
         | "textDocument/completion" -> about (fun document -> Some(completion document parameters))
         | "completionItem/resolve" -> Some(resolve parameters)
         | "textDocument/signatureHelp" -> about (fun document -> signatureHelp document parameters)
@@ -952,12 +1346,16 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
             if changes.Count > 0 then change (text parameters["textDocument"].["uri"]) (Some(text changes[changes.Count - 1].["text"]))
         | "textDocument/didClose" -> change (text parameters["textDocument"].["uri"]) None
         | "workspace/didChangeWatchedFiles" -> expire ()
+        | "workspace/didChangeWorkspaceFolders" ->
+            let event = parameters["event"]
+            let removed = foldersIn event["removed"] |> List.map keyOf
+            folders <- (folders |> List.filter (fun folder -> not (List.contains (keyOf folder) removed))) @ foldersIn event["added"]
         | _ -> ()
 
     member _.IsOutdated = isOutdated
     member _.Update() = update ()
 
-    member _.Handle(message: JsonNode, isCancelled) =
+    member _.Handle(message: JsonNode) =
         let name = text message["method"]
         let parameters = message["params"]
 
@@ -967,14 +1365,21 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
             let reply (name: string) (value: JsonNode) =
                 send (object [ "jsonrpc", json "2.0"; "id", id.DeepClone(); name, value ])
 
+            let requestId = id.ToJsonString()
+            let fail (code: int) (message: string) = reply "error" (object [ "code", json code; "message", json message ])
+
             try
-                match (if isCancelled then None else answer name parameters) with
-                | None when isCancelled -> reply "error" (object [ "code", json -32800; "message", json "cancelled" ])
+                if isCancelled requestId then raise Cancelled
+
+                match answer name parameters requestId with
                 | Some result -> reply "result" result
-                | None -> reply "error" (object [ "code", json -32601; "message", json $"catc has no method {name}" ])
-            with e ->
+                | None -> fail -32601 $"catc has no method {name}"
+            with
+            | Cancelled -> fail -32800 "cancelled"
+            | Refused reason -> fail -32803 reason
+            | e ->
                 eprintfn $"{e}"
-                reply "error" (object [ "code", json -32603; "message", json e.Message ])
+                fail -32603 e.Message
 
 /// Reads the next message, or gives `None` at the end of the input.
 let private readMessage (input: Stream) : JsonNode option =
@@ -1005,11 +1410,12 @@ let private readMessage (input: Stream) : JsonNode option =
 let run options platform libraries =
     use input = Console.OpenStandardInput()
     use output = Console.OpenStandardOutput()
-    let server = Server(options, platform, libraries, output)
     use messages = new BlockingCollection<JsonNode option>()
 
-    /// The requests whose answers the editor no longer needs. It cancels most of them while somebody types.
+    /// The requests whose answers the editor no longer needs. It cancels most of them while somebody types. A user can also
+    /// cancel a search by its progress.
     let cancelled = ConcurrentDictionary<string, bool>()
+    let server = Server(options, platform, libraries, output, cancelled.ContainsKey)
 
     // Messages are read while a program is checked, so that the pause between them is the one of the user.
     let read () =
@@ -1023,6 +1429,8 @@ let run options platform libraries =
                 match message with
                 | Some message when not (isNull message["method"]) && text message["method"] = "$/cancelRequest" ->
                     cancelled[message["params"].["id"].ToJsonString()] <- true
+                | Some message when not (isNull message["method"]) && text message["method"] = "window/workDoneProgress/cancel" ->
+                    cancelled[text message["params"].["token"]] <- true
                 | _ -> messages.Add message
         with e ->
             eprintfn $"{e.Message}"
@@ -1045,8 +1453,7 @@ let run options platform libraries =
                 let isStopping = isStopping || text message["method"] = "shutdown"
 
                 try
-                    let isCancelled = not (isNull message["id"]) && cancelled.ContainsKey(message["id"].ToJsonString())
-                    server.Handle(message, isCancelled)
+                    server.Handle message
                     // The rest are cancelled requests that already had their answer.
                     if messages.Count = 0 then cancelled.Clear()
                 with e ->

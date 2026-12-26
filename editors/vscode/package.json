@@ -1,8 +1,8 @@
 {
   "name": "catlang",
   "displayName": "CatLang",
-  "description": "Syntax highlighting, mistakes, symbols, and completion for CatLang",
-  "version": "0.3.0",
+  "description": "Syntax highlighting, mistakes, symbols, completion, references, and new names for CatLang",
+  "version": "0.4.0",
   "publisher": "catlang",
   "private": true,
   "engines": {

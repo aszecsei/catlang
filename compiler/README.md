@@ -58,6 +58,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `EmitC.fs` | the checked program to C. A `@shared` function becomes one C function, which finds sizes, offsets, and functions in a table for each combination of type arguments |
 | `Analysis.fs` | checks a program without building it, for the command line and for editors |
 | `Cursor.fs` | finds out where the cursor is in a text that somebody is still writing |
+| `References.fs` | finds the uses of a name in several programs, and changes them |
 | `Server.fs` | the language server |
 | `Program.fs` | the command line |
 | `runtime/core.cat` | the part of the language that is written in CatLang: `Option`, `Result`, the interfaces, the iterators of slices, conversion to text, and `Allocator` |
@@ -68,7 +69,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 
 ## Editors
 
-`catc lsp` is a language server. It answers an editor through standard input and output, with the Language Server Protocol. It shows mistakes and warnings while somebody types, the declaration and the `///` comment of a name, the place of its declaration, the outline of a file, and colors for what a name means. It also completes names, and shows the parameters of a call.
+`catc lsp` is a language server. It answers an editor through standard input and output, with the Language Server Protocol. It shows mistakes and warnings while somebody types, the declaration and the `///` comment of a name, the place of its declaration, the outline of a file, and colors for what a name means. It also completes names, shows the parameters of a call, and finds and renames the uses of a name.
 
 `editors/vscode` is an extension for VS Code that uses it. It needs Node.js once, for the library that connects them. These commands prepare it, and open VS Code with the extension without installing it:
 
@@ -112,6 +113,49 @@ To find the names, the server puts the name `cat_cursor` at the cursor in a copy
 
 Another editor can choose the command that shows the parameters after a name was inserted. It gives the name of this command in `initializationOptions.hintCommand`.
 
+### References
+
+A list of references shows every place that uses a name. For a function, this is every place that can run it:
+
+| The cursor is on | The list contains |
+| --- | --- |
+| a function of one implementation, or a call that always runs it, such as `cat.noise()` | the function in the interface, this implementation, its calls, and calls such as `x.noise()` with `T: Noisy` that can reach it |
+| a function in an interface, or a call such as `x.noise()` with `T: Noisy` | all implementations and all calls |
+| one of several functions with the same name | only the calls that run this one |
+| an import that means several functions | the uses of all of them |
+
+- What a call can reach follows from the types. `x.noise()` counts for `Cat` even if nobody calls it with a `Cat`, because somebody could do so tomorrow.
+- If a type uses the function that the interface provides, its calls belong to the interface.
+- Some uses have no written name. The list shows the operator for `add`, `for` for `next`, `[` for `index`, and the value in `f"{cat}"` for `display`.
+- The short form `Cat { name }` counts for the field and for the variable.
+
+### New names
+
+A new name changes one thing: one of several functions with the same name, or a field without the variables that are called the same. `Cat { name }` becomes `Cat { title: name }` where this is needed, and in a short form the cursor means the variable. An import gets the new name, and keeps the old one if the file still uses it. Two groups change as a whole, because a program would be wrong otherwise:
+
+- a function or a type of an interface, with all implementations
+- declarations that replace each other on different platforms
+
+Comments and strings stay as they are.
+
+The server first makes the change in a copy, and checks the programs again. If any name would mean something else, or there would be a new mistake, it changes nothing and gives the reason. This needs no list of special cases for hidden names, imports, and overloaded functions, because the compiler decides. The server also refuses in these cases:
+
+| Case | Reason |
+| --- | --- |
+| it is unknown what the old name means somewhere, for example after a mistake | this place could need the new name too |
+| the declaration is a part of the language, or outside the open folder | other programs could use it. This includes your own `equal`, whose name comes from `Equal` |
+| a module | its name is the one of a file or a folder |
+| `main`, and functions in `extern "C"` | something outside the program knows them by their name |
+| a file in `std/` or `math/` of this repository | programs use the copies next to the compiler, so their uses would keep the old name |
+
+### Which programs a search reads
+
+A search for references or for a new name reads every program in the open folder, also those without an open file. A list without them would look complete, and somebody could delete a function because of it. It skips programs in which the name does not occur. Local variables only need their own program. In a large folder this can take a minute for a name such as `print`, so the editor shows the progress, and the search can be cancelled.
+
+- Files that Git ignores do not count, because they are products. Without Git, folders that start with `.` and `node_modules` do not count.
+- If the name occurs in code that `@only` or a file name such as `save.linux.cat` leaves out, the server also checks the programs for the other platforms.
+- If the meaning is still unknown somewhere, the list does not contain this place, and a message says so.
+
 ### Colors
 
 The first colors come from patterns in `syntaxes/catlang.tmLanguage.json`, which know nothing about what a name refers to. The server then adds its own.
@@ -123,6 +167,7 @@ python tools/run_tests.py            all tests
 python tools/run_tests.py loops      the tests with "loops" in their path
 python tools/test_terminal.py        the tests of std.terminal
 python tools/test_lsp.py             the language server; --quick leaves out the part that takes minutes, and --all tries every name
+python tools/test_references.py      references and new names; --quick and --all are similar
 python tools/check_highlighting.py   the colors of the VS Code extension; needs VS Code
 ```
 

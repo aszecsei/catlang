@@ -15,15 +15,15 @@ class Client:
     # An answer that takes longer is a failure.
     SECONDS = 30
 
-    def __init__(self, folder, *options):
+    def __init__(self, folder, *options, compiler=CATC):
         # The server would wait if nobody read its log from a pipe.
         self.log = tempfile.TemporaryFile()
-        self.process = subprocess.Popen(["dotnet", str(CATC), "lsp", *options], stdin=subprocess.PIPE,
+        self.process = subprocess.Popen(["dotnet", str(compiler), "lsp", *options], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=self.log)
-        self.count, self.versions, self.diagnostics = 0, {}, {}
+        self.count, self.versions, self.diagnostics, self.messages, self.progress = 0, {}, {}, [], []
         self.legend = self.request("initialize", {
             "processId": None, "rootUri": folder.as_uri(),
-            "capabilities": {"textDocument": {"completion": {"completionItem": {"snippetSupport": True}}}},
+            "capabilities": {"window": {"workDoneProgress": True}, "textDocument": {"completion": {"completionItem": {"snippetSupport": True}}}},
             "initializationOptions": {"hintCommand": "show.hint"},
             "workspaceFolders": [{"uri": folder.as_uri(), "name": folder.name}],
         })["capabilities"]["semanticTokensProvider"]["legend"]
@@ -44,6 +44,10 @@ class Client:
         message = json.loads(self.process.stdout.read(length))
         if message.get("method") == "textDocument/publishDiagnostics":
             self.diagnostics[message["params"]["uri"]] = message["params"]["diagnostics"]
+        if message.get("method") == "window/showMessage":
+            self.messages.append(message["params"]["message"])
+        if message.get("method") == "$/progress":
+            self.progress.append(message["params"])
         return message
 
     def read_log(self):

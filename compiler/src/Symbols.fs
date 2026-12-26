@@ -98,6 +98,19 @@ type Place =
     /// The same in an import, where no name is used yet.
     | ImportedName
 
+/// What an implementation of an interface adds to a use of one of its functions: where the functions are declared that can run
+/// there. It is `None` if the type is only known when the program runs, or if it is a type parameter.
+type Reach = Pos list option
+
+/// A use of a function whose name is not written there, such as the one of `a == b`.
+type HiddenUse =
+    { /// Where an expression starts.
+      Pos: Pos
+      /// The use belongs to what is written before the expression, such as an operator.
+      IsBefore: bool
+      Symbol: Symbol
+      Reach: Reach }
+
 /// `goesOn` tells whether the checker looks at the rest of a program after a mistake in its declarations, so that an editor
 /// still knows its symbols. The mistakes that it reports stay the same.
 type Recorder(goesOn: bool, hasCursor: bool) =
@@ -112,13 +125,21 @@ type Recorder(goesOn: bool, hasCursor: bool) =
     let shapes = Dictionary<string, Shape * int>()
     let candidates = Dictionary<Pos, Symbol list>()
     let offers = ResizeArray<unit -> Offer list>()
+    /// The fields in short forms such as `Cat { name }`, where the name is also the one of a variable.
+    let fields = Dictionary<Pos, Symbol>()
+    let imports = Dictionary<Pos, string * bool>()
     let move pos = match moved.TryGetValue pos with | true, other -> other | _ -> pos
 
     member _.GoesOn = goesOn
 
     /// The name at a position refers to a symbol. What is found later replaces what was found before.
     member _.Use pos (symbol: Symbol) =
-        uses[move pos] <- symbol
+        let pos = move pos
+        if symbol.Kind = FieldSymbol then fields[pos] <- symbol
+        uses[pos] <- symbol
+
+    /// Where the name of an expression is that starts at a position.
+    member _.Moved pos = move pos
 
     member _.TryFind pos = match uses.TryGetValue pos with | true, symbol -> Some symbol | _ -> None
 
@@ -146,6 +167,26 @@ type Recorder(goesOn: bool, hasCursor: bool) =
     /// The functions that the name of a call can mean.
     member _.Candidates pos = match candidates.TryGetValue pos with | true, found -> found | _ -> []
     member _.UseCandidates pos (found: Symbol list) = candidates[move pos] <- List.distinctBy _.Pos found
+
+    // --- References ---
+
+    /// Whether to find everything below as well, which only the search for references needs.
+    member val FindsUses = false with get, set
+
+    /// An import of a name means every function with this name.
+    member _.Import pos unique isExported = imports[pos] <- (unique, isExported)
+    /// The unique name of each imported name, and whether the import is exported again.
+    member _.Imports = imports
+    /// The declarations of the functions with a unique name.
+    member val Overloads = Dictionary<string, Pos list>()
+    /// A function or a member type of an implementation, and the one of the interface.
+    member val Families = ResizeArray<Pos * Pos>()
+    /// What the calls of functions of interfaces can run.
+    member val Reaches = Dictionary<Pos, Reach>()
+    member val HiddenUses = ResizeArray<HiddenUse>()
+
+    /// The fields at the places where the name also means a variable.
+    member _.ShortForms = [ for entry in fields do if uses[entry.Key].Kind <> FieldSymbol then entry.Key, entry.Value ]
 
     // --- The cursor ---
 

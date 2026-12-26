@@ -625,10 +625,31 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     let useFunction pos info = symbols.Use pos (functionSymbol info)
 
+    /// The called functions of interfaces, with their type arguments. The first one is the type that implements the interface.
+    let interfaceCalls = Dictionary<Pos, int * Type list>()
+
+    let useInterface pos id typeArgs =
+        if symbols.FindsUses then
+            if interfaceOf.ContainsKey id then interfaceCalls[symbols.Moved pos] <- (id, typeArgs)
+            else interfaceCalls.Remove(symbols.Moved pos) |> ignore
+
+    /// The functions that something calls without their names, by its place and its kind. An expression can be checked several
+    /// times, and the last time counts.
+    let hiddenCalls = Dictionary<Pos * string, bool * (int * Type list) list>()
+
+    /// Remembers the functions that something calls without their names. `isBefore` is for what is written before the position,
+    /// such as an operator before its right operand.
+    let useHidden pos kind isBefore (calls: TypedExpr list) =
+        if symbols.FindsUses && pos >= 0 then
+            let called = calls |> List.choose (fun call -> match call.Kind with CallFunction(id, typeArgs, _) -> Some(id, typeArgs) | _ -> None)
+            hiddenCalls[(pos, kind)] <- (isBefore, called)
+
     /// Remembers which function the name at a position means, if the expression calls one.
     let useCalled pos (e: TypedExpr) =
         match e.Kind with
-        | CallFunction(id, _, _) -> useFunction pos infos[id]
+        | CallFunction(id, typeArgs, _) ->
+            useFunction pos infos[id]
+            useInterface pos id typeArgs
         | _ -> ()
 
         e
@@ -898,7 +919,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | PointerType inner -> PointerTo(target inner)
         | SliceType inner -> SliceOf(target inner)
         | ArrayType(length, element) -> ArrayOf(this.Resolve element, this.ArrayLength length)
-        | PathType({ Text = name } :: (_ :: _ as members), []) when typeNames.ContainsKey name ->
+        | PathType({ Text = name; Pos = pos } :: (_ :: _ as members), []) when typeNames.ContainsKey name ->
+            this.UseType pos name
             members |> List.fold this.MemberNamed typeNames[name]
         | SelfType members ->
             match selfType, members with
@@ -1391,7 +1413,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let layout = layouts.Struct id
 
             match layout |> List.tryFindIndex (fun f -> f.Name = field.Text) with
-            | Some i when List.contains i embedded[id.Id] -> i, withoutConst layout[i].Type
+            | Some i when List.contains i embedded[id.Id] ->
+                useField field.Pos id None i layout[i].Type
+                i, withoutConst layout[i].Type
             | Some _ -> fail field.Pos $"`{field.Text}` is not marked with `embed`"
             | None -> fail field.Pos $"`{id.Name}` has no field `{field.Text}`"
         | t, _, _ -> fail field.Pos $"{typeName t} has no fields"
@@ -2749,7 +2773,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 match this.CandidatesOf interfaces["Neg"] t "neg" with
                 | [] -> fail pos $"`-` does not apply to {typeName t}, because it does not implement `Neg`"
                 | candidates ->
-                    this.CallOverloaded scope expected pos "-" (candidates |> List.map (fun c -> { c with Given = [ value ] })) [] []
+                    let call = this.CallOverloaded scope expected pos "-" (candidates |> List.map (fun c -> { c with Given = [ value ] })) [] []
+                    useHidden pos "-" false [ call ]
+                    call
 
     /// Checks two operands. A literal takes the type of the other one.
     member private this.OperandValues scope expected (left: Expr) (right: Expr) : TypedExpr * TypedExpr =
@@ -2782,17 +2808,22 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             fail pos $"`{operatorText op}` cannot combine {typeName left.Type} and {typeName right.Type}"
 
     member private this.Binary scope expected pos op left right =
+        useHidden right.Pos "operator" true []
+
         match op with
         | And | Or ->
             let left = this.Expect scope BoolType left
             let right = this.Expect scope BoolType right
             typed (ShortCircuit((op = And), left, right)) BoolType pos
         | Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual ->
+            let rightPos = right.Pos
             let left, right = this.OperandValues scope None left right |> this.Combine pos op
 
             let call name (function': string) result =
                 let id = (this.InterfaceFunctions interfaces[name] function').Head.Id
-                typed (CallFunction(id, [ left.Type ], [ left; right ])) result pos
+                let call = typed (CallFunction(id, [ left.Type ], [ left; right ])) result pos
+                useHidden rightPos "operator" true [ call ]
+                call
 
             match left.Type, op with
             | NeverType, _ -> left
@@ -2843,7 +2874,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             let call first candidates =
                 let candidates = candidates |> List.map (fun c -> { c with Given = [ first ] })
-                this.CallOverloaded scope expected pos (operatorText op) candidates [] [ right ]
+                let call = this.CallOverloaded scope expected pos (operatorText op) candidates [] [ right ]
+                useHidden right.Pos "operator" true [ call ]
+                call
 
             /// The left operand and its implementations, if only they can decide the type of the right one, as in
             /// `rotation * Vec3.up()`.
@@ -3587,6 +3620,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let address = typed (AddressOf(typed (Read iterator) iterator.Type pos)) (PointerTo(iterator.Type, false)) pos
         let next = call "Iterator" "next" iterator.Type [ address ]
 
+        useHidden sequence.Pos "for" true [ start; next ]
+
         let element =
             match next.Type with
             | Optional t -> t
@@ -3800,6 +3835,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match fitting with
         | [ info, args ] ->
             useFunction namePos info
+            useInterface namePos info.Id (info.TypeParameters |> List.map (substitute args))
             let id, isNew = this.MadeType info.Id (info.TypeParameters |> List.map (substitute args)) [] $"the function `{name}`" []
 
             if isNew then
@@ -3966,9 +4002,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                           | _ when t = NeverType -> ()
                           | None when isBuiltIn "Display" t ->
                               let address = typed (AddressOf place) (PointerTo(t, true)) written.Pos
-                              Evaluate(typed (CallFunction(display.Id, [ t ], [ address; readOut ])) UnitType written.Pos)
+                              let call = typed (CallFunction(display.Id, [ t ], [ address; readOut ])) UnitType written.Pos
+                              useHidden written.Pos "hole" false [ call ]
+                              Evaluate call
                           | None -> fail written.Pos $"{typeName t} does not implement `Display`, so it cannot be converted to text"
-                          | Some format -> Evaluate(this.FormattedValue place format readOut) ]
+                          | Some format ->
+                              if isBuiltIn "Display" t then
+                                  useHidden written.Pos "hole" false [ typed (CallFunction(display.Id, [ t ], [])) UnitType written.Pos ]
+
+                              Evaluate(this.FormattedValue place format readOut) ]
 
             let number = newId ()
             formatted.Add(id.Id, number)
@@ -4077,7 +4119,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | _ -> [ "Index"; "IndexConst"; "Lookup" ] |> List.exists (fun name -> not (this.Matches interfaces[name].Id.Id t).IsEmpty)
 
     /// `value[index]` for a type that implements one of the interfaces for it.
-    member private this.Indexed scope expected pos (value: TypedExpr) index =
+    member private this.Indexed scope expected pos (value: TypedExpr) (index: Expr) =
         let canChange = isPlace value && (obstacle value).IsNone
         let candidates name function' = this.CandidatesOf interfaces[name] value.Type function'
 
@@ -4096,15 +4138,20 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | [] -> fail pos $"{typeName value.Type} has no elements"
         | found ->
             let call = this.CallOverloaded scope expected pos "[]" (this.Adapt value found) [] [ index ]
+            useHidden index.Pos "[]" true [ call ]
 
             match call.Type with
             | PointerTo(t, _) -> placeOf (Follow call) t pos
             | _ -> call
 
     /// `target[index] = value` for a type that implements `Store`, or `None` if it means a place.
-    member private this.StoreAt scope pos (target: TypedExpr) index (value: Expr) =
+    member private this.StoreAt scope pos (target: TypedExpr) (index: Expr) (value: Expr) =
         let candidates name function' = this.CandidatesOf interfaces[name] target.Type function' |> this.Adapt target
-        let set args = this.CallOverloaded scope None pos "[]" (candidates "Store" "set") [] args
+
+        let set args =
+            let call = this.CallOverloaded scope None pos "[]" (candidates "Store" "set") [] args
+            useHidden index.Pos "[]" true [ call ]
+            call
 
         match this.CandidatesOf interfaces["Store"] target.Type "set" with
         | [] -> None
@@ -4168,13 +4215,18 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match expected with
             | None -> fail pos "the type of this default value is not known here. Write the name of the type, as in `i32.default()`"
             | Some NeverType -> typed UnitValue NeverType pos
-            | Some t when isBuiltIn "Default" t -> typed (CallFunction(core.Value.Member "Default" "default", [ t ], [])) t pos
+            | Some t when isBuiltIn "Default" t ->
+                let call = typed (CallFunction(core.Value.Member "Default" "default", [ t ], [])) t pos
+                useHidden callee.Pos "default" false [ call ]
+                call
             | Some t ->
                 // The value can also be the contents of an option or a result.
                 let inner = innermost t
 
                 if inner <> t && isBuiltIn "Default" inner then
-                    typed (CallFunction(core.Value.Member "Default" "default", [ inner ], [])) inner pos
+                    let call = typed (CallFunction(core.Value.Member "Default" "default", [ inner ], [])) inner pos
+                    useHidden callee.Pos "default" false [ call ]
+                    call
                 else
                     fail pos $"{typeName t} does not implement `Default`"
         // The parser marks parentheses around the callee.
@@ -5810,6 +5862,104 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | EnumDeclaration(id, _, _) ->
             (layouts.Enum id) |> List.iteri (fun i v -> if v.HasNames then check (this.TypeNamesOf id) id.Id i v.Fields)
 
+    // --- References ---
+
+    /// Where the functions are declared that a call of a function of an interface can run.
+    member private this.ReachOf (id: int) (typeArgs: Type list) : Reach =
+        let info = infos[id]
+
+        match interfaceOf.TryGetValue id, info.Body with
+        // The function without the last arguments calls the whole one.
+        | _, FillsIn(whole, _) -> this.ReachOf whole.Id typeArgs
+        | (false, _), _ -> Some [ info.Name.Pos ]
+        | (true, i), _ ->
+            let self = withoutConst typeArgs.Head
+
+            match self with
+            | Parameter _ | MemberOf _ | DynOf _ -> None
+            | _ ->
+                match this.Find { i.Id with Args = typeArgs.Tail |> List.take i.Id.Args.Length } self |> this.MostSpecific with
+                | [ { Reason = Declared(implementation, blockArgs) } ] ->
+                    match implementation.Body with
+                    | Automatic -> Some []
+                    | Via field ->
+                        let _, inner = this.FieldOf implementation field
+                        this.ReachOf id (substitute blockArgs inner :: typeArgs.Tail)
+                    | Members _ ->
+                        match (this.FunctionsOf implementation).TryFind id with
+                        | Some f -> Some [ f.Name.Pos ]
+                        | None -> Some [ info.Name.Pos ]
+                | [ { Reason = IsBuiltIn } ] ->
+                    // The implementation for `?T` or `[3]T` uses the one of `T`.
+                    let parts =
+                        match self with
+                        | TupleOf types | JoinOf types -> types
+                        | ArrayOf(t, _) | SliceOf(t, _) -> [ t ]
+                        | NamedStruct id | NamedEnum id -> id.Args
+                        | _ -> []
+
+                    (Some [], parts)
+                    ||> List.fold (fun found t ->
+                        match found, (try this.ReachOf id (t :: typeArgs.Tail) with Failed _ | AlreadyReported -> Some []) with
+                        | Some a, Some b -> Some(a @ b)
+                        | _ -> None)
+                | [ { Reason = IsFormatted _ } ] -> Some []
+                | _ -> None
+
+    /// Tells the recorder what only the search for references needs, after the program was checked.
+    member this.RecordUses() =
+        let attempt action =
+            try action ()
+            // After a mistake, something that this needs can be missing.
+            with _ -> ()
+
+        let reach id typeArgs = (try this.ReachOf id typeArgs with _ -> None)
+
+        for entry in functions do
+            symbols.Overloads[entry.Key] <- [ for f in entry.Value do f.Name.Pos ]
+
+        for entry in interfaceCalls do
+            let id, typeArgs = entry.Value
+            symbols.Reaches[entry.Key] <- reach id typeArgs
+
+        let hidden pos isBefore (id, typeArgs) =
+            symbols.HiddenUses.Add { Pos = pos; IsBefore = isBefore; Symbol = functionSymbol infos[id]; Reach = reach id typeArgs }
+
+        for entry in hiddenCalls do
+            let isBefore, called = entry.Value
+            called |> List.iter (hidden (fst entry.Key) isBefore)
+
+        for implementation in Seq.toList (Seq.collect id implementations.Values) do
+            attempt (fun () ->
+                let bound = this.BoundOf implementation
+                let i = interfacesById[bound.Interface.Id]
+
+                match implementation.Body with
+                | Members members ->
+                    for m in members do
+                        match m with
+                        | TypeMember(name, _, _) ->
+                            i.Members
+                            |> List.tryFind (fun (other, _) -> other.Text = name.Text)
+                            |> Option.iter (fun (other, _) -> symbols.Families.Add((name.Pos, other.Pos)))
+                        | _ -> ()
+
+                    for entry in this.FunctionsOf implementation do
+                        symbols.Families.Add((entry.Value.Name.Pos, infos[entry.Key].Name.Pos))
+                | Automatic ->
+                    // The compiler writes functions that use the ones of the fields.
+                    let types =
+                        match this.Target implementation.Block with
+                        | NamedStruct id, _, _ -> layouts.Struct id |> List.map _.Type
+                        | NamedEnum id, _, _ -> layouts.Enum id |> List.collect (fun v -> v.Fields |> List.map _.Type)
+                        | _ -> []
+
+                    for f in i.Functions |> List.filter _.Body.IsNone do
+                        for info in this.InterfaceFunctions i f.Name.Text |> List.truncate 1 do
+                            for t in types |> List.map withoutConst |> List.distinct do
+                                hidden implementation.Interface.Pos false (info.Id, [ t ])
+                | Via _ -> ())
+
     member this.Run() : Result<TypedProgram, Diagnostic list> =
         /// Reports the mistakes of each item, and goes on with the next one.
         let forEach (items: 'a seq) action =
@@ -6031,4 +6181,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 /// `coreItems` are the declarations of `core.cat`. `lineOf` describes the line of the second position, for a message about the
 /// first one. `warnings` receives what is not a mistake, but might not be what the programmer means.
 let check (options: Options) lineOf warnings (coreItems: Item list) (program: Modules.Program) : Result<TypedProgram, Diagnostic list> =
-    Checker(coreItems, program, options, lineOf, warnings).Run()
+    let checker = Checker(coreItems, program, options, lineOf, warnings)
+
+    try
+        checker.Run()
+    finally
+        if program.Symbols.FindsUses then checker.RecordUses()

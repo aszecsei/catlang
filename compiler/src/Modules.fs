@@ -434,6 +434,10 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
                     moduleIn (this.Target owner path (Some [ name ])) false name
                 | _ -> None)
 
+        let used pos (found: Module option) =
+            found |> Option.iter (fun found -> symbols.UseModule pos found.Path)
+            found
+
         let rec moduleOf (e: Expr) =
             match e.Kind with
             | Name name ->
@@ -442,8 +446,8 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
                     | None -> owner.Parent |> Option.bind find
                     | found -> found
 
-                find m
-            | Access(inner, name) -> moduleOf inner |> Option.bind (fun owner -> moduleIn owner false name)
+                find m |> used e.Pos
+            | Access(inner, name) -> moduleOf inner |> Option.bind (fun owner -> moduleIn owner false name) |> used name.Pos
             | _ -> None
 
         let found =
@@ -453,7 +457,13 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
             | _ -> None
 
         match found with
-        | Some found -> found
+        | Some((owner, _) as found) ->
+            (match e.Kind with
+             | Name name -> symbols.UseGlobal e.Pos $"{owner.Path}{separator}{name}"
+             | Access(_, name) -> symbols.UseGlobal name.Pos $"{owner.Path}{separator}{name.Text}"
+             | _ -> ())
+
+            found
         | None ->
             fail e.Pos "there is no such constant. The condition of `@only` can use only names whose own declarations and imports have no `@only`"
 
@@ -865,7 +875,9 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
 
                     match target.Names.TryGetValue name.Text with
                     | true, entry when isExported && entry.IsPrivate -> fail name.Pos $"`{name.Text}` is private, so it cannot be exported"
-                    | _ -> add name found)
+                    | _ ->
+                        (match found with Declared unique -> symbols.Import name.Pos unique isExported | InModule _ -> ())
+                        add name found)
 
     /// Imports can load more modules, so this also goes through the ones that it adds.
     member this.ImportAll() =

@@ -221,10 +221,10 @@ def test_answers():
         client.close(main)
         client.close(shapes)
         try:
-            client.request("textDocument/rename", {})
+            client.request("textDocument/unknown", {})
             check("an unknown request", "an answer", "an error")
         except RuntimeError as error:
-            check("an unknown request", str(error), "catc has no method textDocument/rename")
+            check("an unknown request", str(error), "catc has no method textDocument/unknown")
         check("the end", client.stop(), (0, ""))
 
 
