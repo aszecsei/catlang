@@ -145,6 +145,26 @@ Angles are in radians, as in the [math functions](std.md#math-functions) of `std
 let aim = Vec2.from_angle(90.0.to_radians())  // points along the y axis
 ```
 
+### Directions in 3D
+
+In 3D, the x axis points right, the y axis points up, and the z axis points backward, so forward is `-z`. These axes are right-handed. `Vec3` has a function for each direction:
+
+| Function | Result |
+| --- | --- |
+| `Vec3.right()` `Vec3.left()` | `(1, 0, 0)` and `(-1, 0, 0)` |
+| `Vec3.up()` `Vec3.down()` | `(0, 1, 0)` and `(0, -1, 0)` |
+| `Vec3.back()` `Vec3.forward()` | `(0, 0, 1)` and `(0, 0, -1)` |
+
+They exist for every type with negative numbers. Multiplied by the rotation of an object, they give the directions as seen from the object:
+
+```
+self.position += self.rotation * Vec3.forward() * speed * dt
+```
+
+Only these functions and the ones for cameras depend on this choice of axes. A `Vec2` has no such functions, because y points down on most screens, but up in many 2D worlds.
+
+A model in the glTF format faces `+z`, which is backward here. A program can turn it by half a turn around the y axis when it loads the model. Then the model faces the direction in which `Vec3.forward()` moves it.
+
 ## Matrices
 
 A matrix describes how to move, turn, and scale points:
@@ -332,3 +352,9 @@ A matrix of zeros moves every point to the origin, so an object with a forgotten
 `q * v` is allowed for a `Vec3`, although a `Mat4` does not allow it. A rotation does not move anything, so points and directions have the same result and nothing can be confused.
 
 `inverse` gives a quaternion instead of an option, because every rotation can be undone.
+
+### Forward is `-z`
+
+OpenGL, Godot, and the usual cameras of raylib have the same axes, so positions and cameras need no conversion between them. x points right and y points up, as on paper. Models in the glTF format are right-handed too, so they are never mirrored.
+
+The cost is that forward is negative, and that glTF models face backward until they are turned. With `+z` as forward, one of two other problems would appear. If x still pointed right, the axes would be left-handed, and every glTF model would have to be mirrored. If the axes stayed right-handed, x would point left.
