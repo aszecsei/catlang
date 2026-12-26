@@ -1,0 +1,9 @@
+fn call<T>(f: extern "C" fn(f32) -> T) -> T { f(4.0) }
+fn whole(x: i32) -> i32 { x }
+
+fn main() {
+    let factor: f32 = 2.0
+    _ = call(whole)                           // error: there is no function `whole` with the parameters (f32)
+    _ = call(x => x * factor)                 // error: It captures variables
+    _ = call((a, b) => a)                     // error: this closure has 2 parameters
+}

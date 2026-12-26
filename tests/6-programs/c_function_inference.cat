@@ -1,0 +1,40 @@
+import std.{print}
+
+extern "C" {
+    fn sqrtf(x: f32) -> f32
+    fn abs(x: i32) -> i32
+}
+
+fn half(x: f32) -> f64 { f64(x) / 2.0 }
+fn same<T>(x: T) -> T { x }
+
+fn call<T>(f: extern "C" fn(f32) -> T) -> T { f(4.0) }
+fn apply<T, U>(x: T, f: extern "C" fn(T) -> U) -> U { f(x) }
+fn call_or<T>(f: ?extern "C" fn(f32) -> T, other: T) -> T { if let f = f { f(4.0) } else { other } }
+fn fail_or<T>(f: extern "C" fn(f32) -> T) -> ?T { f(9.0) }
+fn first_of<T>(f: ?extern "C" fn(f32) -> T) -> ?T { f?(16.0) }
+
+fn inner() -> ?f32 {
+    let x = fail_or(sqrtf)?
+    x + 1.0
+}
+
+fn main() {
+    print(call(sqrtf))                        //> 2.0
+    print(call(half))                         //> 2.0
+    print(call(x => x > 3.0))                 //> true
+    print(call(same))                         //> 4.0
+    print(apply(-3, abs))                     //> 3
+    print(apply(2, x => (x, "two")).1)        //> two
+    print(inner())                            //> Some(4.0)
+    print(first_of(sqrtf))                    //> Some(4.0)
+    print(call_or(sqrtf, 1.0))                //> 2.0
+
+    let stored = sqrtf
+    print(call(stored))                       //> 2.0
+    let closure = (x: f32) => x * 2.0
+    print(call(closure))                      //> 8.0
+    let pointer: extern "C" fn(f32) -> f32 = sqrtf
+    print(call(pointer))                      //> 2.0
+    print(first_of(stored))                   //> Some(4.0)
+}

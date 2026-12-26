@@ -491,6 +491,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | ArrayOf(p, _), ArrayOf(a, _) -> learn p a
         | TupleOf ps, TupleOf types when ps.Length = types.Length -> List.iter2 learn ps types
         | CFunction(ps, p), CFunction(types, t) when ps.Length = types.Length -> List.iter2 learn (p :: ps) (t :: types)
+        // A function or a closure in a variable.
+        | CFunction(ps, p), NamedStruct id when callables.ContainsKey id.Id ->
+            match this.SignatureOf actual with
+            | Some(types, t) when ps.Length = types.Length -> List.iter2 learn (p :: ps) (t :: types)
+            | _ -> ()
         | NamedStruct p, NamedStruct a
         | NamedEnum p, NamedEnum a when p.Id = a.Id -> List.iter2 learn p.Args a.Args
         | DynOf(p, _), DynOf(a, _) when p.Interface.Id = a.Interface.Id ->
@@ -3766,14 +3771,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         /// The function type that a parameter needs.
         let functionTypeOf pattern =
-            let bounds =
-                match pattern with
-                | Parameter(id, _) when ids.Contains id && not (found.ContainsKey id) ->
-                    this.RequiredOf pattern |> List.map (substituteBound outer)
-                | DynOf(bound, _) -> [ bound ]
-                | _ -> []
-
-            bounds |> List.tryPick (function FunctionBound(parameters, result) -> Some(parameters, result) | _ -> None)
+            match pattern with
+            | Parameter(id, _) when ids.Contains id && not (found.ContainsKey id) ->
+                this.RequiredOf pattern
+                |> List.map (substituteBound outer)
+                |> List.tryPick (function FunctionBound(parameters, result) -> Some(parameters, result) | _ -> None)
+            | FunctionTarget(parameters, result) -> Some(parameters, result)
+            | _ -> None
 
         /// Checks a closure, or selects a function, when the other arguments have decided what its parameters are.
         let learnFromFunction (pattern, arg: Expr) =

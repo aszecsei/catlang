@@ -181,13 +181,13 @@ implement usize { fn parse(text: string) -> ?usize { parse_unsigned(text)? as us
 // A number that is too large becomes infinity in C.
 implement f32 {
     fn parse(text: string) -> ?f32 {
-        let value = with_c_number<f32>(text, strtof)?
+        let value = with_c_number(text, strtof)?
         if value > f32.MAX || value < f32.MIN { .None } else { value }
     }
 }
 implement f64 {
     fn parse(text: string) -> ?f64 {
-        let value = with_c_number<f64>(text, strtod)?
+        let value = with_c_number(text, strtod)?
         if value > f64.MAX || value < f64.MIN { .None } else { value }
     }
 }
