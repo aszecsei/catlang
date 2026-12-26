@@ -75,12 +75,12 @@ type Analysis =
       Mistakes: Diagnostic list
       Warnings: Diagnostic list
       /// Every use and declaration of a name, by its position.
-      Symbols: Dictionary<Pos, Symbol> }
+      Symbols: Dictionary<Pos, Symbol>
+      Recorder: Recorder }
 
 /// Finds the mistakes and the symbols of a program. A mistake that `Modules` finds, such as one in the syntax, leaves
 /// something out of the program, so the ones that `Checker` then finds are only consequences.
-let analyze (options: Checker.Options) platform target libraries readFile : Analysis =
-    let symbols = Recorder true
+let analyze (symbols: Recorder) (options: Checker.Options) platform target libraries readFile : Analysis =
     let coreItems = coreItems platform
     let loaded, mistakes = Modules.loadAll symbols coreItems platform target libraries readFile
     let warnings = ResizeArray<Diagnostic>()
@@ -97,4 +97,5 @@ let analyze (options: Checker.Options) platform target libraries readFile : Anal
     { Files = loaded.Files
       Mistakes = if mistakes.IsEmpty then found else mistakes
       Warnings = if mistakes.IsEmpty then Seq.toList warnings else []
-      Symbols = symbols.All() }
+      Symbols = symbols.All()
+      Recorder = symbols }

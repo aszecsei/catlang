@@ -321,7 +321,20 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
                         let unique = $"{m.Path}{separator}{name.Text}"
                         // Functions can have the same name. The checker finds out which one a call means.
                         if (symbols.Global unique).IsNone then declaredSymbol item name |> Option.iter (symbols.Declare unique)
+                        this.AddShape unique item name
                         add name { Found = Declared unique; IsPrivate = item.IsPrivate }
+
+    member private _.AddShape unique (item: Item) (name: Name) =
+        let hasArguments (f: Function) = not f.Parameters.IsEmpty
+
+        match item.Declaration with
+        | FunctionItem f -> symbols.AddShape unique (Parentheses(hasArguments f))
+        | Extern(_, members) ->
+            for m in members do
+                match m with
+                | FunctionMember(_, _, f) when f.Name = name -> symbols.AddShape unique (Parentheses(hasArguments f))
+                | _ -> ()
+        | _ -> ()
 
     /// Whether the conditions of a declaration are true.
     member private this.IsKept (m: Module) (item: Item) =
@@ -456,6 +469,12 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
     member _.AddFile(path: string, shortPath: string, text: string) =
         let file = { Path = path; ShortPath = shortPath; Text = text; Start = nextStart }
         files.Add file
+
+        if symbols.HasCursor then
+            match text.IndexOf cursorName with
+            | -1 -> ()
+            | i -> symbols.CursorLine <- (file.Start + (if i = 0 then 0 else text.LastIndexOf('\n', i - 1) + 1), file.Start + i)
+
         nextStart <- nextStart + text.Length + 1
         let items, mistakes = Parser.parseFile file.Start text
         errors.AddRange mistakes
@@ -545,6 +564,10 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
         found
 
     member private this.FindMember (user: Module) (m: Module) (name: Name) : Found =
+        if symbols.IsCursor name.Text then
+            if symbols.Place <> ImportedName then symbols.Place <- MemberName
+            symbols.Offer(fun () -> this.ExportsOf user m |> List.choose (fun (name, found) -> this.OfferFound name found None))
+
         match m.Names.TryGetValue name.Text with
         | true, entry when entry.IsPrivate && not (this.CanUsePrivate user.Path m.Path) ->
             fail name.Pos $"`{name.Text}` is private to the module `{m.Path}`"
@@ -657,8 +680,141 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
 
             fail last.Pos $"there is no module `{name}`{hint}"
 
+    // --- What fits at the cursor ---
+
+    member private _.OfferFound name (found: Found) import : Offer option =
+        match found with
+        | Declared unique -> symbols.OfferOf(unique, import)
+        | InModule m -> symbols.Module m.Path |> Option.map (fun s -> { offer { s with Name = name } Plain with Import = import })
+
+    /// The names in a module that another one can import.
+    member private this.ExportsOf (user: Module) (m: Module) : (string * Found) list =
+        let own =
+            [ for entry in m.Names do
+                  if not entry.Value.IsPrivate || this.CanUsePrivate user.Path m.Path then entry.Key, entry.Value.Found ]
+
+        let others =
+            m.Items
+            |> List.collect (fun item ->
+                match item.Declaration with
+                | Import(path, None, true) -> [ (List.last path).Text ]
+                | Import(_, Some names, true) -> names |> List.map _.Text
+                | _ -> [])
+            |> List.choose (fun name ->
+                try
+                    this.Exported m name |> Option.map (fun found -> name, found)
+                with Failed _ ->
+                    None)
+
+        // The functions in C that a library is made of are only declared for itself.
+        own @ others |> List.distinctBy fst |> List.filter (fun (name, _) -> m = user || not (name.StartsWith "cat_"))
+
+    /// The names that a module can use as they are.
+    member private this.VisibleNames(m: Module) : (string * Found) list =
+        let own = [ for entry in m.Names do entry.Key, entry.Value.Found
+                    for entry in m.Imports do entry.Key, entry.Value ]
+
+        own @ (m.Parent |> Option.map this.VisibleNames |> Option.defaultValue []) |> List.distinctBy fst
+
+    /// The names that a module could import, with their import. Each one comes from the shortest path to it.
+    member private this.ImportableNames(user: Module) =
+        let found = ResizeArray<string * Found * (string * string option)>()
+        let seen = HashSet<string * string>()
+
+        let rec addModule path (m: Module) =
+            if m <> user && seen.Add(path, m.Path) then
+                for name, exported in this.ExportsOf user m do
+                    match exported with
+                    | Declared _ -> found.Add(name, exported, (path, Some name))
+                    | InModule inner ->
+                        found.Add(name, exported, ($"{path}.{name}", None))
+                        addModule $"{path}.{name}" inner
+
+        let addAll (root: Root) =
+            for m in loaded.ToArray() do
+                if m.Root = root && m.Parent.IsNone && m <> user then
+                    // Inside a library, paths start at its own folder.
+                    let own = root = user.Root && root.Library.IsSome
+                    let path = if own then m.Path.Substring(min m.Path.Length (root.Library.Value.Length + 1)) else m.Path
+
+                    if path <> "" then
+                        found.Add(path.Substring(path.LastIndexOf '.' + 1), InModule m, (path, None))
+                        addModule path m
+
+        for root in libraries.Values do
+            if root <> user.Root then
+                match modules.TryGetValue root.Library.Value with
+                // The other modules of a library with an index are its own business.
+                | true, Some index -> addModule index.Path index
+                | _ -> addAll root
+
+        addAll user.Root
+        let target found = match found with Declared unique -> unique | InModule m -> m.Path
+
+        Seq.toList found
+        |> List.groupBy (fun (name, found, _) -> name, target found)
+        |> List.map (fun (_, same) -> same |> List.minBy (fun (_, _, (path, _)) -> (path.Split '.').Length, path))
+
+    /// Loads everything that could be imported.
+    member this.LoadImportable() =
+        for root in libraries.Values do
+            attempt (fun () -> if (this.Find root []).IsNone then this.LoadFolder root [])
+
+    member private this.OfferNames (env: Env) onlyTypes =
+        symbols.Place <- if onlyTypes then TypeName else Expression
+
+        symbols.Offer(fun () ->
+            let isWanted (o: Offer) =
+                match o.Symbol.Kind with
+                | StructSymbol | EnumSymbol | InterfaceSymbol | AliasSymbol | ModuleSymbol -> true
+                | _ -> not onlyTypes
+
+            let visible = this.VisibleNames env.Module
+            let names = visible |> List.map fst |> set
+            let isNew (name: string) = not (names.Contains name || coreNames.Contains name || builtInTypes.Contains name || builtInFunctions.Contains name)
+            let typeParam name = offer (symbol TypeParameterSymbol { Text = name; Pos = nowhere }) Plain
+
+            [ yield! env.TypeParams |> Seq.map typeParam
+              yield! visible |> List.choose (fun (name, found) -> this.OfferFound name found None)
+              yield! coreNames |> Seq.filter (fun name -> not (name.StartsWith "core_")) |> Seq.choose (fun name -> symbols.OfferOf(name, None))
+              yield! this.ImportableNames env.Module
+                     |> List.filter (fun (name, _, _) -> isNew name)
+                     |> List.choose (fun (name, found, import) -> this.OfferFound name found (Some import)) ]
+            |> List.filter (fun o -> o.Symbol.Kind = TypeParameterSymbol || isWanted o))
+
+    /// The modules after `import`, or after the start of a path.
+    member private this.OfferModules (m: Module) (before: Name list) =
+        symbols.Place <- ImportedName
+
+        symbols.Offer(fun () ->
+            let written = before |> List.map (fun name -> name.Text + ".") |> String.concat ""
+
+            this.ImportableNames m
+            |> List.choose (fun (_, found, (path, name)) ->
+                if name.IsNone && path.StartsWith written && path.Length > written.Length then
+                    let rest = path.Substring written.Length
+                    // A folder does not have to be a module itself.
+                    if rest.Contains '.' then
+                        Some(offer { symbol ModuleSymbol { Text = rest.Substring(0, rest.IndexOf '.'); Pos = nowhere } with Type = lazy (written + rest.Substring(0, rest.IndexOf '.')) } Plain)
+                    else this.OfferFound rest found None
+                else None)
+            |> List.append (
+                if before.IsEmpty then
+                    [ for name in libraries.Keys do
+                          if m.Root.Library <> Some name then
+                              offer { symbol ModuleSymbol { Text = name; Pos = nowhere } with Type = lazy name } Plain ]
+                else [])
+            // The offers of a module itself come before the ones of its folder.
+            |> List.sortBy (fun o -> o.Symbol.Pos = nowhere))
+
     member private this.Import (m: Module) (path: Name list) (names: Name list option) isExported =
         let last = List.last path
+
+        path
+        |> List.tryFindIndex (fun name -> symbols.IsCursor name.Text)
+        |> Option.iter (fun i -> this.OfferModules m (List.truncate i path))
+
+        if names |> Option.exists (List.exists (fun name -> symbols.IsCursor name.Text)) then symbols.Place <- ImportedName
         let target = this.Target m path names
 
         // A private module cannot be imported from outside.
@@ -739,6 +895,9 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
             | InModule m, [] -> fail at.Pos $"`{m.Path}` is a module"
 
         match names with
+        | first :: _ when symbols.IsCursor first.Text ->
+            this.OfferNames env true
+            names
         | first :: rest when not (isHidden first.Text) ->
             match this.Lookup env.Module first.Text with
             | Some found ->
@@ -782,6 +941,13 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
             | Declared unique -> Choice2Of2 { e with Kind = Name unique }
 
         match e.Kind with
+        | Name name when symbols.IsCursor name ->
+            this.OfferNames env false
+            // The checker knows their types, unless it does not get here.
+            symbols.Offer(fun () ->
+                [ for name in env.Locals do offer (symbol VariableSymbol { Text = name; Pos = nowhere }) Plain ])
+
+            Choice2Of2 e
         | Name name when not (env.Locals.Contains name || env.TypeParams.Contains name) ->
             match this.Lookup env.Module name with
             | Some found ->
@@ -791,7 +957,9 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
                 this.CheckLeftOut env.Module name e.Pos
 
                 if List.contains name stdNames then
-                    fail e.Pos $"`{name}` is not in scope. Add `import std.{{{name}}}`"
+                    let mistake = $"`{name}` is not in scope. Add `import std.{{{name}}}`"
+                    // The cursor can still be in an argument.
+                    if symbols.HasCursor then errors.Add { Pos = e.Pos; Message = mistake } else fail e.Pos mistake
 
                 Choice2Of2 e
         | Access(inner, name) ->
@@ -895,7 +1063,10 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
             | TuplePattern parts -> TuplePattern(List.map inside parts)
             | ShortVariantPattern(name, p) -> ShortVariantPattern(name, payload p)
             | PathPattern(names, p) -> PathPattern(this.Path env env.TypeParams.Contains names, payload p)
-            | NamePattern(byRef, name, t) -> NamePattern(byRef, name, Option.map (this.Type env) t)
+            | NamePattern(byRef, name, t) ->
+                // It can become the name of a type or of a constant.
+                if symbols.IsCursor name.Text then this.OfferNames env true
+                NamePattern(byRef, name, Option.map (this.Type env) t)
             | EitherPattern parts -> EitherPattern(List.map inside parts)
 
         { p with Kind = kind }
@@ -1173,6 +1344,7 @@ let loadAll (symbols: Recorder) (coreItems: Item list) (platform: string) (targe
         let name = Path.GetFileNameWithoutExtension path
         loader.LoadFile program [ moduleName platform name |> Option.defaultValue name ] path |> ignore
 
+    if symbols.HasCursor then loader.LoadImportable()
     loader.LoadCTypes()
     if own.IsNone then loader.CheckLibraries()
     loader.ImportAll()
@@ -1187,6 +1359,6 @@ let loadAll (symbols: Recorder) (coreItems: Item list) (platform: string) (targe
 
 /// Loads a program. `path` is a file, or a folder that contains the whole program.
 let load coreItems platform path libraries readFile =
-    match loadAll (Recorder false) coreItems platform (ProgramAt path) libraries readFile with
+    match loadAll (Recorder(false, false)) coreItems platform (ProgramAt path) libraries readFile with
     | program, [] -> Ok program
     | program, mistakes -> Error(program.Files, mistakes)

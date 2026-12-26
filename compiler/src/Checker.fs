@@ -235,7 +235,8 @@ type private DeclaredType =
 type private ImplementBlock =
     { TypeParams: TypeParam list
       Target: TypeExpr
-      mutable Known: (Type * Type list * Map<string, Type>) option }
+      mutable Known: (Type * Type list * Map<string, Type>) option
+      mutable Declared: (Type list * Map<string, Type>) option }
 
 [<ReferenceEquality>]
 type private InterfaceInfo =
@@ -563,6 +564,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let warning = { Pos = pos; Message = message }
         if pos >= 0 && not (warnings.Contains warning) then warnings.Add warning
 
+    /// Whether an expression is the cursor, or a member at the cursor.
+    let isCursor (e: Expr) =
+        match e.Kind with
+        | Name name -> symbols.IsCursor name
+        | Access(_, name) -> symbols.IsCursor name.Text
+        | _ -> false
+
     /// Tries something that can fail, without reporting why.
     let succeeds attempt =
         let count = errors.Count
@@ -609,11 +617,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | true, symbol -> symbols.Use pos symbol
         | _ -> ()
 
-    let useFunction pos (info: FunctionInfo) =
+    let functionSymbol (info: FunctionInfo) =
         let result = lazy (match info.Result with Some t -> (describe t).Value | None -> "")
         let kind = if info.IsMethod then MethodSymbol else FunctionSymbol
         let name = { info.Name with Text = Modules.shortName info.Name.Text }
-        symbols.Use pos { symbol kind name with Type = result; IsGlobal = true }
+        { symbol kind name with Type = result; IsGlobal = true }
+
+    let useFunction pos info = symbols.Use pos (functionSymbol info)
 
     /// Remembers which function the name at a position means, if the expression calls one.
     let useCalled pos (e: TypedExpr) =
@@ -626,10 +636,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// The functions that a name could mean. The call decides, but if it has a mistake, one of them is better than nothing.
     let useCandidates pos (candidates: Candidate list) =
         candidates |> List.tryHead |> Option.iter (fun c -> useFunction pos c.Info)
+        symbols.UseCandidates pos (candidates |> List.map (fun c -> functionSymbol c.Info))
         candidates
 
     /// `variant` is the number of the variant that the field belongs to, if it is not one of a struct.
-    let useField pos (id: TypeId) (variant: int option) index t =
+    let fieldSymbol (id: TypeId) (variant: int option) index t =
         let fields =
             match types.TryGetValue id.Name, variant with
             | (true, StructDeclaration(_, _, fields)), None -> fields
@@ -639,7 +650,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | _ -> []
             | _ -> []
 
-        fields |> List.tryItem index |> Option.iter (fun f -> symbols.Use pos { symbol FieldSymbol f.Name with Type = describe t })
+        fields |> List.tryItem index |> Option.map (fun f -> { symbol FieldSymbol f.Name with Type = describe t })
+
+    let useField pos id variant index t = fieldSymbol id variant index t |> Option.iter (symbols.Use pos)
 
     let bind (scope: Scope) (v: Variable) =
         if v.Name = "_" then scope else { scope with Variables = scope.Variables.Add(v.Name, v) }
@@ -1225,6 +1238,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     member private _.Substitute args t = substitute args t
 
+    /// The offers for the member types of an interface.
+    member private _.OffersOf(i: InterfaceInfo) = i.Members |> List.map (fun (name, _) -> offer (symbol MemberTypeSymbol name) Plain)
+
     /// An interface as it is written in a requirement, or after `dyn`.
     member private this.ResolveBound(t: TypeExpr) : Bound =
         match t.Kind with
@@ -1236,6 +1252,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 match this.Resolve t with
                 | Const _ -> fail t.Pos "a type argument cannot be `const`. Put `const` where the type is used, as in `[]const T`"
                 | t -> t
+
+            for arg in args do
+                match arg.Member, arg.Type.Kind with
+                | Some name, _ when symbols.IsCursor name.Text ->
+                    symbols.Place <- MemberName
+                    symbols.Offer(fun () -> this.OffersOf i)
+                | None, PathType([ name ], []) when symbols.IsCursor name.Text -> symbols.Offer(fun () -> this.OffersOf i)
+                | _ -> ()
 
             let positional, members = args |> List.partition _.Member.IsNone
 
@@ -1588,6 +1612,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// `T.Item`
     member private this.MemberNamed t (name: Name) : Type =
+        if symbols.IsCursor name.Text then
+            symbols.Place <- MemberName
+
+            symbols.Offer(fun () ->
+                [ for i in interfaces.Values do
+                      if not i.Members.IsEmpty && not (this.Matches i.Id.Id t).IsEmpty then yield! this.OffersOf i ])
+
         let candidates =
             [ if interfacesWith.ContainsKey name.Text then
                   for i in interfacesWith[name.Text] do
@@ -2078,7 +2109,220 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// Checks an expression. `expected` is the type that the context asks for. It decides the type of a literal, but the
     /// result can still have another type.
+    // --- What fits at the cursor of an editor ---
+
+    /// Whether a value of a type can be used where another one is expected.
+    member private _.Fits (expected: Type option) t =
+        match expected with
+        | Some target -> t <> NeverType && target <> NeverType && not (dependsOnParameter t) && convertsTo t target
+        | None -> false
+
+    /// Whether a function returns what is expected, or is the function that is expected.
+    member private this.FunctionFits (expected: Type option) (info: FunctionInfo) bound =
+        match expected, info.Result with
+        | Some(FunctionTarget(types, result)), Some found when symbols.TakesFunction ->
+            List.map (snd >> substitute bound >> withoutConst) info.Parameters = List.map withoutConst types && withoutConst (substitute bound found) = withoutConst result
+        | _, found -> found |> Option.exists (substitute bound >> this.Fits expected)
+
+    /// The functions with one name, as one offer.
+    member private this.OfferFunctions (expected: Type option) (candidates: Candidate list) : Offer list =
+        match candidates with
+        | [] -> []
+        | first :: _ ->
+            let hasArguments = candidates |> List.exists (fun c -> c.Info.Parameters.Length > c.Given.Length)
+
+            [ { offer (functionSymbol first.Info) (if symbols.TakesFunction then Plain else Parentheses hasArguments) with
+                  Others = (candidates |> List.distinctBy _.Info.Name.Pos).Length - 1
+                  Fits = candidates |> List.exists (fun c -> this.FunctionFits expected c.Info c.Bound) } ]
+
+    member private this.OfferVariants(id: TypeId) : Offer list =
+        match types.TryGetValue id.Name with
+        | true, EnumDeclaration(_, _, variants) ->
+            [ for v in variants do
+                  let shape = match v.Payload with NoPayload -> Plain | TuplePayload _ -> Parentheses true | StructPayload _ -> Braces
+                  { offer { symbol VariantSymbol v.Name with Type = describe (NamedEnum id) } shape with Fits = true } ]
+        | _ -> []
+
+    /// The names of everything that could be a method, except for the ones that only the compiler uses.
+    member private _.MethodNames =
+        Seq.append methods.Keys interfacesWith.Keys |> Seq.distinct |> Seq.filter (fun name -> not (name.StartsWith "core_")) |> Seq.toList
+
+    /// The fields and the methods after the dot of a value.
+    member private this.OfferMembers expected (value: TypedExpr) (pos: Pos) : Offer list =
+        let receiver = throughPointer value
+        let attempt find = (try find () with Failed _ | AlreadyReported -> [])
+
+        let rec fields t =
+            match withoutConst t with
+            | NamedStruct id when types.ContainsKey id.Name ->
+                let layout = layouts.Struct id
+
+                [ for i, f in List.indexed layout do
+                      if not (privateFields.Contains((id.Id, i))) || this.CanUse pos (Modules.moduleOf id.Name) then
+                          match fieldSymbol id None i f.Type with
+                          | Some symbol -> { offer symbol Plain with Fits = this.Fits expected (withoutConst f.Type) }
+                          | None -> () ]
+                @ (embedded[id.Id] |> List.collect (fun i -> fields layout[i].Type))
+            | _ -> []
+
+        let builtInNames =
+            (match value.Type with PointerTo _ -> [ "offset"; "address" ] | _ -> [])
+            @ (match receiver.Type with
+               | SliceOf _ -> [ "len"; "ptr" ]
+               | ArrayOf _ -> [ "len" ]
+               | StringType -> [ "bytes" ]
+               | _ -> [])
+
+        let methodsNamed name =
+            this.MethodsOn receiver { Text = name; Pos = pos }
+            |> List.filter (fun (f, _) -> f.Info.IsMethod)
+            |> List.collect (fun (f, receiver) -> this.TryAdapt receiver f)
+            |> this.OfferFunctions expected
+
+        if receiver.Type = NeverType then
+            []
+        else
+            attempt (fun () -> fields receiver.Type)
+            @ (builtInNames |> List.map (fun name -> offer (builtIn name) (Parentheses((name = "offset")))))
+            @ (this.MethodNames |> List.collect (fun name -> attempt (fun () -> methodsNamed name)))
+
+    /// What follows the dot after a type or an interface.
+    member private this.OfferQualified scope expected (owner: Expr) pos : Offer list =
+        let named name = { Text = name; Pos = pos }
+        let attempt find = (try find () with Failed _ | AlreadyReported -> [])
+        let functions t = this.MethodNames |> List.collect (fun name ->
+            attempt (fun () -> this.MethodsOf t (named name) |> List.filter (fun c -> not c.Info.IsMethod || symbols.TakesFunction) |> this.OfferFunctions expected))
+
+        let numbers =
+            match owner.Kind with
+            | Name name when (numberType name).IsSome ->
+                [ for constant in [ "MAX"; "MIN"; "PI"; "TAU"; "INFINITY" ] do
+                      if (numberConstant name constant).IsSome then offer (builtIn constant) Plain
+                  if (match numberType name with Some(IntegerType _) -> true | _ -> false) then offer (builtIn "wrap") (Parentheses true) ]
+            | _ -> []
+
+        match this.TypeNamed scope owner, owner.Kind with
+        | Some(NamedEnum id as t), _ -> this.OfferVariants id @ functions t
+        | Some t, _ -> numbers @ functions t
+        | None, Name name when interfaces.ContainsKey name ->
+            interfaces[name].Functions
+            |> List.map _.Name.Text
+            |> List.distinct
+            |> List.collect (fun f ->
+                this.InterfaceFunctions interfaces[name] f
+                |> List.map (fun info -> { Info = info; Given = []; Bound = Map.empty; Open = [] })
+                |> this.OfferFunctions expected)
+        | _ -> []
+
+    /// Variables, and the functions of blocks.
+    member private this.OfferLocals (scope: Scope) expected : Offer list =
+        let rec variables (scope: Scope) =
+            [ for v in scope.Variables.Values do
+                  match localSymbols.TryGetValue v.Id with
+                  | true, symbol -> { offer symbol Plain with Fits = this.Fits expected (withoutConst v.Type) }
+                  | _ -> ()
+              match scope.Closure with
+              | Some closure -> yield! variables closure.Outside
+              | None -> () ]
+
+        let functions =
+            scope.Functions.Keys
+            |> Seq.toList
+            |> List.collect (fun name ->
+                (this.FunctionsIn scope name).Value
+                |> List.map (fun info -> { Info = info; Given = []; Bound = Map.empty; Open = [] })
+                |> this.OfferFunctions expected)
+
+        variables scope @ functions
+
+    /// Whether a global variable or a function has the expected type, as far as that is known already.
+    member private this.GlobalFits expected unique =
+        match globals.TryGetValue unique, functions.ContainsKey unique with
+        | (true, { Result = Some result }), _ -> this.Fits expected (withoutConst result.Variable.Type)
+        | _, true -> this.FunctionsNamed unique |> List.exists (fun info -> this.FunctionFits expected info Map.empty)
+        | _ -> false
+
+    /// The fields that a value of a struct or a variant does not have yet.
+    member private _.OfferFields id variant (layout: FieldLayout list) (fields: (Name * 'a) list) =
+        if fields |> List.exists (fun (name, _) -> symbols.IsCursor name.Text) then
+            symbols.Place <- MemberName
+            let written = fields |> List.map (fun (name, _) -> name.Text) |> set
+
+            symbols.Offer(fun () ->
+                layout
+                |> List.indexed
+                |> List.choose (fun (i, f) -> if written.Contains f.Name then None else fieldSymbol id variant i f.Type)
+                |> List.map (fun symbol -> offer symbol Plain))
+
+    /// Offers what fits if the name of an expression is the cursor. That name means nothing, so the check ends here.
+    member private this.AtCursor (scope: Scope) expected (e: Expr) =
+        let place place (find: unit -> Offer list) : unit =
+            symbols.Place <- place
+            // The names in scope and the types of variables are the ones of this moment.
+            let found = find ()
+            symbols.Offer(fun () -> found)
+            fail e.Pos "this is the cursor"
+
+        if (match expected with Some(FunctionTarget _) -> isCursor e | _ -> false) then symbols.TakesFunction <- true
+
+        match e.Kind with
+        | TypeArgs(inner, _) -> this.AtCursor scope expected inner
+        | Name name when symbols.IsCursor name ->
+            symbols.Fits <- this.GlobalFits expected
+            place Expression (fun () -> this.OfferLocals scope expected)
+        | Variant name when symbols.IsCursor name ->
+            let rec enums t =
+                match t with
+                | NamedEnum id when id.Id <> optionId && id.Id <> resultId -> [ id ]
+                | Optional inner | Outcome(inner, _) ->
+                    (match t with NamedEnum id -> [ id ] | _ -> []) @ enums inner
+                | Const t -> enums t
+                | JoinOf types -> List.collect enums types
+                | _ -> []
+
+            place MemberName (fun () -> expected |> Option.map enums |> Option.defaultValue [] |> List.collect this.OfferVariants)
+        | Access(owner, name) when symbols.IsCursor name.Text ->
+            if (this.TypeNamed scope owner).IsSome || this.IsInterface scope owner then
+                place MemberName (fun () -> this.OfferQualified scope expected owner name.Pos)
+            else
+                let value = this.Infer scope None owner
+                place MemberName (fun () -> this.OfferMembers expected value name.Pos)
+        | _ -> ()
+
+    /// Checks the argument with the cursor for each function that a call could mean, even if other arguments are missing.
+    member private this.CursorArgument scope (candidates: Candidate list) (args: Expr list) =
+        let lineStart, cursor = symbols.CursorLine
+
+        match args |> List.indexed |> List.tryFindBack (fun (_, arg) -> arg.Pos <= cursor) with
+        | Some(i, arg) when arg.Pos >= lineStart ->
+            for c in candidates do
+                let parameters = c.Info.Parameters |> List.skip c.Given.Length |> List.map (snd >> substitute c.Bound)
+
+                let t =
+                    match List.tryItem i parameters, List.tryLast parameters with
+                    | Some(SliceOf(t, _)), _ when c.Info.IsVariadic && i = parameters.Length - 1 -> Some t
+                    | None, Some(SliceOf(t, _)) when c.Info.IsVariadic -> Some t
+                    | t, _ -> t
+
+                match t with
+                // Such as `F: fn(T) -> bool`.
+                | Some(Parameter _ as t) when isCursor arg ->
+                    if this.StatedFor t |> List.exists (fun bound -> (match bound with FunctionBound _ -> true | _ -> false)) then
+                        symbols.TakesFunction <- true
+                | _ -> ()
+
+                succeeds (fun () ->
+                    match t with
+                    | Some t when not (dependsOnParameter t) -> this.ExpectStart scope t arg |> ignore
+                    | _ -> this.InferStart scope None arg |> ignore
+
+                    true)
+                |> ignore
+        | _ -> ()
+
     member private this.Infer (scope: Scope) (expected: Type option) (e: Expr) : TypedExpr =
+        if symbols.HasCursor then this.AtCursor scope expected e
+
         let expected = Option.map withoutConst expected
 
         // These cannot be an option or a result themselves, only the value in it.
@@ -2203,6 +2447,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let leave = this.Leave e.Pos whole error
                 typed (Choose(has, contents, convert leave contents.Type)) contents.Type e.Pos)
         | Access({ Kind = Name owner }, name) when (numberConstant owner name.Text).IsSome ->
+            symbols.Use name.Pos (builtIn name.Text)
             typed (numberConstant owner name.Text).Value (numberType owner).Value e.Pos
         | Access(owner, name) when (this.VariantOwner scope owner name).IsSome ->
             this.BuildVariant scope e.Pos (this.VariantOwner scope owner name).Value expected name None
@@ -2215,6 +2460,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | TypeArgs _ when this.IsFunctionValue scope e -> this.FunctionValue scope e None
         | TypeArgs _ -> fail e.Pos "this is a type, not a value"
         | Closure(captures, parameters, body) ->
+            if captures |> List.exists (fun name -> symbols.IsCursor name.Text) then
+                symbols.Place <- MemberName
+                let found = this.OfferLocals scope None |> List.filter (fun o -> o.Symbol.Kind <> FunctionSymbol)
+                symbols.Offer(fun () -> found)
+
             let types, result =
                 match expected with
                 | Some(FunctionTarget(types, result)) -> List.map Some types, Some result
@@ -2316,7 +2566,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             (this.Known scope e).Value
         | _, (DynOf(bound, true) as inner) when not (isShortVariant e) ->
             // Only a closure or a function gets its type from a `dyn` type.
-            let value = this.InferStart scope (if this.IsFunctionValue scope e then Some target else None) e
+            let isFunction = this.IsFunctionValue scope e || isCursor e && (match bound with FunctionBound _ -> true | _ -> false)
+            let value = this.InferStart scope (if isFunction then Some target else None) e
 
             if not (convertsTo value.Type target) && this.Meets bound value.Type then
                 let pointer = typed (AddressOf(typed (Temporary value) value.Type e.Pos)) (PointerTo(value.Type, true)) e.Pos
@@ -2870,6 +3121,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             for name, group in fields |> List.groupBy (fun (name, _) -> name.Text) do
                 if group.Length > 1 then fail (fst group[1]).Pos $"the field `{name}` is listed twice"
 
+            this.OfferFields id variantIndex layout fields
+
             fields
             |> List.map (fun (name, inner) ->
                 match layout |> List.tryFindIndex (fun f -> f.Name = name.Text) with
@@ -2880,6 +3133,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     i, makePart i layout[i].Type, inner |> Option.defaultValue short)
 
         let variant (id: TypeId) (name: Name) payload =
+            if symbols.IsCursor name.Text then
+                symbols.Place <- MemberName
+                symbols.Offer(fun () -> this.OfferVariants id)
+
             let i, layout = findVariant name.Pos id name
             let holds = Some(typed (HoldsVariant(subject, i)) BoolType pos)
             let part index t = placeOf (Contents(subject, i, index)) t pos
@@ -2998,7 +3255,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | ShortVariantPattern(name, _), JoinOf types ->
                 let hasVariant t =
                     match t with
-                    | NamedEnum id -> layouts.Enum id |> List.exists (fun v -> v.Name = name.Text)
+                    | NamedEnum id ->
+                        if symbols.IsCursor name.Text then
+                            symbols.Place <- MemberName
+                            symbols.Offer(fun () -> this.OfferVariants id)
+
+                        layouts.Enum id |> List.exists (fun v -> v.Name = name.Text)
                     | _ -> false
 
                 inJoin types (List.filter hasVariant types) $"a variant `{name.Text}`"
@@ -3139,6 +3401,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let id = { id with Args = id.Args |> List.map (substitute args) }
                 id, List.item i (layouts.Enum id)
 
+        (match contents with Some(Choice2Of2 fields) -> this.OfferFields id (Some i) layout.Fields fields | _ -> ())
         let count = layout.Fields.Length
         let full = $"{id.Name}.{name.Text}"
 
@@ -3201,6 +3464,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             |> Option.map (fun f -> f.Type, defaultArg value { Kind = Name name.Text; Pos = name.Pos }))
 
     member private this.StructValue scope isStart expected pos owner fields =
+        (match owner.Kind with
+         | Variant _ | Access _ when symbols.HasCursor -> this.AtCursor scope expected owner
+         | _ -> ())
+
         match owner.Kind with
         | Variant name -> this.ShortVariant scope expected pos name (Some(Choice2Of2 fields))
         | Access(inner, name) when (this.VariantOwner scope inner name).IsSome ->
@@ -3208,6 +3475,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Name _ | SelfTypeValue | TypeArgs _ ->
             match this.TypeNamed scope owner, owner.Kind with
             | Some(NamedStruct id), _ ->
+                if types.ContainsKey id.Name then this.OfferFields id None (layouts.Struct id) fields
+
                 let id =
                     match this.OpenParameters(NamedStruct id) with
                     | [] -> id
@@ -3854,6 +4123,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     // --- Calls ---
 
     member private this.Call scope expected pos callee args : TypedExpr =
+        try
+            this.CallOf scope expected pos callee args
+        with Failed _ | AlreadyReported when symbols.HasCursor && symbols.Place = NoName ->
+            // The cursor can be in an argument, even if the function is unknown.
+            for arg in args do succeeds (fun () -> this.InferStart scope None arg |> ignore; true) |> ignore
+            reraise ()
+
+    member private this.CallOf scope expected pos callee args : TypedExpr =
         let one what =
             match args with
             | [ arg ] -> arg
@@ -3866,6 +4143,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ -> callee, []
 
         let candidate info = { Info = info; Given = []; Bound = Map.empty; Open = [] }
+        if symbols.HasCursor then this.AtCursor scope expected callee
+
+        match callee.Kind with
+        | Name name when builtIns.ContainsKey name && not (hasVariable scope name) && (this.FunctionsIn scope name).IsNone ->
+            symbols.Use callee.Pos (builtIn name)
+            symbols.UseCandidates callee.Pos [ builtIn name ]
+        | _ -> ()
 
         if not typeArgs.IsEmpty then
             match callee.Kind with
@@ -3934,7 +4218,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | IntegerType _ ->
                 fail pos $"{typeName value.Type} might not be a valid character. Write `x as! char` to stop the program if it is not"
             | from -> fail pos $"{typeName from} cannot be converted to char"
-        | Access({ Kind = Name owner }, { Text = "wrap" }) when (numberType owner).IsSome ->
+        | Access({ Kind = Name owner }, ({ Text = "wrap" } as name)) when (numberType owner).IsSome ->
+            symbols.Use name.Pos (builtIn "wrap")
             let value = this.Infer scope None (one $"{owner}.wrap")
 
             match value.Type, (numberType owner).Value with
@@ -4001,6 +4286,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             fail name.Pos $"`{name.Text}` could mean the function of the pointer or the one of {typeName receiver.Type}. Write `(*p).{name.Text}(...)` for the second"
 
         match receiver.Type, name.Text with
+        | _ when isAddressFunction -> symbols.Use name.Pos (builtIn name.Text)
+        | (SliceOf _, ("len" | "ptr")) | (ArrayOf _, "len") | (StringType, "bytes") -> symbols.Use name.Pos (builtIn name.Text)
+        | _ -> ()
+
+        match receiver.Type, name.Text with
         | NeverType, _ -> receiver
         | _, "address" when isAddressFunction -> noArguments (fun () -> typed (CastAddress value) (IntegerType USize) pos)
         | _, "offset" when isAddressFunction ->
@@ -4018,19 +4308,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | StringType, "bytes" ->
             noArguments (fun () -> typed (BytesOf receiver) (SliceOf(IntegerType U8, true)) pos)
         | t, _ ->
-            /// The functions of a type and of the structs that it embeds, with the value that each one is called on.
-            let rec find (receiver: TypedExpr) =
-                let inherited =
-                    match receiver.Type with
-                    | NamedStruct id ->
-                        let fields = layouts.Struct id
-                        embedded[id.Id] |> List.collect (fun i -> find (placeOf (Part(receiver, i)) fields[i].Type pos))
-                    | _ -> []
-
-                (this.BlockMethodsOf receiver.Type name |> List.map (fun f -> f, receiver)) @ inherited
-
-            // A struct shares the methods of the structs that it embeds, but not the interfaces that they implement.
-            let found = find receiver @ (this.InterfaceCandidates receiver.Type name |> List.map (fun f -> f, receiver))
+            let found = this.MethodsOn receiver name
 
             let field =
                 match t with
@@ -4063,6 +4341,21 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | [] -> fail pos $"`{name.Text}` can change its value, but {(obstacle receiver).Value}"
                 | adapted ->
                     this.CallOverloaded scope expected pos name.Text (useCandidates name.Pos adapted) typeArgs args |> useCalled name.Pos
+
+    /// The functions of a value and of the structs that it embeds, with the value that each one is called on.
+    member private this.MethodsOn (receiver: TypedExpr) (name: Name) : (Candidate * TypedExpr) list =
+        let rec find (receiver: TypedExpr) =
+            let inherited =
+                match receiver.Type with
+                | NamedStruct id ->
+                    let fields = layouts.Struct id
+                    embedded[id.Id] |> List.collect (fun i -> find (placeOf (Part(receiver, i)) fields[i].Type receiver.Pos))
+                | _ -> []
+
+            (this.BlockMethodsOf receiver.Type name |> List.map (fun f -> f, receiver)) @ inherited
+
+        // A struct shares the methods of the structs that it embeds, but not the interfaces that they implement.
+        find receiver @ (this.InterfaceCandidates receiver.Type name |> List.map (fun f -> f, receiver))
 
     /// Gives a method the value before the dot, or the address of it.
     member private this.TryAdapt (receiver: TypedExpr) (f: Candidate) =
@@ -4243,6 +4536,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// Selects one of several functions with the same name.
     member private this.CallOverloaded scope expected pos name (candidates: Candidate list) (typeArgs: Type list) (args: Expr list) =
+        if symbols.HasCursor then this.CursorArgument scope candidates args
+
         /// The parameters that the written arguments belong to.
         let rest (c: Candidate) =
             c.Info.Parameters |> List.skip c.Given.Length |> List.map (snd >> substitute c.Bound)
@@ -4953,7 +5248,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match block.Known with
         | Some known -> known
         | None ->
-            let parameters, names = this.DeclareTypeParams Map.empty block.TypeParams
+            // This happens only once, even if the type has a mistake. Otherwise each try would add requirements to check.
+            if block.Declared.IsNone then block.Declared <- Some(this.DeclareTypeParams Map.empty block.TypeParams)
+            let parameters, names = block.Declared.Value
             let target = withTypeNames names None (fun () -> this.ResolveVariable block.Target)
             block.Known <- Some(target, parameters, names)
             block.Known.Value
@@ -5290,7 +5587,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if item.IsPrivate then hiddenFunctions.Add f.Name |> ignore
             if isCore then coreFunctions.Add f |> ignore
         | Implement(typeParams, None, target, Members members) ->
-            let block = { TypeParams = typeParams; Target = target; Known = None }
+            let block = { TypeParams = typeParams; Target = target; Known = None; Declared = None }
 
             for m in members do
                 match m with
@@ -5558,7 +5855,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match item.Declaration with
             | Implement(typeParams, Some written, target, body) ->
                 let implementation =
-                    { Block = { TypeParams = typeParams; Target = target; Known = None }
+                    { Block = { TypeParams = typeParams; Target = target; Known = None; Declared = None }
                       Interface = written
                       Body = body
                       Bound = None

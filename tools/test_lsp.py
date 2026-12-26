@@ -1,10 +1,12 @@
 """Test the language server `catc lsp`.
 
-The first part asks about a small program and changes it. The second part leaves something out of the project's own files, as
-happens while somebody types, and checks that the server still answers. It also compares the mistakes of the server with the
-ones of `catc check`.
+The first part asks about small programs and changes them. The second part leaves something out of the project's own files, as
+happens while somebody types, and checks that the server still answers. It also removes names, and checks that the list of
+names contains them, and it compares the mistakes of the server with the ones of `catc check`.
 
-Usage: python tools/test_lsp.py [--quick]     --quick leaves out the second part
+Usage: python tools/test_lsp.py [--quick | --all]
+    --quick leaves out the second part
+    --all removes every name once, instead of some of them. This takes about ten minutes
 """
 import os
 import random
@@ -207,6 +209,11 @@ def test_answers():
         client.change(main, MAIN.replace("age: i32 = 1", "age: i32 = 1, other: Pet"))
         check("a type that contains itself", len(client.mistakes(main)), 1)
 
+        # The type parameters of this block need each other, and the server once declared them again without an end.
+        client.change(main, "import std.{Nothing}\nimplement<I: Iterator, F: fn(I.Item) -> bool> Iterator for Unknown<I, F> {\n    type Item = I.Item\n"
+                      "    fn next(self: *Self) -> ?I.Item { return .None }\n}\nfn main() { }\n")
+        check("a block for an unknown type", [d["message"] for d in client.mistakes(main)], ["the module `std` has no `Nothing`"])
+
         client.change(main, "")
         check("an empty file", (client.mistakes(main), client.about("documentSymbol", main)), ([], []))
         client.change(main, 'let text = "\U0001F431" // \U0001F431\nlet n: i32 = "\U0001F431"\nfn main() {}\n')
@@ -219,6 +226,211 @@ def test_answers():
         except RuntimeError as error:
             check("an unknown request", str(error), "catc has no method textDocument/rename")
         check("the end", client.stop(), (0, ""))
+
+
+PETS = '''import std.{List}
+import std.terminal
+import shapes.{Shape}
+
+enum Direction { North, South }
+
+/// Something with a name.
+struct Pet { name: string, age: i32 = 1 }
+
+implement Pet {
+    fn make() -> Pet { Pet { name: "Tom" } }
+    /// Makes it older.
+    fn grow(self: *Self, years: i32 = 1) { self.age += years }
+    fn next_age(self: *const Self) -> i32 { self.age + 1 }
+}
+
+fn go(direction: Direction, steps: i32) { }
+fn pick(x: i32) -> i32 { x }
+fn pick(x: string) -> string { x }
+
+fn main() {
+    var pet = Pet.make()
+    let fixed = Pet.make()
+    let maybe: ?i32 = 3
+    HERE
+}
+'''
+
+
+def test_offers():
+    """Each case is code with a cursor `|`, which replaces the line HERE of a program or is a whole file."""
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder).resolve()
+        main = folder / "main.cat"
+        (folder / "shapes.cat").write_text(SHAPES, encoding="utf-8")
+        client = Client(folder)
+        main.write_text(PETS, encoding="utf-8")
+        client.open(main)
+
+        def go(code, whole=False):
+            text = code if whole else PETS.replace("HERE", code)
+            offset = text.index("|")
+            text = text[:offset] + text[offset + 1:]
+            client.change(main, text)
+            return text, (text.count("\n", 0, offset), offset - (text.rfind("\n", 0, offset) + 1))
+
+        def offers(code, whole=False):
+            text, at = go(code, whole)
+            return client.offers(main, at)
+
+        def names(code, whole=False):
+            return sorted(offers(code, whole))
+
+        def inserted(code, name):
+            return offers(code).get(name, {"textEdit": {"newText": "no offer"}})["textEdit"]["newText"]
+
+        def hint(code):
+            found = client.about("signatureHelp", main, go(code)[1])
+            if not found:
+                return None
+            chosen = found["signatures"][found["activeSignature"]]
+            first, last = chosen["parameters"][found["activeParameter"]]["label"] if chosen["parameters"] else (0, 0)
+            return chosen["label"], chosen["label"][first:last], len(found["signatures"])
+
+        def imported(code, name, whole=False):
+            """The text after somebody chose a name that needs an import, without the name itself."""
+            text, at = go(code, whole)
+            [change] = client.offers(main, at)[name]["additionalTextEdits"]
+            line, character = change["range"]["start"].values()
+            offset = sum(len(l) for l in text.splitlines(True)[:line]) + character
+            return (text[:offset] + change["newText"] + text[offset:]).split("\n\n")[0]
+
+        check("members", names("pet.|"), ["age", "grow", "name", "next_age"])
+        check("members of a constant", names("fixed.|"), ["age", "name", "next_age"])
+        check("members with a part of a name", names("fixed.ne|"), ["age", "name", "next_age"])
+        check("members of an option", names("maybe.|"), ["display", "equal", "hash", "to_string"])
+        check("members in a formatted text", names('_ = f"a {fixed.|} b"'), ["age", "name", "next_age"])
+        check("members in a call without an end", names("go(.North, fixed.|"), ["age", "name", "next_age"])
+        check("members in a call of an unknown function", names("unknown(fixed.|)"), ["age", "name", "next_age"])
+        check("members after a mistake", names("unknown()\n    fixed.|"), ["age", "name", "next_age"])
+        check("members of an unknown value", names("let a = unknown()\n    a.|"), [])
+        check("functions of a type", names("Pet.|"), ["make"])
+        check("methods of a type as functions", names("let f: dyn const fn(Pet) -> i32 = Pet.|"), ["grow", "make", "next_age"])
+        check("variants", [name for name in ("North", "South") if name in names("let d: Direction = .|")], ["North", "South"])
+        check("variants of an argument", names("go(.|)"), ["North", "South"])
+        check("variants in a pattern", names("match Direction.North {\n        case .|\n    }"), ["North", "South"])
+        check("variants with fields", names("let s: Shape = .| { width: 1.0, height: 2.0 }"), ["Box", "Square"])
+        check("captured variables", names("let f = [&|] () => pet.grow()"), ["fixed", "maybe", "pet"])
+        check("fields without a value", names('_ = Pet { name: "a", | }'), ["age"])
+        check("names in a comment", names("// pet.|"), [])
+        check("names in a text", names('_ = "pet.|"'), [])
+        check("names after a number", names("_ = 1.|"), [])
+        check("annotations", "inline" in names("@|", True), True)
+        check("names in a module", "Terminal" in names("terminal.|"), True)
+        check("the parts of a library in C", [n for n in names("terminal.|") if n.startswith("cat_")], [])
+        check("modules", [n for n in names("import |", True) if n in ("std", "math", "shapes")], ["math", "shapes", "std"])
+        check("modules in a library", "terminal" in names("import std.|", True), True)
+        check("names to import", names("import shapes.{|}", True), ["Shape", "area_of"])
+        check("a member type", names("fn f<A: Add<i32, | = i32>>(a: A) { }", True), ["Result"])
+        check("member types", names("import std.{Iterator}\nfn f<I: Iterator>(item: I.|) { }", True), ["Item", "Iter"])
+        check("declarations", {"fn", "struct", "import"} <= set(names("|", True)), True)
+        types = names("let a: |")
+        check("types", ("Pet" in types, "i32" in types, "pet" in types, "pick" in types), (True, True, False, False))
+        every = offers("|")
+        check("names and keywords", {"pet", "fixed", "Pet", "pick", "List", "terminal", "panic", "let", "while"} <= set(every), True)
+        check("hidden names", [name for name in every if name.startswith(("core_", "cat_"))], [])
+        order = list(offers("let a: Direction = |"))
+        check("no name twice", len(order), len(set(order)))
+        order = list(offers("let n = 3\n    let a: i32 = |"))
+        check("the order", [name for name in order if name in ("HashMap", "Pet", "pet", "n")], ["n", "pet", "Pet", "HashMap"])
+
+        check("a method", inserted("pet.|", "grow"), "grow($0)")
+        check("a method without parameters", inserted("pet.|", "next_age"), "next_age()")
+        check("a method in front of a parenthesis", inserted("pet.|(2)", "grow"), "grow")
+        check("the command for the hint", offers("pet.|")["grow"].get("command", {}).get("command"), "show.hint")
+        check("a variant with a value", inserted("let s: Shape = .|", "Square"), "Square($0)")
+        check("a variant with fields", inserted("let s: Shape = .|", "Box"), "Box { $0 }")
+        check("overloaded functions", offers("pi|")["pick"].get("labelDetails"), {"detail": " +1"})
+        check("a function as a value", inserted("let f: dyn const fn(i32) -> i32 = |", "pick"), "pick")
+        check("a function as an argument", inserted("let l: List<i32> = List.init()\n    _ = l.iter().map(|)", "pick"), "pick")
+        check("a call in a closure", inserted("let l: List<i32> = List.init()\n    _ = l.iter().map(x => |)", "pick"), "pick($0)")
+        chosen = client.request("completionItem/resolve", offers("pet.|")["grow"])
+        check("the details", (chosen["detail"], chosen["documentation"]["value"]), ("fn grow(self: *Self, years: i32 = 1)", "Makes it older."))
+
+        check("another name of an import", imported("let a = Has|", "HashMap").splitlines()[0], "import std.{HashMap, List}")
+        check("a name after the others", imported("ma|", "max").splitlines()[0], "import std.{List, max}")
+        check("a name in the program", imported("are|", "area_of").splitlines()[2], "import shapes.{Shape, area_of}")
+        check("a name in a module of a library", imported("let k: Key|", "KeyEvent").splitlines()[3], "import std.terminal.{KeyEvent}")
+        check("the first import", imported("fn main() { Lis| }", "List", True), "import std.{List}")
+        check("the first import below a comment", imported("// A.\n\nfn main() { Lis| }", "List", True), "// A.")
+
+        check("a hint", hint("go(|)"), ("go(direction: Direction, steps: i32)", "direction: Direction", 1))
+        check("the second parameter", hint("go(.North, |"), ("go(direction: Direction, steps: i32)", "steps: i32", 1))
+        check("a hint for a method", hint("pet.grow(|)"), ("grow(years: i32 = 1)", "years: i32 = 1", 1))
+        check("a hint for overloaded functions", hint("_ = pick(|)")[2], 2)
+        check("a hint in front of an argument", hint("go(|.North, 2)"), ("go(direction: Direction, steps: i32)", "direction: Direction", 1))
+        check("no hint", hint("pet = |"), None)
+        text, at = go("panic|(\"a\")")
+        check("a function of the language", client.hover(main, at).startswith("```catlang\nfn panic("), True)
+
+        # An editor asks again after every key, and cancels what it asked before.
+        asked = []
+        for _ in range(10):
+            text, (line, character) = go("pet.|")
+            asked.append(client.begin("textDocument/completion", {
+                "textDocument": {"uri": main.as_uri()}, "position": {"line": line, "character": character}}))
+        for number in asked[2:-1]:
+            client.notify("$/cancelRequest", {"id": number})
+        answers = {}
+        while asked[-1] not in answers:
+            message = client.read()
+            if "id" in message:
+                answers[message["id"]] = message.get("error", {}).get("message", "a list")
+        check("cancelled requests", [answers[number] for number in asked[2:]], ["cancelled"] * 7 + ["a list"])
+
+        client.change(main, PETS.replace("HERE", ""))
+        check("the file itself is still the same", client.mistakes(main), [])
+        check("the end", client.stop(), (0, ""))
+
+
+def test_removed_names(paths, part, parts, limit):
+    """Removes a name from a file, and checks that the list at this place contains it. Calls also need their signature.
+
+    Several of these can run at the same time, and each one tries its part of the names.
+    """
+    client = Client(ROOT)
+    places = []
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        client.open(path)
+        starts = [0, *(m.end() for m in re.finditer("\n", text))]
+        for (line, character), (length, kind) in client.tokens(path).items():
+            first = starts[line] + character
+            # The new name of a declaration can be anything, and the list leaves out the names of the compiler itself.
+            if "declaration" not in kind and not text.startswith("core_", first):
+                places.append((path, text, first, length, line, character, kind))
+        client.close(path)
+    total = len(places)
+    random.Random(1).shuffle(places)
+    places = places[part::parts][:limit]
+    found = []
+    for path, text, first, length, line, character, kind in places:
+        name = text[first:first + length]
+        where = f"{name} at {path.relative_to(ROOT).as_posix()}:{line + 1}:{character + 1} ({kind})"
+        try:
+            client.open(path, text[:first] + text[first + length:])
+            offered = client.offers(path, (line, character))
+            if name not in offered:
+                found.append((where, f"{len(offered)} other names", "an offer"))
+            if kind in ("function", "method") and text[first + length:first + length + 1] == "(":
+                client.change(path, text[:first + length + 1] + text[first + length + 1:])
+                hint = client.about("signatureHelp", path, (line, character + length + 1))
+                label = hint["signatures"][hint["activeSignature"]]["label"] if hint else "no hint"
+                if not re.match(rf"{name}\b", label):
+                    found.append((f"the hint for {where}", label, "the parameters"))
+            client.close(path)
+        except (EOFError, RuntimeError, BrokenPipeError, OSError) as error:
+            found.append((where, str(error)[-1500:], "an answer"))
+            if client.process.poll() is not None:
+                client = Client(ROOT)
+    code, log = client.stop()
+    found.append(("the end", (code, log[-1500:]), (0, "")))
+    return found, len(places), total
 
 
 def test_std():
@@ -276,6 +488,7 @@ def test_typing(paths, seed):
                 client.about("documentSymbol", path)
                 line, start = changed.count("\n", 0, first), changed.rfind("\n", 0, first) + 1
                 client.hover(path, (line, first - start))
+                client.offers(path, (line, first - start))
             except (EOFError, RuntimeError, BrokenPipeError, OSError) as error:
                 found.append((f"{path.relative_to(ROOT).as_posix()} changed in way {way} at {first}", str(error)[-1500:], "an answer"))
                 if client.process.poll() is not None:
@@ -289,6 +502,7 @@ def test_typing(paths, seed):
 
 def main():
     test_answers()
+    test_offers()
     test_std()
 
     if "--quick" not in sys.argv:
@@ -303,6 +517,16 @@ def main():
         with ThreadPoolExecutor(workers) as pool:
             same = [pool.submit(test_same_mistakes, programs[i::workers]) for i in range(workers)]
             typing = [pool.submit(test_typing, (tests + others)[i::workers], i) for i in range(workers)]
+            limit = 10**9 if "--all" in sys.argv else 50
+            removed = [pool.submit(test_removed_names, others, i, workers, limit) for i in range(workers)]
+            tried = 0
+            for job in removed:
+                results, number, total = job.result()
+                tried += number
+                for result in results:
+                    check(*result)
+            print(f"removed {tried} of {total} names, one by one")
+            check("the number of removed names", tried, min(total, limit * workers))
             for job in same:
                 for result in job.result():
                     check(*result)

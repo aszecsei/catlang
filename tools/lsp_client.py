@@ -22,7 +22,9 @@ class Client:
                                         stdout=subprocess.PIPE, stderr=self.log)
         self.count, self.versions, self.diagnostics = 0, {}, {}
         self.legend = self.request("initialize", {
-            "processId": None, "capabilities": {}, "rootUri": folder.as_uri(),
+            "processId": None, "rootUri": folder.as_uri(),
+            "capabilities": {"textDocument": {"completion": {"completionItem": {"snippetSupport": True}}}},
+            "initializationOptions": {"hintCommand": "show.hint"},
             "workspaceFolders": [{"uri": folder.as_uri(), "name": folder.name}],
         })["capabilities"]["semanticTokensProvider"]["legend"]
         self.notify("initialized", {})
@@ -88,6 +90,17 @@ class Client:
     def hover(self, path, at):
         found = self.about("hover", path, at)
         return found and found["contents"]["value"]
+
+    def begin(self, method, params):
+        """Sends a request without waiting for its answer."""
+        self.count += 1
+        self.send({"id": self.count, "method": method, "params": params})
+        return self.count
+
+    def offers(self, path, at):
+        """The entries of the completion list by their label, in the order in which an editor shows them."""
+        items = self.about("completion", path, at)
+        return {item["label"]: item for item in sorted(items, key=lambda item: item["sortText"], reverse=True)[::-1]}
 
     def mistakes(self, path):
         """What the server reports for a file, after it has looked at the last change."""

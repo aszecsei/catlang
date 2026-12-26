@@ -15,6 +15,7 @@ open CatLang.Syntax
 open CatLang.Symbols
 open CatLang.Lexer
 open CatLang.Analysis
+open CatLang.Cursor
 
 /// How long nobody must type before the server looks for mistakes, in milliseconds.
 let private pause = 200
@@ -49,18 +50,6 @@ let private position starts offset =
 
 let private range starts first last = object [ "start", position starts first; "end", position starts last ]
 
-let private isNamePart c = Char.IsLetterOrDigit c || c = '_'
-
-let private endOfName (src: string) offset =
-    let mutable i = offset
-    while i < src.Length && isNamePart src[i] do i <- i + 1
-    i
-
-/// The tokens of a text. The ones inside a formatted literal are a part of it.
-let private tokensOf (src: string) = tokenize src (ResizeArray())
-
-let private isSymbol text (t: Token) = t.Kind = Symbol && t.Text = text
-
 /// The number of the last token of a declaration or a part of one. It starts with the token `first`, and ends before a token
 /// outside of any brackets that `stops` accepts, or where the brackets around it end.
 let private lastToken (tokens: Token[]) first stops =
@@ -83,8 +72,6 @@ let private tokenAt (tokens: Token[]) offset =
     let i = Array.BinarySearch(tokens |> Array.map _.Pos, offset)
     if i >= 0 then Some i else None
 
-let private endOf (t: Token) = t.Pos + t.Text.Length
-
 /// A part of a text, without the indentation of its first line.
 let private dedented (src: string) first last =
     let start = if first = 0 then 0 else src.LastIndexOf('\n', first - 1) + 1
@@ -102,6 +89,7 @@ let private dedented (src: string) first last =
 
 /// The `///` comment above the declaration of a symbol.
 let private documentation (src: string) (symbol: Symbol) offset =
+    let offset = max 0 offset
     let lines = src.Split '\n'
     let line, character = lineAndCharacter (lineStarts src) offset
     let isFirst = lines[line].Substring(0, character).Trim() |> fun before -> before = "" || before = "private" || before = "embed"
@@ -114,7 +102,11 @@ let private documentation (src: string) (symbol: Symbol) offset =
         | FieldSymbol | VariantSymbol -> isFirst
         | _ -> true
 
-    if not canHaveOne then
+    if symbol.Pos = nowhere then
+        match builtIns.TryGetValue symbol.Name with
+        | true, (_, _, description) -> description
+        | _ -> ""
+    elif not canHaveOne then
         ""
     else
         let rec collect i found =
@@ -141,6 +133,7 @@ let private signature (src: string) (symbol: Symbol) offset =
         | _ -> symbol.Name
 
     match symbol.Kind with
+    | _ when symbol.Pos = nowhere && builtIns.ContainsKey symbol.Name -> (let _, text, _ = builtIns[symbol.Name] in text)
     | ModuleSymbol -> $"module {typeText}"
     | FunctionSymbol | MethodSymbol ->
         let header = written 1 (isSymbol "{")
@@ -171,6 +164,50 @@ let private signature (src: string) (symbol: Symbol) offset =
         withType $"{word} {symbol.Name}"
     | FieldSymbol -> withType symbol.Name
     | VariantSymbol -> $"""{typeText}.{written 0 (isSymbol ",")}"""
+
+/// The signature of a function or a variant without `fn`, and where each parameter is in it. `self` is left out if the value
+/// is before the dot.
+let private callSignature (signature: string) isMethod : string * (int * int) list =
+    let text = Regex.Replace(signature, @"\s+", " ").Replace("( ", "(").Replace(" )", ")").Replace(",)", ")")
+    let text = if text.StartsWith "fn " then text.Substring 3 else text
+    let tokens = tokensOf text
+
+    /// The parenthesis of the parameters. The type parameters before it can contain others.
+    let rec opening i depth =
+        if tokens[i].Kind = End then None
+        elif depth = 0 && isSymbol "(" tokens[i] then Some i
+        elif isSymbol "<" tokens[i] then opening (i + 1) (depth + 1)
+        elif isSymbol ">" tokens[i] then opening (i + 1) (depth - 1)
+        else opening (i + 1) depth
+
+    match opening 0 0 with
+    | None -> text, []
+    | Some start ->
+        /// The parts between commas, and the parenthesis at the end.
+        let rec parts i first depth angles found =
+            let t = tokens[i]
+            let add () = if t.Pos > first then text.Substring(first, t.Pos - first).Trim() :: found else found
+
+            if t.Kind = End then List.rev found, text.Length
+            elif t.Kind <> Symbol then parts (i + 1) first depth angles found
+            else
+                match t.Text with
+                | ")" when depth = 0 -> List.rev (add ()), t.Pos
+                | "," when depth = 0 && angles = 0 -> parts (i + 1) (endOf t) depth angles (add ())
+                | "(" | "[" | "{" -> parts (i + 1) first (depth + 1) angles found
+                | ")" | "]" | "}" -> parts (i + 1) first (depth - 1) angles found
+                | "<" -> parts (i + 1) first depth (angles + 1) found
+                | ">" -> parts (i + 1) first depth (max 0 (angles - 1)) found
+                | _ -> parts (i + 1) first depth angles found
+
+        let all, stop = parts (start + 1) (endOf tokens[start]) 0 0 []
+        let shown = if isMethod then all |> List.filter (fun p -> not (Regex.IsMatch(p, @"^self\b"))) else all
+        let head = text.Substring(0, endOf tokens[start])
+
+        let places, _ =
+            shown |> List.mapFold (fun (at: int) part -> (at, at + part.Length), at + part.Length + 2) head.Length
+
+        head + String.concat ", " shown + text.Substring stop, places
 
 // --- Outline ---
 
@@ -389,16 +426,19 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
 
     // --- Analysis ---
 
-    let analyze target =
-        let analysis = analyze options platform target libraries readFile
+    let analyzeWith recorder target =
+        let analysis = analyze recorder options platform target libraries readFile
         let core = coreFile platform
         let files = List.toArray (core :: analysis.Files)
         let firsts = files |> Array.map _.Start
+        // Only once for each file, because Windows looks up a short name such as `PROGRA~1` on the disk.
+        let paths = files |> Array.map (fun file -> Path.GetFullPath file.Path)
         let names = Dictionary<string, SortedDictionary<int, Symbol>>(comparer)
 
         for entry in analysis.Symbols do
             let i = Array.BinarySearch(firsts, entry.Key)
-            let file = files[if i >= 0 then i else max 0 (~~~i - 1)]
+            let i = if i >= 0 then i else max 0 (~~~i - 1)
+            let file = files[i]
             let offset = entry.Key - file.Start
 
             if offset < file.Text.Length then
@@ -407,7 +447,7 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
 
                 // The compiler also makes names of its own, which the text does not contain.
                 if file.Text.Substring(offset, endOfName file.Text offset - offset) = entry.Value.Name then
-                    let path = Path.GetFullPath file.Path
+                    let path = paths[i]
 
                     if not (names.ContainsKey path) then names[path] <- SortedDictionary()
                     names[path][offset] <- entry.Value
@@ -466,7 +506,7 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
 
             for target in documents.Keys |> Seq.map targetOf |> Seq.distinct |> Seq.toList do
                 try
-                    programs[target] <- analyze target
+                    programs[target] <- analyzeWith (Recorder(true, false)) target
                 with e ->
                     eprintfn $"{e}"
 
@@ -489,6 +529,195 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
                 | _ -> None)
         | _ -> None
 
+    /// The file that declares a symbol, and the offset in it.
+    let declaration (known: Known) (symbol: Symbol) =
+        let file = if symbol.Pos < 0 then known.Core else fileOf known.Analysis.Files symbol.Pos
+        file, symbol.Pos - file.Start
+
+    // --- The cursor ---
+
+    let mutable canInsertSnippets = false
+    /// A command of the editor that opens the hint about parameters.
+    let mutable hintCommand: string option = None
+    /// The offers of the last list, whose details the editor asks for one by one.
+    let mutable offered: (int * Known * Offer[]) option = None
+    let mutable lists = 0
+    /// The last text with a cursor. The list and the hint often need the same one.
+    let mutable lastCursor: (Document * int * Known) option = None
+
+    /// The program with a name at the cursor.
+    let knownAt (document: Document) offset : Known option =
+        match lastCursor with
+        | Some(other, otherOffset, known) when obj.ReferenceEquals(other, document) && otherOffset = startOfName document.Text offset -> Some known
+        | _ ->
+            withCursor document.Text offset
+            |> Option.map (fun text ->
+                let changed = { document with Text = text }
+                let target = targetOf document.Path
+                documents[document.Path] <- changed
+
+                try
+                    let known = analyzeWith (Recorder(true, true)) target
+                    lastCursor <- Some(document, startOfName document.Text offset, known)
+                    known
+                finally
+                    documents[document.Path] <- document)
+
+    /// The offset of a request in a document.
+    let offsetOf (document: Document) (parameters: JsonNode) =
+        let starts = lineStarts document.Text
+        let line = min (starts.Length - 1) (parameters["position"].["line"].GetValue<int>())
+        min document.Text.Length (starts[line] + parameters["position"].["character"].GetValue<int>())
+
+    let completionKind (symbol: Symbol) =
+        match symbol.Kind with
+        | ModuleSymbol -> 9
+        | StructSymbol -> 22
+        | EnumSymbol -> 13
+        | InterfaceSymbol -> 8
+        | AliasSymbol | TypeParameterSymbol | MemberTypeSymbol -> 25
+        | FunctionSymbol -> 3
+        | MethodSymbol -> 2
+        | ParameterSymbol -> 6
+        | VariableSymbol -> if symbol.IsGlobal && not symbol.CanChange then 21 else 6
+        | FieldSymbol -> 5
+        | VariantSymbol -> 20
+
+    let completion (document: Document) (parameters: JsonNode) =
+        let src = document.Text
+        let offset = offsetOf document parameters
+        let first = startOfName src offset
+        let starts = lineStarts src
+        let characterBefore i = if first >= i then src[first - i] else ' '
+        let next = let i = endOfName src offset in if i < src.Length then src[i] else ' '
+
+        let wasTyped =
+            match parameters["context"] with
+            | null -> false
+            | context when isNull context["triggerCharacter"] -> false
+            | context -> text context["triggerCharacter"] = "."
+
+        /// `1.` can become a number, and nobody asks for names after the dots of a range.
+        let isNumber =
+            characterBefore 1 = '.'
+            && (let start = startOfName src (first - 1)
+                start < first - 1 && Char.IsDigit src[start] && not (start > 0 && src[start - 1] = '.'))
+
+        let item (label: string) kind order (inserted: string) isSnippet (extra: (string * JsonNode) list) =
+            object (
+                [ "label", json label
+                  "kind", json (kind: int)
+                  "sortText", json $"{order}{label}"
+                  "textEdit", object [ "range", range starts first offset; "newText", json inserted ]
+                  "insertTextFormat", json (if isSnippet then 2 else 1) ]
+                @ extra)
+
+        let keyword word = item word 14 3 word false []
+
+        if characterBefore 1 = '@' then
+            array [ for name in [ "align"; "inline"; "layout"; "link"; "noinline"; "only"; "shared" ] do item name 14 0 name false [] ]
+        elif isNumber || (wasTyped && characterBefore 2 = '.') || (first < offset && Char.IsDigit src[first]) then
+            array []
+        else
+
+        match knownAt document offset with
+        | None -> array []
+        | Some known ->
+            let recorder = known.Analysis.Recorder
+            let place = recorder.Place
+            let last, around = surroundings src offset
+            let isStart = last.IsNone || (match last with Some t -> List.contains t.Text [ "{"; ";"; "private"; "export"; "}"; "=>" ] | None -> false)
+
+            let words =
+                match place, around with
+                | (MemberName | ImportedName), _ -> []
+                | TypeName, _ ->
+                    [ "i8"; "i16"; "i32"; "i64"; "u8"; "u16"; "u32"; "u64"; "usize"; "f32"; "f64"; "bool"; "char"; "string"; "Never"; "Self"; "const"; "dyn"; "fn" ]
+                | Expression, _ ->
+                    [ "if"; "match"; "true"; "false"; "self"; "Self"; "uninit"; "unchecked"
+                      "i8"; "i16"; "i32"; "i64"; "u8"; "u16"; "u32"; "u64"; "usize"; "f32"; "f64"; "bool"; "char"; "string" ]
+                    @ (if isStart then [ "let"; "var"; "for"; "while"; "return"; "break"; "continue"; "defer"; "errdefer"; "fn" ] else [])
+                | NoName, _ when not isStart -> []
+                | NoName, InFile ->
+                    [ "fn"; "struct"; "enum"; "interface"; "implement"; "import"; "export"; "let"; "global"; "type"; "module"; "private"; "extern" ]
+                | NoName, InImplementation -> [ "fn"; "private"; "type" ]
+                | NoName, InInterface -> [ "fn"; "type" ]
+                | NoName, InFields -> [ "private"; "embed" ]
+                | NoName, InCode -> []
+
+            let isLocal (o: Offer) = not o.Symbol.IsGlobal && (match o.Symbol.Kind with VariableSymbol | ParameterSymbol -> true | _ -> false)
+
+            let offers =
+                [| if place <> NoName then
+                       yield! recorder.Offers() |> List.filter (fun o -> o.Symbol.Name <> cursorName && o.Symbol.Name <> "_")
+                   if place = Expression then
+                       for name in [ "panic"; "assert"; "debug_assert"; "size_of"; "align_of"; "slice_from" ] do
+                           offer (builtIn name) (Parentheses(name <> "size_of" && name <> "align_of")) |]
+
+            lists <- lists + 1
+            offered <- Some(lists, known, offers)
+
+            array [
+                for i, o in Array.indexed offers do
+                    let name = o.Symbol.Name
+                    let order = if o.Import.IsSome then 4 elif o.Fits then 0 elif isLocal o then 1 else 2
+
+                    let inserted, isSnippet =
+                        match o.Shape with
+                        | _ when place = ImportedName -> name, false
+                        // The type arguments come first, and nothing tells what they are.
+                        | Parentheses false when name = "size_of" || name = "align_of" -> $"{name}<$0>()", true
+                        | Parentheses _ when next = '(' || next = '<' -> name, false
+                        | Parentheses true -> $"{name}($0)", true
+                        | Parentheses false -> $"{name}()", false
+                        | Braces when next <> '{' -> $"{name} {{ $0 }}", true
+                        | _ -> name, false
+
+                    let inserted, isSnippet =
+                        if canInsertSnippets || not isSnippet then inserted, isSnippet else name, false
+
+                    let detail =
+                        [ if o.Others > 0 then "detail", json $" +{o.Others}"
+                          match o.Import with
+                          | Some(path, _) -> "description", json path
+                          | None -> () ]
+
+                    item name (completionKind o.Symbol) order inserted isSnippet [
+                        if not detail.IsEmpty then "labelDetails", object detail
+                        "data", array [ json lists; json i ]
+                        match o.Import with
+                        | Some import ->
+                            match importEdit src import with
+                            | Some(at, line) ->
+                                "additionalTextEdits", array [ object [ "range", range starts at at; "newText", json line ] ]
+                            | None -> ()
+                        | None -> ()
+                        match hintCommand with
+                        | Some command when isSnippet && o.Shape = Parentheses true ->
+                            "command", object [ "title", json "Show the parameters"; "command", json command ]
+                        | _ -> ()
+                    ]
+
+                yield! words |> List.map keyword
+            ]
+
+    /// Adds the signature and the comment to an entry of the last list.
+    let resolve (item: JsonNode) =
+        match item["data"], offered with
+        | (:? JsonArray as data), Some(list, known, offers) when data[0].GetValue<int>() = list ->
+            let symbol = offers[data[1].GetValue<int>()].Symbol
+            let file, offset = declaration known symbol
+            let item = item.DeepClone()
+
+            // A name without a declaration has nothing more to show.
+            if symbol.Pos <> nowhere || builtIns.ContainsKey symbol.Name then
+                item["detail"] <- json (signature file.Text symbol offset)
+                let comment = documentation file.Text symbol offset
+                if comment <> "" then item["documentation"] <- object [ "kind", json "markdown"; "value", json comment ]
+
+            item
+        | _ -> item.DeepClone()
+
     // --- Requests ---
 
     let documentOf (parameters: JsonNode) =
@@ -498,20 +727,18 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
     /// The symbol at the position of a request, with where its name starts, and the file and the offset of its declaration.
     let symbolAt (document: Document) (parameters: JsonNode) =
         let starts = lineStarts document.Text
-        let line = parameters["position"].["line"].GetValue<int>()
 
-        if line >= starts.Length then
+        if parameters["position"].["line"].GetValue<int>() >= starts.Length then
             None
         else
-            let mutable offset = min document.Text.Length (starts[line] + parameters["position"].["character"].GetValue<int>())
-            while offset > 0 && isNamePart document.Text[offset - 1] do offset <- offset - 1
+            let offset = startOfName document.Text (offsetOf document parameters)
 
             namesIn document
             |> Option.bind (fun (known, _, names) ->
                 match names.TryGetValue offset with
                 | true, symbol ->
-                    let file = if symbol.Pos < 0 then known.Core else fileOf known.Analysis.Files symbol.Pos
-                    Some(symbol, offset, file, symbol.Pos - file.Start)
+                    let file, declared = declaration known symbol
+                    Some(symbol, offset, file, declared)
                 | _ -> None)
 
     let hover document parameters =
@@ -529,13 +756,94 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
         symbolAt document parameters
         |> Option.bind (fun (symbol, _, file, declared) ->
             // The compiler writes `std.c` itself.
-            if not (File.Exists file.Path) then
+            if symbol.Pos = nowhere || not (File.Exists file.Path) then
                 None
             else
                 let path = Path.GetFullPath file.Path
                 let uri = match documents.TryGetValue path with | true, open' -> open'.Uri | _ -> uriOf path
                 let last = if symbol.Kind = ModuleSymbol then declared else endOfName file.Text declared
                 Some(object [ "uri", json uri; "range", range (lineStarts file.Text) declared last ]))
+
+    /// The parameters of the call around the cursor.
+    let signatureHelp (document: Document) parameters =
+        let offset = offsetOf document parameters
+
+        callAround document.Text offset
+        |> Option.bind (fun call ->
+            let asItIs () = namesIn document |> Option.map (fun (known, _, _) -> known)
+
+            // Nothing is missing at the cursor in the text of a string, or in front of an argument.
+            let isBefore =
+                match document.Text.IndexOfAny([| '\n'; ')'; ','; ']'; '}' |], offset) with
+                | -1 -> false
+                | stop -> document.Text.Substring(offset, stop - offset).Trim() <> ""
+
+            let known = if isBefore then asItIs () else knownAt document offset |> Option.orElseWith asItIs
+
+            known |> Option.map (fun known -> call, known))
+        |> Option.bind (fun (call, known) ->
+            let names = match known.Names.TryGetValue document.Path with | true, names -> names | _ -> SortedDictionary()
+            let find offset = match names.TryGetValue offset with | true, symbol -> Some symbol | _ -> None
+
+            let candidates =
+                known.Analysis.Files
+                |> List.tryFind (fun f -> comparer.Equals(Path.GetFullPath f.Path, document.Path))
+                |> Option.map (fun file -> known.Analysis.Recorder.Candidates(file.Start + call.Name))
+                |> Option.defaultValue []
+
+            let chosen = find call.Name
+
+            let candidates =
+                match candidates, chosen with
+                | [], Some({ Kind = FunctionSymbol | MethodSymbol | VariantSymbol } as symbol) -> [ symbol ]
+                | _ -> candidates
+
+            // `Pet.grow(pet, 2)` writes the value before the dot of `pet.grow(2)` as an argument.
+            let isQualified =
+                match call.Owner |> Option.bind find with
+                | Some { Kind = StructSymbol | EnumSymbol | InterfaceSymbol | AliasSymbol | TypeParameterSymbol } -> true
+                | _ -> false
+
+            let signatures =
+                candidates
+                |> List.map (fun symbol ->
+                    let file, declared = declaration known symbol
+                    let label, places = callSignature (signature file.Text symbol declared) (symbol.Kind = MethodSymbol && not isQualified)
+                    label, places, documentation file.Text symbol declared)
+
+            if signatures.IsEmpty then
+                None
+            else
+                let accepts (label: string, places: (int * int) list, _) =
+                    places.Length > call.Argument || (match List.tryLast places with Some(first, last) -> label.Substring(first, last - first).Contains "params " | None -> call.Argument = 0)
+
+                let isChosen (symbol: Symbol) = (match chosen with Some other -> other.Pos = symbol.Pos | None -> false)
+                let fitting = List.zip candidates signatures |> List.indexed |> List.filter (fun (_, (_, s)) -> accepts s)
+
+                let active =
+                    match fitting |> List.tryFind (fun (_, (symbol, _)) -> isChosen symbol), fitting with
+                    | Some(i, _), _ | None, (i, _) :: _ -> i
+                    | _ -> 0
+
+                /// Every further argument belongs to the last parameter if it takes any number of them.
+                let argument (label: string, places: (int * int) list, _) =
+                    match List.tryLast places with
+                    | Some(first, last) when label.Substring(first, last - first).Contains "params " -> min call.Argument (places.Length - 1)
+                    | _ -> call.Argument
+
+                Some(object [
+                    "signatures",
+                    array [
+                        for label, places, comment in signatures do
+                            object [
+                                "label", json label
+                                if comment <> "" then "documentation", object [ "kind", json "markdown"; "value", json comment ]
+                                "parameters", array [ for first, last in places do object [ "label", array [ json first; json last ] ] ]
+                            ]
+                    ]
+                    "activeSignature", json active
+                    "activeParameter", json (argument signatures[active])
+                ]))
 
     let semanticTokens (document: Document) =
         let starts = lineStarts document.Text
@@ -575,6 +883,8 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
                 "hoverProvider", json true
                 "definitionProvider", json true
                 "documentSymbolProvider", json true
+                "completionProvider", object [ "triggerCharacters", array [ json "."; json "@" ]; "resolveProvider", json true ]
+                "signatureHelpProvider", object [ "triggerCharacters", array [ json "("; json "," ] ]
                 "semanticTokensProvider",
                 object [
                     "legend",
@@ -601,13 +911,26 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
         match name with
         | "initialize" ->
             setFolders parameters
+
+            let find (names: string list) = names |> List.fold (fun (node: JsonNode) name -> if isNull node then null else node[name]) parameters
+            let snippets = find [ "capabilities"; "textDocument"; "completion"; "completionItem"; "snippetSupport" ]
+            canInsertSnippets <- not (isNull snippets) && snippets.GetValue<bool>()
+            hintCommand <- find [ "initializationOptions"; "hintCommand" ] |> Option.ofObj |> Option.map text
             Some capabilities
         | "shutdown" -> Some null
         | "textDocument/hover" -> about (fun document -> hover document parameters)
         | "textDocument/definition" -> about (fun document -> definition document parameters)
+        | "textDocument/completion" -> about (fun document -> Some(completion document parameters))
+        | "completionItem/resolve" -> Some(resolve parameters)
+        | "textDocument/signatureHelp" -> about (fun document -> signatureHelp document parameters)
         | "textDocument/documentSymbol" -> about (fun document -> Some(outline document.Text))
         | "textDocument/semanticTokens/full" -> about (fun document -> Some(semanticTokens document))
         | _ -> None
+
+    /// What the server knows can be wrong now.
+    let expire () =
+        isOutdated <- true
+        lastCursor <- None
 
     let change uri (newText: string option) =
         match pathOf uri with
@@ -617,7 +940,7 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
             | Some text -> documents[path] <- { Uri = uri; Path = path; Text = normalized text }
             | None -> documents.Remove path |> ignore
 
-            isOutdated <- true
+            expire ()
 
     let handleNotification name (parameters: JsonNode) =
         match name with
@@ -628,13 +951,13 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
             let changes = parameters["contentChanges"].AsArray()
             if changes.Count > 0 then change (text parameters["textDocument"].["uri"]) (Some(text changes[changes.Count - 1].["text"]))
         | "textDocument/didClose" -> change (text parameters["textDocument"].["uri"]) None
-        | "workspace/didChangeWatchedFiles" -> isOutdated <- true
+        | "workspace/didChangeWatchedFiles" -> expire ()
         | _ -> ()
 
     member _.IsOutdated = isOutdated
     member _.Update() = update ()
 
-    member _.Handle(message: JsonNode) =
+    member _.Handle(message: JsonNode, isCancelled) =
         let name = text message["method"]
         let parameters = message["params"]
 
@@ -645,7 +968,8 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
                 send (object [ "jsonrpc", json "2.0"; "id", id.DeepClone(); name, value ])
 
             try
-                match answer name parameters with
+                match (if isCancelled then None else answer name parameters) with
+                | None when isCancelled -> reply "error" (object [ "code", json -32800; "message", json "cancelled" ])
                 | Some result -> reply "result" result
                 | None -> reply "error" (object [ "code", json -32601; "message", json $"catc has no method {name}" ])
             with e ->
@@ -684,6 +1008,9 @@ let run options platform libraries =
     let server = Server(options, platform, libraries, output)
     use messages = new BlockingCollection<JsonNode option>()
 
+    /// The requests whose answers the editor no longer needs. It cancels most of them while somebody types.
+    let cancelled = ConcurrentDictionary<string, bool>()
+
     // Messages are read while a program is checked, so that the pause between them is the one of the user.
     let read () =
         try
@@ -692,7 +1019,11 @@ let run options platform libraries =
             while goOn do
                 let message = readMessage input
                 goOn <- message.IsSome
-                messages.Add message
+
+                match message with
+                | Some message when not (isNull message["method"]) && text message["method"] = "$/cancelRequest" ->
+                    cancelled[message["params"].["id"].ToJsonString()] <- true
+                | _ -> messages.Add message
         with e ->
             eprintfn $"{e.Message}"
             messages.Add None
@@ -714,7 +1045,10 @@ let run options platform libraries =
                 let isStopping = isStopping || text message["method"] = "shutdown"
 
                 try
-                    server.Handle message
+                    let isCancelled = not (isNull message["id"]) && cancelled.ContainsKey(message["id"].ToJsonString())
+                    server.Handle(message, isCancelled)
+                    // The rest are cancelled requests that already had their answer.
+                    if messages.Count = 0 then cancelled.Clear()
                 with e ->
                     eprintfn $"{e}"
 

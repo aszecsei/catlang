@@ -9,19 +9,19 @@ let client;
 let copy;
 
 /// The compiler in the settings, or the one that was built in the repository that contains this extension, or `catc`.
-function findCompiler(context) {
+async function findCompiler(context) {
   const chosen = vscode.workspace.getConfiguration("catlang").get("compiler");
   if (chosen) return chosen;
   const built = context.asAbsolutePath("../../compiler/bin/Release/net10.0/catc.dll");
   if (!fs.existsSync(built)) return "catc";
   // Windows locks the files of a running program, so the compiler could not be built again. The server is a copy.
   copy = fs.mkdtempSync(path.join(os.tmpdir(), "catlang-"));
-  fs.cpSync(path.dirname(built), copy, { recursive: true });
+  await fs.promises.cp(path.dirname(built), copy, { recursive: true });
   return path.join(copy, "catc.dll");
 }
 
 async function start(context) {
-  const compiler = findCompiler(context);
+  const compiler = await findCompiler(context);
   const args = ["lsp", ...vscode.workspace.getConfiguration("catlang").get("arguments")];
   const server = compiler.endsWith(".dll") ? { command: "dotnet", args: [compiler, ...args] } : { command: compiler, args };
   const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -29,6 +29,8 @@ async function start(context) {
   const started = new LanguageClient("catlang", "CatLang", { ...server, options: { cwd: folder } }, {
     documentSelector: [{ scheme: "file", language: "catlang" }],
     synchronize: { fileEvents: watcher },
+    // After a function name was inserted, the server asks for its parameters with this command.
+    initializationOptions: { hintCommand: "editor.action.triggerParameterHints" },
   });
   client = { stop: async () => { watcher.dispose(); await started.dispose(); } };
   try {

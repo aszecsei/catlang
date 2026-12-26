@@ -57,6 +57,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Checker.fs` | the syntax tree to the checked program |
 | `EmitC.fs` | the checked program to C. A `@shared` function becomes one C function, which finds sizes, offsets, and functions in a table for each combination of type arguments |
 | `Analysis.fs` | checks a program without building it, for the command line and for editors |
+| `Cursor.fs` | finds out where the cursor is in a text that somebody is still writing |
 | `Server.fs` | the language server |
 | `Program.fs` | the command line |
 | `runtime/core.cat` | the part of the language that is written in CatLang: `Option`, `Result`, the interfaces, the iterators of slices, conversion to text, and `Allocator` |
@@ -67,7 +68,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 
 ## Editors
 
-`catc lsp` is a language server. It answers an editor through standard input and output, with the Language Server Protocol. It shows mistakes and warnings while somebody types, the declaration and the `///` comment of a name, the place of its declaration, the outline of a file, and colors for what a name means.
+`catc lsp` is a language server. It answers an editor through standard input and output, with the Language Server Protocol. It shows mistakes and warnings while somebody types, the declaration and the `///` comment of a name, the place of its declaration, the outline of a file, and colors for what a name means. It also completes names, and shows the parameters of a call.
 
 `editors/vscode` is an extension for VS Code that uses it. It needs Node.js once, for the library that connects them. These commands prepare it, and open VS Code with the extension without installing it:
 
@@ -87,6 +88,32 @@ An editor opens files, and the server finds the program that a file belongs to:
 
 A file with a mistake in the syntax or in an import still has symbols, but no other mistakes, because most of them would only be consequences.
 
+### Completion
+
+The list contains the names that work at the cursor, so it depends on the place:
+
+| The cursor is after | The list contains |
+| --- | --- |
+| `player.` | fields, and methods that can be called on this value. A `let` value has no methods that would change it |
+| `Player.` or `Direction.` | functions of the type without `self`, and variants. If a function is expected, also methods |
+| `.` without a value | variants of the expected type |
+| `terminal.` | what the module exports |
+| `import`, `import std.` or `import std.{` | modules, or the names in one |
+| `Player { ` | fields that have no value yet |
+| `:` or `->` | types |
+| `@` | annotations |
+| anything else | local variables, declarations, imported names, keywords, and names that need an import |
+
+Names whose type fits come first, then local variables, then other names, and names that need an import come last. These show their module, and choosing one adds the import. Methods only appear if their module is imported, because an import for a method would be a surprise. After an unknown value the list is empty, because a guess could be wrong.
+
+A function gets its parentheses, and the editor shows its parameters. If it has none, the cursor goes behind the parentheses. There are no parentheses if one already follows, or where a function itself is expected. Overloaded functions are one entry with their number, and the hint shows all of them.
+
+To find the names, the server puts the name `cat_cursor` at the cursor in a copy of the text, adds what is missing around it, and checks the program. `Modules.fs` and `Checker.fs` note what would fit when they meet this name. In this way the list follows the same rules as the compiler. The text and its mistakes in the editor do not change.
+
+Another editor can choose the command that shows the parameters after a name was inserted. It gives the name of this command in `initializationOptions.hintCommand`.
+
+### Colors
+
 The first colors come from patterns in `syntaxes/catlang.tmLanguage.json`, which know nothing about what a name refers to. The server then adds its own.
 
 ## Tests
@@ -95,7 +122,7 @@ The first colors come from patterns in `syntaxes/catlang.tmLanguage.json`, which
 python tools/run_tests.py            all tests
 python tools/run_tests.py loops      the tests with "loops" in their path
 python tools/test_terminal.py        the tests of std.terminal
-python tools/test_lsp.py             the language server; --quick leaves out the part that takes a minute
+python tools/test_lsp.py             the language server; --quick leaves out the part that takes minutes, and --all tries every name
 python tools/check_highlighting.py   the colors of the VS Code extension; needs VS Code
 ```
 
