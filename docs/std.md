@@ -681,7 +681,7 @@ If the user changes to another window while a key is held, its release might nev
 ### Drawing
 
 ```
-struct Style { ... }  // colors, bold, underlined, and reversed
+struct Style { ... }  // see Styles
 
 implement Terminal {
     fn size(self: *const Self) -> Result<(usize, usize), IoError>  // columns and rows
@@ -713,6 +713,38 @@ terminal.flush()?
 `print` does not know about the collected output, so its text can appear in the wrong place. While a terminal is open, a program uses `write` instead.
 
 The library does not remember what is on the screen. One that does, and that sends only the changes, can be built on these functions.
+
+#### Styles
+
+```
+struct Style {
+    color: TextColor = .Default, background: TextColor = .Default
+    is_bold: bool = false, is_underlined: bool = false, is_reversed: bool = false
+}
+
+enum TextColor {
+    Default
+    Black, Red, Green, Yellow, Blue, Magenta, Cyan, White
+    BrightBlack, BrightRed, BrightGreen, BrightYellow, BrightBlue, BrightMagenta, BrightCyan, BrightWhite
+    Palette(u8)
+    Rgb(u8, u8, u8)
+}
+
+implement Equal for Style
+implement Equal for TextColor
+```
+
+`set_style` replaces the whole style, so `Style {}` is ordinary text again. A reversed style exchanges the color of the text and the one of the background.
+
+`Default` and the 16 colors with names follow the theme that the user has chosen, so they usually fit its background. `Palette` is one of the 256 numbered colors, and `Rgb` is an exact color. Both can be hard to read on a background that the program did not choose, so a program that uses them for text also sets the background.
+
+`std` does not know the [`Color` of the math library](math.md#colors), but its parts can be used:
+
+```
+terminal.set_style(Style { color: .Rgb(paint.r, paint.g, paint.b) })
+```
+
+If a terminal does not support a color, the library uses the closest one that it does support. A terminal does not always tell what it supports, so the library can choose wrongly.
 
 ## Numbers
 
