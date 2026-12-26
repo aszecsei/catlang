@@ -2713,7 +2713,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// `if let` and `while let` are for patterns that can fail.
     member private _.RequireFailing (pattern: Pattern) t shape word =
-        if t <> NeverType && (Coverage.uncovered layouts t [ shape ]).IsNone then
+        if t <> NeverType && Coverage.alwaysMatches layouts t shape then
             fail pattern.Pos $"this pattern always matches. Use `let` instead of `{word} let`"
 
     /// The arm of a pattern, without its body, and the scope for the body.
@@ -2828,7 +2828,18 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ -> fail pos $"several types in {typeName subject.Type} have {what}. Write the name of the enum before it"
 
         if subject.Type = NeverType then
-            nothing
+            // The pattern can be for any type, so its names are `Never` too, and only a name surely matches everything.
+            let rec shapeOf (pattern: Pattern) =
+                match pattern.Kind with
+                | NamePattern(_, _, None) -> Coverage.Anything
+                | TuplePattern parts when parts |> List.forall (fun part -> shapeOf part = Coverage.Anything) -> Coverage.Anything
+                | _ -> Coverage.Built(Coverage.Literal $"pattern {pattern.Pos}", [])
+
+            let bindings =
+                [ for name in Modules.namesIn pattern |> List.distinct do
+                      if name <> "_" then newVariable { Text = name; Pos = pos } NeverType false, subject ]
+
+            None, bindings, shapeOf pattern
         else
             match pattern.Kind, subject.Type with
             | NamePattern(true, _, None), _ when not (isPlace subject) ->
@@ -2964,10 +2975,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       let typedArm, inner, shape = this.Arm scope subject (defaultArg arm.Pattern everything)
 
                       if subject.Type <> NeverType && not (Coverage.isUseful layouts subject.Type (List.rev earlier) shape) then
-                          if Coverage.isUseful layouts subject.Type [] shape then
-                              fail arm.Pos "this arm can never be used, because the arms above it match everything that it matches"
-                          else
-                              fail arm.Pos $"this arm can never be used, because no {typeName subject.Type} matches it: `Never` has no values"
+                          fail arm.Pos "this arm can never be used, because the arms above it match everything that it matches"
 
                       let guard = arm.Guard |> Option.map (this.Expect inner BoolType)
                       if guard.IsNone then earlier <- shape :: earlier

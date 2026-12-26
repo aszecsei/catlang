@@ -41,8 +41,8 @@ let rec private heads shape =
     | Built(c, _) -> [ c ]
     | OneOf shapes -> List.collect heads shapes
 
-/// Divides the values of a type into groups that the patterns cannot tell apart.
-let private constructors (layouts: Layouts) t (used: Constructor list) =
+/// Divides the values of a type into groups that the patterns cannot tell apart. With `countsNever`, `Never` has a value.
+let private constructors (layouts: Layouts) countsNever t (used: Constructor list) =
     let numbers low high =
         let starts =
             used
@@ -63,7 +63,7 @@ let private constructors (layouts: Layouts) t (used: Constructor list) =
     | CharType -> numbers 0I (bigint 0xD7FF) @ numbers (bigint 0xE000) (bigint 0x10FFFF)
     | StringType | FloatingType _ | PointerTo _ | SliceOf _ | ArrayOf _ | Parameter _ | MemberOf _ | DynOf _ | CFunction _ -> (used |> List.distinct) @ [ Unnamed ]
     | TupleOf _ | NamedStruct _ | UnitType -> [ Whole ]
-    | NeverType -> []
+    | NeverType -> if countsNever then (used |> List.distinct) @ [ Unnamed ] else []
     | Const _ -> failwith "`const` was removed before"
 
 let private includes outer inner =
@@ -80,9 +80,11 @@ let rec private specialize c count (row: Shape list) : Shape list list =
     | [] -> []
 
 /// Finds values that `row` matches and that none of `rows` does.
-let rec private findUncovered (layouts: Layouts) (types: Type list) (rows: Shape list list) (row: Shape list) : Shape list option =
+let rec private findUncovered (layouts: Layouts) countsNever (types: Type list) (rows: Shape list list) (row: Shape list) : Shape list option =
+    let findUncovered = findUncovered layouts countsNever
+
     match types with
-    | Const t :: otherTypes -> findUncovered layouts (t :: otherTypes) rows row
+    | Const t :: otherTypes -> findUncovered (t :: otherTypes) rows row
     | [] -> if rows.IsEmpty then Some [] else None
     | t :: otherTypes ->
         let used = row :: rows |> List.collect (List.head >> heads)
@@ -90,27 +92,32 @@ let rec private findUncovered (layouts: Layouts) (types: Type list) (rows: Shape
 
         if not isRelevant then
             // No pattern looks at this part, so its value does not matter.
-            if t = NeverType then None
-            else findUncovered layouts otherTypes (rows |> List.map List.tail) row.Tail |> Option.map (fun rest -> Anything :: rest)
+            if t = NeverType && not countsNever then None
+            else findUncovered otherTypes (rows |> List.map List.tail) row.Tail |> Option.map (fun rest -> Anything :: rest)
         else
-            constructors layouts t used
+            constructors layouts countsNever t used
             |> List.tryPick (fun c ->
                 let parts = partsOf layouts t c
                 let next = rows |> List.collect (specialize c parts.Length)
 
                 specialize c parts.Length row
-                |> List.tryPick (findUncovered layouts (parts @ otherTypes) next)
+                |> List.tryPick (findUncovered (parts @ otherTypes) next)
                 |> Option.map (fun found ->
                     let inside, rest = List.splitAt parts.Length found
                     (if c = Unnamed then Anything else Built(c, inside)) :: rest))
 
 /// An example of a value that no pattern matches.
 let uncovered layouts t (shapes: Shape list) : Shape option =
-    findUncovered layouts [ t ] (shapes |> List.map List.singleton) [ Anything ] |> Option.map List.head
+    findUncovered layouts false [ t ] (shapes |> List.map List.singleton) [ Anything ] |> Option.map List.head
 
-/// Whether a pattern matches some value that the earlier ones do not.
+/// Whether a pattern matches every value. A part of the type `Never` is no reason for that: in a program that is not finished,
+/// `Never` often stands for a type that comes later.
+let alwaysMatches layouts t shape =
+    findUncovered layouts true [ t ] [ [ shape ] ] [ Anything ] |> Option.isNone
+
+/// Whether a pattern matches some value that the earlier ones do not. Here too, `Never` counts as a type with values.
 let isUseful layouts t (earlier: Shape list) shape =
-    findUncovered layouts [ t ] (earlier |> List.map List.singleton) [ shape ] |> Option.isSome
+    findUncovered layouts true [ t ] (earlier |> List.map List.singleton) [ shape ] |> Option.isSome
 
 /// Writes an example as a pattern.
 let rec describe (layouts: Layouts) t shape : string =

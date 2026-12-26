@@ -2073,6 +2073,17 @@ match event {
 
 If the first two arms were in the opposite order, the `.Escape` arm could never be used, and the `match` would not compile. For the same reason, a `default` arm is always the last arm.
 
+A part of the type [`Never`](#never) has no values, so a `match` does not need an arm for it. Such an arm is allowed, although it cannot run. A program can therefore handle the result of code that is not written yet:
+
+```
+match load(() => { panic("not written yet") }) {
+    case .Ok(level) => start(level)  // optional, because the level is a Never
+    case .Err(error) => print(error)
+}
+```
+
+`if let .Err(error) = ...` is allowed for the same reason, although it always matches such a result.
+
 An arm can have an additional condition, written with `if` after the pattern. The arm is used only if the pattern matches and the condition is true:
 
 ```

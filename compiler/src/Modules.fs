@@ -143,7 +143,7 @@ let rec private namesOf binding =
     | StructBinding(_, fields) ->
         fields |> List.collect (fun (name, inner) -> match inner with Some b -> namesOf b | None -> [ name.Text ])
 
-let rec private namesIn (p: Pattern) =
+let rec namesIn (p: Pattern) =
     let payload p =
         match p with
         | None -> []

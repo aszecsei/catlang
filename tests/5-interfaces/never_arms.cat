@@ -1,0 +1,48 @@
+import std.{print}
+
+struct Closed {}
+struct Level { name: string, size: (i32, i32) }
+implement Level { fn area(self) -> i32 { self.size.0 * self.size.1 } }
+
+fn load<R, F: fn() -> R>(works: bool, body: F) -> Result<R, Closed> { if works { .Ok(body()) } else { .Err(Closed {}) } }
+fn start(level: Level) { print(level.name) }
+
+fn main() {
+    // The code that uses the result is already written.
+    match load(false, () => { panic("not written yet") }) {
+        case .Ok(level) => {
+            start(level)
+            print(level.name)
+            print(level.area())
+        }
+        case .Err(_) => print("closed")
+    }
+    //> closed
+    match load(false, () => { panic("not written yet") }) {
+        case .Ok(Level { name, size: (width, _) }) if width > 3 => print(name)
+        case .Ok(_) => print("small")
+        case .Err(_) => print("closed")
+    }
+    //> closed
+    match load(false, () => { panic("not written yet") }) {
+        case .Ok(0) => print("none")
+        case .Ok(1 | 2) => print("few")
+        case .Ok(count) => print(count + 1)
+        case .Err(_) => print("closed")
+    }
+    //> closed
+    match load(false, () => { panic("not written yet") }) {
+        case .Err(_) => print("closed")
+        default => print("open")
+    }
+    //> closed
+
+    // The arm stays optional.
+    match load(false, () => { panic("not written yet") }) { case .Err(_) => print("only this one") }
+    //> only this one
+
+    if let .Err(_) = load(false, () => { panic("not written yet") }) { print("closed") } else { print("open") }  //> closed
+    if let level = load(false, () => { panic("not written yet") }) { start(level) } else { print("closed") }     //> closed
+    if let (a, b) = load(false, () => { panic("not written yet") }) { print(f"{a} {b}") } else { print("closed") }  //> closed
+    print("end")  //> end
+}

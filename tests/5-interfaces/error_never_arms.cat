@@ -1,0 +1,24 @@
+import std.{print}
+
+struct Closed {}
+fn load<R, F: fn() -> R>(body: F) -> Result<R, Closed> { return .Ok(body()) }
+
+fn main() {
+    match load(() => { panic("not written yet") }) {
+        case .Ok(_) => print("open")
+        case .Ok(_) => print("again")  // error: the arms above it match everything
+        case .Err(_) => print("closed")
+    }
+    match load(() => { panic("not written yet") }) {
+        case .Ok(_) => print("open")
+        case .Err(_) => print("closed")
+        default => print("neither")    // error: the arms above it match everything
+    }
+    match load(() => { panic("not written yet") }) {  // error: does not handle every value, for example `.Err(_)`
+        case .Ok(_) => print("open")
+    }
+    if let x = 5 { print(x) }          // error: this pattern always matches
+
+    // `.Err` needs a type, which nothing here decides.
+    _ = load(() => { return .Err(1) })  // error: the type of `.Err` is not known here
+}
