@@ -558,7 +558,7 @@ While a terminal is open, its settings are different: each key arrives at once, 
 
 ```
 Terminal.with(terminal => {
-    while let press = terminal.read_key()? { menu.handle(press) }
+    while let event = terminal.read_key()? { menu.handle(event) }
 })?
 ```
 
@@ -580,7 +580,11 @@ The settings belong to the terminal and not to the program, so they would stay c
 ### Reading keys
 
 ```
-struct KeyPress { key: Key, ctrl: bool = false, alt: bool = false, shift: bool = false, super: bool = false }
+struct KeyEvent {
+    key: Key
+    ctrl: bool = false, alt: bool = false, shift: bool = false, super: bool = false
+    kind: KeyKind = .Pressed
+}
 
 enum Key {
     Char(char)
@@ -590,20 +594,24 @@ enum Key {
     Function(u8)  // F1 is Function(1)
 }
 
-implement Equal for KeyPress
+enum KeyKind { Pressed, Repeated, Released }
+
+implement Equal for KeyEvent
 implement Equal for Key
+implement Equal for KeyKind
 
 implement Terminal {
-    fn read_key(self: *Self) -> Result<?KeyPress, IoError>
-    fn try_read_key(self: *Self) -> Result<?KeyPress, IoError>
+    fn read_key(self: *Self) -> Result<?KeyEvent, IoError>
+    fn try_read_key(self: *Self) -> Result<?KeyEvent, IoError>
+    fn report_releases(self: *Self) -> bool
 }
 ```
 
 `read_key` waits for the next key. As in `read_line` and `read_char`, `.None` is the end of the input. A program that does not need Ctrl, Alt, and Shift looks only at the key:
 
 ```
-while let press = terminal.read_key()? {
-    match press.key {
+while let event = terminal.read_key()? {
+    match event.key {
         case .Up => { selected -= 1 }
         case .Down => { selected += 1 }
         case .Enter => { break }
@@ -615,11 +623,11 @@ while let press = terminal.read_key()? {
 A pattern names only the fields that matter:
 
 ```
-match press {
-    case KeyPress { key: .Char('s'), ctrl: true } => { save() }
-    case KeyPress { key: .Left, ctrl: true } => { previous_word() }
-    case KeyPress { key: .Left } => { previous_character() }
-    case KeyPress { key: .Char(c), ctrl: false, alt: false, super: false } => { insert(c) }
+match event {
+    case KeyEvent { key: .Char('s'), ctrl: true } => { save() }
+    case KeyEvent { key: .Left, ctrl: true } => { previous_word() }
+    case KeyEvent { key: .Left } => { previous_character() }
+    case KeyEvent { key: .Char(c), ctrl: false, alt: false, super: false } => { insert(c) }
     default => {}
 }
 ```
@@ -627,7 +635,7 @@ match press {
 `try_read_key` does not wait, and `.None` means that no key is waiting. A game can handle every key that has arrived, and then continue:
 
 ```
-while let press = terminal.try_read_key()? { snake.turn(press.key) }
+while let event = terminal.try_read_key()? { snake.turn(event.key) }
 ```
 
 At the end of the input, `try_read_key` fails with `IoError.InputEnded`. A game whose terminal was closed therefore stops, instead of running forever without a player.
@@ -648,6 +656,27 @@ Many terminals cannot report every combination. The library uses the [keyboard p
 - Some keys that are held are not reported. Ctrl+Shift+S is often just Ctrl+S, and Super is usually missing.
 
 A program that should work in every terminal therefore offers another key for such a combination. Keys that the library does not know are left out.
+
+#### Released keys
+
+While a key is held, a terminal reports it again and again. Unless a program asks for more, every event has the kind `.Pressed`, and nothing reports that the key was released. This is the same in every terminal, so a program can ignore `kind`.
+
+`report_releases` asks for it. If the terminal can do it, the result is `true`, and from then on until the terminal is closed, `kind` tells whether a key was pressed, is still held, or was released. Otherwise the result is `false`, and nothing changes. A game can then use other controls:
+
+```
+let has_releases = terminal.report_releases()
+
+while let event = terminal.try_read_key()? {
+    match event {
+        case KeyEvent { key: .Right, kind: .Released } => { player.speed = 0.0 }
+        case KeyEvent { key: .Right } if has_releases => { player.speed = 1.0 }
+        case KeyEvent { key: .Right } => { player.step_right() }
+        default => {}
+    }
+}
+```
+
+If the user changes to another window while a key is held, its release might never arrive.
 
 ## Numbers
 
