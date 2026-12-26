@@ -161,6 +161,25 @@ A matrix describes how to move, turn, and scale points:
 
 Each field is a column. The last column of a matrix that moves points is the result for the origin, and the other columns are the results for the axes.
 
+Matrices implement `Equal` and `Display`, as vectors do. They also implement `Default`, but `default()` is the identity matrix, which changes nothing.
+
+### Creating matrices
+
+These functions exist for both sizes. The vector `v` is a `Vec2` for a `Mat3`, and a `Vec3` for a `Mat4`:
+
+| Function | Result |
+| --- | --- |
+| `Mat4.identity()` | the matrix that changes nothing |
+| `Mat4.from_translation(v)` | a matrix that moves points by `v` |
+| `Mat4.from_scale(v)` | a matrix that scales each axis by a component of `v` |
+
+`Mat3.from_angle(angle)` gives a matrix that turns in 2D, in the same direction as [`rotate`](#angles). It needs `f32` or `f64`.
+
+```
+// turns the sprite, and then moves it to its position
+let sprite = Mat3.from_translation(position) * Mat3.from_angle(angle)
+```
+
 ### Multiplication
 
 Here `m` and `n` are matrices of the same size, and `v` is a vector with as many components as `m` has columns:
@@ -199,6 +218,20 @@ A `Mat4` multiplied by a `Vec3` is a compile error, and so is a `Mat3` multiplie
 
 ```
 let clip = projection * view * position.extend(1.0)
+```
+
+### Functions of matrices
+
+| Function | Result |
+| --- | --- |
+| `m.transpose()` | the matrix with rows and columns swapped |
+| `m.determinant()` | a number that is 0 if nothing can undo `m` |
+| `m.inverse()` | an [option](spec.md#option) with the matrix that undoes `m`, which is `.None` if the determinant is 0. It needs `f32` or `f64` |
+
+A matrix has no inverse if it makes everything flat, such as one that scales an axis by 0. A program that is sure that there is an inverse can use `!`:
+
+```
+let view = camera.inverse()!
 ```
 
 ### Matrices in shaders
@@ -241,3 +274,11 @@ A matrix moves points but not directions, and a vector can be either. If `m * p`
 ### No `Mat2`
 
 A `Mat2` can turn and scale in 2D, but not move. The operators and `rotate` of `Vec2` cover most of these uses, and a `Mat3` covers the rest. It can be added later without changing existing programs.
+
+### The default matrix is the identity
+
+A matrix of zeros moves every point to the origin, so an object with a forgotten matrix would disappear. The identity leaves the object as it is, which is the useful starting value. The cost is that a matrix differs from a vector, whose default value is zero.
+
+### `inverse` gives an option
+
+`normalize` can replace a missing direction with the zero vector, because that means no movement. A missing inverse has no such replacement: any other matrix would put objects in wrong places. The cost is a `!` in code that knows that its matrix has an inverse.
