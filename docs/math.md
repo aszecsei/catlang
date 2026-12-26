@@ -311,6 +311,31 @@ let model = Mat4.from_translation(self.position) * Mat4.from_quat(self.rotation)
 
 Rounding errors grow if a rotation is multiplied again and again, as in this example. `normalize` removes them. It gives the identity if the length is 0.
 
+### Yaw, pitch, and roll
+
+A rotation can also be made from three angles, which suits a camera that the player turns:
+
+| Function | Result |
+| --- | --- |
+| `Quat.from_angles(yaw, pitch, roll)` | the rotation with these angles, in radians |
+| `q.to_angles()` | the angles of a rotation, as the tuple `(yaw, pitch, roll)` |
+
+| Angle | Axis | A positive angle |
+| --- | --- | --- |
+| yaw | y | turns to the left |
+| pitch | x | looks up |
+| roll | z | tilts to the left |
+
+The roll is applied first, then the pitch, and then the yaw. The horizon therefore stays level as long as the roll is 0.
+
+```
+self.yaw -= mouse.x * sensitivity
+self.pitch = clamp(self.pitch - mouse.y * sensitivity, -1.5, 1.5)
+let rotation = Quat.from_angles(self.yaw, self.pitch, 0.0)
+```
+
+`to_angles` gives a pitch from `-PI / 2` to `PI / 2`, and a yaw and a roll from `-PI` to `PI`. These can differ from the angles that made the rotation, because several combinations give the same one. If the rotation looks straight up or down, yaw and roll turn around the same line. `to_angles` then gives a roll of 0. A program should therefore store either the angles or the quaternion, and not convert in both directions again and again.
+
 ## Cameras
 
 These functions create the matrices of a camera. They need `f32` or `f64`:
@@ -396,3 +421,7 @@ The cost is that forward is negative, and that glTF models face backward until t
 ### Two names for each projection
 
 A wrong depth range is hard to notice, so the name of the function shows which one it uses. Most graphics libraries use the range from 0 to 1, so it has the shorter name. The cost is that a program for OpenGL can use the shorter name by mistake.
+
+### Yaw is applied last
+
+The same three angles in another order give another rotation. With this order, yaw always turns around the vertical axis of the world, so a camera without roll stays level. Godot and Unity use the same order by default.
