@@ -1,4 +1,4 @@
-import std.c
+import std.{c, platform}
 import vec2.{Vec2}
 
 @layout(c)
@@ -10,6 +10,11 @@ let KEY_DOWN: c.int = 264
 let KEY_UP: c.int = 265
 
 @link("raylib")
+// These are for the static version of raylib.
+@link("user32", if: platform.WINDOWS)
+@link("gdi32", if: platform.WINDOWS)
+@link("winmm", if: platform.WINDOWS)
+@link("shell32", if: platform.WINDOWS)
 extern "C" {
     fn InitWindow(width: c.int, height: c.int, title: *const u8)
     fn CloseWindow()

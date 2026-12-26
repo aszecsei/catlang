@@ -14,7 +14,7 @@ The library covers what programs of any kind need:
 | Collections | `List`, a hash map, a hash set |
 | Memory | `Arena`, `Pool` |
 | Text | parsing, splitting, and `StringBuilder` |
-| System | files, printing, command-line arguments, time |
+| System | files, printing, command-line arguments, time, the platform |
 | Threads | threads and locks |
 | Numbers | math functions, random numbers, `OrderedFloat` |
 
@@ -433,6 +433,33 @@ while running {
 `Duration` is a separate type, so `sleep(500)` is a compile error, and a reader does not have to know whether a number is in seconds or milliseconds.
 
 `unix_time` gives the number of seconds since the start of 1970 (UTC), from the clock of the computer. Calendars and time zones are left to other libraries.
+
+### Platforms
+
+The module `std.platform` tells for which platform the program is compiled:
+
+```
+fn is_platform(name: string) -> bool
+
+let WINDOWS = is_platform("windows")
+let LINUX = is_platform("linux")
+let MACOS = is_platform("macos")
+```
+
+The values are known during compilation, so they can be used in the [condition of an `@link`](spec.md#the-c-interface). The platform is the computer that compiles the program, unless the compiler is given the name of another one.
+
+These constants are not special. A port to another platform chooses a name, and declares a constant in the same way:
+
+```
+import std.platform.{is_platform}
+
+let SWITCH = is_platform("switch")
+
+@link("switch_graphics", if: SWITCH)
+extern "C" { fn present_frame() }
+```
+
+An `if` that uses these values does not hide code from the compiler. Both branches must be correct on every platform.
 
 ## Numbers
 

@@ -396,11 +396,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let cFunctions = HashSet<Function>(HashIdentity.Reference)
     /// The names of C functions that take any number of arguments.
     let variadicFunctions = HashSet<Name>()
-    /// The names in `@link` for the block of a C function.
-    let librariesOf = Dictionary<Name, string list>()
+    /// The number of the `extern` block of a C function.
+    let blockOf = Dictionary<Name, int>()
     /// The structs with `@layout(c)`, and unions.
     let cStructs = HashSet<int>()
-    let libraries = ResizeArray<string>()
+    /// Every `@link`, with the number of its `extern` block.
+    let links = ResizeArray<int * Annotation>()
     /// The functions with `@inline` or `@noinline`.
     let mutable annotatedInline = Map.empty<Name, bool>
     let moduleAt = program.Scopes.ModuleAt
@@ -898,6 +899,18 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Error(pos, reason) ->
             if reason = "" then raise AlreadyReported
             fail e.Pos $"this length cannot be computed during compilation: {reason} ({lineOf e.Pos pos})"
+
+    /// Whether an annotation has an effect on this platform.
+    member private this.IsActive(a: Annotation) =
+        match a.Conditions with
+        | [] -> true
+        | e :: _ ->
+            let condition = this.Outside(fun () -> withTypeNames Map.empty None (fun () -> this.Expect (emptyScope ()) BoolType e))
+
+            match evaluator.Value.Condition(instances.Expr condition) with
+            | Ok isTrue -> isTrue
+            | Error(_, "") -> raise AlreadyReported
+            | Error(pos, reason) -> fail e.Pos $"this condition cannot be computed during compilation: {reason} ({lineOf e.Pos pos})"
 
     /// Checks an argument of an atomic operation, if it is an order.
     member private this.CheckMemoryOrder operation (value: TypedExpr) =
@@ -4379,7 +4392,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             let linkage =
                 match f.Body with
-                | InC -> FromC(variadicFunctions.Contains f.Name, librariesOf[f.Name])
+                | InC -> FromC(variadicFunctions.Contains f.Name, blockOf[f.Name])
                 | Written _ when functions.ContainsKey f.Name.Text && functions[f.Name.Text] |> Seq.exists (fun g -> g.Name = f.Name && cFunctions.Contains g) -> ForC
                 | _ -> OnlyHere
 
@@ -4685,6 +4698,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if name <> "link" && annotations |> List.take i |> List.exists (fun other -> other.Name.Text = name) then
                 fail a.Name.Pos $"`@{name}` is written twice"
 
+            match a.Conditions with
+            | e :: _ when name <> "link" -> fail e.Pos $"only `@link` can have a condition, not `@{name}`"
+            | _ :: second :: _ -> fail second.Pos "an annotation has only one `if:`. Join the conditions with `&&` or `||`"
+            | _ -> ()
+
             match name, a.Args with
             | ("inline" | "noinline"), [] -> ()
             | "shared", _ -> unsupported a.Name.Pos "`@shared`"
@@ -4852,8 +4870,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             layouts.Unions.Add id |> ignore
         | Extern(abi, _) when abi <> "C" -> fail item.Pos $"the only language after `extern` is \"C\", but this is \"{abi}\""
         | Extern(_, members) ->
-            let linked = item.Annotations |> List.filter (fun a -> a.Name.Text = "link") |> List.collect _.Args
-            libraries.AddRange linked
+            let block = newId ()
+            for a in item.Annotations do
+                if a.Name.Text = "link" then links.Add(block, a)
 
             for m in members do
                 match m with
@@ -4863,7 +4882,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     if f.Body.IsSome && members.Length > 1 then
                         fail f.Name.Pos "a function in an `extern` block has no body. Write `extern \"C\" fn` before a function that C can call"
                     this.DeclareCFunction f
-                    librariesOf[f.Name] <- linked
+                    blockOf[f.Name] <- block
                 | TypeMember(name, _, _) -> fail name.Pos "an `extern` block contains only functions"
         | ElidedItem -> fail item.Pos "`...` is only allowed in documentation"
 
@@ -5111,6 +5130,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         else
             forEach types.Values this.CheckDefaults
             let globals = globals.Values |> Seq.toList |> List.map (fun g -> this.Global g.Name.Pos g)
+            let libraries = ResizeArray<int * string>()
+            forEach links (fun (block, a) -> if this.IsActive a then libraries.Add(block, a.Args.Head))
             let mutable unchecked = Seq.toList infos.Keys
 
             // A body can contain functions of its own.
@@ -5142,7 +5163,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             if isClean () then
                 try
-                    instances.Program(globals, layouts, forC, List.distinct (List.ofSeq libraries), start) |> Result.mapError List.singleton
+                    instances.Program(globals, layouts, forC, List.ofSeq libraries, start) |> Result.mapError List.singleton
                 with Failed d ->
                     Error [ d ]
             else

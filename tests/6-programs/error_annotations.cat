@@ -22,6 +22,12 @@ interface E {
     @inline                                   // error: `@inline` needs a function with a body
     fn e(self)
 }
+@align(8, if: true)                           // error: only `@link` can have a condition, not `@align`
+struct F { x: i32 }
+@link("a", if: true, if: false)               // error: an annotation has only one `if:`
+extern "C" { fn m() }
+@link(if: true)                               // error: `@link("name")` needs the name of a library
+extern "C" { fn n() }
 @inline(always)                               // error: `@inline` has no arguments
 fn l() {}
 fn main() {}

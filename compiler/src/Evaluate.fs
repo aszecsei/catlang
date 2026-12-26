@@ -697,6 +697,13 @@ type Evaluator(source: Source, maxSteps: int64) =
             leaving <- Staying
             numberOf (this.Eval e))
 
+    /// Computes a condition.
+    member this.Condition(e: TypedExpr) : Result<bool, Pos * string> =
+        this.Try(fun () ->
+            variables <- Dictionary()
+            leaving <- Staying
+            isTrue (this.Eval e))
+
     /// Computes the starting value of every global variable.
     member this.Globals (globals: TypedGlobal list) (lineOf: Pos -> Pos -> string) : Result<(Variable * Cell) list, Diagnostic list> =
         let errors = ResizeArray<Diagnostic>()

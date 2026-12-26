@@ -249,7 +249,7 @@ type Instances(rules: Rules) =
 
     /// A program without generic functions, which contains only the functions that it uses.
     /// C can call the functions `forC`, so the program needs them even if nothing else calls them.
-    member this.Program(globals: TypedGlobal list, layouts, forC: int list, libraries, main) : Result<TypedProgram, Diagnostic> =
+    member this.Program(globals: TypedGlobal list, layouts, forC: int list, libraries: (int * string) list, main) : Result<TypedProgram, Diagnostic> =
         let globals = globals |> List.map (fun g -> { g with Start = this.Expr g.Start })
         let main = this.Expr main
         for id in forC do need id |> ignore
@@ -296,6 +296,6 @@ type Instances(rules: Rules) =
                   // A library is needed only if the program uses one of its functions. The order can matter to the linker.
                   Libraries =
                     let used =
-                        result |> Seq.collect (fun f -> match f.Linkage with FromC(_, names) -> names | _ -> []) |> set
-                    libraries |> List.filter used.Contains
+                        result |> Seq.choose (fun f -> match f.Linkage with FromC(_, block) -> Some block | _ -> None) |> set
+                    libraries |> List.filter (fst >> used.Contains) |> List.map snd |> List.distinct
                   Main = main }

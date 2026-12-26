@@ -1491,7 +1491,8 @@ struct Vertex { ... }
 | `@shared` | generic functions | one copy is shared by all type arguments (see [Generics](#generics)) |
 | `@layout(c)` | structs | the struct has the memory layout that C uses |
 | `@align(n)` | structs | the address of the struct is a multiple of `n` bytes |
-| `@link("name")` | `extern` blocks | the functions are in the library with this name |
+| `@link("name")` | `extern` blocks | the functions are in the library with this name (see [The C Interface](#the-c-interface)) |
+| `@link("name", if: condition)` | `extern` blocks | the same, but only if the condition is true |
 
 An annotation is a requirement. If the compiler cannot do what it asks, the program does not compile. For example, `@inline` on a function that calls itself is an error.
 
@@ -2307,6 +2308,20 @@ A C pointer can be null, so a pointer that comes from C has the type `?*T`.
 
 The [`@link` annotation](#annotations) names the library that contains the functions. It can be repeated, if the functions need several libraries. The C standard library, including its mathematical functions, is always available and needs no `@link`.
 
+A library that is needed only on some platforms has a condition after `if:`. If the condition is false, the annotation has no effect:
+
+```
+import std.platform
+
+@link("raylib")
+@link("winmm", if: platform.WINDOWS)
+extern "C" { fn CloseWindow() }
+```
+
+The condition is any `bool` that is [known during compilation](#compile-time-evaluation), so it can use operators, functions, and the constants of the program. An `@link` has at most one condition. The compiler computes every condition, even if the program does not use the functions of the block.
+
+The standard library has a constant for each common platform. A program can declare constants for [other platforms](std.md#platforms) in the same way.
+
 An `extern` declaration can end its parameter list with `...`, for a C function that takes a variable number of arguments. This is not possible in any other declaration. It differs from [`params`](#variable-numbers-of-arguments), which passes a slice, because C passes each argument separately and does not pass their number or types.
 
 ```
@@ -2586,6 +2601,10 @@ Vector math is a large part of game code, and it is hard to read as method calls
 ### C declarations before C headers
 
 `extern` declarations need few rules, and they show every C function that a program uses. Importing headers directly would require each CatLang compiler to include a C compiler, and this document to define how each feature of C, including macros, maps to CatLang. Because header imports can be defined in terms of `extern` declarations, they can be added later without changing anything that exists. The cost is that large C libraries need generated declarations.
+
+### Conditions instead of platform names
+
+If the compiler had a fixed list of platforms, a port to a new one would need a change to the compiler. In C, a program tests names that the build defines, and a misspelled name counts as undefined, so the mistake goes unnoticed. A condition in CatLang is an ordinary value, so a misspelled constant is a compile error, and conditions need no rules of their own. The cost is that a platform's name is still a string in one place, where its constant is declared, and the compiler cannot tell whether that string is misspelled.
 
 ### Concurrency in libraries
 

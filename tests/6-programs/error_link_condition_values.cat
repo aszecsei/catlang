@@ -1,0 +1,21 @@
+// options: --platform switch
+import std.platform
+import std.platform.{is_platform}
+
+global var is_ready = true
+let SWITCH = is_platform("switch")
+
+@link("a", if: is_ready)                      // error: this condition cannot be computed during compilation
+extern "C" { fn a() }
+@link("b", if: "windows")                     // error: bool
+extern "C" { fn b() }
+@link("d", if: SWICH)                         // error: SWICH
+extern "C" { fn d() }
+@link("c", if: c())                           // error: this condition cannot be computed during compilation
+extern "C" { fn c() -> bool }
+
+// `--platform` decides what these are.
+let on_switch: [if SWITCH { 3 } else { 4 }]u8 = [0, 0]             // error: 3
+let on_windows: [if platform.WINDOWS { 3 } else { 4 }]u8 = [0, 0]  // error: 4
+
+fn main() {}

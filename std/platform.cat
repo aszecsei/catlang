@@ -1,0 +1,7 @@
+/// Whether the program is compiled for the platform with this name. It is the name after `--platform`, or the one of the
+/// computer that compiles the program.
+fn is_platform(name: string) -> bool { name == core_platform }
+
+let WINDOWS = is_platform("windows")
+let LINUX = is_platform("linux")
+let MACOS = is_platform("macos")

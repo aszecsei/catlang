@@ -150,7 +150,8 @@ and StatementKind =
     | Assign of Expr * BinaryOp option * Expr
     | ExprStatement of Expr
 
-and Annotation = { Name: Name; Args: string list }
+/// The conditions are the ones after `if:`. The checker allows only one.
+and Annotation = { Name: Name; Args: string list; Conditions: Expr list }
 
 and TypeParam = { Name: Name; Requires: TypeExpr list }
 

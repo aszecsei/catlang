@@ -1,0 +1,23 @@
+import std.{platform, print}
+import std.platform.{is_platform}
+
+// A port to another platform declares a constant of its own.
+let SWITCH = is_platform("switch")
+
+fn on_known_platform() -> bool { platform.WINDOWS || platform.LINUX || platform.MACOS }
+
+// The program uses `abs`, but none of these libraries exist, so each condition must be false.
+@link("no_such_library", if: SWITCH)
+@link("no_such_library_either", if: !on_known_platform())
+@link("nor_this_one", if: platform.WINDOWS && platform.LINUX)
+extern "C" { fn abs(x: i32) -> i32 }
+
+// The same library, without a condition, in a block that nothing uses.
+@link("no_such_library")
+extern "C" { fn never_called() }
+
+fn main() {
+    print(abs(-3))                            //> 3
+    print(SWITCH)                             //> false
+    print(on_known_platform())                //> true
+}

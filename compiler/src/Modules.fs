@@ -103,8 +103,8 @@ let private stdNames =
       "Random"; "OrderedFloat"; "Instant"; "Duration"; "Mutex"; "Thread"; "Condition"; "IoError" ]
 
 /// The module `std.c`. The sizes of some C types depend on the platform.
-let private cTypes =
-    let long = if OperatingSystem.IsWindows() then "32" else "64"
+let private cTypes platform =
+    let long = if platform = "windows" then "32" else "64"
     // `char` is signed on some platforms and unsigned on others. C strings in CatLang always contain u8.
     [ "char", "u8"; "schar", "i8"; "uchar", "u8"; "short", "i16"; "ushort", "u16"; "int", "i32"; "uint", "u32"
       "long", $"i{long}"; "ulong", $"u{long}"; "longlong", "i64"; "ulonglong", "u64"; "size_t", "usize"
@@ -290,9 +290,9 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
                     None
 
     /// The module `std.c`, which the compiler writes because it depends on the platform.
-    member this.LoadCTypes() =
+    member this.LoadCTypes platform =
         let c = this.New("std.c", libraries["std"], None)
-        let file, items = this.AddFile("std/c.cat", "std/c.cat", cTypes)
+        let file, items = this.AddFile("std/c.cat", "std/c.cat", cTypes platform)
         spans.Add((file.Start, file.Start + file.Text.Length + 1, "std.c"))
         // `char` is a built-in type, but `c.char` cannot be mistaken for it.
         c.Items <- items
@@ -767,7 +767,10 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
                 Global(isVar, binding, Option.map (this.Type env) t, this.Expr env e)
             | Import _ | Module _ | ElidedItem -> item.Declaration
 
-        { item with Declaration = declaration }
+        let annotations =
+            item.Annotations |> List.map (fun a -> { a with Conditions = List.map (this.Expr env) a.Conditions })
+
+        { item with Annotations = annotations; Declaration = declaration }
 
     member this.Items() =
         [ for m in loaded do
@@ -862,7 +865,7 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
 
 /// Loads a program. `path` is a file, or a folder that contains the whole program. A program that starts with a file consists
 /// of that file and of the modules that it imports.
-let load (coreItems: Item list) (path: string) (libraries: (string * string) list) (readFile: string -> string) =
+let load (coreItems: Item list) (platform: string) (path: string) (libraries: (string * string) list) (readFile: string -> string) =
     let isFolder = Directory.Exists path
     let folder = if isFolder then path else Path.GetDirectoryName(Path.GetFullPath path)
     let program = { Folder = folder; Library = None }
@@ -877,7 +880,7 @@ let load (coreItems: Item list) (path: string) (libraries: (string * string) lis
     else
         loader.LoadFile program [ Path.GetFileNameWithoutExtension path ] path |> ignore
 
-    loader.LoadCTypes()
+    loader.LoadCTypes platform
     loader.CheckLibraries()
     loader.ImportAll()
 

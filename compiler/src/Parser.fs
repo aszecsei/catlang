@@ -969,12 +969,23 @@ and private annotation c p : Reply<Annotation> =
             | StringToken s -> Some s
             | _ -> None)
 
+    let condition =
+        parser {
+            do! keyword "if"
+            do! symbol ":"
+            return! expr
+        }
+
     (parser {
         do! symbol "@"
         let! name = name
-        let! args = optional (between "(" ")" (sepBy1 comma argument))
+        let! args = optional (between "(" ")" (sepBy1 comma (choice [ condition |> map Choice2Of2; argument |> map Choice1Of2 ])))
         let! _ = optional newLine
-        return { Name = name; Args = defaultArg args [] }
+        let args = defaultArg args []
+        return
+            { Name = name
+              Args = args |> List.choose (function Choice1Of2 text -> Some text | _ -> None)
+              Conditions = args |> List.choose (function Choice2Of2 e -> Some e | _ -> None) }
     })
         c
         p

@@ -17,14 +17,15 @@ commands:
   run      compile a program and run it. What follows `--` are arguments for the program
   build    compile a program
   check    report the mistakes in a program
-  emit-c   print the C code that a program becomes
+  emit-c   print the C code that a program becomes. It begins with the libraries that it needs
   parse    check only the syntax of .cat files, and of the code blocks in .md files
 
 options:
-  -o <file>          where `build` puts the program
+  -o <file>          where `build` puts the program, or `emit-c` the C code
   --lib <name>=<folder>
                      provide a library
   -L <folder>        look for the C libraries of `@link` in a folder
+  --platform <name>  the platform that `is_platform` compares with, for `check` and `emit-c` (default: this computer)
   --release          optimize the program, and leave out debug_assert
   --check-overflow   stop the program if an integer operation overflows
   --evaluation-steps <n>
@@ -91,6 +92,23 @@ let private startProcess (file: string) (args: string list) =
 /// The name in `@link` that stands for system.c, which the standard library uses.
 let private systemPart = "cat_system"
 
+/// The name of this computer's platform.
+let private thisPlatform =
+    if OperatingSystem.IsWindows() then "windows"
+    elif OperatingSystem.IsMacOS() then "macos"
+    elif OperatingSystem.IsLinux() then "linux"
+    else "unknown"
+
+/// The libraries that the C code of a program needs. `names` are the ones of `@link`.
+let private linkedLibraries platform (names: string list) =
+    let usesSystem = List.contains systemPart names
+
+    (names |> List.filter ((<>) systemPart))
+    @ (match platform with
+       // Windows keeps the functions that are inline in its headers, such as `printf`, in a library of their own.
+       | "windows" -> "legacy_stdio_definitions" :: (if usesSystem then [ "synchronization"; "shell32" ] else [])
+       | _ -> "m" :: (if usesSystem then [ "pthread" ] else []))
+
 let private compileC (isRelease: bool) (names: string list) (folders: string list) (code: string) (output: string) =
     let source = Path.Combine(Path.GetTempPath(), $"catc-{Guid.NewGuid():N}.c")
     File.WriteAllText(source, code)
@@ -99,12 +117,7 @@ let private compileC (isRelease: bool) (names: string list) (folders: string lis
         let clang = Environment.GetEnvironmentVariable "CATC_CLANG" |> Option.ofObj |> Option.defaultValue "clang"
         let libraries =
             (folders |> List.map (fun folder -> $"-L{folder}"))
-            @ (names |> List.filter ((<>) systemPart) |> List.map (fun name -> $"-l{name}"))
-            // Windows keeps the functions that are inline in its headers, such as `printf`, in a library of their own.
-            @ (if OperatingSystem.IsWindows() then [ "-llegacy_stdio_definitions" ] else [ "-lm" ])
-            @ (if not (List.contains systemPart names) then []
-               elif OperatingSystem.IsWindows() then [ "-lsynchronization"; "-lshell32" ]
-               else [ "-pthread" ])
+            @ (linkedLibraries thisPlatform names |> List.map (function "pthread" -> "-pthread" | name -> $"-l{name}"))
         // -ffp-contract=off: a result must not depend on whether Clang joins two operations into one.
         let options = [ "-std=c17"; "-w"; "-ffp-contract=off"; "-fno-strict-aliasing"; (if isRelease then "-O2" else "-O0") ]
 
@@ -116,10 +129,11 @@ let private compileC (isRelease: bool) (names: string list) (folders: string lis
     finally
         File.Delete source
 
-let private compile command (arguments: string list) (path: string) (output: string option) libraries folders (options: Checker.Options) =
-    let coreItems = Parser.parseCore (resource "core.cat")
+let private compile command (arguments: string list) (path: string) (output: string option) platform libraries folders (options: Checker.Options) =
+    // `is_platform` in std/platform.cat compares with this name.
+    let coreItems = Parser.parseCore (resource "core.cat" + $"\nlet core_platform = \"{platform}\"\n")
 
-    match Modules.load coreItems path libraries readSource with
+    match Modules.load coreItems platform path libraries readSource with
     | Error(files, diagnostics) ->
         report files diagnostics
         1
@@ -178,7 +192,13 @@ let private compile command (arguments: string list) (path: string) (output: str
         match command with
         | "check" -> 0
         | "emit-c" ->
-            printf "%s" (code ())
+            let names = linkedLibraries platform program.Libraries |> String.concat ", "
+            let code = $"/* Libraries to link: {names} */\n{code ()}"
+
+            match output with
+            | Some file -> File.WriteAllText(file, code)
+            | None -> printf "%s" code
+
             0
         | "build" ->
             let output = output |> Option.defaultValue (Path.GetFileNameWithoutExtension(Path.TrimEndingDirectorySeparator path) + extension)
@@ -198,6 +218,8 @@ let private (|Number|_|) (text: string) =
     | true, n when n > 0L -> Some n
     | _ -> None
 
+let private (|PlatformName|_|) (text: string) = if Regex.IsMatch(text, "^[A-Za-z0-9_-]+$") then Some text else None
+
 let private (|Library|_|) (text: string) =
     match text.IndexOf '=' with
     | i when i > 0 && i < text.Length - 1 -> Some(text.Substring(0, i), text.Substring(i + 1))
@@ -205,22 +227,24 @@ let private (|Library|_|) (text: string) =
 
 let private run (args: string[]) : int =
     let exists path = File.Exists path || Directory.Exists path
-    let rec read files output libraries folders (options: Checker.Options) args =
-        let next = read files output libraries folders
+    let rec read files output platform libraries folders (options: Checker.Options) args =
+        let next = read files output platform libraries folders
         match args with
-        | [] -> Ok(List.rev files, output, List.rev libraries, List.rev folders, options)
-        | "-o" :: file :: rest -> read files (Some file) libraries folders options rest
+        | [] -> Ok(List.rev files, output, platform, List.rev libraries, List.rev folders, options)
+        | "-o" :: file :: rest -> read files (Some file) platform libraries folders options rest
         | "--lib" :: Library(name, folder) :: rest ->
             if not (Directory.Exists folder) then Error $"there is no folder {folder} for the library {name}"
             elif name = "std" || List.exists (fst >> (=) name) libraries then Error $"there are two libraries {name}"
-            else read files output ((name, folder) :: libraries) folders options rest
-        | "-L" :: folder :: rest -> read files output libraries (folder :: folders) options rest
+            else read files output platform ((name, folder) :: libraries) folders options rest
+        | "-L" :: folder :: rest -> read files output platform libraries (folder :: folders) options rest
+        | "--platform" :: PlatformName name :: rest -> read files output name libraries folders options rest
+        | "--platform" :: _ -> Error "--platform needs a name made of letters, digits, `_`, and `-`, as in --platform linux"
         | "--lib" :: _ -> Error "--lib needs a name and a folder, as in --lib physics=path/to/physics"
         | "--release" :: rest -> next { options with IsRelease = true } rest
         | "--check-overflow" :: rest -> next { options with CheckOverflow = true } rest
         | "--evaluation-steps" :: Number steps :: rest -> next { options with EvaluationSteps = steps } rest
         | option :: _ when option.StartsWith '-' -> Error $"unknown option {option}"
-        | file :: rest -> read (file :: files) output libraries folders options rest
+        | file :: rest -> read (file :: files) output platform libraries folders options rest
 
     let fail (message: string) =
         eprintfn $"{message}"
@@ -234,11 +258,13 @@ let private run (args: string[]) : int =
 
     match List.ofArray args with
     | command :: rest ->
-        match command, read [] None [] [] { CheckOverflow = false; IsRelease = false; EvaluationSteps = 10_000_000L } rest with
+        match command, read [] None thisPlatform [] [] { CheckOverflow = false; IsRelease = false; EvaluationSteps = 10_000_000L } rest with
         | _, Error message -> fail message
-        | _, Ok(files, _, _, _, _) when files |> List.exists (exists >> not) -> fail $"there is no file {files |> List.find (exists >> not)}"
-        | "parse", Ok(files, _, _, _, _) when not files.IsEmpty && List.forall File.Exists files -> parseOnly files
-        | ("run" | "build" | "check" | "emit-c"), Ok([ file ], output, libraries, folders, options) -> compile command programArgs file output libraries folders options
+        | _, Ok(files, _, _, _, _, _) when files |> List.exists (exists >> not) -> fail $"there is no file {files |> List.find (exists >> not)}"
+        | "parse", Ok(files, _, _, _, _, _) when not files.IsEmpty && List.forall File.Exists files -> parseOnly files
+        | ("run" | "build"), Ok(_, _, platform, _, _, _) when platform <> thisPlatform ->
+            fail $"`{command}` makes a program for this computer, whose platform is `{thisPlatform}`. For `{platform}`, use `emit-c`, and the C compiler of that platform"
+        | ("run" | "build" | "check" | "emit-c"), Ok([ file ], output, platform, libraries, folders, options) -> compile command programArgs file output platform libraries folders options
         | _ -> fail usage
     | [] -> fail usage
 

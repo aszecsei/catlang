@@ -469,7 +469,8 @@ type Linkage =
     /// Only the program uses it.
     | OnlyHere
     /// It is declared in an `extern "C"` block, and C defines it.
-    | FromC of isVariadic: bool * libraries: string list
+    /// The block is the number of the `extern` block that declares the function.
+    | FromC of isVariadic: bool * block: int
     /// It is declared with `extern "C"` and has a body, so C can call it.
     | ForC
 
