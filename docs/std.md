@@ -542,6 +542,41 @@ The specification describes how to write [code for some platforms](spec.md#platf
 
 The module `std.terminal` is for programs that react to single keys in a terminal, such as a menu, an editor, or a game without a window. It is still being designed, and is not implemented yet.
 
+### Opening the terminal
+
+```
+struct Terminal { ... }
+
+implement Terminal {
+    fn with<R, E, F: fn(*Terminal) -> Result<R, E>>(body: F) -> Result<R, E | IoError>
+    fn open() -> Result<Terminal, IoError>
+    fn close(self: *Self)
+}
+```
+
+While a terminal is open, its settings are different: each key arrives at once, and does not appear on the screen. `with` opens the terminal, runs a closure, and restores the settings afterwards:
+
+```
+Terminal.with(terminal => {
+    while let key = terminal.read_key()? { menu.handle(key) }
+})?
+```
+
+The result is the one of the closure. Its errors are joined with `IoError`, so a single `?` handles a failure to open the terminal and a failure in the closure. As in every closure, `return` and `?` inside it leave only the closure.
+
+`open` and `close` do the same in two steps, for a program that keeps the terminal in a variable or a struct, or that returns from the function while the terminal is open:
+
+```
+var terminal = Terminal.open()?
+defer terminal.close()
+```
+
+- Opening fails if the input is not a terminal, for example because it comes from a file.
+- Only one `Terminal` can be open at a time. Opening a second one is a bug, and stops the program.
+- Ctrl+C still ends the program.
+
+The settings belong to the terminal and not to the program, so they would stay changed after the program has ended. The library therefore also restores them when the program ends without `close`, such as after a failed check or Ctrl+C. It cannot do so if the system ends the program by force.
+
 ### Reading keys
 
 ```
