@@ -1,0 +1,44 @@
+import std.{platform, print}
+
+// None of these functions exist, so the program links only if the calls to them are left out.
+extern "C" {
+    fn no_such_function() -> i32
+    fn nor_this_one() -> bool
+}
+
+let IS_DEMO = false
+let LEVEL = 2
+let NAME = "game"
+global var is_ready = false
+
+fn count() -> i32 {
+    if platform.is_platform("no such platform") { 1 } else { 2 }
+}
+
+fn pick() -> i32 {
+    if IS_DEMO { return no_such_function() }
+    if !IS_DEMO && LEVEL * 2 == 4 {
+        defer print("deferred")
+        print("kept")
+    } else {
+        _ = no_such_function()
+    }
+    if NAME != "game" { no_such_function() } else if LEVEL > 1 { 7 } else { no_such_function() }
+}
+
+fn choose<T>(a: T, b: T) -> T { if LEVEL == 2 { a } else { _ = no_such_function(); b } }
+
+fn main() {
+    print(pick())
+    //> kept
+    //> deferred
+    //> 7
+    print(choose("a", "b"))                   //> a
+    print(IS_DEMO && nor_this_one())          //> false
+    print(!IS_DEMO || nor_this_one())         //> true
+    print(!IS_DEMO && is_ready)               //> false
+    if IS_DEMO || is_ready { print("no") }
+    let text = if IS_DEMO { panic("no") } else { "yes" }
+    print(text)                               //> yes
+    print(count())                            //> 2
+}

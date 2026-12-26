@@ -1,0 +1,2 @@
+let HAS_THINGS = false
+let EDITION = "full"

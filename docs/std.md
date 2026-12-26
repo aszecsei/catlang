@@ -500,7 +500,7 @@ let SWITCH = is_platform("switch")
 extern "C" { fn present_frame() }
 ```
 
-An `if` that uses these values does not hide code from the compiler. Both branches must be correct on every platform.
+The specification describes how to write [code for some platforms](spec.md#platform-specific-code), with an `if`, with `@only`, or with separate files.
 
 ## Numbers
 

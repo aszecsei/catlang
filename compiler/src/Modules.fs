@@ -84,12 +84,27 @@ and private Found =
 
 and private Entry = { Found: Found; IsPrivate: bool }
 
+/// The value of a constant in the condition of `@only`.
+type private Constant =
+    | Truth of bool
+    | Text of string
+
 exception private Failed of Diagnostic
 
 let private fail pos message : 'a = raise (Failed { Pos = pos; Message = message })
 
 /// The names around a piece of code that hide the ones of the module.
 type private Env = { Module: Module; TypeParams: Set<string>; Locals: Set<string> }
+
+let private isOnly (a: Annotation) = a.Name.Text = "only"
+
+/// The name of a module, from the name of its file without `.cat`, or of its folder. It is missing if the file is for another
+/// platform, as in `window.linux`.
+let private moduleName platform (name: string) =
+    match name.LastIndexOf '.' with
+    | -1 -> Some name
+    | i when i > 0 && name.Substring(i + 1) = platform -> Some(name.Substring(0, i))
+    | _ -> None
 
 let private builtInTypes =
     set [ "i8"; "i16"; "i32"; "i64"; "u8"; "u16"; "u32"; "u64"; "usize"; "f32"; "f64"; "bool"; "char"; "string"; "Never" ]
@@ -142,7 +157,7 @@ let rec private namesIn (p: Pattern) =
     | ShortVariantPattern(_, p) | PathPattern(_, p) -> payload p
     | NamePattern(_, name, _) -> [ name.Text ]
 
-type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string, Root>, readFile: string -> string) =
+type private Loader(coreNames: Set<string>, platform: string, program: Root, libraries: Map<string, Root>, readFile: string -> string) =
     let errors = ResizeArray<Diagnostic>()
     let files = ResizeArray<SourceFile>()
     let modules = Dictionary<string, Module option>()
@@ -154,6 +169,10 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
     let exporting = HashSet<string * string>()
     /// The modules in the root folder of the program itself, one of which has the function `main`.
     let top = HashSet<Module>()
+    /// The declarations that `@only` leaves out, by their module and name.
+    let leftOut = HashSet<string * string>()
+    /// The constants whose values are being computed, to notice a circle.
+    let computing = HashSet<string * string>()
     let mutable nextStart = 0
 
     let attempt action =
@@ -174,6 +193,33 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
     let hasFile (folder: string) name = (entries folder).Contains name && File.Exists(Path.Combine(folder, name))
     let hasFolder (folder: string) name = (entries folder).Contains name && Directory.Exists(Path.Combine(folder, name))
 
+    /// The folder for a module path. One for this platform replaces the general one.
+    let folderOf (root: Root) names =
+        names
+        |> List.fold
+            (fun folder name ->
+                let special = $"{name}.{platform}"
+                Path.Combine(folder, (if hasFolder folder special then special else name)))
+            root.Folder
+
+    /// The names of the files in a folder that contain a module.
+    let filesOf folder name =
+        let index inner =
+            if hasFolder folder inner then
+                [ $"index.{platform}.cat"; "index.cat" ]
+                |> List.filter (hasFile (Path.Combine(folder, inner)))
+                |> List.truncate 1
+                |> List.map (fun file -> $"{inner}/{file}")
+            else
+                []
+
+        let files name = List.filter (hasFile folder) [ $"{name}.cat" ] @ index name
+
+        // What is written for this platform replaces the general files.
+        match files $"{name}.{platform}" with
+        | [] -> files name
+        | special -> special
+
     let pathOf (root: Root) names = Option.toList root.Library @ names |> String.concat "."
 
     member private _.New(path, root, parent) =
@@ -193,7 +239,26 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
 
     /// Adds the declarations of a module, and of the modules inside it.
     member private this.Declare (m: Module) (items: Item list) stop =
-        m.Items <- items |> List.filter (fun item -> match item.Declaration with Module _ -> false | _ -> true)
+        let isModule (item: Item) = (match item.Declaration with Module _ -> true | _ -> false)
+        // The conditions can use these.
+        m.Items <- items |> List.filter (fun item -> not (isModule item) && not (List.exists isOnly item.Annotations))
+
+        let ends = (items |> List.map _.Pos |> List.skip (min 1 items.Length)) @ [ stop ]
+
+        let items, ends =
+            List.zip items (List.truncate items.Length ends)
+            |> List.filter (fun (item, _) ->
+                let isKept = this.IsKept m item
+
+                if not isKept then
+                    let names = match item.Declaration with Module(name, _) -> [ name ] | _ -> declaredNames item
+                    for name in names do leftOut.Add((m.Path, name.Text)) |> ignore
+
+                isKept)
+            |> List.map (fun (item, stop) -> { item with Annotations = List.filter (isOnly >> not) item.Annotations }, stop)
+            |> List.unzip
+
+        m.Items <- items |> List.filter (isModule >> not)
 
         let add (name: Name) entry =
             match m.Names.TryGetValue name.Text, entry.Found with
@@ -203,9 +268,7 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
             | (true, _), _ -> errors.Add { Pos = name.Pos; Message = $"`{name.Text}` is already declared" }
             | _ -> m.Names.Add(name.Text, entry)
 
-        let ends = (items |> List.map _.Pos |> List.skip (min 1 items.Length)) @ [ stop ]
-
-        for item, stop in List.zip items (List.truncate items.Length ends) do
+        for item, stop in List.zip items ends do
             match item.Declaration with
             | Module(name, contents) ->
                 attempt (fun () ->
@@ -228,14 +291,134 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
                     else
                         add name { Found = Declared $"{m.Path}{separator}{name.Text}"; IsPrivate = item.IsPrivate }
 
+    /// Whether the conditions of a declaration are true.
+    member private this.IsKept (m: Module) (item: Item) =
+        match List.filter isOnly item.Annotations with
+        | [] -> true
+        | only :: others ->
+            let mutable isKept = false
+
+            attempt (fun () ->
+                if not others.IsEmpty then fail others.Head.Name.Pos "`@only` is written twice. Join the conditions with `&&` or `||`"
+
+                match only.Args, only.Conditions with
+                | [], [ condition ] ->
+                    match this.Compute m condition with
+                    | Truth t -> isKept <- t
+                    | Text _ -> fail condition.Pos "the condition of `@only` must be a bool"
+                | _ -> fail only.Name.Pos "`@only` needs one condition, as in `@only(if: platform.WINDOWS)`")
+
+            isKept
+
+    /// Computes a condition of `@only`. This happens before the names of the program are known, so only a few things are
+    /// possible.
+    member private this.Compute (m: Module) (e: Expr) : Constant =
+        let truth (e: Expr) =
+            match this.Compute m e with
+            | Truth t -> t
+            | Text _ -> fail e.Pos "this must be a bool"
+
+        match e.Kind with
+        | Bool b -> Truth b
+        | String s -> Text s
+        | Tuple [ e ] -> this.Compute m e
+        | Unary(Not, e) -> Truth(not (truth e))
+        | Binary(And, a, b) ->
+            let a, b = truth a, truth b
+            Truth(a && b)
+        | Binary(Or, a, b) ->
+            let a, b = truth a, truth b
+            Truth(a || b)
+        | Binary((Equal | NotEqual) as op, a, b) ->
+            match this.Compute m a, this.Compute m b with
+            | Truth a, Truth b -> Truth((a = b) = (op = Equal))
+            | Text a, Text b -> Truth((a = b) = (op = Equal))
+            | _ -> fail e.Pos "these values have different types"
+        | Name _ | Access _ ->
+            match this.Constant m e with
+            | owner, { Declaration = Global(false, NameBinding name, _, start) } ->
+                if not (computing.Add((owner.Path, name.Text))) then fail e.Pos $"the value of `{name.Text}` depends on itself"
+
+                try
+                    this.Compute owner start
+                finally
+                    computing.Remove((owner.Path, name.Text)) |> ignore
+            | _ -> fail e.Pos "the condition of `@only` can use only constants, and this is not one"
+        | Call(f, [ argument ]) when
+            (match f.Kind with
+             | Name _ | Access _ ->
+                match this.Constant m f with
+                | { Path = "std.platform" }, { Declaration = FunctionItem f } -> f.Name.Text = "is_platform"
+                | _ -> false
+             | _ -> false)
+            ->
+            match this.Compute m argument with
+            | Text name -> Truth(name = platform)
+            | Truth _ -> fail argument.Pos "the name of a platform is a string"
+        | _ -> fail e.Pos "the condition of `@only` can use only constants, `is_platform`, and the operators `!`, `&&`, `||`, `==`, and `!=`"
+
+    /// The declaration that a name in a condition refers to, and its module.
+    member private this.Constant (m: Module) (e: Expr) : Module * Item =
+        let declares (name: string) (item: Item) = declaredNames item |> List.exists (fun n -> n.Text = name)
+
+        /// `isOwn` is for the module of the condition and the ones around it, whose ordinary imports count too.
+        let rec inModule (owner: Module) isOwn (name: Name) =
+            match owner.Items |> List.tryFind (declares name.Text) with
+            | Some item when item.IsPrivate && not (this.CanUsePrivate m.Path owner.Path) ->
+                fail name.Pos $"`{name.Text}` is private to the module `{owner.Path}`"
+            | Some item -> Some(owner, item)
+            | None ->
+                owner.Items
+                |> List.tryPick (fun item ->
+                    match item.Declaration with
+                    | Import(path, Some names, isExported) when (isExported || isOwn) && List.exists (fun (n: Name) -> n.Text = name.Text) names ->
+                        inModule (this.Target owner path (Some [ name ])) false name
+                    | _ -> None)
+
+        let rec around (owner: Module) name =
+            match inModule owner true name with
+            | None -> owner.Parent |> Option.bind (fun parent -> around parent name)
+            | found -> found
+
+        let rec moduleIn (owner: Module) isOwn (name: Name) : Module option =
+            owner.Items
+            |> List.tryPick (fun item ->
+                match item.Declaration with
+                | Import(path, None, isExported) when (isExported || isOwn) && (List.last path).Text = name.Text -> Some(this.Target owner path None)
+                | Import(path, Some names, isExported) when (isExported || isOwn) && List.exists (fun (n: Name) -> n.Text = name.Text) names ->
+                    moduleIn (this.Target owner path (Some [ name ])) false name
+                | _ -> None)
+
+        let rec moduleOf (e: Expr) =
+            match e.Kind with
+            | Name name ->
+                let rec find (owner: Module) =
+                    match moduleIn owner true { Text = name; Pos = e.Pos } with
+                    | None -> owner.Parent |> Option.bind find
+                    | found -> found
+
+                find m
+            | Access(inner, name) -> moduleOf inner |> Option.bind (fun owner -> moduleIn owner false name)
+            | _ -> None
+
+        let found =
+            match e.Kind with
+            | Name name -> around m { Text = name; Pos = e.Pos }
+            | Access(owner, name) -> moduleOf owner |> Option.bind (fun owner -> inModule owner false name)
+            | _ -> None
+
+        match found with
+        | Some found -> found
+        | None ->
+            fail e.Pos "there is no such constant. The condition of `@only` can use only names whose own declarations and imports have no `@only`"
+
     /// A nested module must not have the path of a file.
     member private _.CheckNested (m: Module) (name: Name) =
         let isLibrary = (m.Root.Library |> Option.toList) @ [ "" ] |> List.contains m.Path
         let names = m.Path.Split '.' |> Array.toList
         let names = if m.Root.Library.IsSome then names.Tail else names
-        let folder = Path.Combine(Array.ofList (m.Root.Folder :: (if isLibrary then [] else names)))
 
-        if hasFile folder $"{name.Text}.cat" || hasFile (Path.Combine(folder, name.Text)) "index.cat" then
+        if not (filesOf (folderOf m.Root (if isLibrary then [] else names)) name.Text).IsEmpty then
             fail name.Pos $"there are two modules `{m.Path}.{name.Text}`: this one and a file"
 
     member _.AddFile(path: string, shortPath: string, text: string) =
@@ -272,26 +455,28 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
             match modules.TryGetValue path with
             | true, found -> found
             | _ ->
-                let folder = Path.Combine(Array.ofList (root.Folder :: List.truncate (names.Length - 1) names))
-                let inside = match names with [] -> root.Folder | _ -> Path.Combine(folder, List.last names)
-                let file = if names.IsEmpty then "" else $"{List.last names}.cat"
-                let hasIndex = (names.IsEmpty || hasFolder folder (List.last names)) && hasFile inside "index.cat"
+                let folder = folderOf root (List.truncate (names.Length - 1) names)
 
-                match not names.IsEmpty && hasFile folder file, hasIndex with
-                | true, true ->
-                    let start = nextStart
-                    let m = this.LoadFile root names (Path.Combine(folder, file))
-                    let other = $"{List.last names}/index.cat"
-                    errors.Add { Pos = start; Message = $"there are two modules `{path}`: this one and the file `{other}`" }
-                    Some m
-                | true, false -> Some(this.LoadFile root names (Path.Combine(folder, file)))
-                | false, true -> Some(this.LoadFile root names (Path.Combine(inside, "index.cat")))
-                | false, false ->
+                let files =
+                    match names with
+                    | [] -> filesOf folder "index"
+                    | _ -> filesOf folder (List.last names)
+
+                match files with
+                | [] ->
                     modules[path] <- None
                     None
+                | file :: others ->
+                    let start = nextStart
+                    let m = this.LoadFile root names (Path.Combine(folder, file))
+
+                    for other in others do
+                        errors.Add { Pos = start; Message = $"there are two modules `{path}`: this one and the file `{other}`" }
+
+                    Some m
 
     /// The module `std.c`, which the compiler writes because it depends on the platform.
-    member this.LoadCTypes platform =
+    member this.LoadCTypes() =
         let c = this.New("std.c", libraries["std"], None)
         let file, items = this.AddFile("std/c.cat", "std/c.cat", cTypes platform)
         spans.Add((file.Start, file.Start + file.Text.Length + 1, "std.c"))
@@ -305,6 +490,13 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
     // --- Names ---
 
     member private _.CanUsePrivate (user: string) (owner: string) = user = owner || user.StartsWith(owner + ".")
+
+    member private _.LeftOut = $". `@only` leaves it out for the platform `{platform}`"
+
+    /// Reports a name that is missing because of `@only`.
+    member private this.CheckLeftOut (m: Module) (name: string) pos =
+        if leftOut.Contains((m.Path, name)) then fail pos $"there is no `{name}` here{this.LeftOut}"
+        m.Parent |> Option.iter (fun parent -> this.CheckLeftOut parent name pos)
 
     /// A name in a module, from another module.
     member private this.Member (user: Module) (m: Module) (name: Name) : Found =
@@ -328,6 +520,7 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
             let hint =
                 if isImported then ". It only imports it, so import it from the module that declares it, or write `export import` there" else ""
 
+            let hint = if leftOut.Contains((m.Path, name.Text)) then this.LeftOut else hint
             fail name.Pos $"the module `{m.Path}` has no `{name.Text}`{hint}"
 
     member private this.Lookup (m: Module) name : Found option =
@@ -387,10 +580,17 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
         match this.Resolve m root all with
         | Some found -> found
         | None ->
-            let isFolder = Directory.Exists(Path.Combine(Array.ofList (root.Folder :: all)))
+            let folder = folderOf root (List.truncate (all.Length - 1) all)
+            let isFolder = Directory.Exists(folderOf root all)
+
+            /// A file or a folder that contains the module on another platform.
+            let other =
+                if all.IsEmpty then None
+                else entries folder |> Seq.tryFind (fun file -> file.StartsWith(List.last all + ".") && file <> List.last all + ".cat")
 
             let hint =
                 match List.rev path with
+                | _ when other.IsSome && not isFolder -> $" for the platform `{platform}`, only `{other.Value}`"
                 | _ when isFolder -> $". The folder `{name}` has no file `index.cat`, so only the modules in it can be imported"
                 | item :: (_ :: _ as before) when names.IsNone ->
                     let before = List.rev before
@@ -488,6 +688,8 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
             match this.Lookup env.Module first.Text with
             | Some found -> follow found first rest
             | None ->
+                this.CheckLeftOut env.Module first.Text first.Pos
+
                 if List.contains first.Text stdNames then
                     fail first.Pos $"`{first.Text}` is not in scope. Add `import std.{{{first.Text}}}`"
 
@@ -527,6 +729,8 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
             match this.Lookup env.Module name with
             | Some found -> expr found e
             | None ->
+                this.CheckLeftOut env.Module name e.Pos
+
                 if List.contains name stdNames then
                     fail e.Pos $"`{name}` is not in scope. Add `import std.{{{name}}}`"
 
@@ -796,21 +1000,21 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
 
     /// Loads every module in a folder.
     member this.LoadFolder (root: Root) (names: string list) =
-        let folder = Path.Combine(Array.ofList (root.Folder :: names))
+        let folder = folderOf root names
+        let modulesOf (paths: string seq) = paths |> Seq.choose (moduleName platform) |> Seq.distinct |> Seq.sort
 
-        for file in Directory.GetFiles(folder, "*.cat") |> Array.sort do
-            let name = Path.GetFileNameWithoutExtension file
+        for name in Directory.GetFiles(folder, "*.cat") |> Seq.map Path.GetFileNameWithoutExtension |> modulesOf do
             attempt (fun () -> this.Find root (if name = "index" then names else names @ [ name ]) |> ignore)
 
         /// A library can be in a folder of the program, but it is not a part of it.
         let isLibrary path = libraries.Values |> Seq.exists (fun l -> Path.GetFullPath l.Folder = Path.GetFullPath path)
 
-        for inner in Directory.GetDirectories folder |> Array.sort |> Array.filter (isLibrary >> not) do
-            this.LoadFolder root (names @ [ Path.GetFileName inner ])
+        for name in Directory.GetDirectories folder |> Seq.filter (isLibrary >> not) |> Seq.map Path.GetFileName |> modulesOf do
+            this.LoadFolder root (names @ [ name ])
 
     member _.CheckLibraries() =
         for name in libraries.Keys do
-            if hasFile program.Folder $"{name}.cat" || hasFile (Path.Combine(program.Folder, name)) "index.cat" then
+            if not (filesOf program.Folder name).IsEmpty then
                 errors.Add { Pos = 0; Message = $"there are two modules `{name}`: a library and a file of the program" }
 
     member _.Main() =
@@ -883,14 +1087,15 @@ let load (coreItems: Item list) (platform: string) (path: string) (libraries: (s
     let libraries = libraries |> List.map (fun (name, folder) -> name, { Folder = folder; Library = Some name }) |> Map.ofList
     // The standard library is next to the compiler.
     let libraries = libraries.Add("std", { Folder = Path.Combine(AppContext.BaseDirectory, "std"); Library = Some "std" })
-    let loader = Loader(coreNames, program, libraries, readFile)
+    let loader = Loader(coreNames, platform, program, libraries, readFile)
 
     if isFolder then
         loader.LoadFolder program []
     else
-        loader.LoadFile program [ Path.GetFileNameWithoutExtension path ] path |> ignore
+        let name = Path.GetFileNameWithoutExtension path
+        loader.LoadFile program [ moduleName platform name |> Option.defaultValue name ] path |> ignore
 
-    loader.LoadCTypes platform
+    loader.LoadCTypes()
     loader.CheckLibraries()
     loader.ImportAll()
 

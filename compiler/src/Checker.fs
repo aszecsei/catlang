@@ -731,7 +731,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
               Find = fun id -> this.CheckedFunction id
               Meaning = fun pos id typeArgs args -> this.Meaning pos id typeArgs args
               CallValue = fun callee args result -> this.MeaningOfValue callee args result
-              Table = fun bound t -> this.TableFor bound t }
+              Table = fun bound t -> this.TableFor bound t
+              Known = fun condition -> this.ConditionValue condition }
 
     let evaluator =
         lazy
@@ -951,6 +952,24 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | Ok isTrue -> isTrue
             | Error(_, "") -> raise AlreadyReported
             | Error(pos, reason) -> fail e.Pos $"this condition cannot be computed during compilation: {reason} ({lineOf e.Pos pos})"
+
+    /// The value of a condition that consists of literals, fixed global variables, and operators.
+    member private _.ConditionValue(condition: TypedExpr) : bool option =
+        let rec isConstant (e: TypedExpr) =
+            match e.Kind with
+            | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ -> true
+            | Read v -> v.IsGlobal && not v.CanChange
+            | NotValue e | NegateValue(e, _) | BitNotValue e | Convert e -> isConstant e
+            | Arithmetic(_, a, b, _, _) | Compare(_, a, b) | ShortCircuit(_, a, b) -> isConstant a && isConstant b
+            | _ -> false
+
+        if not (isConstant condition) then
+            None
+        else
+            // A mistake in a global variable is reported there.
+            match evaluator.Value.Condition(instances.Expr condition) with
+            | Ok isTrue -> Some isTrue
+            | Error _ -> None
 
     /// Checks an argument of an atomic operation, if it is an order.
     member private this.CheckMemoryOrder operation (value: TypedExpr) =
@@ -4747,7 +4766,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         for i, a in List.indexed annotations do
             let name = a.Name.Text
 
-            if not (List.contains name [ "inline"; "noinline"; "shared"; "layout"; "align"; "link" ]) then
+            if not (List.contains name [ "inline"; "noinline"; "shared"; "layout"; "align"; "link"; "only" ]) then
                 fail a.Name.Pos $"there is no annotation `@{name}`"
 
             if not (List.contains name allowed) then
@@ -4755,6 +4774,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     match name with
                     | "layout" | "align" -> "a struct"
                     | "link" -> "an `extern` block"
+                    // `Modules` handles the ones on declarations.
+                    | "only" -> "a declaration of a module"
                     | _ -> "a function"
 
                 fail a.Name.Pos $"`@{name}` is for {place}, not for {what}"

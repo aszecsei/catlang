@@ -1,0 +1,6 @@
+struct A { x: i32 }
+implement A {
+    @only(if: true)                           // error: `@only` is for a declaration of a module
+    fn f(self) {}
+}
+fn main() {}

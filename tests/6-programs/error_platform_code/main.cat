@@ -1,0 +1,34 @@
+import std.platform
+import things
+import things.{PART}                          // error: the module `things` has no `PART`. `@only` leaves it out for the platform
+import screen                                 // error: there is no module `screen` for the platform
+
+global var changing = true
+let CIRCLE = AGAIN
+let AGAIN = CIRCLE                            // error: the value of `CIRCLE` depends on itself
+fn yes() -> bool { true }
+@only(if: false)
+let HIDDEN = true
+
+@only(if: changing)                           // error: can use only constants
+fn a() {}
+@only(if: yes())                              // error: can use only constants
+fn b() {}
+@only(if: CIRCLE)
+fn c() {}
+@only(if: HIDDEN)                             // error: there is no such constant
+fn d() {}
+@only(if: platform.WINDOWZ)                   // error: there is no such constant
+fn e() {}
+@only(if: "windows")                          // error: must be a bool
+fn f() {}
+@only                                         // error: `@only` needs one condition
+fn g() {}
+@only(if: true) @only(if: true)               // error: `@only` is written twice
+fn h() {}
+@only(if: things.SECRET)                      // error: `SECRET` is private
+fn i() {}
+
+fn main() {
+    let x = HIDDEN                            // error: there is no `HIDDEN` here. `@only` leaves it out
+}

@@ -1,0 +1,54 @@
+import std.{platform, print}
+import std.platform.{is_platform, WINDOWS}
+import config
+import window
+import audio
+import audio.mixer
+import render
+
+let UNIX = platform.LINUX || platform.MACOS
+
+@only(if: WINDOWS)
+fn family() -> string { "known" }
+@only(if: UNIX)
+fn family() -> string { "known" }
+
+@only(if: is_platform("no_such_platform"))
+import no_such_module.{Thing}
+@only(if: config.HAS_THINGS)
+import no_such_module.{Thing}
+
+// Only one of these is in the program, so they do not clash.
+@only(if: WINDOWS || UNIX)
+struct Handle { value: i32 }
+@only(if: !(WINDOWS || UNIX))
+struct Handle { value: NoSuchType, other: Thing }
+
+@only(if: !config.HAS_THINGS)
+implement Handle { fn next(self) -> i32 { self.value + 1 } }
+@only(if: config.HAS_THINGS)
+implement Handle { fn next(self) -> i32 { no_such_function() } }
+
+@only(if: config.EDITION == "full") @noinline
+private fn edition() -> i32 { 1 }
+@only(if: config.EDITION != "full")
+fn main() {}
+
+@only(if: config.HAS_THINGS)
+module extras { fn f() {} }
+@only(if: true)
+module extras {
+    @only(if: UNIX || WINDOWS)
+    fn f() -> i32 { 5 }
+}
+
+fn main() {
+    print(family())                           //> known
+    print(Handle { value: 1 }.next())         //> 2
+    print(edition())                          //> 1
+    print(extras.f())                         //> 5
+    print(window.kind())                      //> special
+    print(audio.kind())                       //> special
+    print(mixer.kind())                       //> special mixer
+    print(render.kind())                      //> special index
+}

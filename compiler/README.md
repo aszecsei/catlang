@@ -15,6 +15,8 @@ A program can also be a folder, which stands for all the modules in it. A file s
 dotnet compiler/bin/Release/net10.0/catc.dll emit-c game --platform switch -o game.c
 ```
 
+`check --platform linux` finds mistakes in code that is only for another platform.
+
 The first line of the C code names the libraries to link. `--platform` takes any name, which `is_platform` in `std.platform` compares with. The C types in `std.c` have the sizes of Windows for `windows`, and those of Linux for every other name. Files, time, arguments, and threads use `runtime/system.c`, which supports only Windows, Linux, and macOS.
 
 A debug build, which is the default, detects memory that is used after it was freed, and memory that is never freed. Its messages name the lines that allocated and freed the memory. `--release` leaves these checks out.

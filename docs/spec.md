@@ -145,6 +145,70 @@ The program that the compiler produces contains only what it needs: `main`, the 
 
 The compiler still checks all the code of a program, so unused code can cause a compile error.
 
+### Platform-Specific Code
+
+A program can have parts that are only for some platforms. The module [`std.platform`](std.md#platforms) tells for which platform the program is compiled. There are three ways to use it, for small, medium, and large differences.
+
+#### Known Conditions
+
+If the condition of an `if` consists only of literals, fixed global variables, and operators, its value is known during compilation. The branch that never runs is then not part of the program:
+
+```
+import std.platform
+
+fn ticks() -> u32 {
+    if platform.WINDOWS { GetTickCount() } else { clock_ticks() }
+}
+```
+
+The program does not need what only that branch uses, such as `clock_ticks` and its library on Windows. The compiler still checks both branches on every platform, as it does for [unused code](#unused-code).
+
+The same applies to the right side of `&&` and `||`, if the left side is known and decides the result.
+
+#### Declarations for Some Platforms
+
+`@only` before a declaration in a module keeps the declaration only if a condition is true. Otherwise the program is compiled as if the declaration were not written:
+
+```
+import std.platform
+
+@only(if: platform.WINDOWS)
+struct Socket { handle: usize }
+
+@only(if: !platform.WINDOWS)
+struct Socket { file: i32 }
+
+@only(if: platform.WINDOWS)
+import win32.{closesocket}
+```
+
+It works for every kind of declaration, including imports, `implement` blocks, and nested modules. It does not work for a function inside an `implement` block, or for a field. A block can be written twice instead.
+
+The compiler checks only the syntax of a declaration that is left out, because what the declaration uses can be missing too. To check the code for another platform, a program is compiled for that platform.
+
+The conditions decide which names a program has, so they are computed before anything else. A condition can use:
+
+- `true`, `false`, and strings
+- the operators `!`, `&&`, `||`, `==`, and `!=`
+- `is_platform` from `std.platform`
+- fixed global variables whose starting values are made of the same things, such as `platform.WINDOWS`
+
+A condition cannot use a name whose own declaration or import has `@only`.
+
+#### Files for One Platform
+
+A file or a folder whose name ends with `.` and the name of a platform is used only for that platform, and replaces the one without that ending:
+
+| Files | On Windows, the module `window` is | Elsewhere |
+| --- | --- | --- |
+| `window.cat`, `window.windows.cat` | `window.windows.cat` | `window.cat` |
+| `window.windows.cat` | `window.windows.cat` | missing |
+| `window/index.cat`, `window.windows/index.cat` | `window.windows/index.cat` | `window/index.cat` |
+
+Other modules import `window` in every case. A folder for a platform replaces the whole general folder, and not only the files that both contain. The compiler does not read files for other platforms.
+
+A port can also be a [library](#finding-modules), so that it can be kept apart from the program. The build then chooses which folder provides the library.
+
 ### Names That Are Always in Scope
 
 Every type, interface, and function that this document defines is in scope in every module without an import, such as `Option`, `Display`, `Allocator`, and `panic`. Everything that a library provides must be imported, including the standard library, whose name is `std`.
@@ -1514,7 +1578,7 @@ A global variable that needs a value from runtime can have an [option](#option) 
 
 ### Annotations
 
-An annotation tells the compiler how to compile a struct, a function, or an `extern` block. It is written as `@` and a name before the declaration, and can take arguments:
+An annotation tells the compiler how to compile a declaration. It is written as `@` and a name before the declaration, and can take arguments:
 
 ```
 @inline
@@ -1531,12 +1595,13 @@ struct Vertex { ... }
 | `@shared` | generic functions | one copy is shared by all type arguments (see [Generics](#generics)) |
 | `@layout(c)` | structs | the struct has the memory layout that C uses |
 | `@align(n)` | structs | the address of the struct is a multiple of `n` bytes |
+| `@only(if: condition)` | declarations in a module | the declaration exists only if the condition is true (see [Platform-Specific Code](#platform-specific-code)) |
 | `@link("name")` | `extern` blocks | the functions are in the library with this name (see [The C Interface](#the-c-interface)) |
 | `@link("name", if: condition)` | `extern` blocks | the same, but only if the condition is true |
 
 An annotation is a requirement. If the compiler cannot do what it asks, the program does not compile. For example, `@inline` on a function that calls itself is an error.
 
-An annotation does not change what the callers of a function or the users of a struct need to know. Anything that they need to know is part of the declaration itself, and is written with a keyword or a type.
+Except for `@only`, an annotation does not change what the callers of a function or the users of a struct need to know. Anything that they need to know is part of the declaration itself, and is written with a keyword or a type.
 
 Only the annotations that this document defines are available. A program cannot define its own.
 
@@ -2641,6 +2706,14 @@ Vector math is a large part of game code, and it is hard to read as method calls
 ### C declarations before C headers
 
 `extern` declarations need few rules, and they show every C function that a program uses. Importing headers directly would require each CatLang compiler to include a C compiler, and this document to define how each feature of C, including macros, maps to CatLang. Because header imports can be defined in terms of `extern` declarations, they can be added later without changing anything that exists. The cost is that large C libraries need generated declarations.
+
+### Three forms of platform-specific code
+
+A known condition keeps both branches checked, so a change that breaks the code for another platform is an error at once. It is the best choice where it is possible, but it cannot give a type different fields, or leave out an import. `@only` can, and files suit a part of a program that has little in common between platforms. The cost of the last two is that mistakes in the code for another platform are found only when the program is compiled for it.
+
+Which conditions count as known is a fixed rule, and not whatever the compiler can work out. Otherwise a small change to a function could decide whether a program needs a library.
+
+The ending of a file name is the name of a platform, and there is no list of these names. The cost is that a misspelled ending is not an error. The file is then treated as one for another platform.
 
 ### Conditions instead of platform names
 

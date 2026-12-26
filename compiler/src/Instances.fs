@@ -29,16 +29,30 @@ type Rules =
       /// What calling a value does, with the type of the result.
       CallValue: TypedExpr -> TypedExpr list -> Type -> TypedKind
       /// The functions in the table of a `dyn` type for a type of value.
-      Table: Bound -> Type -> (unit -> TypedFunction) list }
+      Table: Bound -> Type -> (unit -> TypedFunction) list
+      /// The value of a condition that is made only of constants.
+      Known: TypedExpr -> bool option }
 
 type private Replacer =
     { Type: Type -> Type
       Call: Pos -> int -> Type list -> TypedExpr list -> Choice<int * TypedExpr list, TypedExpr>
       CallValue: TypedExpr -> TypedExpr list -> Type -> TypedKind
-      Table: Bound -> Type -> int }
+      Table: Bound -> Type -> int
+      Known: TypedExpr -> bool option }
 
-/// Replaces every type in an expression, and the target of every call.
+/// Replaces every type in an expression, and the target of every call. Code that a known condition excludes is left out, so
+/// the program does not need what it uses.
 let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
+    let only (part: TypedExpr) =
+        let part = replace r part
+        let t = r.Type e.Type
+        if part.Type = t then part else { e with Kind = Sequence([], part); Type = t }
+
+    match e.Kind with
+    | Choose(condition, a, b) when (r.Known condition).IsSome -> only (if r.Known condition = Some true then a else b)
+    | ShortCircuit(isAnd, a, b) when (r.Known a).IsSome -> only (if r.Known a = Some isAnd then b else a)
+    | _ ->
+
     let inside = replace r
     let t = r.Type
     let variable (v: Variable) = { v with Type = t v.Type }
@@ -225,7 +239,8 @@ type Instances(rules: Rules) =
         { Type = rules.Substitute args
           Call = call
           CallValue = rules.CallValue
-          Table = table }
+          Table = table
+          Known = rules.Known }
 
     /// An expression whose calls refer to copies.
     member _.Expr(e: TypedExpr) = replace (replacer Map.empty) e
