@@ -157,7 +157,7 @@ let rec private namesIn (p: Pattern) =
     | ShortVariantPattern(_, p) | PathPattern(_, p) -> payload p
     | NamePattern(_, name, _) -> [ name.Text ]
 
-type private Loader(coreNames: Set<string>, platform: string, program: Root, libraries: Map<string, Root>, readFile: string -> string) =
+type private Loader(coreNames: Set<string>, platform: string, program: Root, libraries: Map<string, Root>, bundled: Set<string>, readFile: string -> string) =
     let errors = ResizeArray<Diagnostic>()
     let files = ResizeArray<SourceFile>()
     let modules = Dictionary<string, Module option>()
@@ -219,6 +219,17 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
         match files $"{name}.{platform}" with
         | [] -> files name
         | special -> special
+
+    /// Whether a folder has a module with this name. A library can be in a folder of a program, but it is not a part of it.
+    let hasModule (root: Root) name =
+        let isLibrary = libraries.Values |> Seq.exists (fun l -> Path.GetFullPath l.Folder = Path.GetFullPath(Path.Combine(root.Folder, name)))
+
+        let rec hasModules folder =
+            not (Seq.isEmpty (Directory.EnumerateFiles(folder, "*.cat")))
+            || Directory.EnumerateDirectories folder |> Seq.exists hasModules
+
+        if isLibrary then File.Exists(Path.Combine(root.Folder, $"{name}.cat"))
+        else not (filesOf root.Folder name).IsEmpty || (hasFolder root.Folder name && hasModules (Path.Combine(root.Folder, name)))
 
     let pathOf (root: Root) names = Option.toList root.Library @ names |> String.concat "."
 
@@ -571,8 +582,10 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
 
         let root, rest =
             match libraries.TryFind first.Text with
-            | Some root -> root, path.Tail
-            | None -> m.Root, path
+            // Inside a library, paths start at its own folder. Only a program cannot have a module with the name of a library.
+            | Some library when not ((m.Root.Library.IsSome || bundled.Contains first.Text) && hasModule m.Root first.Text) ->
+                library, path.Tail
+            | _ -> m.Root, path
 
         let all = rest |> List.map _.Text
         let name = path |> List.map _.Text |> String.concat "."
@@ -1014,7 +1027,7 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
 
     member _.CheckLibraries() =
         for name in libraries.Keys do
-            if not (filesOf program.Folder name).IsEmpty then
+            if not (bundled.Contains name) && not (filesOf program.Folder name).IsEmpty then
                 errors.Add { Pos = 0; Message = $"there are two modules `{name}`: a library and a file of the program" }
 
     member _.Main() =
@@ -1085,9 +1098,11 @@ let load (coreItems: Item list) (platform: string) (path: string) (libraries: (s
     let program = { Folder = folder; Library = None }
     let coreNames = coreItems |> List.collect declaredNames |> List.map _.Text |> set
     let libraries = libraries |> List.map (fun (name, folder) -> name, { Folder = folder; Library = Some name }) |> Map.ofList
-    // The standard library is next to the compiler.
-    let libraries = libraries.Add("std", { Folder = Path.Combine(AppContext.BaseDirectory, "std"); Library = Some "std" })
-    let loader = Loader(coreNames, platform, program, libraries, readFile)
+    // These libraries are next to the compiler. A program can replace `math`, but not `std`.
+    let provided name = { Folder = Path.Combine(AppContext.BaseDirectory, name); Library = Some name }
+    let bundled = set [ "math" ] |> Set.filter (libraries.ContainsKey >> not)
+    let libraries = bundled |> Set.fold (fun all name -> Map.add name (provided name) all) (libraries.Add("std", provided "std"))
+    let loader = Loader(coreNames, platform, program, libraries, bundled, readFile)
 
     if isFolder then
         loader.LoadFolder program []

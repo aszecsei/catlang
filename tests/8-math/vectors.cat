@@ -1,0 +1,87 @@
+import std.{HashMap, print}
+import math.{Vec2, Vec2f, Vec2i, Vec3, Vec3f, Vec4}
+
+fn main() {
+    let a = Vec2 { x: 3.0, y: 4.0 }
+    let b: Vec2f = Vec2 { x: 1.0, y: 2.0 }
+    print(a + b)                                    //> Vec2 { x: 4.0, y: 6.0 }
+    print(a - b)                                    //> Vec2 { x: 2.0, y: 2.0 }
+    print(a * b)                                    //> Vec2 { x: 3.0, y: 8.0 }
+    print(a / b)                                    //> Vec2 { x: 3.0, y: 2.0 }
+    print(a * 2.0)                                  //> Vec2 { x: 6.0, y: 8.0 }
+    print(a * 2)                                    //> Vec2 { x: 6.0, y: 8.0 }
+    print(2.0 * a)                                  //> Vec2 { x: 6.0, y: 8.0 }
+    print(2 * a)                                    //> Vec2 { x: 6.0, y: 8.0 }
+    print(a / 2.0)                                  //> Vec2 { x: 1.5, y: 2.0 }
+    print(-a)                                       //> Vec2 { x: -3.0, y: -4.0 }
+    print(a == b)                                   //> false
+    var p = a
+    p += b * 2.0
+    print(p)                                        //> Vec2 { x: 5.0, y: 8.0 }
+
+    print(a.dot(b))                                 //> 11.0
+    print(a.length_squared())                       //> 25.0
+    print(a.length())                               //> 5.0
+    print(a.distance(Vec2 { x: 0.0, y: 0.0 }))      //> 5.0
+    print(a.normalize())                            //> Vec2 { x: 0.6, y: 0.8 }
+    let zero: Vec2f = default()
+    print(zero.normalize())                         //> Vec2 { x: 0.0, y: 0.0 }
+    print(zero.try_normalize() == .None)            //> true
+    print(a.try_normalize()!)                       //> Vec2 { x: 0.6, y: 0.8 }
+    print(a.limit_length(2.5))                      //> Vec2 { x: 1.5, y: 2.0 }
+    print(a.limit_length(6.0))                      //> Vec2 { x: 3.0, y: 4.0 }
+    print(a.lerp(b, 0.0) == a && a.lerp(b, 1.0) == b)  //> true
+    print(a.lerp(b, 1.5))                           //> Vec2 { x: 0.0, y: 1.0 }
+    print((Vec2 { x: 1.0, y: -1.0 }).reflect(Vec2 { x: 0.0, y: 1.0 }))  //> Vec2 { x: 1.0, y: 1.0 }
+    let c = Vec3 { x: -1.5, y: 1.25, z: 2.75 }
+    print(c.floor())                                //> Vec3 { x: -2.0, y: 1.0, z: 2.0 }
+    print(c.ceil())                                 //> Vec3 { x: -1.0, y: 2.0, z: 3.0 }
+    print(c.round())                                //> Vec3 { x: -2.0, y: 1.0, z: 3.0 }
+    print(c.abs())                                  //> Vec3 { x: 1.5, y: 1.25, z: 2.75 }
+
+    // Whole numbers, with and without negative ones.
+    let tile: Vec2i = Vec2 { x: 7, y: -4 }
+    print(tile / 2)                                 //> Vec2 { x: 3, y: -2 }
+    print(3 * tile)                                 //> Vec2 { x: 21, y: -12 }
+    print(tile.abs())                               //> Vec2 { x: 7, y: 4 }
+    print(tile.min(Vec2.splat(0)))                  //> Vec2 { x: 0, y: -4 }
+    print(tile.max(Vec2.splat(0)))                  //> Vec2 { x: 7, y: 0 }
+    print(tile.clamp(Vec2.splat(-1), Vec2.splat(1)))  //> Vec2 { x: 1, y: -1 }
+    let small = Vec2<u8> { x: 1, y: 9 }
+    print(small.distance_squared(Vec2 { x: 4, y: 5 }))  //> 25
+    print(2 * small)                                //> Vec2 { x: 2, y: 18 }
+
+    // Large numbers.
+    let far = Vec3<f64> { x: 1.0, y: 2.0, z: 2.0 }
+    print(far.length())                             //> 3.0
+    print(2.0 * far)                                //> Vec3 { x: 2.0, y: 4.0, z: 4.0 }
+    print(2 * far)                                  //> Vec3 { x: 2.0, y: 4.0, z: 4.0 }
+    print(far.to_f32().length())                    //> 3.0
+
+    print(Vec2.splat(1).extend(2).extend(3))        //> Vec4 { x: 1, y: 1, z: 2, w: 3 }
+    let four = Vec4 { x: 1, y: 2, z: 3, w: 4 }
+    print(four.xyz())                               //> Vec3 { x: 1, y: 2, z: 3 }
+    print(four.xy())                                //> Vec2 { x: 1, y: 2 }
+    print(four.xyz().xy().to_f64())                 //> Vec2 { x: 1.0, y: 2.0 }
+    print(four.dot(four))                           //> 30
+    print(four.to_f32().length_squared())           //> 30.0
+
+    let position = Vec2 { x: -8.0, y: 40.0 }
+    print((position / 16.0).floor().to_i32())       //> Vec2 { x: -1, y: 2 }
+    print((position / 16.0).to_i32())               //> Vec2 { x: 0, y: 2 }
+    var names = HashMap<Vec2i, string>.init()
+    defer names.free()
+    names[Vec2 { x: -1, y: 2 }] = "tree"
+    print(names[(position / 16.0).floor().to_i32()] ?? "nothing")  //> tree
+
+    let x = Vec3 { x: 1, y: 0, z: 0 }
+    print(x.cross(Vec3 { x: 0, y: 1, z: 0 }))       //> Vec3 { x: 0, y: 0, z: 1 }
+    print(Vec3f.right() + Vec3.up() + Vec3.back())  //> Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    print(Vec3<i32>.left() + Vec3.down() + Vec3.forward())  //> Vec3 { x: -1, y: -1, z: -1 }
+
+    let quarter = f32.PI / 2.0
+    print((Vec2.from_angle(quarter) - Vec2 { x: 0.0, y: 1.0 }).length() < 0.000001)  //> true
+    print((Vec2 { x: 1.0, y: 0.0 }).rotate(quarter).distance(Vec2 { x: 0.0, y: 1.0 }) < 0.000001)  //> true
+    print((Vec2 { x: 0.0, y: 2.0 }).angle() == quarter)  //> true
+    print(zero.angle())                             //> 0.0
+}

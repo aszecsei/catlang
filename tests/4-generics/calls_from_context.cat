@@ -1,0 +1,37 @@
+import std.{print}
+
+struct Pair<T> { a: T, b: T }
+implement<T: Display> Display for Pair<T>
+implement<T: Default> Pair<T> {
+    fn empty() -> Pair<T> { Pair { a: default(), b: default() } }
+}
+implement<T: Add<T, Result = T>> Add<Pair<T>> for Pair<T> {
+    type Result = Pair<T>
+    fn add(self, other: Pair<T>) -> Pair<T> { Pair { a: self.a + other.a, b: self.b + other.b } }
+}
+
+struct Doubler { times: i32 }
+implement Mul<Pair<i64>> for Doubler {
+    type Result = Pair<i64>
+    fn mul(self, other: Pair<i64>) -> Pair<i64> { Pair { a: other.a + 1, b: other.b + 1 } }
+}
+implement Mul<Pair<i64>> for i64 {
+    type Result = Pair<i64>
+    fn mul(self, other: Pair<i64>) -> Pair<i64> { Pair { a: self, b: other.b } }
+}
+
+fn first<T>(pair: Pair<T>, other: T) -> T { pair.a }
+fn nothing<T: Default>() -> T { default() }
+fn same<T>(a: T, b: T) -> T { b }
+
+fn main() {
+    let x: i64 = 5
+    print(first(Pair.empty(), x))                //> 0
+    print(first(Pair.empty(), 1.5))              //> 0.0
+    print(same(x, nothing()))                    //> 0
+    print(Pair { a: 1.5, b: 2.5 } + Pair.empty())  //> Pair { a: 1.5, b: 2.5 }
+    print(Doubler { times: 2 } * Pair.empty())   //> Pair { a: 1, b: 1 }
+    print(x * Pair.empty())                      //> Pair { a: 5, b: 0 }
+    // Only an i64 can be on the left, so the literal is one.
+    print(7 * Pair<i64> { a: 1, b: 2 })          //> Pair { a: 7, b: 2 }
+}

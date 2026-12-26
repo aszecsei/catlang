@@ -1,17 +1,17 @@
 import std.{Handle, clamp}
 import raylib
 import raylib.{Color}
-import vec2.{Vec2}
+import math.{Vec2, Vec2f}
 
 let WIDTH = 800
 let HEIGHT = 600
 
 /// What every moving thing has. Other types embed it.
-struct Body { position: Vec2, radius: f32, speed: f32 }
+struct Body { position: Vec2f, radius: f32, speed: f32 }
 
 implement Body {
-    fn move(self: *Self, direction: Vec2, dt: f32) {
-        let next = self.position + direction.normalized() * self.speed * dt
+    fn move(self: *Self, direction: Vec2f, dt: f32) {
+        let next = self.position + direction.normalize() * self.speed * dt
         self.position = Vec2 {
             x: clamp(next.x, 0.0, f32(WIDTH))
             y: clamp(next.y, 0.0, f32(HEIGHT))
@@ -30,12 +30,12 @@ implement Body {
 struct Player { embed body: Body, health: i32 = 5, reload: f32 = 0.0 }
 
 implement Player {
-    fn at(position: Vec2) -> Player {
+    fn at(position: Vec2f) -> Player {
         Player { body: Body { position, radius: 14.0, speed: 220.0 } }
     }
 
     fn steer(self: *Self, dt: f32) {
-        var direction = Vec2 {}
+        var direction: Vec2f = default()
         if raylib.IsKeyDown(raylib.KEY_RIGHT) { direction.x += 1.0 }
         if raylib.IsKeyDown(raylib.KEY_LEFT) { direction.x -= 1.0 }
         if raylib.IsKeyDown(raylib.KEY_DOWN) { direction.y += 1.0 }
@@ -73,7 +73,7 @@ implement EnemyKind {
 struct Enemy { embed body: Body, kind: EnemyKind, health: i32 }
 
 implement Enemy {
-    fn spawn(kind: EnemyKind, position: Vec2) -> Enemy {
+    fn spawn(kind: EnemyKind, position: Vec2f) -> Enemy {
         let (radius, speed, health) = match kind {
             case .Grunt => (10.0, 60.0, 2)
             case .Runner => (7.0, 120.0, 1)
@@ -87,7 +87,7 @@ implement Enemy {
 struct Missile { embed body: Body, target: Handle<Enemy> }
 
 implement Missile {
-    fn at(position: Vec2, target: Handle<Enemy>) -> Missile {
+    fn at(position: Vec2f, target: Handle<Enemy>) -> Missile {
         Missile { body: Body { position, radius: 3.0, speed: 320.0 }, target }
     }
 }

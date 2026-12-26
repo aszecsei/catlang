@@ -1,0 +1,81 @@
+import std
+import std.{print}
+import math.{Quat, Quatf, Vec3, Vec3f}
+
+fn is_near(a: Vec3f, b: Vec3f) -> bool { a.distance(b) < 0.00001 }
+
+struct Body { position: Vec3f, rotation: Quatf }
+
+fn main() {
+    let quarter = f32.PI / 2.0
+    let around_z = Quat.from_axis_angle(Vec3.back(), quarter)
+    let around_x = Quat.from_axis_angle(Vec3.right(), quarter)
+    let around_y = Quat.from_axis_angle(Vec3.up(), quarter)
+    print(is_near(around_z * Vec3.right(), Vec3.up()))     //> true
+    print(is_near(around_x * Vec3.up(), Vec3.back()))      //> true
+    print(is_near(around_y * Vec3.back(), Vec3.right()))   //> true
+
+    let v = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+    print(is_near(around_z * around_x * v, around_z * (around_x * v)))  //> true
+    print(is_near(around_z.inverse() * (around_z * v), v))  //> true
+    let none: Quatf = default()
+    print(none == Quat.identity())                         //> true
+    print(none * v)                                        //> Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+
+    var body = Body { position: default(), rotation: around_y }
+    body.position += body.rotation * Vec3.forward() * 2.0
+    print(is_near(body.position, 2.0 * Vec3f.left()))      //> true
+
+    // --- from_to ---
+
+    let a = v.normalize()
+    let b = (Vec3 { x: -3.0, y: 0.5, z: 1.0 }).normalize()
+    print(is_near(Quat.from_to(a, b) * a, b))              //> true
+    print(is_near(Quat.from_to(a, a) * v, v))              //> true
+    print(is_near(Quat.from_to(a, -a) * a, -a))            //> true
+    for axis in [Vec3f.right(), Vec3f.up(), Vec3f.back()] {
+        print(is_near(Quat.from_to(axis, -axis) * axis, -axis))
+    }
+    //> true
+    //> true
+    //> true
+
+    // --- slerp ---
+
+    let start: Quatf = default()
+    let middle = Vec3 { x: 0.5.sqrt(), y: 0.5.sqrt(), z: 0.0 }
+    print(is_near(start.slerp(around_z, 0.5) * Vec3.right(), middle))  //> true
+    print(is_near(start.slerp(around_z, 0.0) * v, v))                  //> true
+    print(is_near(start.slerp(around_z, 1.0) * v, around_z * v))       //> true
+    let other_way = Quat { x: -around_z.x, y: -around_z.y, z: -around_z.z, w: -around_z.w }
+    print(is_near(start.slerp(other_way, 0.5) * Vec3.right(), middle)) //> true
+    print(is_near(around_z.slerp(around_z, 0.3) * v, around_z * v))    //> true
+
+    let long = Quat { x: 0.0, y: 0.0, z: 3.0, w: 3.0 }
+    print(is_near(long.normalize() * Vec3.right(), Vec3.up()))         //> true
+    print((Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }).normalize() == default())  //> true
+
+    // --- Angles ---
+
+    print((Quat.from_angles(0.5, 0.0, 0.0) * Vec3.forward()).x < 0.0)  //> true
+    print((Quat.from_angles(0.0, 0.5, 0.0) * Vec3.forward()).y > 0.0)  //> true
+    print((Quat.from_angles(0.0, 0.0, 0.5) * Vec3.up()).x < 0.0)       //> true
+    print((Quat.from_angles(0.7, 0.4, 0.0) * Vec3.right()).y.abs() < 0.000001)  //> true
+    let (yaw, pitch, roll) = Quat.from_angles(0.7, 0.4, 0.2).to_angles()
+    print(is_near(Vec3 { x: yaw, y: pitch, z: roll }, Vec3 { x: 0.7, y: 0.4, z: 0.2 }))  //> true
+
+    var bad = 0
+    for i in -6..=6 {
+        for j in -6..=6 {
+            for k in -6..=6 {
+                let q = Quat.from_angles(f32(i) * 0.5, f32(j) * quarter / 3.0, f32(k) * 0.5)
+                let (yaw, pitch, roll) = q.to_angles()
+                if (Quat.from_angles(yaw, pitch, roll) * v).distance(q * v) > 0.01 { bad += 1 }
+            }
+        }
+    }
+    print(bad)                                             //> 0
+
+    let precise = Quat.from_axis_angle(Vec3<f64>.up(), f64.PI)
+    print((precise * Vec3.right() + Vec3.right()).length() < 0.000000000001)  //> true
+}

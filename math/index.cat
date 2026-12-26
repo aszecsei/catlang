@@ -1,0 +1,6 @@
+// The math library. docs/math.md describes it.
+
+export import vectors.{Vec2, Vec3, Vec4, Vec2f, Vec3f, Vec4f, Vec2i, Vec3i, Vec4i}
+export import matrices.{Mat3, Mat4, Mat3f, Mat4f}
+export import quaternions.{Quat, Quatf}
+export import colors.{Color, LinearColor}

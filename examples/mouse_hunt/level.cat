@@ -1,6 +1,6 @@
 import std.{IoError, List, read_file}
 import entities.{Cat, Mouse}
-import vec2.{Vec2}
+import math.{Vec2, Vec2f}
 
 struct Level { cat: Cat, mice: List<Mouse> }
 
@@ -48,7 +48,7 @@ fn load_level(path: string, a: dyn Allocator = default()) -> Result<Level, IoErr
     }
 }
 
-private fn parse_line(line: string) -> ?(string, Vec2) {
+private fn parse_line(line: string) -> ?(string, Vec2f) {
     var words = line.split(' ')
     let kind = words.next()?
     let x = f32.parse(words.next()?)?

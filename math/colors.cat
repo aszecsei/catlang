@@ -1,0 +1,62 @@
+// Colors. docs/math.md describes them.
+
+import std
+
+/// Bytes in sRGB, for storing and drawing.
+@layout(c) struct Color { r: u8, g: u8, b: u8, a: u8 = 255 }
+
+/// Amounts of light, for calculations.
+@layout(c) struct LinearColor { r: f32, g: f32, b: f32, a: f32 = 1.0 }
+
+implement Equal for Color
+implement Hash for Color
+implement Display for Color
+implement Equal for LinearColor
+implement Display for LinearColor
+
+implement Color {
+    fn to_linear(self) -> LinearColor {
+        LinearColor { r: from_srgb(self.r), g: from_srgb(self.g), b: from_srgb(self.b), a: f32(self.a) / 255.0 }
+    }
+}
+
+implement Add<LinearColor> for LinearColor {
+    type Result = LinearColor
+    fn add(self, other: LinearColor) -> LinearColor {
+        LinearColor { r: self.r + other.r, g: self.g + other.g, b: self.b + other.b, a: self.a + other.a }
+    }
+}
+implement Mul<LinearColor> for LinearColor {
+    type Result = LinearColor
+    fn mul(self, other: LinearColor) -> LinearColor {
+        LinearColor { r: self.r * other.r, g: self.g * other.g, b: self.b * other.b, a: self.a * other.a }
+    }
+}
+implement Mul<f32> for LinearColor {
+    type Result = LinearColor
+    fn mul(self, k: f32) -> LinearColor { LinearColor { r: self.r * k, g: self.g * k, b: self.b * k, a: self.a * k } }
+}
+implement Mul<LinearColor> for f32 {
+    type Result = LinearColor
+    fn mul(self, color: LinearColor) -> LinearColor { color * self }
+}
+
+implement LinearColor {
+    fn lerp(self, other: LinearColor, t: f32) -> LinearColor { self * (1.0 - t) + other * t }
+    fn to_srgb(self) -> Color {
+        Color { r: to_byte(curve(self.r)), g: to_byte(curve(self.g)), b: to_byte(curve(self.b)), a: to_byte(self.a) }
+    }
+}
+
+private fn from_srgb(value: u8) -> f32 {
+    let x = f32(value) / 255.0
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+}
+
+/// Changes an amount of light to sRGB, both from 0 to 1.
+private fn curve(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 } }
+
+private fn to_byte(x: f32) -> u8 {
+    // The first comparison is false for NaN, which has no nearest color.
+    if x > 0.0 { if x < 1.0 { (x * 255.0).round() as! u8 } else { 255 } } else { 0 }
+}

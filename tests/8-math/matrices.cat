@@ -1,0 +1,81 @@
+import std.{print}
+import math.{Mat3, Mat3f, Mat4, Mat4f, Quat, Vec2, Vec3, Vec3f, Vec4}
+
+fn is_near(a: Vec3f, b: Vec3f) -> bool { a.distance(b) < 0.00001 }
+
+fn is_near(a: Mat4f, b: Mat4f) -> bool {
+    let d = (a.x - b.x).length() + (a.y - b.y).length() + (a.z - b.z).length() + (a.w - b.w).length()
+    d < 0.0001
+}
+
+fn main() {
+    let position = Vec2 { x: 10.0, y: 5.0 }
+    let sprite = Mat3.from_translation(position) * Mat3.from_angle(f32.PI / 2.0)
+    let p = Vec2 { x: 1.0, y: 0.0 }
+    print(sprite.transform_point(p).distance(Vec2 { x: 10.0, y: 6.0 }) < 0.00001)     //> true
+    print(sprite.transform_direction(p).distance(Vec2 { x: 0.0, y: 1.0 }) < 0.00001)  //> true
+    print(sprite.inverse()!.transform_point(position))             //> Vec2 { x: 0.0, y: 0.0 }
+    let none: Mat3f = default()
+    print(none == Mat3.identity())                                 //> true
+    print(Mat3.from_scale(Vec2 { x: 2, y: 3 }).determinant())      //> 6
+    print(Mat3.from_scale(Vec2 { x: 2.0, y: 0.0 }).inverse() == .None)  //> true
+
+    let move = Mat4.from_translation(Vec3 { x: 10.0, y: 0.0, z: 0.0 })
+    let scale = Mat4.from_scale(Vec3 { x: 2.0, y: 3.0, z: 4.0 })
+    let q = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    print((move * scale).transform_point(q))        //> Vec3 { x: 12.0, y: 3.0, z: 4.0 }
+    print((scale * move).transform_point(q))        //> Vec3 { x: 22.0, y: 3.0, z: 4.0 }
+    print((move * scale).transform_direction(q))    //> Vec3 { x: 2.0, y: 3.0, z: 4.0 }
+    print(move * scale * q.extend(1.0))             //> Vec4 { x: 12.0, y: 3.0, z: 4.0, w: 1.0 }
+    print(scale.determinant())                      //> 24.0
+    print(scale.inverse()! * scale == default())    //> true
+    print(Mat4.from_scale(Vec3 { x: 1.0, y: 0.0, z: 1.0 }).inverse() == .None)  //> true
+
+    // A matrix without any zeros or symmetry.
+    let m = Mat4 {
+        x: Vec4 { x: 1, y: 5, z: 2, w: 7 }
+        y: Vec4 { x: 3, y: 2, z: 8, w: 1 }
+        z: Vec4 { x: 4, y: 6, z: 3, w: 2 }
+        w: Vec4 { x: 9, y: 1, z: 5, w: 4 }
+    }
+    print(m.determinant())                          //> 1955
+    print(m.transpose().determinant())              //> 1955
+    print(m.transpose().x)                          //> Vec4 { x: 1, y: 3, z: 4, w: 9 }
+    print(m.transpose().transpose() == m)           //> true
+    let f = Mat4 { x: m.x.to_f32(), y: m.y.to_f32(), z: m.z.to_f32(), w: m.w.to_f32() }
+    print(is_near(f * f.inverse()!, default()))     //> true
+    print(is_near(f.inverse()! * f, default()))     //> true
+    let g = Mat3 { x: f.x.xyz(), y: f.y.xyz(), z: f.z.xyz() }
+    let same = g * g.inverse()!
+    print(is_near(same.x, Vec3.right()) && is_near(same.y, Vec3.up()) && is_near(same.z, Vec3.back()))  //> true
+
+    // --- Cameras ---
+
+    let view = Mat4.look_at(Vec3 { x: 5.0, y: 0.0, z: 0.0 }, default(), Vec3.up())
+    print(view.transform_point(Vec3 { x: 0.0, y: 2.0, z: -1.0 }))  //> Vec3 { x: 1.0, y: 2.0, z: -5.0 }
+    let fov = f32.PI / 2.0
+    let (near, far) = (Vec3 { x: 2.0, y: 1.0, z: -1.0 }, Vec3 { x: 0.0, y: 0.0, z: -100.0 })
+    let half = Mat4.perspective(fov, 2.0, 1.0, 100.0)
+    print(is_near(half.project_point(near), Vec3 { x: 1.0, y: 1.0, z: 0.0 }))      //> true
+    print(is_near(half.project_point(far), Vec3 { x: 0.0, y: 0.0, z: 1.0 }))       //> true
+    let full = Mat4.perspective_gl(fov, 2.0, 1.0, 100.0)
+    print(is_near(full.project_point(near), Vec3 { x: 1.0, y: 1.0, z: -1.0 }))     //> true
+    print(is_near(full.project_point(far), Vec3 { x: 0.0, y: 0.0, z: 1.0 }))       //> true
+
+    let (corner, other) = (Vec3 { x: 800.0, y: 600.0, z: -1.0 }, Vec3 { x: 0.0, y: 0.0, z: -11.0 })
+    let flat = Mat4.orthographic(0.0, 800.0, 0.0, 600.0, 1.0, 11.0)
+    print(is_near(flat.transform_point(corner), Vec3 { x: 1.0, y: 1.0, z: 0.0 }))  //> true
+    print(is_near(flat.transform_point(other), Vec3 { x: -1.0, y: -1.0, z: 1.0 })) //> true
+    let flat_gl = Mat4.orthographic_gl(0.0, 800.0, 0.0, 600.0, 1.0, 11.0)
+    print(is_near(flat_gl.transform_point(corner), Vec3 { x: 1.0, y: 1.0, z: -1.0 }))  //> true
+    print(is_near(flat_gl.transform_point(other), Vec3 { x: -1.0, y: -1.0, z: 1.0 }))  //> true
+
+    // --- Rotations ---
+
+    let turn = Quat.from_angles(0.7, 0.4, 0.2)
+    let v = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+    print(is_near(Mat3.from_quat(turn) * v, turn * v))                  //> true
+    print(is_near(Mat4.from_quat(turn).transform_point(v), turn * v))   //> true
+    print(size_of<Mat3f>())                         //> 36
+    print(size_of<Mat4f>())                         //> 64
+}

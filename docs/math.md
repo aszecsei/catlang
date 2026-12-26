@@ -2,6 +2,14 @@
 
 The library `math` contains the types that games use to describe space and color: vectors, matrices, quaternions, and colors. It is provided with the language, but it is separate from the [standard library](std.md). Game libraries can share these types, and programs that do not need them do not depend on them.
 
+The compiler provides the library, so a program only has to import it:
+
+```
+import math.{Vec2, Vec3, Mat4}
+```
+
+A program can [replace it](spec.md#finding-modules) with a module or a library of its own that is also called `math`.
+
 This document is a draft. Every part of it can still change. Functions are shown without their bodies.
 
 ## Vectors
@@ -155,7 +163,9 @@ In 3D, the x axis points right, the y axis points up, and the z axis points back
 | `Vec3.up()` `Vec3.down()` | `(0, 1, 0)` and `(0, -1, 0)` |
 | `Vec3.back()` `Vec3.forward()` | `(0, 0, 1)` and `(0, 0, -1)` |
 
-They exist for every type with negative numbers. Multiplied by the rotation of an object, they give the directions as seen from the object:
+They exist for every type with negative numbers. The type usually comes from the context. If there is none, name it, as in `let up = Vec3f.up()`.
+
+Multiplied by the rotation of an object, they give the directions as seen from the object:
 
 ```
 self.position += self.rotation * Vec3.forward() * speed * dt

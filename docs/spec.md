@@ -284,7 +284,9 @@ A library is another root folder with a name. The compiler flag `--lib` provides
 
 The modules of the library are then imported through its name, as in `import physics.shapes`. The file `index` in the root folder of the library is the module `physics` itself. Inside the library, paths start at the root folder of the library.
 
-If a library and a module in the root folder of the program have the same name, it is a compile error, as for any other [module conflict](#module-conflicts).
+If a library and a module in the root folder of the program have the same name, it is a compile error, as for any other [module conflict](#module-conflicts). Inside a library, its own modules come first, so a library does not depend on the names of the others.
+
+Two libraries are provided with the compiler and need no flag: `std`, the [standard library](std.md), and `math`, the [math library](math.md). A program can replace `math`: if it has a module with this name, or gets a library with this name from `--lib`, that one is used instead. The name `std` cannot be used for anything else.
 
 Project files, package managers, and the versions of libraries are not part of this specification.
 
@@ -887,6 +889,15 @@ The compiler infers type arguments in this order:
 2. from the type that the context expects
 3. from the other arguments, such as literals
 4. from closures
+
+A call without arguments can be such an argument too, if only its result can decide its type arguments. It then waits for the other arguments:
+
+```
+fn from_axis_angle<T>(axis: Vec3<T>, angle: T) -> Quat<T> { ... }
+
+from_axis_angle(Vec3.up(), 1.5)  // Vec3<f32>.up(), because the angle is an f32
+let up = Vec3.up()               // error: nothing decides T
+```
 
 Closures come last, so that the other arguments can decide the types of their parameters. In `items.map(e => e.name)`, the type of `e` is known from `items`.
 
@@ -2233,7 +2244,7 @@ let next = position.add(velocity.mul(dt))
 
 A type can implement the interface of an operator several times, for different types of the other operand. The operand types select the implementation, as they do for any [overloaded function](#function-overloading).
 
-The left operand can be a built-in type if the right one is not. For example, `2.0 * velocity` needs `implement Mul<Vec2> for f32`.
+The left operand can be a built-in type if the right one is not. For example, `2.0 * velocity` needs `implement Mul<Vec2> for f32`. A literal on the left has its usual type if that type implements the operator for the right operand. Otherwise it takes the only numeric type that does, so `2 * velocity` works as well.
 
 Every built-in numeric type implements these interfaces for its own type, except that the unsigned types do not implement `Neg`. Generic code can therefore use the operators with numbers and with other types:
 
@@ -2861,6 +2872,10 @@ Parentheses around every condition would remove the need for a rule about braces
 ### One form for casts
 
 Every cast that can fail gives an option, so the usual ways to handle a missing value apply to it, and `as!` is short for the most common one. Pointer casts use the same form. The cost is that a pointer cast can succeed and still be wrong, because the program cannot check what the memory holds. Pointer arithmetic uses named functions, so that it does not look like ordinary arithmetic, and slices remain the easier choice.
+
+### A program can replace `math`
+
+`math` is a common name for a file. If the library reserved it, a program with such a file would stop compiling, even if it never used the library. The cost is that a program with its own `math` cannot import the library under this name. `std` has no such exception, because the other libraries depend on it.
 
 ### Characters are not numbers
 

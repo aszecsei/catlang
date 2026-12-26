@@ -1,6 +1,6 @@
 import raylib
 import raylib.{Color}
-import vec2.{Vec2}
+import math.{Vec2, Vec2f}
 
 let WIDTH = 800
 let HEIGHT = 600
@@ -16,11 +16,11 @@ fn clamp<T: Comparable>(value: T, low: T, high: T) -> T {
 }
 
 /// What every moving thing has. Other types embed it.
-struct Body { position: Vec2, radius: f32, speed: f32 }
+struct Body { position: Vec2f, radius: f32, speed: f32 }
 
 implement Body {
-    fn move(self: *Self, direction: Vec2, dt: f32) {
-        let next = self.position + direction.normalized() * self.speed * dt
+    fn move(self: *Self, direction: Vec2f, dt: f32) {
+        let next = self.position + direction.normalize() * self.speed * dt
         self.position = Vec2 {
             x: clamp(next.x, 0.0, f32(WIDTH))
             y: clamp(next.y, 0.0, f32(HEIGHT))
@@ -35,12 +35,12 @@ implement Body {
 struct Cat { embed body: Body, catches: u32 = 0 }
 
 implement Cat {
-    fn at(position: Vec2) -> Cat {
+    fn at(position: Vec2f) -> Cat {
         Cat { body: Body { position, radius: 14.0, speed: 220.0 } }
     }
 
     fn steer(self: *Self, dt: f32) {
-        var direction = Vec2 {}
+        var direction: Vec2f = default()
         if raylib.IsKeyDown(raylib.KEY_RIGHT) { direction.x += 1.0 }
         if raylib.IsKeyDown(raylib.KEY_LEFT) { direction.x -= 1.0 }
         if raylib.IsKeyDown(raylib.KEY_DOWN) { direction.y += 1.0 }
@@ -56,7 +56,7 @@ implement Drawable for Cat {
 }
 
 enum MouseState {
-    Wandering { direction: Vec2, remaining: f32 }
+    Wandering { direction: Vec2f, remaining: f32 }
     Fleeing
     Caught
 }
@@ -65,11 +65,11 @@ implement Equal for MouseState
 
 struct Mouse {
     embed body: Body
-    state: MouseState = .Wandering { direction: Vec2 {}, remaining: 0.0 }
+    state: MouseState = .Wandering { direction: default(), remaining: 0.0 }
 }
 
 implement Mouse {
-    fn at(position: Vec2) -> Mouse {
+    fn at(position: Vec2f) -> Mouse {
         Mouse { body: Body { position, radius: 6.0, speed: 150.0 } }
     }
 
@@ -104,7 +104,7 @@ implement Drawable for Mouse {
     }
 }
 
-private fn random_direction() -> Vec2 {
+private fn random_direction() -> Vec2f {
     Vec2 {
         x: f32(raylib.GetRandomValue(-100, 100))
         y: f32(raylib.GetRandomValue(-100, 100))

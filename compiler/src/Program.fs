@@ -152,8 +152,8 @@ let private compile command (arguments: string list) (path: string) (output: str
             "NULL"
         else
             let file = fileOf files pos
-            // The line of the program that called the standard library is more helpful than a line inside it.
-            if file.ShortPath.StartsWith "std/" then "NULL" else
+            // The line of the program that called a library of the compiler is more helpful than a line inside it.
+            if file.ShortPath.StartsWith "std/" || file.Path.StartsWith AppContext.BaseDirectory then "NULL" else
             let path = file.ShortPath.Replace("\\", "/").Replace("\"", "\\\"")
             $"\"{path}:{lineOf file.Text (pos - file.Start)}\""
 

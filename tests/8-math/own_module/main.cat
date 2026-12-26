@@ -1,0 +1,8 @@
+// A module of the program replaces the library, but not inside the standard library, which has a module `math` too.
+import std.{max, print}
+import math.{double}
+
+fn main() {
+    print(double(4))   //> 8
+    print(max(1, 2))   //> 2
+}

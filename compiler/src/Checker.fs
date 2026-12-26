@@ -2339,8 +2339,6 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | IntegerType _, IntegerType _ -> typed (Arithmetic(op, left, right, Wraps, false)) left.Type pos
             | _ -> fail pos $"`{operatorText op}` needs integers, but these are {typeName left.Type} and {typeName right.Type}"
         | _ ->
-            let first, second = this.OperandValues scope expected left right
-
             let interfaceName =
                 match op with
                 | Add -> Some("Add", "add")
@@ -2352,26 +2350,67 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             let isBuiltIn t = isNumber t || t = NeverType
 
+            /// The implementations of the operator for the left operand.
+            let implementations name function' (first: TypedExpr) =
+                let operator = interfaces[name]
+
+                /// Two numbers never need the implementation in core.cat, which would only make the message less clear.
+                let isForNumbers (c: Candidate) = isBuiltIn first.Type && c.Bound[idOf operator.Id.Args.Head] = first.Type
+
+                this.CandidatesOf operator first.Type function' |> List.filter (isForNumbers >> not)
+
+            let call first candidates =
+                let candidates = candidates |> List.map (fun c -> { c with Given = [ first ] })
+                this.CallOverloaded scope expected pos (operatorText op) candidates [] [ right ]
+
+            /// The left operand and its implementations, if only they can decide the type of the right one, as in
+            /// `rotation * Vec3.up()`.
+            let deciding =
+                match interfaceName with
+                | Some(name, function') when this.IsOpenCall scope right && not (this.IsOpenCall scope left) ->
+                    let first = this.Infer scope None left
+
+                    if first.Type = NeverType || succeeds (fun () -> this.Infer scope (Some first.Type) right |> ignore; true) then None
+                    else
+                        match implementations name function' first with
+                        | [] -> None
+                        | candidates -> Some(first, candidates)
+                | _ -> None
+
+            match deciding with
+            | Some(first, candidates) -> call first candidates
+            | None ->
+
+            let first, second = this.OperandValues scope expected left right
+
+            /// A literal on the left takes its usual type if that implements the operator, and otherwise the only type that does.
+            let first =
+                match literalType left, interfaceName with
+                | Some usual, Some(name, _) when not (isNumber second.Type || second.Type = NeverType) ->
+                    let bound = { Interface = { interfaces[name].Id with Args = [ second.Type ] }; Members = [] }
+                    let others = if usual = f32Type then [ FloatingType F64 ] else [ f32Type; FloatingType F64 ] @ List.map (snd >> IntegerType) intTypes
+
+                    if this.Meets bound usual then first
+                    else
+                        match others |> List.filter (fun t -> t <> usual && this.Meets bound t) with
+                        | [ t ] -> this.Infer scope (Some t) left
+                        | _ -> first
+                | _ -> first
+
             match interfaceName with
             | Some(name, function') when not (isBuiltIn first.Type && isBuiltIn second.Type) ->
                 if first.Type = NeverType then first
                 elif second.Type = NeverType then second
                 else
 
-                let operator = interfaces[name]
-
-                /// Two numbers never need the implementation in core.cat, which would only make the message less clear.
-                let isForNumbers (c: Candidate) = isBuiltIn first.Type && c.Bound[idOf operator.Id.Args.Head] = first.Type
-
-                match this.CandidatesOf operator first.Type function' |> List.filter (isForNumbers >> not) with
+                match implementations name function' first with
                 | [] when isBuiltIn first.Type ->
                     fail pos $"`{operatorText op}` cannot combine {typeName first.Type} and {typeName second.Type}"
                 | [] ->
                     fail pos $"`{operatorText op}` does not apply to {typeName first.Type}, because it does not implement `{name}`"
                 | candidates ->
                     if not (isFlexible right || this.NeedsContext scope right) then known[right] <- (scope, second)
-                    let candidates = candidates |> List.map (fun c -> { c with Given = [ first ] })
-                    this.CallOverloaded scope expected pos (operatorText op) candidates [] [ right ]
+                    call first candidates
             | _ ->
 
             let left, right = this.Combine pos op (first, second)
@@ -3086,7 +3125,24 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match arg.Kind with
         | Uninit | Array [] -> true
         | Call({ Kind = Name "default" }, []) -> true
-        | _ -> isShortVariant arg || this.IsFunctionValue scope arg
+        | _ -> isShortVariant arg || this.IsFunctionValue scope arg || this.IsOpenCall scope arg
+
+    /// Whether this is a call without arguments whose type arguments only the context can decide, such as `Vec3.up()`.
+    member private this.IsOpenCall scope (e: Expr) =
+        match e.Kind with
+        | Call(callee, []) ->
+            let functions =
+                match callee.Kind with
+                | Name name when not (hasVariable scope name) -> this.FunctionsIn scope name |> Option.defaultValue []
+                | Access(owner, name) ->
+                    match this.TypeNamed scope owner with
+                    | Some t -> this.MethodsOf t name |> List.map _.Info
+                    | None -> []
+                | _ -> []
+
+            functions |> List.exists (fun f -> not f.TypeParameters.IsEmpty)
+            && not (succeeds (fun () -> this.InferArgument scope e |> ignore; true))
+        | _ -> false
 
     /// The name of an interface, as in `Damageable.damage(&player, 5)`.
     member private _.IsInterface scope (e: Expr) =

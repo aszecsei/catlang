@@ -1,0 +1,26 @@
+import std.{print}
+import math.{Color, LinearColor}
+
+fn main() {
+    var bad = 0
+    for i in 0..256 {
+        let v = i as! u8
+        let color = Color { r: v, g: v, b: v, a: v }
+        if color.to_linear().to_srgb() != color { bad += 1 }
+    }
+    print(bad)                              //> 0
+
+    let paint = Color { r: 230, g: 41, b: 55 }
+    let lit = paint.to_linear() * LinearColor { r: 1.5, g: 1.5, b: 1.2 }
+    print(lit.to_srgb())                    //> Color { r: 255, g: 51, b: 60, a: 255 }
+    print((lit * 0.5).to_srgb() == (0.5 * lit).to_srgb())  //> true
+    print((lit * 0.5).to_srgb().a)          //> 128
+
+    let black = LinearColor { r: 0.0, g: 0.0, b: 0.0 }
+    let white = LinearColor { r: 1.0, g: 1.0, b: 1.0 }
+    print(black.lerp(white, 0.5).to_srgb()) //> Color { r: 188, g: 188, b: 188, a: 255 }
+    print((white + white).r)                //> 2.0
+    let odd = LinearColor { r: -1.0, g: 0.0 / (black.r + 0.0), b: 9.0 }
+    print(odd.to_srgb())                    //> Color { r: 0, g: 0, b: 255, a: 255 }
+    print(size_of<Color>())                 //> 4
+}

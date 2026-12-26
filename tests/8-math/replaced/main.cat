@@ -1,0 +1,10 @@
+// options: --lib math={dir}/libraries/geometry --lib shapes={dir}/libraries/shapes
+import std.{max, print}
+import math.{sides}
+import shapes.{area}
+
+fn main() {
+    print(sides())     //> 3
+    print(area(3))     //> 9
+    print(max(1, 2))   //> 2
+}

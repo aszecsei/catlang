@@ -30,6 +30,7 @@
     <EmbeddedResource Include="runtime/system.c" LogicalName="system.c" />
     <EmbeddedResource Include="runtime/core.cat" LogicalName="core.cat" />
     <Content Include="../std/**/*.cat" LinkBase="std" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../math/**/*.cat" LinkBase="math" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

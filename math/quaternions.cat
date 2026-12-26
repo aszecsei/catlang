@@ -1,0 +1,124 @@
+// Quaternions. docs/math.md describes them.
+
+import std
+import numbers.{Number, Signed, Float}
+import vectors.{Vec3, Vec4}
+
+@layout(c) struct Quat<T> { x: T, y: T, z: T, w: T }
+type Quatf = Quat<f32>
+
+implement<T: Equal> Equal for Quat<T>
+implement<T: Display> Display for Quat<T>
+implement<T: Signed + Default> Default for Quat<T> {
+    fn default() -> Quat<T> { Quat.identity() }
+}
+
+implement<T: Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T>> Mul<Quat<T>> for Quat<T> {
+    type Result = Quat<T>
+    fn mul(self, r: Quat<T>) -> Quat<T> {
+        Quat {
+            x: self.w * r.x + self.x * r.w + self.y * r.z - self.z * r.y
+            y: self.w * r.y - self.x * r.z + self.y * r.w + self.z * r.x
+            z: self.w * r.z + self.x * r.y - self.y * r.x + self.z * r.w
+            w: self.w * r.w - self.x * r.x - self.y * r.y - self.z * r.z
+        }
+    }
+}
+
+implement<T: Signed + Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T>> Mul<Vec3<T>> for Quat<T> {
+    type Result = Vec3<T>
+    fn mul(self, v: Vec3<T>) -> Vec3<T> {
+        // The same as q * v * q.inverse(), with fewer multiplications.
+        let axis = Vec3 { x: self.x, y: self.y, z: self.z }
+        let half = axis.cross(v)
+        let t = half + half
+        v + t * self.w + axis.cross(t)
+    }
+}
+
+implement<T: Signed + Default> Quat<T> {
+    fn identity() -> Quat<T> { Quat { x: T.default(), y: T.default(), z: T.default(), w: T.one() } }
+}
+
+implement<T: Neg<Result = T>> Quat<T> {
+    fn inverse(self) -> Quat<T> { Quat { x: -self.x, y: -self.y, z: -self.z, w: self.w } }
+}
+
+implement<T: Number + Signed + Float + Default + Equal + Comparable + Neg<Result = T> +
+    Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T> + Div<T, Result = T>> Quat<T> {
+    /// `axis` must have the length 1.
+    fn from_axis_angle(axis: Vec3<T>, angle: T) -> Quat<T> {
+        let half = angle * T.from_f32(0.5)
+        let v = axis * T.sine(half)
+        Quat { x: v.x, y: v.y, z: v.z, w: T.cosine(half) }
+    }
+
+    /// Both directions must have the length 1.
+    fn from_to(a: Vec3<T>, b: Vec3<T>) -> Quat<T> {
+        let sum = a + b
+        if sum.length_squared() < T.from_f32(0.00000001) {
+            // The directions are opposite. Any axis at a right angle to them is right.
+            let zero = T.default()
+            let other = if T.magnitude(a.x) < T.from_f32(0.5) {
+                Vec3 { x: T.one(), y: zero, z: zero }
+            } else {
+                Vec3 { x: zero, y: T.one(), z: zero }
+            }
+            let axis = a.cross(other).normalize()
+            return Quat { x: axis.x, y: axis.y, z: axis.z, w: zero }
+        }
+        let half = sum.normalize()
+        let v = a.cross(half)
+        Quat { x: v.x, y: v.y, z: v.z, w: a.dot(half) }
+    }
+
+    /// The roll is applied first, then the pitch, and then the yaw.
+    fn from_angles(yaw: T, pitch: T, roll: T) -> Quat<T> {
+        let around_y = Quat.from_axis_angle(Vec3.up(), yaw)
+        let around_x = Quat.from_axis_angle(Vec3.right(), pitch)
+        let around_z = Quat.from_axis_angle(Vec3.back(), roll)
+        around_y * around_x * around_z
+    }
+
+    /// The yaw, the pitch, and the roll.
+    fn to_angles(self) -> (T, T, T) {
+        let x = self * Vec3.right()
+        let y = self * Vec3.up()
+        let z = self * Vec3.back()
+        let pitch = T.arcsine(std.clamp(-z.y, T.minus_one(), T.one()))
+
+        // The rotation looks straight up or down, so yaw and roll turn around the same line.
+        if T.magnitude(z.y) > T.from_f32(0.999999) { return (T.angle_of(-x.z, x.x), pitch, T.default()) }
+        (T.angle_of(z.x, z.z), pitch, T.angle_of(x.y, y.y))
+    }
+
+    fn normalize(self) -> Quat<T> {
+        match self.components().try_normalize() {
+            case .Some(v) => Quat { x: v.x, y: v.y, z: v.z, w: v.w }
+            case .None => Quat.identity()
+        }
+    }
+
+    fn slerp(self, other: Quat<T>, t: T) -> Quat<T> {
+        let a = self.components()
+        let b = other.components()
+        let zero = T.default()
+        let cosine = a.dot(b)
+
+        // Both `other` and its negation are the same rotation, but only one of them is the shorter way.
+        let (b, cosine) = if cosine < zero { (-b, -cosine) } else { (b, cosine) }
+
+        // The angle of rotations that are almost equal is too small to divide by its sine.
+        let v = if cosine > T.from_f32(0.9995) {
+            a.lerp(b, t).normalize()
+        } else {
+            let angle = T.arccosine(cosine)
+            (a * T.sine((T.one() - t) * angle) + b * T.sine(t * angle)) / T.sine(angle)
+        }
+        Quat { x: v.x, y: v.y, z: v.z, w: v.w }
+    }
+}
+
+implement<T> Quat<T> {
+    private fn components(self) -> Vec4<T> { Vec4 { x: self.x, y: self.y, z: self.z, w: self.w } }
+}

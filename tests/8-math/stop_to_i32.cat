@@ -1,0 +1,6 @@
+import math.{Vec2}
+
+fn main() {
+    let far = Vec2 { x: 1.0, y: 3000000000.0 }
+    _ = far.to_i32()  // stops: the value does not fit in i32
+}

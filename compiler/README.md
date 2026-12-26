@@ -60,6 +60,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `runtime/runtime.c` | C code that is part of every program, including the heap |
 | `runtime/system.c` | files, time, arguments, and threads, for programs that use these parts of the standard library |
 | `../std/` | the standard library, which the build copies next to the compiler. `index.cat` exports what the other files declare |
+| `../math/` | the math library, which the build copies in the same way |
 
 ## Tests
 

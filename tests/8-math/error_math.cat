@@ -1,0 +1,15 @@
+import math.{Color, LinearColor, Mat3, Mat4, Vec2, Vec2i, Vec3, Vec4}
+
+fn main() {
+    let tile: Vec2i = Vec2 { x: 1, y: 2 }
+    _ = tile.length()                   // error: length
+    _ = tile + Vec2 { x: 1.0, y: 2.0 }  // error: expected
+    let m = Mat4.from_scale(Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    let v = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    _ = m * v                           // error: accepts
+    _ = v.extend(1.0) * m               // error: accepts
+    _ = v < v                           // error: no order
+    let red = Color { r: 255, g: 0, b: 0 }
+    _ = red * 0.5                       // error: does not apply to Color
+    let up = Vec3.up()                  // error: not known here
+}

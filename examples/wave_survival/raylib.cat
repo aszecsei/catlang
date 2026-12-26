@@ -1,5 +1,5 @@
 import std.{c, platform}
-import vec2.{Vec2}
+import math.{Vec2f}
 
 @layout(c)
 struct Color { r: u8, g: u8, b: u8, a: u8 = 255 }
@@ -26,6 +26,6 @@ extern "C" {
     fn BeginDrawing()
     fn EndDrawing()
     fn ClearBackground(color: Color)
-    fn DrawCircleV(center: Vec2, radius: f32, color: Color)
+    fn DrawCircleV(center: Vec2f, radius: f32, color: Color)
     fn DrawText(text: *const u8, x: c.int, y: c.int, size: c.int, color: Color)
 }

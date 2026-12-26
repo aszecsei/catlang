@@ -1,6 +1,6 @@
 import std.{Handle, HashMap, List, Pool, Random}
 import entities.{Enemy, EnemyKind, HEIGHT, Missile, Player, WIDTH}
-import vec2.{Vec2}
+import math.{Vec2, Vec2f}
 import waves.{Wave}
 
 let RELOAD_TIME = 0.35
@@ -115,14 +115,14 @@ implement World {
         *self.kills.get_or_add(enemy.kind, 0) += 1
     }
 
-    private fn nearest_enemy(self: *const Self, from: Vec2) -> ?Handle<Enemy> {
+    private fn nearest_enemy(self: *const Self, from: Vec2f) -> ?Handle<Enemy> {
         let (nearest, _) = self.enemies.entries()
             .min_by(((_, enemy)) => (enemy.position - from).length())?
         nearest
     }
 }
 
-private fn random_edge(rng: *Random) -> Vec2 {
+private fn random_edge(rng: *Random) -> Vec2f {
     let x = rng.float() * f32(WIDTH)
     let y = rng.float() * f32(HEIGHT)
     match rng.range(0..4) {
