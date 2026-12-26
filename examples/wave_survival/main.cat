@@ -1,7 +1,7 @@
 import std.{Instant, IoError, Random, StringBuilder, Thread, args, print}
 import entities.{HEIGHT, WIDTH}
+import math.{Color}
 import raylib
-import raylib.{Color}
 import waves.{Progress, WaveError, load_waves}
 import world.{World}
 

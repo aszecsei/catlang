@@ -1,8 +1,8 @@
 import std.{Arena, IoError, print}
 import entities.{Drawable, WIDTH, HEIGHT, draw_all}
 import level.{Level, LevelError, load_level}
+import math.{Color}
 import raylib
-import raylib.{Color}
 
 let INK = Color { r: 30, g: 30, b: 40 }
 let PAPER = Color { r: 245, g: 240, b: 230 }

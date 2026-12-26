@@ -1,8 +1,5 @@
 import std.{c, platform}
-import math.{Vec2f}
-
-@layout(c)
-struct Color { r: u8, g: u8, b: u8, a: u8 = 255 }
+import math.{Color, Vec2f}
 
 let KEY_RIGHT: c.int = 262
 let KEY_LEFT: c.int = 263

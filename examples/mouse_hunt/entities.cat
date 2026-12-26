@@ -1,6 +1,5 @@
 import raylib
-import raylib.{Color}
-import math.{Vec2, Vec2f}
+import math.{Color, Vec2, Vec2f}
 
 let WIDTH = 800
 let HEIGHT = 600
