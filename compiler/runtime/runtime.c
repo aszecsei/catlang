@@ -334,7 +334,8 @@ static void cat_start_heap(void) {
 #endif
 }
 
-static void cat_report_leaks(void) {
+/* Whether there are leaks. */
+static bool cat_report_leaks(void) {
     cat_core_before_stop();
     enum { MOST = 20 };
     struct { const char *where; size_t count, size; } places[MOST];
@@ -366,6 +367,7 @@ static void cat_report_leaks(void) {
                 (unsigned long long)places[i].count, places[i].count == 1 ? "allocation" : "allocations",
                 (unsigned long long)places[i].size);
     if (others) fprintf(stderr, "leaked: %llu allocations in other places\n", (unsigned long long)others);
+    return count > 0;
 }
 
 #endif

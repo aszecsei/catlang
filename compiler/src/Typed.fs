@@ -546,7 +546,9 @@ type TypedProgram =
       /// The names in `@link` that the program needs.
       Libraries: string list
       /// Runs the program. Its value is the exit code, or `()`.
-      Main: TypedExpr }
+      Main: TypedExpr
+      /// The tests to run instead, by their names. The value of each is the same as the one of `Main`.
+      Tests: (string * TypedExpr) list option }
 
 let typed kind t pos : TypedExpr = { Kind = kind; Type = t; Pos = pos }
 

@@ -1,0 +1,14 @@
+// options: --libraries {dir}/libraries.json
+import std.{print}
+import physics
+import bobs
+import bobs.waves
+import math
+
+// Each package has its own names: `noise` in `physics` is another library than `bobs`.
+fn main() {
+    print(physics.describe())  //> physics with the noise of Ann and math of its own
+    print(bobs.name())  //> Bob
+    print(waves.height())  //> 3
+    print(math.Vec2f { x: 1.0, y: 2.0 }.x)  //> 1.0
+}

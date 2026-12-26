@@ -371,7 +371,7 @@ let private mainFunction = Regex(@"^[ \t]*fn\s+main\s*\(", RegexOptions.Multilin
 let private platforms = [ "windows"; "linux"; "macos" ]
 
 /// `isCancelled` tells whether the editor cancelled something, by the number of a request or the name of a progress.
-type private Server(options: Checker.Options, platform: string, libraries: (string * string) list, output: Stream, isCancelled: string -> bool) =
+type private Server(options: Checker.Options, platform: string, libraries: Modules.Libraries, output: Stream, isCancelled: string -> bool) =
     let documents = Dictionary<string, Document>(comparer)
     let programs = Dictionary<Modules.Target, Known>()
     /// The files for which the editor shows mistakes.
@@ -643,7 +643,7 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
         let keyword word = item word 14 3 word false []
 
         if characterBefore 1 = '@' then
-            array [ for name in [ "align"; "inline"; "layout"; "link"; "noinline"; "only"; "shared" ] do item name 14 0 name false [] ]
+            array [ for name in [ "align"; "inline"; "layout"; "link"; "noinline"; "only"; "shared"; "test" ] do item name 14 0 name false [] ]
         elif isNumber || (wasTyped && characterBefore 2 = '.') || (first < offset && Char.IsDigit src[first]) then
             array []
         else
@@ -826,7 +826,7 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
     let folderOf target =
         match target with
         | Modules.LibraryAt folder -> folder
-        | Modules.ProgramAt path -> if Directory.Exists path then path else Path.GetDirectoryName path
+        | Modules.ProgramAt path | Modules.TestsAt(path, _) -> if Directory.Exists path then path else Path.GetDirectoryName path
 
     /// Whether a file is in a folder or in one below it.
     let isInside (folder: string) (path: string) = (keyOf path).StartsWith(keyOf folder + string Path.DirectorySeparatorChar)
@@ -958,7 +958,7 @@ type private Server(options: Checker.Options, platform: string, libraries: (stri
         match targetOf path with
         | Modules.LibraryAt folder ->
             let name = Path.GetFileName folder
-            let given = libraries |> List.tryFind (fun (other, _) -> other = name) |> Option.map snd
+            let given = libraries.All |> List.tryFind (fun l -> l.Name = name) |> Option.map _.Folder
             let used = given |> Option.defaultValue (Path.Combine(AppContext.BaseDirectory, name))
             if (name = "std" || name = "math") && keyOf used <> keyOf folder then Some name else None
         | _ -> None

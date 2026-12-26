@@ -442,6 +442,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let cStructs = HashSet<int>()
     /// Every `@link`, with the number of its `extern` block.
     let links = ResizeArray<int * Annotation>()
+    /// The names of the functions with `@test`.
+    let tested = ResizeArray<Name>()
     /// The functions with `@inline` or `@noinline`.
     let mutable annotatedInline = Map.empty<Name, bool>
     /// The functions with `@shared`, and the ones inside them.
@@ -5578,7 +5580,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         for i, a in List.indexed annotations do
             let name = a.Name.Text
 
-            if not (List.contains name [ "inline"; "noinline"; "shared"; "layout"; "align"; "link"; "only" ]) then
+            if not (List.contains name [ "inline"; "noinline"; "shared"; "layout"; "align"; "link"; "only"; "test" ]) then
                 fail a.Name.Pos $"there is no annotation `@{name}`"
 
             if not (List.contains name allowed) then
@@ -5588,6 +5590,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | "link" -> "an `extern` block"
                     // `Modules` handles the ones on declarations.
                     | "only" -> "a declaration of a module"
+                    | "test" -> "a function of a module"
                     | _ -> "a function"
 
                 fail a.Name.Pos $"`@{name}` is for {place}, not for {what}"
@@ -5601,8 +5604,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ -> ()
 
             match name, a.Args with
-            | ("inline" | "noinline" | "shared"), [] -> ()
-            | ("inline" | "noinline" | "shared"), _ -> fail a.Name.Pos $"`@{name}` has no arguments"
+            | ("inline" | "noinline" | "shared" | "test"), [] -> ()
+            | ("inline" | "noinline" | "shared" | "test"), _ -> fail a.Name.Pos $"`@{name}` has no arguments"
             | "layout", [ "c" ] -> ()
             | "layout", _ -> fail a.Name.Pos "the only layout is `@layout(c)`"
             | "align", [ n ] when (match System.Int64.TryParse n with | true, n -> n > 0L && n <= 65536L && System.Int64.IsPow2 n | _ -> false) -> ()
@@ -5635,7 +5638,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     member private this.DeclareName isCore (item: Item) =
         match item.Declaration with
-        | FunctionItem f -> this.FunctionAnnotations f item.Annotations
+        | FunctionItem f ->
+            let tests, others = item.Annotations |> List.partition (fun a -> a.Name.Text = "test")
+            this.Annotations "this declaration" [ "test" ] tests
+            this.FunctionAnnotations f others
+
+            if not tests.IsEmpty then
+                if not f.TypeParams.IsEmpty then fail f.Name.Pos "a test has no type parameters"
+                if not f.Parameters.IsEmpty then fail f.Name.Pos "a test has no parameters"
+                tested.Add f.Name
         | Struct _ -> this.Annotations "this declaration" [ "layout"; "align" ] item.Annotations
         // `extern "C" fn f() { ... }`
         | Extern(_, [ FunctionMember([], false, ({ Body = Some _ } as f)) ]) -> this.FunctionAnnotations f item.Annotations
@@ -6208,40 +6219,53 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 [ for f in cFunctions do
                       if f.Body.IsSome then (this.FunctionsNamed f.Name.Text |> List.find (fun info -> info.Body.IsWritten)).Id ]
 
+            /// A call of `main` or of a test, whose value is the exit code or `()`.
+            let startOf (f: FunctionInfo) what =
+                let pos = f.Name.Pos
+                let run = typed (CallFunction(f.Id, [], [])) (defaultArg f.Result NeverType) pos
+
+                match f.Result with
+                | Some(Outcome((UnitType | NeverType) as t, error)) ->
+                    if not (isBuiltIn "Display" error) then
+                        report (Failed { Pos = pos; Message = $"{what} can fail with {typeName error}, which does not implement `Display`" })
+
+                    let finish = (this.FunctionsNamed "core_finish").Head
+                    typed (CallFunction(finish.Id, [ t; error ], [ run ])) i32Type pos
+                | Some(UnitType | NeverType) | None -> run
+                | Some t ->
+                    report (Failed { Pos = pos; Message = $"{what} returns {typeName t}, but it must return nothing or a Result<(), E>" })
+                    run
+
+            // Every program checks its tests, also if it does not run them.
+            let tests =
+                [ if reported.IsNone then
+                      for name in tested do
+                          match this.FunctionsNamed name.Text |> List.tryFind (fun f -> f.Name.Pos = name.Pos) with
+                          | Some f -> name, startOf f $"the test `{f.Name.Text}`"
+                          | None -> () ]
+
+            let testsToRun =
+                program.Tests |> Option.map (fun wanted ->
+                    tests |> List.filter (fun (name, _) -> List.contains name wanted) |> List.map (fun (name, test) -> Modules.testName name.Text, test))
+
             let finish start =
                 if errors.Count > 0 then
                     failed ()
                 else
                     try
-                        instances.Program(globals, layouts, forC (), List.ofSeq libraries, start) |> Result.mapError List.singleton
+                        instances.Program(globals, layouts, forC (), List.ofSeq libraries, start, testsToRun) |> Result.mapError List.singleton
                     with Failed d ->
                         Error [ d ]
 
             match functions.TryGetValue mainName with
             // The declarations have mistakes, and only the symbols were still missing.
             | _ when reported.IsSome -> failed ()
+            | _ when program.Tests.IsSome -> finish (unitAt 0)
             | false, _ when program.IsLibrary -> finish (unitAt 0)
             | false, _ -> failed ()
             | _ ->
 
-            let main = (this.FunctionsNamed mainName).Head
-            let pos = main.Name.Pos
-            let run = typed (CallFunction(main.Id, [], [])) (defaultArg main.Result NeverType) pos
-
-            let start =
-                match main.Result with
-                | Some(Outcome((UnitType | NeverType) as t, error)) ->
-                    if not (isBuiltIn "Display" error) then
-                        report (Failed { Pos = pos; Message = $"`main` can fail with {typeName error}, which does not implement `Display`" })
-
-                    let finish = (this.FunctionsNamed "core_finish").Head
-                    typed (CallFunction(finish.Id, [ t; error ], [ run ])) i32Type pos
-                | Some(UnitType | NeverType) | None -> run
-                | Some t ->
-                    report (Failed { Pos = pos; Message = $"`main` returns {typeName t}, but it must return nothing or a Result<(), E>" })
-                    run
-
-            finish start
+            finish (startOf (this.FunctionsNamed mainName).Head "`main`")
 
 /// `coreItems` are the declarations of `core.cat`. `lineOf` describes the line of the second position, for a message about the
 /// first one. `warnings` receives what is not a mistake, but might not be what the programmer means.

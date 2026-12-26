@@ -8,6 +8,7 @@ Usage: python tools/test_tools.py [--all]
 """
 import contextlib
 import io
+import json
 import os
 import re
 import subprocess
@@ -17,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import install
-from lsp_client import CATC, ROOT
+from lsp_client import CATC, ROOT, Client
 
 IS_WINDOWS = os.name == "nt"
 SUFFIX = ".exe" if IS_WINDOWS else ""
@@ -67,6 +68,76 @@ def test_command_line(folder):
     (game / "main.cat").write_text('@link("missing_cat", if: false)\nextern "C" { fn missing_cat() }\nfn main() { missing_cat() }\n', encoding="utf-8")
     code, _, err = catc("build", ".", folder=game)
     check("a missing function", (code, err.count(message)), (1, 0))
+
+
+def test_tests(folder):
+    """What a program of tests says, and its exit codes. Tools that run tests depend on both."""
+    (folder / "caves.cat").write_text("""
+@test
+fn leaks() {
+    let a: dyn Allocator = default()
+    let _ = a.create(5)
+}
+@test
+fn stops() { panic("a stone fell") }
+@test
+fn fails() -> Result<(), string> { return .Err("too dark") }
+@test
+fn passes() {}
+@test
+fn höhle() {}
+""", encoding="utf-8")
+    code, out, err = catc("build", "caves.cat", "--tests", "-o", "caves" + SUFFIX, folder=folder)
+    check("build tests", (code, out, err), (0, "", ""))
+    run = lambda *args: catc(*args, folder=folder, program=(str(folder / ("caves" + SUFFIX)),))
+    check("the list of tests", run(), (0, "".join(f"caves.{name}\n" for name in ("leaks", "stops", "fails", "passes", "höhle")), ""))
+    check("a test that passes", run("caves.passes"), (0, "", ""))
+    check("a test with a letter outside ASCII", run("caves.höhle"), (0, "", ""))
+    check("a test that fails", run("caves.fails"), (1, "", "too dark\n"))
+    code, _, err = run("caves.stops")
+    check("a test that stops", (code, "stopped: a stone fell" in err), (2, True))
+    code, _, err = run("caves.leaks")
+    check("a test that leaks", (code, "caves.cat:5: leaked: 1 allocation" in err), (1, True))
+    check("a missing test", run("caves.none"), (1, "", "there is no test caves.none\n"))
+
+
+def test_libraries(folder):
+    (folder / "main.cat").write_text("fn main() {}\n", encoding="utf-8")
+    (folder / "noise").mkdir()
+    noise = '"noise": {"folder": "noise"}'
+
+    for what, text, message in (
+        ("text that is not JSON", "{", "does not describe libraries in the way that compiler/README.md shows"),
+        ("a list", "[]", "does not describe libraries in the way that compiler/README.md shows"),
+        ("no libraries", "{}", "does not describe libraries in the way that compiler/README.md shows"),
+        ("no folder", '{"libraries": {"a": {}}}', "does not describe libraries in the way that compiler/README.md shows"),
+        ("a missing folder", '{"libraries": {"a": {"folder": "none"}}}', "for the library a"),
+        ("an unknown library", '{"program": {"a": "b"}, "libraries": {%s}}' % noise, "there is no library b"),
+        ("std", '{"program": {"std": "noise"}, "libraries": {%s}}' % noise, "`std` cannot be another library"),
+        ("math", '{"libraries": {"math": {"folder": "noise"}}}', "`math` is the name of a library of the compiler"),
+    ):
+        (folder / "libraries.json").write_text(text, encoding="utf-8")
+        code, _, err = catc("check", "main.cat", "--libraries", "libraries.json", folder=folder)
+        check(f"--libraries with {what}", (code, message in err and err.count("\n") == 1 or err), (1, True))
+
+    (folder / "libraries.json").write_text('{"program": {"sound": "noise"}, "libraries": {%s}}' % noise, encoding="utf-8")
+    check("--libraries", catc("check", "main.cat", "--libraries", "libraries.json", folder=folder), (0, "", ""))
+    code, _, err = catc("check", "main.cat", "--libraries", "libraries.json", "--lib", "a=noise", folder=folder)
+    check("--libraries and --lib", (code, "cannot be used twice or with --lib" in err), (1, True))
+    check("--tests-of", catc("check", "main.cat", "--tests-of", "a", folder=folder), (1, "", "there is no library a for --tests-of\n"))
+
+    # The editor offers the name that the program uses, and not the one of the library.
+    (folder / "noise" / "index.cat").write_text("fn hiss() {}\n", encoding="utf-8")
+    text = "fn main() { his }\n"
+    (folder / "main.cat").write_text(text, encoding="utf-8")
+    client = Client(folder, "--libraries", str(folder / "libraries.json"))
+    uri = (folder / "main.cat").as_uri()
+    client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "catlang", "version": 1, "text": text}})
+    answer = client.request("textDocument/completion", {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 15}})
+    offers = [json.dumps(item) for item in (answer["items"] if isinstance(answer, dict) else answer) if item["label"].startswith("hiss")]
+    check("completion with a name of its own", (len(offers), any("sound" in o and "noise" not in o for o in offers) or offers), (1, True))
+    client.process.kill()
+    client.process.wait()
 
 
 def test_readme(folder):
@@ -157,11 +228,12 @@ def stand_ins(folder):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="catlang-tools-", ignore_cleanup_errors=True) as temporary:
-        first, second, third = (Path(temporary).resolve() / name for name in "abc")
-        for folder in (first, second, third):
+        first, second, third, fourth, fifth = (Path(temporary).resolve() / name for name in "abcde")
+        for folder in (first, second, third, fourth, fifth):
             folder.mkdir()
         with stand_ins(second), ThreadPoolExecutor() as pool:
-            jobs = [pool.submit(test_command_line, first), pool.submit(test_readme, third), pool.submit(test_install, second, "--all" in sys.argv)]
+            jobs = [pool.submit(test_command_line, first), pool.submit(test_readme, third), pool.submit(test_tests, fourth), pool.submit(test_libraries, fifth),
+                    pool.submit(test_install, second, "--all" in sys.argv)]
             for job in jobs:
                 job.result()
     print("\n".join(failures))

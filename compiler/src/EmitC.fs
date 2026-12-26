@@ -1285,10 +1285,36 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
         nested (fun () ->
             line "cat_start(argument_count, arguments);"
-            waiting <- []
-            let result = this.Expr program.Main
-            if not isRelease then line "cat_report_leaks();"
-            line (if result = "" then "return 0;" else $"return {result};"))
+
+            match program.Tests with
+            | None ->
+                waiting <- []
+                let result = this.Expr program.Main
+                if not isRelease then line "cat_report_leaks();"
+                line (if result = "" then "return 0;" else $"return {result};")
+            | Some tests ->
+                // The arguments of `main` are not UTF-8 on Windows.
+                line "const char *wanted = (const char *)cat_sys_argument(1);"
+                line "if (!wanted) {"
+                nested (fun () ->
+                    for name, _ in tests do line $"puts(\"{name}\");"
+                    line "return 0;")
+                line "}"
+
+                for name, test in tests do
+                    line $"if (strcmp(wanted, \"{name}\") == 0) {{"
+
+                    nested (fun () ->
+                        waiting <- []
+                        let result = this.Expr test
+                        line (if result = "" then "int32_t code = 0;" else $"int32_t code = {result};")
+                        if not isRelease then line "if (cat_report_leaks() && code == 0) code = 1;"
+                        line "return code;")
+
+                    line "}"
+
+                line "fprintf(stderr, \"there is no test %s\\n\", wanted);"
+                line "return 1;")
 
         line "}"
 

@@ -1,0 +1,6 @@
+import std.{print}
+
+@test
+fn never_runs() { panic("a normal program does not run its tests") }
+
+fn main() { print("main") }  //> main

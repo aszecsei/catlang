@@ -1,0 +1,5 @@
+// options: --libraries {dir}/libraries.json
+import physics
+import noise  // error: There is a library `noise`, but the program does not list it
+
+fn main() { physics.step() }

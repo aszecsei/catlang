@@ -1,0 +1,11 @@
+// Help for tests, which are functions with `@test`.
+
+import text.{StringBuilder}
+
+/// Stops the program if the values differ, and shows both.
+fn equal<T: Equal + Display>(actual: T, expected: T) {
+    if actual == expected { return }
+    var message = StringBuilder.init()
+    f"expected {expected}, but got {actual}".display(&message)
+    panic(message.text())
+}

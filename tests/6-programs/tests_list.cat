@@ -1,0 +1,23 @@
+// options: --tests
+//> tests_list.plain
+//> tests_list.tests.nested
+import std.{print}
+
+@test
+fn plain() { assert(double(1) == 2, "double") }
+
+private fn double(n: i32) -> i32 { n * 2 }
+
+module tests {
+    @test
+    fn nested() { assert(double(2) == 4, "double") }
+
+    fn helper() {}
+}
+
+@only(if: false)
+@test
+fn on_no_platform() {}
+
+// It is not needed for tests, but still checked.
+fn main() { print("main does not run") }

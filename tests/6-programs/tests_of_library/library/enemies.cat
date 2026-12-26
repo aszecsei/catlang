@@ -1,0 +1,7 @@
+// No other module imports this one.
+private fn enemies_in(wave: i32) -> i32 { 3 + wave * 2 }
+
+module tests {
+    @test
+    fn grows() { assert(enemies_in(5) > enemies_in(4), "wave 5 should be larger") }
+}

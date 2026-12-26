@@ -1,0 +1,10 @@
+// options: --tests -- tests_run.second
+import std.{print}
+
+@test
+fn first() { print("first") }
+
+@test @noinline
+private fn second() -> Result<(), string> {
+    print("second")  //> second
+}

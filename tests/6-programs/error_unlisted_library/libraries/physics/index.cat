@@ -1,0 +1,3 @@
+import noise  // error: There is a library `noise`, but the library `physics` does not list it
+
+fn step() {}

@@ -1,0 +1,9 @@
+// options: --tests -- tests_equal.counts
+import std.testing.{equal}
+
+@test
+fn counts() {
+    equal("a", "a")
+    equal(2.5, 2.5)
+    equal([1, 2].len(), 3)  // stops: expected 3, but got 2
+}

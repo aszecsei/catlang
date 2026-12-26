@@ -29,7 +29,35 @@ The first line of the C code names the libraries to link. `--platform` takes any
 
 A debug build, which is the default, detects memory that is used after it was freed, and memory that is never freed. Its messages name the lines that allocated and freed the memory. `--release` leaves these checks out.
 
-`catc --help` lists its other commands and options, and `catc --version` shows its version with the commit that it was built from. Projects and packages are not its job: a separate program will handle them, so `catc` gets everything on its command line. The environment variable `CATC_CLANG` selects a different Clang.
+`catc --help` lists its other commands and options, and `catc --version` shows its version with the commit that it was built from. Projects and packages are not its job: a separate program, [`purr`](../docs/packages.md), will handle them, so `catc` gets everything on its command line. The environment variable `CATC_CLANG` selects a different Clang.
+
+### Tests in a program
+
+`--tests` makes a program that runs the functions with `@test` instead of `main`:
+
+```text
+catc run waves.cat --tests                                  lists the tests, one in each line
+catc run waves.cat --tests -- waves.later_waves_are_larger  runs one test
+```
+
+Each start runs one test, so that a test cannot affect the others. The exit code is 0 if the test passed, 2 if a failed check stopped it, and 1 if it returned a failure or leaked memory. `--tests-of physics` adds the tests in all modules of the library `physics`, also of those that nothing imports.
+
+### Libraries with separate names
+
+A library from `--lib` can be imported everywhere, under one name. `--libraries file.json` provides all libraries and says which ones each of them can import:
+
+```json
+{
+    "program": { "physics": "physics", "bob_noise": "noise_2" },
+    "libraries": {
+        "physics": { "folder": "path/to/physics", "imports": { "noise": "noise" } },
+        "noise": { "folder": "path/to/ann/noise" },
+        "noise_2": { "folder": "path/to/bob/noise" }
+    }
+}
+```
+
+`program` and `imports` contain the name in an `import`, and the name of the library in this file. The second one is also the name in messages. It cannot be `std` or `math`, but a name in an `import` can be `math`. Folders are relative to the file. `std` and `math` can always be imported.
 
 ## Stages
 

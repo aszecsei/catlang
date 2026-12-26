@@ -1,0 +1,9 @@
+struct Silent {}
+
+@test
+fn number() -> i32 { 1 }  // error: the test `number` returns i32, but it must return nothing or a Result<(), E>
+
+@test
+fn silent() -> Result<(), Silent> { .Ok(()) }  // error: the test `silent` can fail with Silent, which does not implement `Display`
+
+fn main() {}

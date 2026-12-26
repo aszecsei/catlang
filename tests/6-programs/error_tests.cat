@@ -1,0 +1,20 @@
+struct Thing { x: i32 }
+
+@test
+fn with_parameter(x: i32) {}  // error: a test has no parameters
+
+@test
+fn generic<T>() {}  // error: a test has no type parameters
+
+@test(1)  // error: `@test` has no arguments
+fn with_argument() {}
+
+@test  // error: `@test` is for a function of a module, not for this declaration
+struct Other { x: i32 }
+
+implement Thing {
+    @test  // error: `@test` is for a function of a module, not for this declaration
+    fn method() {}
+}
+
+fn main() {}

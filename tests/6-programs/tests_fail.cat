@@ -1,0 +1,5 @@
+// options: --tests -- tests_fail.fails
+@test
+fn fails() -> Result<(), string> {
+    .Err("the level is missing")  // fails: the level is missing
+}

@@ -1,0 +1,7 @@
+{
+    "program": { "physics": "physics" },
+    "libraries": {
+        "physics": { "folder": "libraries/physics" },
+        "noise": { "folder": "libraries/noise" }
+    }
+}

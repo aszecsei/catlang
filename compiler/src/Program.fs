@@ -5,6 +5,8 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Reflection
+open System.Text.Json
+open System.Text.Json.Nodes
 open System.Text.RegularExpressions
 open CatLang.Syntax
 open CatLang.Analysis
@@ -27,7 +29,12 @@ commands:
 options:
   -o <file>          where `build` puts the program, or `emit-c` the C code
   --lib <name>=<folder>
-                     provide a library
+                     provide a library to the program and to all other libraries
+  --libraries <file> provide all libraries, and say what each of them can import. compiler/README.md describes the file
+  --tests            make a program of the functions with `@test`, without `main`. Its argument is the name of the test to run.
+                     Without one, it lists them
+  --tests-of <library>
+                     the same, also with the tests of a library
   -L <folder>        look for the C libraries of `@link` in a folder
   --platform <name>  the platform that `is_platform` compares with, for `check` and `emit-c` (default: this computer)
   --release          optimize the program, and leave out debug_assert
@@ -142,10 +149,10 @@ let private compileC (isRelease: bool) (names: string list) (folders: string lis
     finally
         File.Delete source
 
-let private compile command (arguments: string list) (path: string) (output: string option) platform libraries folders (options: Checker.Options) =
+let private compile command (arguments: string list) (path: string) target (output: string option) platform libraries folders (options: Checker.Options) =
     let coreItems = coreItems platform
 
-    match Modules.load coreItems platform path libraries readSource with
+    match Modules.load coreItems platform target libraries readSource with
     | Error(files, diagnostics) ->
         report files diagnostics
         1
@@ -174,6 +181,9 @@ let private compile command (arguments: string list) (path: string) (output: str
         report files diagnostics
         1
     | Ok(program, globals) ->
+        // A program of tests reads the name of a test with a function of system.c.
+        let program = if program.Tests.IsSome then { program with Libraries = List.distinct (systemPart :: program.Libraries) } else program
+
         let runtime =
             if List.contains systemPart program.Libraries then resource "runtime.c" + "\n" + resource "system.c"
             else resource "runtime.c"
@@ -218,31 +228,92 @@ let private (|Number|_|) (text: string) =
 
 let private (|PlatformName|_|) (text: string) = if Regex.IsMatch(text, "^[A-Za-z0-9_-]+$") then Some text else None
 
-let private (|Library|_|) (text: string) =
+let private (|LibraryFolder|_|) (text: string) =
     match text.IndexOf '=' with
     | i when i > 0 && i < text.Length - 1 -> Some(text.Substring(0, i), text.Substring(i + 1))
     | _ -> None
 
+/// Reads the file of `--libraries`, which says what each library can import. Folders are relative to the file.
+let private readLibraries (path: string) : Result<Modules.Libraries, string> =
+    try
+        let folder = Path.GetDirectoryName(Path.GetFullPath path)
+        let root = (JsonNode.Parse(File.ReadAllText path)).AsObject()
+
+        let names (node: JsonNode) =
+            if isNull node then Map.empty else node.AsObject() |> Seq.map (fun entry -> entry.Key, entry.Value.GetValue<string>()) |> Map.ofSeq
+
+        let all: Modules.Library list =
+            [ for entry in root["libraries"].AsObject() do
+                  { Name = entry.Key
+                    Folder = Path.GetFullPath(Path.Combine(folder, entry.Value["folder"].GetValue<string>()))
+                    Imports = Some(names entry.Value["imports"]) } ]
+
+        let ofProgram = names root["program"]
+        let known = all |> List.map _.Name |> set
+        let used = ofProgram :: (all |> List.map (fun l -> defaultArg l.Imports Map.empty))
+
+        let mistake =
+            [ for l in all do
+                  if l.Name = "std" || l.Name = "math" then $"`{l.Name}` is the name of a library of the compiler"
+                  if not (Directory.Exists l.Folder) then $"there is no folder {l.Folder} for the library {l.Name}"
+              for imports in used do
+                  for KeyValue(name, library) in imports do
+                      if name = "std" then "`std` cannot be another library"
+                      if not (known.Contains library) then $"there is no library {library}" ]
+            |> List.tryHead
+
+        match mistake with
+        | Some mistake -> Error $"{path}: {mistake}"
+        | None -> Ok { All = all; OfProgram = Some ofProgram }
+    with
+    | :? IOException | :? UnauthorizedAccessException as e -> Error e.Message
+    | :? JsonException | :? InvalidOperationException | :? NullReferenceException | :? FormatException ->
+        Error $"{path} does not describe libraries in the way that compiler/README.md shows"
+
+/// What the command line says after the command.
+type private Arguments =
+    { Files: string list
+      Output: string option
+      Platform: string
+      Libraries: Modules.Libraries
+      /// Where to look for C libraries.
+      Folders: string list
+      HasTests: bool
+      /// The library whose tests run as well.
+      TestedLibrary: string option
+      Options: Checker.Options }
+
+let rec private read (a: Arguments) (args: string list) : Result<Arguments, string> =
+    let hasFile = a.Libraries.OfProgram.IsSome
+
+    match args with
+    | [] ->
+        match a.TestedLibrary with
+        | Some name when a.Libraries.All |> List.exists (fun l -> l.Name = name) |> not -> Error $"there is no library {name} for --tests-of"
+        | _ -> Ok { a with Files = List.rev a.Files; Folders = List.rev a.Folders }
+    | "-o" :: file :: rest -> read { a with Output = Some file } rest
+    | ("--lib" | "--libraries") :: _ :: _ when hasFile -> Error "--libraries describes all libraries, so it cannot be used twice or with --lib"
+    | "--lib" :: LibraryFolder(name, folder) :: rest ->
+        if not (Directory.Exists folder) then Error $"there is no folder {folder} for the library {name}"
+        elif name = "std" || a.Libraries.All |> List.exists (fun l -> l.Name = name) then Error $"there are two libraries {name}"
+        else read { a with Libraries.All = a.Libraries.All @ [ { Name = name; Folder = folder; Imports = None } ] } rest
+    | "--lib" :: _ -> Error "--lib needs a name and a folder, as in --lib physics=path/to/physics"
+    | "--libraries" :: file :: rest ->
+        if not a.Libraries.All.IsEmpty then Error "--libraries describes all libraries, so it cannot be used twice or with --lib"
+        else readLibraries file |> Result.bind (fun libraries -> read { a with Libraries = libraries } rest)
+    | "-L" :: folder :: rest -> read { a with Folders = folder :: a.Folders } rest
+    | "--platform" :: PlatformName name :: rest -> read { a with Platform = name } rest
+    | "--platform" :: _ -> Error "--platform needs a name made of letters, digits, `_`, and `-`, as in --platform linux"
+    | "--release" :: rest -> read { a with Options.IsRelease = true } rest
+    | "--check-overflow" :: rest -> read { a with Options.CheckOverflow = true } rest
+    | "--evaluation-steps" :: Number steps :: rest -> read { a with Options.EvaluationSteps = steps } rest
+    | "--tests" :: rest -> read { a with HasTests = true } rest
+    | "--tests-of" :: library :: rest when not (library.StartsWith '-') -> read { a with HasTests = true; TestedLibrary = Some library } rest
+    | option :: _ when option.StartsWith '-' -> Error $"unknown option {option}"
+    | file :: rest -> read { a with Files = file :: a.Files } rest
+
 let private run (args: string[]) : int =
     let exists path = File.Exists path || Directory.Exists path
-    let rec read files output platform libraries folders (options: Checker.Options) args =
-        let next = read files output platform libraries folders
-        match args with
-        | [] -> Ok(List.rev files, output, platform, List.rev libraries, List.rev folders, options)
-        | "-o" :: file :: rest -> read files (Some file) platform libraries folders options rest
-        | "--lib" :: Library(name, folder) :: rest ->
-            if not (Directory.Exists folder) then Error $"there is no folder {folder} for the library {name}"
-            elif name = "std" || List.exists (fst >> (=) name) libraries then Error $"there are two libraries {name}"
-            else read files output platform ((name, folder) :: libraries) folders options rest
-        | "-L" :: folder :: rest -> read files output platform libraries (folder :: folders) options rest
-        | "--platform" :: PlatformName name :: rest -> read files output name libraries folders options rest
-        | "--platform" :: _ -> Error "--platform needs a name made of letters, digits, `_`, and `-`, as in --platform linux"
-        | "--lib" :: _ -> Error "--lib needs a name and a folder, as in --lib physics=path/to/physics"
-        | "--release" :: rest -> next { options with IsRelease = true } rest
-        | "--check-overflow" :: rest -> next { options with CheckOverflow = true } rest
-        | "--evaluation-steps" :: Number steps :: rest -> next { options with EvaluationSteps = steps } rest
-        | option :: _ when option.StartsWith '-' -> Error $"unknown option {option}"
-        | file :: rest -> read (file :: files) output platform libraries folders options rest
 
     let fail (message: string) =
         eprintfn $"{message}"
@@ -254,6 +325,16 @@ let private run (args: string[]) : int =
         | Some i -> Array.truncate i args, List.ofArray args[i + 1 ..]
         | None -> args, []
 
+    let start =
+        { Files = []
+          Output = None
+          Platform = thisPlatform
+          Libraries = { All = []; OfProgram = None }
+          Folders = []
+          HasTests = false
+          TestedLibrary = None
+          Options = { CheckOverflow = false; IsRelease = false; EvaluationSteps = 10_000_000L } }
+
     match List.ofArray args with
     | [ "--help" ] | [ "-h" ] ->
         printfn $"{usage}"
@@ -262,14 +343,19 @@ let private run (args: string[]) : int =
         printfn $"catc {version}"
         0
     | command :: rest ->
-        match command, read [] None thisPlatform [] [] { CheckOverflow = false; IsRelease = false; EvaluationSteps = 10_000_000L } rest with
-        | _, Error message -> fail message
-        | _, Ok(files, _, _, _, _, _) when files |> List.exists (exists >> not) -> fail $"there is no file {files |> List.find (exists >> not)}"
-        | "parse", Ok(files, _, _, _, _, _) when not files.IsEmpty && List.forall File.Exists files -> parseOnly files
-        | ("run" | "build"), Ok(_, _, platform, _, _, _) when platform <> thisPlatform ->
-            fail $"`{command}` makes a program for this computer, whose platform is `{thisPlatform}`. For `{platform}`, use `emit-c`, and the C compiler of that platform"
-        | ("run" | "build" | "check" | "emit-c"), Ok([ file ], output, platform, libraries, folders, options) -> compile command programArgs file output platform libraries folders options
-        | "lsp", Ok([], None, platform, libraries, _, options) -> Server.run options platform libraries
+        match read start rest with
+        | Error message -> fail message
+        | Ok a when a.Files |> List.exists (exists >> not) -> fail $"there is no file {a.Files |> List.find (exists >> not)}"
+        | Ok a ->
+
+        match command, a.Files with
+        | "parse", files when not files.IsEmpty && List.forall File.Exists files -> parseOnly files
+        | ("run" | "build"), _ when a.Platform <> thisPlatform ->
+            fail $"`{command}` makes a program for this computer, whose platform is `{thisPlatform}`. For `{a.Platform}`, use `emit-c`, and the C compiler of that platform"
+        | ("run" | "build" | "check" | "emit-c"), [ file ] ->
+            let target = if a.HasTests then Modules.TestsAt(file, a.TestedLibrary) else Modules.ProgramAt file
+            compile command programArgs file target a.Output a.Platform a.Libraries a.Folders a.Options
+        | "lsp", [] when a.Output.IsNone && not a.HasTests -> Server.run a.Options a.Platform a.Libraries
         | _ -> fail usage
     | [] -> fail usage
 

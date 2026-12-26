@@ -21,6 +21,9 @@ let shortName (name: string) = name.Substring(name.LastIndexOf separator + 1)
 /// The path of the module that a unique name belongs to. It is empty for the names of core.cat.
 let moduleOf (name: string) = name.Substring(0, max 0 (name.LastIndexOf separator))
 
+/// The name of a test for a user, such as `waves.tests.later_waves_are_larger`.
+let testName (name: string) = name.Replace(separator, '.')
+
 let private uniqueName = Regex(@$"([\w.]*){separator}(\w+)")
 
 /// Writes the names in a message as a program does. Only names that would look the same get the path of their module.
@@ -64,7 +67,23 @@ type Program =
       Main: string option
       /// Whether it can have no function `main`.
       IsLibrary: bool
+      /// The tests to run instead of `main`: the unique names of functions, with the positions of the names.
+      Tests: Name list option
       Symbols: Recorder }
+
+/// A library that is given to the compiler.
+type Library =
+    { /// No other library has this name. It is the start of the paths of its modules.
+      Name: string
+      Folder: string
+      /// The libraries that it can import: their names in an `import`, and their own names. Without it, it can import all of
+      /// them. The libraries next to the compiler do not have to be listed.
+      Imports: Map<string, string> option }
+
+type Libraries =
+    { All: Library list
+      /// The same as `Imports`, for the program.
+      OfProgram: Map<string, string> option }
 
 /// Where the modules of a program or of a library are.
 type private Root = { Folder: string; Library: string option }
@@ -101,6 +120,7 @@ let private fail pos message : 'a = raise (Failed { Pos = pos; Message = message
 type private Env = { Module: Module; TypeParams: Set<string>; Locals: Set<string> }
 
 let private isOnly (a: Annotation) = a.Name.Text = "only"
+let private isTest (a: Annotation) = a.Name.Text = "test"
 
 /// The name of a module, from the name of its file without `.cat`, or of its folder. It is missing if the file is for another
 /// platform, as in `window.linux`.
@@ -174,7 +194,7 @@ let rec namesIn (p: Pattern) =
     | ShortVariantPattern(_, p) | PathPattern(_, p) -> payload p
     | NamePattern(_, name, _) -> [ name.Text ]
 
-type private Loader(coreNames: Set<string>, platform: string, program: Root, libraries: Map<string, Root>, bundled: Set<string>, readFile: string -> string, symbols: Recorder) =
+type private Loader(coreNames: Set<string>, platform: string, program: Root, libraries: Map<string, Root>, importable: Root -> Map<string, Root>, isBundled: Root -> bool, readFile: string -> string, symbols: Recorder) =
     let errors = ResizeArray<Diagnostic>()
     let files = ResizeArray<SourceFile>()
     let modules = Dictionary<string, Module option>()
@@ -648,9 +668,9 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
         let last = List.last path
 
         let root, rest =
-            match libraries.TryFind first.Text with
+            match (importable m.Root).TryFind first.Text with
             // Inside a library, paths start at its own folder. Only a program cannot have a module with the name of a library.
-            | Some library when not ((m.Root.Library.IsSome || bundled.Contains first.Text) && hasModule m.Root first.Text) ->
+            | Some library when not ((m.Root.Library.IsSome || isBundled library) && hasModule m.Root first.Text) ->
                 library, path.Tail
             | _ -> m.Root, path
 
@@ -686,6 +706,9 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
                         let written = before |> List.map _.Text |> String.concat "."
                         $". Write `import {written}.{{{item.Text}}}` to import a name from a module"
                     | _ -> ""
+                | _ when root = m.Root && libraries.ContainsKey first.Text ->
+                    let user = match m.Root.Library with Some library -> $"the library `{library}`" | None -> "the program"
+                    $". There is a library `{first.Text}`, but {user} does not list it"
                 | _ -> ""
 
             fail last.Pos $"there is no module `{name}`{hint}"
@@ -740,25 +763,25 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
                         found.Add(name, exported, ($"{path}.{name}", None))
                         addModule $"{path}.{name}" inner
 
-        let addAll (root: Root) =
+        /// `name` is the one of a library in an import. Inside a library, paths start at its own folder.
+        let addAll (root: Root) (name: string option) =
             for m in loaded.ToArray() do
                 if m.Root = root && m.Parent.IsNone && m <> user then
-                    // Inside a library, paths start at its own folder.
-                    let own = root = user.Root && root.Library.IsSome
-                    let path = if own then m.Path.Substring(min m.Path.Length (root.Library.Value.Length + 1)) else m.Path
+                    let rest = match root.Library with Some own -> m.Path.Substring(min m.Path.Length (own.Length + 1)) | None -> m.Path
+                    let path = match name with Some name when rest = "" -> name | Some name -> $"{name}.{rest}" | None -> rest
 
                     if path <> "" then
                         found.Add(path.Substring(path.LastIndexOf '.' + 1), InModule m, (path, None))
                         addModule path m
 
-        for root in libraries.Values do
+        for KeyValue(name, root) in importable user.Root do
             if root <> user.Root then
                 match modules.TryGetValue root.Library.Value with
                 // The other modules of a library with an index are its own business.
-                | true, Some index -> addModule index.Path index
-                | _ -> addAll root
+                | true, Some index -> addModule name index
+                | _ -> addAll root (Some name)
 
-        addAll user.Root
+        addAll user.Root None
         let target found = match found with Declared unique -> unique | InModule m -> m.Path
 
         Seq.toList found
@@ -810,8 +833,8 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
                 else None)
             |> List.append (
                 if before.IsEmpty then
-                    [ for name in libraries.Keys do
-                          if m.Root.Library <> Some name then
+                    [ for KeyValue(name, root) in importable m.Root do
+                          if m.Root <> root then
                               offer { symbol ModuleSymbol { Text = name; Pos = nowhere } with Type = lazy name } Plain ]
                 else [])
             // The offers of a module itself come before the ones of its folder.
@@ -1258,8 +1281,8 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
             this.LoadFolder root (names @ [ name ])
 
     member _.CheckLibraries() =
-        for name in libraries.Keys do
-            if not (bundled.Contains name) && not (filesOf program.Folder name).IsEmpty then
+        for KeyValue(name, root) in importable program do
+            if not (isBundled root) && not (filesOf program.Folder name).IsEmpty then
                 errors.Add { Pos = 0; Message = $"there are two modules `{name}`: a library and a file of the program" }
 
     member _.Main() =
@@ -1277,6 +1300,15 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
             None
         | [ path, _ ] -> Some $"{path}{separator}main"
         | [] -> None
+
+    /// The tests of the program, and of one of the libraries.
+    member _.Tests(library: string option) =
+        [ for m in loaded do
+              if m.Root = program || (library.IsSome && m.Root.Library = library) then
+                  for item in m.Items do
+                      match item.Declaration with
+                      | FunctionItem f when List.exists isTest item.Annotations -> { f.Name with Text = $"{m.Path}{separator}{f.Name.Text}" }
+                      | _ -> () ]
 
     member _.Errors = errors
     member _.Files = List.ofSeq files
@@ -1327,15 +1359,17 @@ type Target =
     | ProgramAt of path: string
     /// All the modules of the library in a folder, which has the name of the folder.
     | LibraryAt of folder: string
+    /// A program of the tests in a file or a folder, and of the ones in all modules of a library.
+    | TestsAt of path: string * library: string option
 
 /// Loads a program or a library, as far as that is possible, and gives its mistakes.
-let loadAll (symbols: Recorder) (coreItems: Item list) (platform: string) (target: Target) (libraries: (string * string) list) (readFile: string -> string) =
-    let path = match target with ProgramAt path | LibraryAt path -> path
+let loadAll (symbols: Recorder) (coreItems: Item list) (platform: string) (target: Target) (given: Libraries) (readFile: string -> string) =
+    let path = match target with ProgramAt path | LibraryAt path | TestsAt(path, _) -> path
     let isFolder = Directory.Exists path
     let folder = if isFolder then path else Path.GetDirectoryName(Path.GetFullPath path)
-    let own = match target with ProgramAt _ -> None | LibraryAt _ -> Some(Path.GetFileName(Path.TrimEndingDirectorySeparator folder))
+    let own = match target with ProgramAt _ | TestsAt _ -> None | LibraryAt _ -> Some(Path.GetFileName(Path.TrimEndingDirectorySeparator folder))
     let program = { Folder = folder; Library = own }
-    let libraries = (own |> Option.map (fun name -> name, folder) |> Option.toList) @ libraries
+    let libraries = (own |> Option.map (fun name -> name, folder) |> Option.toList) @ (given.All |> List.map (fun l -> l.Name, l.Folder))
 
     for item in coreItems do
         for name in declaredNames item do
@@ -1345,16 +1379,38 @@ let loadAll (symbols: Recorder) (coreItems: Item list) (platform: string) (targe
     let libraries = libraries |> List.map (fun (name, folder) -> name, { Folder = folder; Library = Some name }) |> Map.ofList
     // These libraries are next to the compiler. A program can replace `math`, but not `std`.
     let provided name = { Folder = Path.Combine(AppContext.BaseDirectory, name); Library = Some name }
-    let bundled = set [ "math" ] |> Set.filter (libraries.ContainsKey >> not)
-    let libraries = bundled |> Set.fold (fun all name -> Map.add name (provided name) all) libraries
-    let libraries = if libraries.ContainsKey "std" then libraries else libraries.Add("std", provided "std")
-    let loader = Loader(coreNames, platform, program, libraries, bundled, readFile, symbols)
+    let missing = [ "std"; "math" ] |> List.filter (libraries.ContainsKey >> not)
+    let libraries = missing |> List.fold (fun all name -> Map.add name (provided name) all) libraries
+    let isBundled root = List.contains "math" missing && root = libraries["math"]
+
+    let importable =
+        let find (listed: Map<string, string> option) =
+            match listed with
+            | None -> libraries
+            | Some listed ->
+                let start = [ "std"; "math" ] |> List.map (fun name -> name, libraries[name]) |> Map.ofList
+                listed |> Map.fold (fun all name own -> Map.add name libraries[own] all) start
+
+        let ofProgram = find given.OfProgram
+        let ofLibraries = given.All |> List.map (fun l -> l.Name, find l.Imports) |> Map.ofList
+
+        fun (root: Root) ->
+            match root.Library with
+            | None -> ofProgram
+            | Some name -> ofLibraries.TryFind name |> Option.defaultValue libraries
+
+    let loader = Loader(coreNames, platform, program, libraries, importable, isBundled, readFile, symbols)
 
     if isFolder then
         loader.LoadFolder program []
     else
         let name = Path.GetFileNameWithoutExtension path
         loader.LoadFile program [ moduleName platform name |> Option.defaultValue name ] path |> ignore
+
+    match target with
+    // Its tests can be in modules that nothing imports.
+    | TestsAt(_, Some library) -> loader.LoadFolder libraries[library] []
+    | _ -> ()
 
     if symbols.HasCursor then loader.LoadImportable()
     loader.LoadCTypes()
@@ -1363,14 +1419,15 @@ let loadAll (symbols: Recorder) (coreItems: Item list) (platform: string) (targe
 
     let items = loader.Items()
     let main = loader.Main()
+    let tests = match target with TestsAt(_, library) -> Some(loader.Tests library) | _ -> None
 
     let program: Program =
-        { Items = items; Files = loader.Files; Scopes = loader.Scopes; Main = main; IsLibrary = own.IsSome || symbols.GoesOn; Symbols = symbols }
+        { Items = items; Files = loader.Files; Scopes = loader.Scopes; Main = main; IsLibrary = own.IsSome || tests.IsSome || symbols.GoesOn; Tests = tests; Symbols = symbols }
 
     program, loader.Errors |> Seq.distinct |> Seq.sortBy _.Pos |> Seq.toList
 
-/// Loads a program. `path` is a file, or a folder that contains the whole program.
-let load coreItems platform path libraries readFile =
-    match loadAll (Recorder(false, false)) coreItems platform (ProgramAt path) libraries readFile with
+/// Loads a program. The path of the target is a file, or a folder that contains the whole program.
+let load coreItems platform target libraries readFile =
+    match loadAll (Recorder(false, false)) coreItems platform target libraries readFile with
     | program, [] -> Ok program
     | program, mistakes -> Error(program.Files, mistakes)

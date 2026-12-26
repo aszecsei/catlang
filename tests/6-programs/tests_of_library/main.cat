@@ -1,0 +1,7 @@
+// options: --lib waves={dir}/library --tests-of waves
+//> main.uses_the_library
+//> waves.enemies.tests.grows
+import waves
+
+@test
+fn uses_the_library() { assert(waves.first() == 1, "first") }

@@ -1,0 +1,9 @@
+{
+    "program": { "physics": "physics", "bobs": "noise_2" },
+    "libraries": {
+        "physics": { "folder": "libraries/physics", "imports": { "noise": "noise", "math": "math_2" } },
+        "noise": { "folder": "libraries/ann_noise" },
+        "noise_2": { "folder": "libraries/bob_noise" },
+        "math_2": { "folder": "libraries/my_math" }
+    }
+}

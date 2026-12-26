@@ -1,0 +1,8 @@
+import math
+import noise
+
+let NAMES = (noise.name(), math.owner())
+
+fn describe() -> string {
+    if NAMES.0 == "Ann" && NAMES.1 == "own" { "physics with the noise of Ann and math of its own" } else { "wrong libraries" }
+}
