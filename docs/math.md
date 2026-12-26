@@ -172,6 +172,29 @@ let clip = projection * view * model * point  // model is applied first
 
 Unlike for vectors, `*` does not work on each component.
 
+### Points and directions
+
+A `Mat4` has four columns, but positions and directions are usually a `Vec3`. These functions apply a matrix to one. Each gives a `Vec3`:
+
+| Function | Meaning |
+| --- | --- |
+| `m.transform_point(p)` | moves, turns, and scales a point, such as a position |
+| `m.transform_direction(d)` | turns and scales a direction, such as a velocity, but does not move it |
+| `m.project_point(p)` | the same as `transform_point`, and then divides by the fourth component |
+
+```
+let muzzle = model.transform_point(Vec3 { x: 0.0, y: 0.0, z: 2.0 })
+let aim = model.transform_direction(Vec3 { x: 0.0, y: 0.0, z: 1.0 }).normalize()
+```
+
+Use `project_point` for a matrix with a perspective projection. Other matrices do not change the fourth component of a point, which is 1. A point at the same depth as the camera has the fourth component 0, so its result is not a usable position.
+
+`m * p` is a compile error if `p` is a `Vec3`, because it does not say which of these is meant. A program that needs all four components can add the last one itself, as 1 for a point and 0 for a direction:
+
+```
+let clip = projection * view * position.extend(1.0)
+```
+
 ### Matrices in shaders
 
 A matrix is stored column by column. GLSL and HLSL read matrices in this order by default, so a program can give them a matrix without changing it:
@@ -202,3 +225,7 @@ A zero vector has no direction, but it is common: a player who presses no keys g
 OpenGL, GLSL, and most texts about mathematics write `m * v`, so formulas can be copied without reversing them. Other libraries, such as DirectXMath, write `v * m`, which puts the steps in the order in which they happen. If both were allowed, a wrong order would give a wrong picture instead of an error. The cost is that the last step is written first.
 
 `*` is the matrix product, although it works on each component of a vector. The product of the components of two matrices is rarely useful, while the matrix product is the main operation on matrices.
+
+### Points and directions have their own functions
+
+A matrix moves points but not directions, and a `Vec3` can be either. If `m * p` always treated a `Vec3` as a point, a direction would silently get a wrong result that depends on the position of the object. The cost is that the functions have longer names than an operator.
