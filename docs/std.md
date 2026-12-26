@@ -678,6 +678,33 @@ while let event = terminal.try_read_key()? {
 
 If the user changes to another window while a key is held, its release might never arrive.
 
+### Other events
+
+```
+enum TerminalEvent { Key(KeyEvent), Resized }
+
+implement Terminal {
+    fn read_event(self: *Self) -> Result<?TerminalEvent, IoError>
+    fn try_read_event(self: *Self) -> Result<?TerminalEvent, IoError>
+}
+```
+
+These functions are like `read_key` and `try_read_key`, but they also report what is not a key. `Resized` means that the size of the window has changed, so a program that waits can draw again:
+
+```
+while let event = terminal.read_event()? {
+    match event {
+        case .Resized => { draw(terminal)? }
+        case .Key(KeyEvent { key: .Escape }) => { break }
+        case .Key(key) => { handle(key) }
+    }
+}
+```
+
+`Resized` does not contain the new size, which `size` gives. Several changes that follow each other can arrive as one event.
+
+`read_key` and `try_read_key` skip these events. Later versions can add other events, such as the mouse. A `match` with an arm for every event, as above, is then a compile error that shows where the new event is missing. One that handles only some events and has a `default` arm is not affected.
+
 ### Drawing
 
 ```
@@ -708,7 +735,7 @@ terminal.write(f"Score {score}")
 terminal.flush()?
 ```
 
-`read_key` calls `flush` before it waits, so a program that waits for a key after drawing does not need to. `try_read_key` does not.
+`read_key` and `read_event` call `flush` before they wait, so a program that waits after drawing does not need to. `try_read_key` and `try_read_event` do not.
 
 `print` does not know about the collected output, so its text can appear in the wrong place. While a terminal is open, a program uses `write` instead.
 
