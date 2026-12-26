@@ -8,16 +8,28 @@ const { LanguageClient } = require("vscode-languageclient/node");
 let client;
 let copy;
 
+/// The installed compiler, which `tools/install.py` puts on the path.
+function findInstalled() {
+  const name = process.platform === "win32" ? "catc.exe" : "catc";
+  for (const folder of (process.env.PATH ?? "").split(path.delimiter)) {
+    const program = path.join(folder, name);
+    // The path can contain a link to the program instead of the folder with its other files.
+    if (folder && fs.existsSync(program)) return fs.realpathSync(program);
+  }
+}
+
 /// The compiler in the settings, or the one that was built in the repository that contains this extension, or `catc`.
 async function findCompiler(context) {
   const chosen = vscode.workspace.getConfiguration("catlang").get("compiler");
   if (chosen) return chosen;
   const built = context.asAbsolutePath("../../compiler/bin/Release/net10.0/catc.dll");
-  if (!fs.existsSync(built)) return "catc";
-  // Windows locks the files of a running program, so the compiler could not be built again. The server is a copy.
+  const found = fs.existsSync(built) ? built : findInstalled();
+  // Something else called `catc` does not have these files beside it.
+  if (!found || !fs.existsSync(path.join(path.dirname(found), "catc.dll"))) return "catc";
+  // Windows locks the files of a running program, so the compiler could not be built or installed again. The server is a copy.
   copy = fs.mkdtempSync(path.join(os.tmpdir(), "catlang-"));
-  await fs.promises.cp(path.dirname(built), copy, { recursive: true });
-  return path.join(copy, "catc.dll");
+  await fs.promises.cp(path.dirname(found), copy, { recursive: true });
+  return path.join(copy, path.basename(found));
 }
 
 async function start(context) {
@@ -37,7 +49,7 @@ async function start(context) {
     await started.start();
   } catch (error) {
     vscode.window.showErrorMessage(
-      `CatLang could not start \`${compiler}\`. Build the compiler, or set \`catlang.compiler\`. ${error.message ?? error}`);
+      `CatLang could not start \`${compiler}\`. Install it with \`python tools/install.py\`, or set \`catlang.compiler\`. ${error.message ?? error}`);
   }
 }
 

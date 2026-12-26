@@ -2,7 +2,7 @@
   "name": "catlang",
   "displayName": "CatLang",
   "description": "Syntax highlighting, mistakes, symbols, completion, references, and new names for CatLang",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "catlang",
   "private": true,
   "engines": {
@@ -46,7 +46,7 @@
           "type": "string",
           "default": "",
           "scope": "machine-overridable",
-          "markdownDescription": "The compiler, as a program or a `catc.dll`. If this is empty, it is the one in the repository that contains this extension, or else `catc`."
+          "markdownDescription": "The compiler, as a program or a `catc.dll`. If this is empty, it is the one in the repository that contains this extension, or else the installed `catc`. A server from these two is a copy, so they can be replaced in the meantime."
         },
         "catlang.arguments": {
           "type": "array",

@@ -4,12 +4,14 @@ module CatLang.Program
 open System
 open System.Diagnostics
 open System.IO
+open System.Reflection
 open System.Text.RegularExpressions
 open CatLang.Syntax
 open CatLang.Analysis
 
 let private usage =
     """usage: catc <command> <file or folder> [options]
+       catc --help | --version
 
 A folder is a program of all the modules in it. A file is a program of that file and the modules that it imports.
 
@@ -32,6 +34,14 @@ options:
   --check-overflow   stop the program if an integer operation overflows
   --evaluation-steps <n>
                      how long the computation of a global variable can run (default 10000000)"""
+
+/// The version with the start of the commit that the compiler was built from, if it was built in a Git repository.
+let private version =
+    let text = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion
+
+    match text.IndexOf '+' with
+    | -1 -> text
+    | i -> $"{text.Substring(0, i)} ({text.Substring(i + 1, min 7 (text.Length - i - 1))})"
 
 let private reportAs (kind: string) (files: Modules.SourceFile list) (diagnostics: Diagnostic list) =
     for d in diagnostics do
@@ -77,6 +87,22 @@ let private startProcess (file: string) (args: string list) =
     p.WaitForExit()
     p.ExitCode
 
+/// Runs a program whose messages are also needed here, and shows them. The result is its exit code and the messages.
+let private startAndRead (file: string) (args: string list) =
+    use p = Process.Start(ProcessStartInfo(file, args, UseShellExecute = false, RedirectStandardError = true))
+    let messages = p.StandardError.ReadToEnd()
+    p.WaitForExit()
+    eprintf $"{messages}"
+    p.ExitCode, messages
+
+/// The libraries of `@link` that a linker did not find. Each linker says it in its own way, but always names the file or the
+/// option, such as 'raylib.lib' or -lraylib.
+let private missingLibraries (names: string list) (messages: string) =
+    names |> List.distinct |> List.filter (fun name ->
+        let name = Regex.Escape name
+        // A function can have the same name as the library, so the name alone does not count.
+        Regex.IsMatch(messages, $@"-l{name}(?![\w-])|\b{name}\.lib\b|library '{name}'"))
+
 /// The name in `@link` that stands for system.c, which the standard library uses.
 let private systemPart = "cat_system"
 
@@ -103,7 +129,13 @@ let private compileC (isRelease: bool) (names: string list) (folders: string lis
         let options = [ "-std=c17"; "-w"; "-ffp-contract=off"; "-fno-strict-aliasing"; (if isRelease then "-O2" else "-O0") ]
 
         try
-            startProcess clang (options @ [ source; "-o"; output ] @ libraries)
+            let code, messages = startAndRead clang (options @ [ source; "-o"; output ] @ libraries)
+
+            if code <> 0 then
+                for name in missingLibraries (names |> List.filter ((<>) systemPart)) messages do
+                    eprintfn $"the program needs the C library `{name}`, which was not found. `-L` names the folder that contains it, as in `-L path/to/{name}/lib`"
+
+            code
         with :? ComponentModel.Win32Exception ->
             eprintfn $"catc needs Clang to build a program, and could not start `{clang}`"
             1
@@ -161,7 +193,13 @@ let private compile command (arguments: string list) (path: string) (output: str
 
             0
         | "build" ->
-            let output = output |> Option.defaultValue (Path.GetFileNameWithoutExtension(Path.TrimEndingDirectorySeparator path) + extension)
+            let output =
+                output |> Option.defaultWith (fun () ->
+                    // The full path has a name for `.` as well.
+                    let full = Path.TrimEndingDirectorySeparator(Path.GetFullPath path)
+                    let name = if Directory.Exists full then Path.GetFileName full else Path.GetFileNameWithoutExtension full
+                    (if name = "" then "program" else name) + extension)
+
             compileC options.IsRelease program.Libraries folders (code ()) output
         | _ ->
             let file = Path.Combine(Path.GetTempPath(), $"catc-{Guid.NewGuid():N}{extension}")
@@ -217,6 +255,12 @@ let private run (args: string[]) : int =
         | None -> args, []
 
     match List.ofArray args with
+    | [ "--help" ] | [ "-h" ] ->
+        printfn $"{usage}"
+        0
+    | [ "--version" ] ->
+        printfn $"catc {version}"
+        0
     | command :: rest ->
         match command, read [] None thisPlatform [] [] { CheckOverflow = false; IsRelease = false; EvaluationSteps = 10_000_000L } rest with
         | _, Error message -> fail message

@@ -20,7 +20,7 @@ can use them with `@link("native")`.
 A program must have exactly the warnings in its comments. One with an `error` comment must have exactly those mistakes. Every other program runs twice: in a debug build and
 in a release build.
 
-Usage: python tools/run_tests.py [part of a path ...]
+Usage: python tools/run_tests.py [--no-build] [part of a path ...]
 """
 import os
 import re
@@ -150,14 +150,15 @@ def check(path, lines, options, errors):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
-    build = subprocess.run(["dotnet", "build", str(ROOT / "compiler/catc.fsproj"), "-c", "Release", "-v", "q", "--nologo"],
-                           capture_output=True, text=True)
-    if build.returncode:
-        print(build.stdout)
-        return 1
+    if "--no-build" not in sys.argv:
+        build = subprocess.run(["dotnet", "build", str(ROOT / "compiler/catc.fsproj"), "-c", "Release", "-v", "q", "--nologo"],
+                               capture_output=True, text=True)
+        if build.returncode:
+            print(build.stdout)
+            return 1
 
     failures = 0
-    filters = sys.argv[1:]
+    filters = [part for part in sys.argv[1:] if part != "--no-build"]
 
     # Every sample and every code block in the documentation must parse, except for the ones that show mistakes.
     sources = sorted((ROOT / "examples").rglob("*.cat")) + sorted((ROOT / "docs").glob("*.md"))

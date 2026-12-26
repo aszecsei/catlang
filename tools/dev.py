@@ -1,0 +1,99 @@
+"""Work on the compiler. Every command first builds it from this repository. The installed `catc` stays as it is.
+
+Usage: python tools/dev.py test [--all]        runs every suite. --all also runs the long versions, which take over 20 minutes
+       python tools/dev.py test loops ...      runs the test programs with "loops" in their path
+       python tools/dev.py run <arguments>     is the same as `catc run <arguments>`
+       python tools/dev.py catc <arguments>    is the same as `catc <arguments>`
+       python tools/dev.py code [folder]       opens VS Code with the extension and the compiler of this repository
+"""
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CATC = ROOT / "compiler/bin/Release/net10.0/catc.dll"
+EXTENSION = ROOT / "editors/vscode"
+
+
+def suites(is_all):
+    """The name of each suite, with its script and its options."""
+    size = "--all" if is_all else "--quick"
+    found = [("test programs", ["run_tests.py", "--no-build"]), ("grammar", ["check_grammar.py"]),
+             ("language server", ["test_lsp.py", size]), ("references", ["test_references.py", size]),
+             ("tools", ["test_tools.py", *(["--all"] if is_all else [])])]
+    if sys.platform != "darwin":
+        found.append(("terminal", ["test_terminal.py"]))
+    if shutil.which("code"):
+        found.append(("highlighting", ["check_highlighting.py"]))
+    return found
+
+
+def build():
+    done = subprocess.run(["dotnet", "build", str(ROOT / "compiler/catc.fsproj"), "-c", "Release", "-v", "q", "--nologo"],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if done.returncode:
+        sys.exit(done.stdout + done.stderr)
+
+
+def test(args):
+    build()
+    parts = [arg for arg in args if arg != "--all"]
+    if parts:
+        return subprocess.run([sys.executable, str(ROOT / "tools/run_tests.py"), "--no-build", *parts]).returncode
+
+    def start(name, script, *options):
+        started = time.monotonic()
+        done = subprocess.run([sys.executable, str(ROOT / "tools" / script), *options], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return name, done.returncode, done.stdout.decode("utf-8", "replace").strip(), time.monotonic() - started
+
+    failed = []
+    all = suites("--all" in args)
+    left_out = {"terminal", "highlighting"} - {name for name, _ in all}
+    with ThreadPoolExecutor(len(all)) as pool:
+        for job in as_completed([pool.submit(start, name, *command) for name, command in all]):
+            name, code, text, seconds = job.result()
+            print(f"{'FAILED' if code else 'ok    '} {name} ({seconds:.0f} s)", flush=True)
+            if code:
+                failed.append(name)
+                print("    " + text.replace("\n", "\n    "), flush=True)
+    for name in sorted(left_out):
+        print(f"not run: {name}, which this computer has no program for")
+    print(f"{len(failed)} of {len(all)} suites failed: {', '.join(failed)}" if failed else f"all {len(all)} suites passed")
+    return 1 if failed else 0
+
+
+def catc(args):
+    build()
+    try:
+        return subprocess.run(["dotnet", str(CATC), *args]).returncode
+    except KeyboardInterrupt:
+        return 130
+
+
+def code(args):
+    program, npm = shutil.which("code"), shutil.which("npm")
+    if not program:
+        sys.exit("VS Code was not found. Its command `code` must be on the path")
+    build()
+    if not (EXTENSION / "node_modules").exists():
+        if not npm:
+            sys.exit("the extension needs Node.js, whose command `npm` was not found")
+        subprocess.run([npm, "ci"], cwd=EXTENSION, check=True)
+    return subprocess.run([program, f"--extensionDevelopmentPath={EXTENSION}", *(args or [str(ROOT)])]).returncode
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    commands = {"test": test, "run": lambda args: catc(["run", *args]), "catc": catc, "code": code}
+    if len(sys.argv) < 2 or sys.argv[1] not in commands:
+        print(__doc__.strip())
+        return 0 if sys.argv[1:] in (["--help"], ["-h"]) else 1
+    return commands[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

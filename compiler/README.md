@@ -1,18 +1,26 @@
 # The CatLang Compiler
 
-`catc` turns a CatLang program into C, and Clang turns that into an executable. It is written in F#, and needs the .NET 10 SDK and Clang.
+`catc` turns a CatLang program into C, and Clang turns that into an executable. It is written in F#, and needs the .NET 10 SDK and Clang. The [README](../README.md) of the repository describes how to install and use it. This one is for working on it.
+
+`tools/dev.py` is the one command for that. It always builds the compiler first, so it never uses an old one:
 
 ```text
-dotnet build compiler -c Release
-dotnet compiler/bin/Release/net10.0/catc.dll run tests/1-basics/hello.cat
+python tools/dev.py test                 runs every suite at the same time, in about a minute
+python tools/dev.py test loops           runs the test programs with "loops" in their path
+python tools/dev.py test --all           also runs the long versions of the suites, which take over 20 minutes
+python tools/dev.py run examples/snake   runs a program
+python tools/dev.py catc emit-c game     does the same for every other command of `catc`
+python tools/dev.py code my-game         opens VS Code with the extension from this repository
 ```
+
+The installed `catc` is a separate copy, so a change that is not finished does not break your games. `python tools/install.py` replaces it.
 
 A program can also be a folder, which stands for all the modules in it. A file stands for that file and the modules that it imports. `--lib physics=path/to/physics` provides a library, and `-L path` names a folder that contains C libraries. What follows `--` are arguments for the program that `run` starts.
 
 `run` and `build` make programs for the computer that they run on. For another platform, `emit-c` writes the C code, and the C compiler of that platform does the rest:
 
 ```text
-dotnet compiler/bin/Release/net10.0/catc.dll emit-c game --platform switch -o game.c
+catc emit-c game --platform switch -o game.c
 ```
 
 `check --platform linux` finds mistakes in code that is only for another platform.
@@ -21,7 +29,7 @@ The first line of the C code names the libraries to link. `--platform` takes any
 
 A debug build, which is the default, detects memory that is used after it was freed, and memory that is never freed. Its messages name the lines that allocated and freed the memory. `--release` leaves these checks out.
 
-Run `catc` without arguments for its other commands and options. The environment variable `CATC_CLANG` selects a different Clang.
+`catc --help` lists its other commands and options, and `catc --version` shows its version with the commit that it was built from. Projects and packages are not its job: a separate program will handle them, so `catc` gets everything on its command line. The environment variable `CATC_CLANG` selects a different Clang.
 
 ## Stages
 
@@ -71,15 +79,9 @@ They are listed in the order in which they are compiled, so each one uses only t
 
 `catc lsp` is a language server. It answers an editor through standard input and output, with the Language Server Protocol. It shows mistakes and warnings while somebody types, the declaration and the `///` comment of a name, the place of its declaration, the outline of a file, and colors for what a name means. It also completes names, shows the parameters of a call, and finds and renames the uses of a name.
 
-`editors/vscode` is an extension for VS Code that uses it. It needs Node.js once, for the library that connects them. These commands prepare it, and open VS Code with the extension without installing it:
+`editors/vscode` is an extension for VS Code that uses it. `tools/install.py` installs it, and `tools/dev.py code` opens VS Code with the one in this repository instead. It needs Node.js once, for the library that connects them.
 
-```text
-dotnet build compiler -c Release
-npm install --prefix editors/vscode
-code --extensionDevelopmentPath=<full path of this repository>/editors/vscode
-```
-
-The extension runs a copy of the compiler in this repository, so that the compiler can be built again in the meantime. The command "CatLang: Restart the Language Server" then uses the new one. The setting `catlang.compiler` selects another compiler, and `catlang.arguments` gives options such as `--lib` and `--platform` to `catc lsp`.
+The extension from the repository runs a copy of the compiler that was built there, and the installed one runs a copy of the installed compiler. Windows locks the files of a running program, so without the copy an open editor would prevent a new build. The command "CatLang: Restart the Language Server" then uses the new one. The setting `catlang.compiler` selects another compiler, and `catlang.arguments` gives options such as `--lib` and `--platform` to `catc lsp`.
 
 An editor opens files, and the server finds the program that a file belongs to:
 
@@ -162,13 +164,17 @@ The first colors come from patterns in `syntaxes/catlang.tmLanguage.json`, which
 
 ## Tests
 
+`python tools/dev.py test` runs all of these suites, in their quick versions. Each one can also run on its own, but only `run_tests.py` builds the compiler first:
+
 ```text
-python tools/run_tests.py            all tests
-python tools/run_tests.py loops      the tests with "loops" in their path
+python tools/run_tests.py            all test programs
+python tools/run_tests.py loops      the test programs with "loops" in their path
+python tools/check_grammar.py        the grammar, against the documents and the examples
 python tools/test_terminal.py        the tests of std.terminal
 python tools/test_lsp.py             the language server; --quick leaves out the part that takes minutes, and --all tries every name
 python tools/test_references.py      references and new names; --quick and --all are similar
 python tools/check_highlighting.py   the colors of the VS Code extension; needs VS Code
+python tools/test_tools.py           the command line, and install.py in a temporary folder; --all also installs the extension
 ```
 
 A test is a CatLang program in `tests/`, in the folder of the stage that it belongs to. Its comments say what must happen:
