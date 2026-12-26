@@ -76,4 +76,5 @@ In VS Code, open the folder of your game. The extension shows mistakes while you
 | [docs/std.md](docs/std.md) | the standard library `std` |
 | [docs/math.md](docs/math.md) | the math library `math` |
 | [docs/grammar.md](docs/grammar.md) | the exact syntax |
+| [docs/packages.md](docs/packages.md) | the design of `purr`, the tool for projects and packages, which does not exist yet |
 | [compiler/README.md](compiler/README.md) | how the compiler works, and how to change and test it |

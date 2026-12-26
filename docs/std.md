@@ -19,6 +19,7 @@ The library covers what programs of any kind need:
 | Threads | threads and locks |
 | Numbers | math functions, random numbers, secure random numbers, `OrderedFloat` |
 | C | names for the types of C |
+| Testing | comparing values in tests |
 
 Vectors, matrices, quaternions, and colors are not part of `std`. A second library that is provided with the language contains them, so that game libraries can share these types, and programs that do not need them do not depend on them. It has its [own document](math.md).
 
@@ -1115,3 +1116,21 @@ The size of some C types depends on the platform. The module `std.c` has a name 
 | `c.float`, `c.double` | `f32`, `f64` |
 
 These are [aliases](spec.md#type-aliases), so a `c.int` is an `i32`. `c.char` is always `u8`, although C has a signed `char` on some platforms, because C strings in CatLang contain `u8`.
+
+## Testing
+
+The module `std.testing` is for [tests](spec.md#tests).
+
+```
+fn equal<T: Equal + Display>(actual: T, expected: T)
+```
+
+`equal` stops the program if the values differ, and shows both. A test fails if this happens. For other conditions, `assert` is enough.
+
+```
+equal(waves.len(), 3)
+```
+
+```text
+expected 3, but got 2
+```

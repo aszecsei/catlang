@@ -276,19 +276,21 @@ The compiler is given a folder or a file. A folder is a program that consists of
 
 A program has one root folder. The path in an `import` always starts at the root, wherever the import is written. For example, `import enemies.boss` refers to the file `enemies/boss.cat` in the root folder, or to a module `boss` nested in the module `enemies`.
 
-A library is another root folder with a name. The compiler flag `--lib` provides it:
+A library is another root folder with a name. The compiler flag `--lib` provides one that the program and all libraries can import:
 
 ```text
 --lib physics=path/to/physics
 ```
 
+A tool can instead tell the compiler which libraries each library can import, and under which names. The same name can then mean different libraries in different places. Importing any other library is a compile error.
+
 The modules of the library are then imported through its name, as in `import physics.shapes`. The file `index` in the root folder of the library is the module `physics` itself. Inside the library, paths start at the root folder of the library.
 
 If a library and a module in the root folder of the program have the same name, it is a compile error, as for any other [module conflict](#module-conflicts). Inside a library, its own modules come first, so a library does not depend on the names of the others.
 
-Two libraries are provided with the compiler and need no flag: `std`, the [standard library](std.md), and `math`, the [math library](math.md). A program can replace `math`: if it has a module with this name, or gets a library with this name from `--lib`, that one is used instead. The name `std` cannot be used for anything else.
+Two libraries are provided with the compiler and need no flag: `std`, the [standard library](std.md), and `math`, the [math library](math.md). A program can replace `math`: if it has a module with this name, or gets a library with this name from `--lib`, that one is used instead. If only a library gets another `math`, the replacement applies only inside that library. The name `std` cannot be used for anything else.
 
-Project files, package managers, and the versions of libraries are not part of this specification.
+Projects, dependencies, and the versions of libraries are not part of this specification. The tool `purr` manages them, and has its [own document](packages.md).
 
 ## Type System
 
@@ -1696,6 +1698,7 @@ struct Vertex { ... }
 | `@layout(c)` | structs | the struct has the memory layout that C uses |
 | `@align(n)` | structs | the address of the struct is a multiple of `n` bytes |
 | `@only(if: condition)` | declarations in a module | the declaration exists only if the condition is true (see [Platform-Specific Code](#platform-specific-code)) |
+| `@test` | functions in a module | the function is a test (see [Tests](#tests)) |
 | `@link("name")` | `extern` blocks | the functions are in the library with this name (see [The C Interface](#the-c-interface)) |
 | `@link("name", if: condition)` | `extern` blocks | the same, but only if the condition is true |
 
@@ -1706,6 +1709,27 @@ A function has at most one of `@inline`, `@noinline`, and `@shared`. `@shared` o
 Except for `@only`, an annotation does not change what the callers of a function or the users of a struct need to know. Anything that they need to know is part of the declaration itself, and is written with a keyword or a type.
 
 Only the annotations that this document defines are available. A program cannot define its own.
+
+### Tests
+
+A function with the annotation `@test` is a test:
+
+```
+private fn enemies_in(wave: i32) -> i32 { 3 + wave * 2 }
+
+module tests {
+    @test
+    fn later_waves_are_larger() {
+        assert(enemies_in(5) > enemies_in(4), "wave 5 should be larger")
+    }
+}
+```
+
+A test has no parameters and no type parameters. Like `main`, it returns either nothing or a `Result<(), E>`, where `E` implements `Display`. It fails if it returns a failure, or if it stops the program. In a debug build, a memory leak is also a failure.
+
+The compiler can make a program that runs tests instead of `main`. Such a program does not need a `main`. In any other program, a test is an ordinary function that nothing calls, so it is checked, but it is [not part of the result](#unused-code).
+
+The library [`std.testing`](std.md#testing) compares values and shows both if they differ. The tool [`purr`](packages.md#tests) finds and runs the tests of a package.
 
 ### Compile-Time Evaluation
 
@@ -2623,6 +2647,10 @@ Implement an operator only if its meaning is what a reader expects from arithmet
 
 Write the return type of a function that other modules use, particularly if the function can fail. An inferred error type changes when the body of the function changes, and the change can cause errors in other modules.
 
+### Tests
+
+Put the tests of a file in a nested module `tests` in the same file. They can then use the private declarations of the file, while their helper functions and names stay separate from it. Put tests that use a package from outside in its [`tests` folder](packages.md#tests).
+
 ### Loops over large structs
 
 Use `for &e in items` when the elements are large structs, even if the loop only reads them. Without the `&`, each step copies an element.
@@ -2880,6 +2908,10 @@ The body of a function is hidden from its callers, so the signature has to state
 
 One question decides whether something is an annotation: does the caller need to know about it? If so, it is part of the signature. If not, it is an annotation. A reader who wants to know what a program does can therefore ignore every annotation. Annotations are requirements because a programmer who depends on one, usually for performance, needs to know when it has no effect.
 
+### Tests as annotated functions
+
+A test is a function that something outside the program calls, so nothing else about it needs to be new. It can be next to private code, and does not have to be listed anywhere. An annotation fits, because the callers of a function do not need to know that it is a test. The cost is that a mistake in a test stops the compilation of the program, as for any other unused code.
+
 ### No structure-of-arrays layout
 
 Storing each field of an array's elements in its own array can be much faster, and it is tedious to write by hand. CatLang has no support for it, because a pointer to an element would then need more than one address. Either every pointer would become more complex, or pointers would come in several kinds. A pointer that is always one address is simpler to understand.
@@ -2956,7 +2988,7 @@ Writing `draw(button)` without `&` is convenient, and safe while the copy lasts 
 
 ### One root for imports
 
-A module has the same path in every file, so a reader always knows which file an import refers to, and moving a file does not change its own imports. Projects and packages change at a different pace from the language, so they belong in a separate specification.
+A module has the same path in every file, so a reader always knows which file an import refers to, and moving a file does not change its own imports. Projects and packages change at a different pace from the language, so they have a [separate document](packages.md).
 
 ### Shadowing in blocks
 
