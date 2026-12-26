@@ -703,7 +703,7 @@ while let event = terminal.read_event()? {
 
 #### The mouse
 
-This section is a design, and is not implemented yet. How a program asks for these events is still open.
+This section is a design, and is not implemented yet.
 
 ```
 enum TerminalEvent { Key(KeyEvent), Mouse(MouseEvent), Resized }
@@ -743,7 +743,24 @@ match event {
 
 Terminals do not report double clicks. A program that needs them measures the time between two clicks. Many terminals keep some combinations for themselves, such as Shift with a button to select text, so a program should not depend on them.
 
-A program does not get these events unless it asks for them, because the user cannot select text as usual while it does.
+A program does not get these events unless it asks for them, because the user cannot select text as usual while it does:
+
+```
+enum MouseReports {
+    Nothing
+    Buttons     // buttons and the wheel
+    Drags       // also movement while a button is held
+    Everything  // also movement without a button
+}
+
+implement Terminal {
+    fn report_mouse(self: *Self, reports: MouseReports)
+}
+```
+
+A menu needs only `.Buttons`, and an editor `.Drags`. `.Everything` sends an event for every character that the mouse crosses, so it is for programs that show what is under the mouse. Each call replaces the choice of the one before, and `.Nothing` lets the user select text again. Closing the terminal turns the reports off, as does every other end of the program that restores the terminal.
+
+`report_mouse` does not tell whether it worked, because a terminal does not always say whether it supports a mouse. A program therefore offers keys for the same actions.
 
 ### Drawing
 
