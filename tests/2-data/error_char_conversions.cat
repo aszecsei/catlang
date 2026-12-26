@@ -1,0 +1,12 @@
+fn main() {
+    let c = 'A'
+    _ = c + 1                // error: `+`
+    _ = u8(c)                // error: char might not fit in u8
+    _ = f32(c)               // error: char cannot be converted to f32
+    _ = c as f32             // error: char cannot be cast to f32
+    _ = 1.5 as char          // error: f32 cannot be cast to char
+    _ = char(65)             // error: i32 might not be a valid character
+    _ = char(1.5)            // error: f32 cannot be converted to char
+    let n: u32 = c           // error: char
+    let d: char = 65         // error: char
+}

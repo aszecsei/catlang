@@ -454,6 +454,12 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | IntegerType from, IntegerType t ->
             [ if minValue from < minValue t then $"{value} < {integerConstant from (minValue t)}"
               if maxValue from > maxValue t then $"{value} > {integerConstant from (maxValue t)}" ]
+        | CharType, IntegerType t -> [ if maxValue t < lastChar then $"{value} > {integerConstant U32 (maxValue t)}" ]
+        | IntegerType from, CharType ->
+            [ if minValue from < 0I then $"{value} < 0"
+              if maxValue from >= firstSurrogate then
+                  $"({value} >= {integerConstant from firstSurrogate} && {value} <= {integerConstant from lastSurrogate})"
+              if maxValue from > lastChar then $"{value} > {integerConstant from lastChar}" ]
         | FloatingType _, IntegerType t ->
             // Both limits are powers of two (or 0), so they are exact. The comparison is false for NaN.
             let low = float (minValue t)

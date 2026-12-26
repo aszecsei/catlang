@@ -1,0 +1,4 @@
+fn main() {
+    var c = '€'
+    _ = c as! u8             // stops: the character does not fit in u8
+}

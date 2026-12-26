@@ -352,6 +352,21 @@ u8.wrap(x)    // keeps the low bits: 300 gives 44
 
 A [cast](#casts) from a floating-point type to an integer type drops the fraction. It is not possible if the result does not fit, or if the value is not a number. Every integer type has a `wrap` function, which converts from any integer type.
 
+The same forms convert between [characters](#strings) and integers. The number of a character is its code point:
+
+```
+// c is a char, and n is an i32
+u32(c)        // the code point of c: 65 for 'A'
+u8(c)         // error: the code point might not fit
+c as u8       // a ?u8, which is .None if the code point does not fit
+n as char     // a ?char, which is .None if n is not a valid character
+n as! char    // stops the program if n is not a valid character
+```
+
+`T(c)` works for every integer type that can hold all code points: `i32`, `u32`, `i64`, `u64`, and `usize`. In the other direction, `char(x)` works only for a `u8`, because each of its values is a valid character. An integer is not a valid character if it is negative, greater than `0x10FFFF`, or from `0xD800` to `0xDFFF`. Unicode reserves that last range for surrogates, which are not characters.
+
+A character never converts to an integer automatically, or an integer to a character. `'A' + 1` is therefore a compile error. There is no conversion between characters and floating-point types.
+
 A numeric literal takes the type that its context requires. A literal that the type cannot represent, such as `300` for a `u8`, is a compile error.
 
 An integer literal can also stand for a floating-point value, if the type represents it exactly:
@@ -719,7 +734,7 @@ String types that can be changed or that allocate memory are not part of the lan
 
 For the same reason, a range cannot take part of a string directly. `name.bytes()[0..4]` gives the first four bytes.
 
-A character has the type `char`, which holds one Unicode code point. A character literal is written in single quotes, as in `'w'`.
+A character has the type `char`, which holds one Unicode code point. A character literal is written in single quotes, as in `'w'`. A character can be [converted](#conversions) to and from its number.
 
 String and character literals can contain these escape sequences:
 
@@ -2148,7 +2163,7 @@ widget as *Button  // a ?*Button: .None if widget does not refer to a Button
 
 A join can also be cast to a smaller join. A `dyn const` value can be cast only to a `*const` pointer.
 
-Casts between numeric types are described in [Conversions](#conversions).
+Casts between numeric types, and between integers and characters, are described in [Conversions](#conversions).
 
 #### Pointer Casts
 
@@ -2846,6 +2861,10 @@ Parentheses around every condition would remove the need for a rule about braces
 ### One form for casts
 
 Every cast that can fail gives an option, so the usual ways to handle a missing value apply to it, and `as!` is short for the most common one. Pointer casts use the same form. The cost is that a pointer cast can succeed and still be wrong, because the program cannot check what the memory holds. Pointer arithmetic uses named functions, so that it does not look like ordinary arithmetic, and slices remain the easier choice.
+
+### Characters are not numbers
+
+A character has a number, but arithmetic on it is usually a mistake outside a few ranges such as `'a'` to `'z'`, and the result might not be a character. A program therefore writes the conversion in both directions, with the same forms as for numbers. The cost is that code such as `(u32(c) - u32('0'))` for a digit is longer than in C.
 
 ### Pointers in patterns
 

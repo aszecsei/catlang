@@ -1,0 +1,59 @@
+import std.{print}
+
+let CODE = u32('A')
+let EURO = 0x20AC as char
+let SURROGATE = 0xD800 as char
+let LETTER = 66 as! char
+let NARROW = '€' as u8
+let WIDE = char(u8.MAX)
+
+fn digit(c: char) -> ?u32 {
+    if c >= '0' && c <= '9' { u32(c) - u32('0') } else { .None }
+}
+
+fn is_valid(n: i32) -> bool { (n as char) != .None }
+
+fn main() {
+    print(CODE)                            //> 65
+    print(EURO!)                           //> €
+    print(SURROGATE == .None)              //> true
+    print(LETTER)                          //> B
+    print(NARROW == .None)                 //> true
+    print(WIDE)                            //> ÿ
+
+    var c = '🐱'
+    print(u32(c))                          //> 128049
+    print(i32(c) + i64(c))                 //> 256098
+    print(usize(c) + usize(u64(c) as! u32)) //> 256098
+    print((c as u8) == .None)              //> true
+    print((c as i16) == .None)             //> true
+    print((c as u32)!)                     //> 128049
+    c = 'z'
+    print((c as u8)!)                      //> 122
+    print(c as! i8)                        //> 122
+    print((i32(c) - 1) as! char)           //> y
+    print(digit('7') ?? 99)                //> 7
+    print(digit('x') ?? 99)                //> 99
+
+    print(is_valid(0))                     //> true
+    print(is_valid(-1))                    //> false
+    print(is_valid(0xD7FF))                //> true
+    print(is_valid(0xD800))                //> false
+    print(is_valid(0xDFFF))                //> false
+    print(is_valid(0xE000))                //> true
+    print(is_valid(0x10FFFF))              //> true
+    print(is_valid(0x110000))              //> false
+
+    var byte: u8 = 233
+    print(char(byte))                      //> é
+    print(char(c))                         //> z
+    print((byte as char)!)                 //> é
+    var short: u16 = 0xDC00
+    print((short as char) == .None)        //> true
+    var signed: i8 = -1
+    print((signed as char) == .None)       //> true
+    var large: u64 = 0x100000041
+    print((large as char) == .None)        //> true
+    var size: usize = 0x41
+    print(size as! char)                   //> A
+}

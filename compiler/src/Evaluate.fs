@@ -37,6 +37,9 @@ and [<NoEquality; NoComparison>] Value =
     /// Memory that is still `uninit`.
     | NotSet
 
+/// Whether a number is the code point of a character. Surrogates are not characters.
+let private isCharacter n = n >= 0I && n <= lastChar && not (n >= firstSurrogate && n <= lastSurrogate)
+
 /// Whether a function that returns this value reports a failure.
 let private isFailure t value =
     match t, value with
@@ -502,11 +505,15 @@ type Evaluator(source: Source, maxSteps: int64) =
                 | IntegerResult n, FloatingType F32 -> FloatResult(float (float32 n))
                 | IntegerResult n, FloatingType F64 -> FloatResult(float n)
                 | FloatResult n, t -> FloatResult(round t n)
+                | CharResult c, IntegerType _ -> IntegerResult(bigint c)
+                | IntegerResult n, CharType -> CharResult(int n)
                 | _ -> value)
         | Fits(value, target) ->
             this.Then value (fun value ->
                 match value, target with
                 | IntegerResult n, IntegerType t -> BoolResult(n >= minValue t && n <= maxValue t)
+                | IntegerResult n, CharType -> BoolResult(isCharacter n)
+                | CharResult c, IntegerType t -> BoolResult(bigint c <= maxValue t)
                 | FloatResult n, IntegerType t ->
                     BoolResult(System.Double.IsFinite n && bigint (truncate n) >= minValue t && bigint (truncate n) <= maxValue t)
                 | _ -> BoolResult true)
@@ -528,6 +535,10 @@ type Evaluator(source: Source, maxSteps: int64) =
             this.Then value (fun value ->
                 match value, e.Type with
                 | IntegerResult n, IntegerType t -> fits t n
+                | CharResult c, IntegerType t -> fits t (bigint c)
+                | IntegerResult n, CharType ->
+                    if not (isCharacter n) then impossible e.Pos "a value is not a valid character"
+                    CharResult(int n)
                 | IntegerResult n, FloatingType F32 -> FloatResult(float (float32 n))
                 | IntegerResult n, _ -> FloatResult(float n)
                 | FloatResult n, IntegerType t ->

@@ -42,6 +42,9 @@ let private integerFits from target =
     | _, USize -> false
     | _ -> minValue from >= minValue target && maxValue from <= maxValue target
 
+/// Whether every character is a value of an integer type.
+let private holdsEveryChar t = maxValue t >= lastChar
+
 /// The type inside the options and results that a value can convert to. A literal takes this type.
 let rec private innermost t =
     match t with
@@ -2392,6 +2395,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | NeverType, _ -> None, convert value target, ""
             | (IntegerType _ | FloatingType _), (IntegerType _ | FloatingType _) ->
                 Some(Fits(read, target)), typed (CheckedCast(read, false)) target pos, $"the value does not fit in {typeName target}"
+            | CharType, IntegerType _ ->
+                Some(Fits(read, target)), typed (CheckedCast(read, false)) target pos, $"the character does not fit in {typeName target}"
+            | IntegerType _, CharType ->
+                Some(Fits(read, target)), typed (CheckedCast(read, false)) target pos, "the value is not a valid character"
             | JoinOf types, _ when membersOf target |> List.forall (fun t -> List.contains t types) ->
                 Some(HoldsType(read, target)), typed (FromJoin read) target pos, $"the value does not hold a {typeName target}"
             | DynOf(bound, isFixed), PointerTo(t, isConst) ->
@@ -3605,6 +3612,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 else typed (Assert(condition, message)) UnitType pos
             | _ -> fail pos $"`{name}` takes 2 arguments, but this call has {args.Length}"
         | Name name when (numberType name).IsSome -> this.ConvertNumber scope pos name (one name)
+        | Name "char" ->
+            let value = this.Infer scope None (one "char")
+
+            match value.Type with
+            | CharType -> value
+            | IntegerType U8 -> typed (Convert value) CharType pos
+            | IntegerType _ ->
+                fail pos $"{typeName value.Type} might not be a valid character. Write `x as! char` to stop the program if it is not"
+            | from -> fail pos $"{typeName from} cannot be converted to char"
         | Access({ Kind = Name owner }, { Text = "wrap" }) when (numberType owner).IsSome ->
             let value = this.Infer scope None (one $"{owner}.wrap")
 
@@ -3646,6 +3662,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | t, _ when t = target -> value
         | (IntegerType _ | FloatingType _), FloatingType _ -> typed (Convert value) target pos
         | IntegerType from, IntegerType t when integerFits from t -> typed (Convert value) target pos
+        | CharType, IntegerType t when holdsEveryChar t -> typed (Convert value) target pos
+        | CharType, IntegerType _ ->
+            fail pos $"char might not fit in {name}. Write `x as! {name}` to stop the program if it does not"
         | (IntegerType _ | FloatingType _), _ ->
             let wrap = if isNumber value.Type && value.Type <> f32Type && value.Type <> FloatingType F64 then $", or `{name}.wrap(x)` to keep the low bits" else ""
             fail pos $"{typeName value.Type} might not fit in {name}. Write `x as! {name}` to stop the program if it does not{wrap}"

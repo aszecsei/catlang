@@ -1,0 +1,4 @@
+fn main() {
+    var code = 0xD800
+    _ = code as! char        // stops: the value is not a valid character
+}

@@ -1,0 +1,2 @@
+let BAD = 0x110000 as! char  // error: not a valid character
+fn main() {}

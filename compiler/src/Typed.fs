@@ -83,6 +83,12 @@ let isSigned t =
 let minValue t = if isSigned t then -(bigint.Pow(2I, bits t - 1)) else 0I
 let maxValue t = bigint.Pow(2I, (if isSigned t then bits t - 1 else bits t)) - 1I
 
+/// The largest code point.
+let lastChar = bigint 0x10FFFF
+
+/// Unicode reserves these numbers, so they are not characters.
+let firstSurrogate, lastSurrogate = bigint 0xD800, bigint 0xDFFF
+
 /// `Option` and `Result` are ordinary enums that every program contains. Only the compiler gives them these ids.
 let optionId = -1
 let resultId = -2
