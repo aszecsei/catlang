@@ -27,7 +27,7 @@ These modules are possible later additions to `std`:
 
 | Module | Contents |
 | --- | --- |
-| `std.terminal` | reading single keys in a terminal, including the arrow keys, without waiting for Enter |
+| `std.terminal` | reading single keys in a terminal, including the arrow keys, without waiting for Enter. Its [design](#terminal) has started |
 | `std.crypto` | secure random numbers |
 
 ## Conventions
@@ -449,7 +449,7 @@ while let text = read_line(&line)? {
 
 The text does not contain the line end, which can be `\n` or the one of Windows. The text dangles when the builder changes, so the next `read_line` with the same builder replaces it.
 
-`read_char` gives the next character. Both kinds of line end are a single `'\n'`. A terminal usually passes on the input only after the user has pressed Enter, so this function cannot react to single keys.
+`read_char` gives the next character. Both kinds of line end are a single `'\n'`. A terminal usually passes on the input only after the user has pressed Enter, so this function cannot react to single keys. The module [`std.terminal`](#terminal) is for that.
 
 A `string` and a `char` hold only valid Unicode, so both functions replace invalid bytes with `U+FFFD`. `read_input` gives everything that is left as bytes, without any change. The caller frees the result with `free_slice`.
 
@@ -537,6 +537,44 @@ extern "C" { fn present_frame() }
 ```
 
 The specification describes how to write [code for some platforms](spec.md#platform-specific-code), with an `if`, with `@only`, or with separate files.
+
+## Terminal
+
+The module `std.terminal` is for programs that react to single keys in a terminal, such as a menu, an editor, or a game without a window. It is still being designed, and is not implemented yet.
+
+### Reading keys
+
+```
+enum Key { ... }
+
+implement Terminal {
+    fn read_key(self: *Self) -> Result<?Key, IoError>
+    fn try_read_key(self: *Self) -> Result<?Key, IoError>
+}
+```
+
+`read_key` waits for the next key. As in `read_line` and `read_char`, `.None` is the end of the input:
+
+```
+while let key = terminal.read_key()? {
+    match key {
+        case .Up => { selected -= 1 }
+        case .Down => { selected += 1 }
+        case .Enter => { break }
+        default => {}
+    }
+}
+```
+
+`try_read_key` does not wait, and `.None` means that no key is waiting. A game can handle every key that has arrived, and then continue:
+
+```
+while let key = terminal.try_read_key()? { snake.turn(key) }
+```
+
+At the end of the input, `try_read_key` fails with `IoError.InputEnded`. A game whose terminal was closed therefore stops, instead of running forever without a player.
+
+Most terminals report only that a key was pressed, and not that it was released. While a key is held, they report it again and again. A program can therefore not ask whether a key is down, as it can with a library for windows.
 
 ## Numbers
 
