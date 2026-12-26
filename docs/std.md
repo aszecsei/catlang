@@ -15,6 +15,7 @@ The library covers what programs of any kind need:
 | Memory | `Arena`, `Pool` |
 | Text | parsing, splitting, and `StringBuilder` |
 | System | files, printing, reading input, command-line arguments, time, the platform |
+| Terminal | reading single keys without waiting for Enter, and drawing on the whole screen |
 | Threads | threads and locks |
 | Numbers | math functions, random numbers, `OrderedFloat` |
 | C | names for the types of C |
@@ -23,11 +24,10 @@ Vectors, matrices, quaternions, and colors are not part of `std`. A second libra
 
 Windows, graphics, sound, and input are left to other libraries, because they change quickly and differ between platforms.
 
-These modules are possible later additions to `std`:
+This module is a possible later addition to `std`:
 
 | Module | Contents |
 | --- | --- |
-| `std.terminal` | reading single keys in a terminal without waiting for Enter, and drawing on its screen. Its [design](#terminal) has started |
 | `std.crypto` | secure random numbers |
 
 ## Conventions
@@ -398,6 +398,8 @@ Functions take a `string`, and not a `StringBuilder`. There is no automatic conv
 enum IoError {
     NotFound
     AccessDenied
+    NotATerminal
+    InputEnded
     Other(i32)
 }
 
@@ -407,7 +409,7 @@ fn read_file(path: string, a: dyn Allocator = default()) -> Result<[]u8, IoError
 fn write_file(path: string, bytes: []const u8) -> Result<(), IoError>
 ```
 
-`Other` carries the error code of the operating system. The caller frees the result of `read_file` with `free_slice`.
+Only the [terminal](#terminal) reports `NotATerminal` and `InputEnded`. `Other` carries the error code of the operating system. The caller frees the result of `read_file` with `free_slice`.
 
 ## System
 
@@ -540,7 +542,7 @@ The specification describes how to write [code for some platforms](spec.md#platf
 
 ## Terminal
 
-The module `std.terminal` is for programs that react to single keys and draw on the whole screen of a terminal, such as a menu, an editor, or a game without a window. It is still being designed, and is not implemented yet.
+The module `std.terminal` is for programs that react to single keys and draw on the whole screen of a terminal, such as a menu, an editor, or a game without a window. The program `examples/snake` uses it.
 
 ### Opening the terminal
 
@@ -571,9 +573,9 @@ var terminal = Terminal.open()?
 defer terminal.close()
 ```
 
-- Opening fails if the input is not a terminal, for example because it comes from a file.
+- Opening fails with `IoError.NotATerminal` if the input or the output is not a terminal, for example because it is a file.
 - Only one `Terminal` can be open at a time. Opening a second one is a bug, and stops the program.
-- Ctrl+C still ends the program.
+- Ctrl+C still ends the program. Other combinations, such as Ctrl+Z, are ordinary keys.
 
 The settings belong to the terminal and not to the program, so they would stay changed after the program has ended. The same is true of the style, the cursor, and the text that was on the screen before. `close` restores all of them. The library also does so when the program ends without `close`, such as after a failed check or Ctrl+C. It cannot do so if the system ends the program by force.
 
@@ -723,7 +725,7 @@ implement Terminal {
 }
 ```
 
-The column and the row of the top left corner are 0. `write` starts at the cursor, uses the style that was set last, and moves the cursor to the end of the text.
+The column and the row of the top left corner are 0. `write` starts at the cursor, uses the style that was set last, and moves the cursor to the end of the text. A `'\n'` moves it to the start of the next row. `clear` moves it to the top left corner, and most terminals fill the screen with the background of the current style.
 
 These functions only collect what they do. `flush` sends all of it to the terminal at once, so the user never sees a half-drawn screen:
 

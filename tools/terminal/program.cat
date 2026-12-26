@@ -1,0 +1,103 @@
+// What tools/test_terminal.py runs. The first argument selects what happens, and the second one is a file for the results.
+
+import std.{IoError, StringBuilder, args, print, write_file}
+import std.terminal.{KeyEvent, Style, Terminal, TerminalEvent}
+
+fn main() -> Result<(), IoError> {
+    print("before")
+    var words = args()
+    let mode = words.next() ?? ""
+    let file = words.next() ?? ""
+    match mode {
+        case "keys" => Terminal.with(terminal => record(terminal, file, false))?
+        case "releases" => Terminal.with(terminal => record(terminal, file, true))?
+        case "poll" => Terminal.with(terminal => poll(terminal, file))?
+        case "draw" => Terminal.with(terminal => draw(terminal, file == "wait"))?
+        case "again" => {
+            Terminal.with(terminal => show(terminal, "first"))?
+            print("between")
+            Terminal.with(terminal => record(terminal, file, false))?
+        }
+        case "hang" => Terminal.with(terminal => {
+            show(terminal, "ready")?
+            while true {}
+        })?
+        case "stop" => Terminal.with(terminal => {
+            show(terminal, "ready")?
+            if mode == "stop" { panic("the reason") }
+        })?
+        case "twice" => Terminal.with(terminal => { _ = Terminal.open()? })?
+        case "forget" => {
+            var terminal = Terminal.open()?
+            show(&terminal, "ready")?
+        }
+        case "fail" => {
+            var terminal = Terminal.open()?
+            show(&terminal, "ready")?
+            return .Err(.NotFound)
+        }
+        default => print("there is no such test")
+    }
+    print("after")
+}
+
+fn show(terminal: *Terminal, text: string) -> Result<(), IoError> {
+    terminal.write(text)
+    terminal.flush()
+}
+
+fn describe(event: TerminalEvent, out: *StringBuilder) {
+    match event {
+        case .Resized => out.write("Resized\n")
+        case .Key(key) => {
+            if key.ctrl { out.write("Ctrl+") }
+            if key.alt { out.write("Alt+") }
+            if key.shift { out.write("Shift+") }
+            if key.super { out.write("Super+") }
+            f"{key.key} {key.kind}\n".display(out)
+        }
+    }
+}
+
+/// Writes every event until F12 to the file.
+fn record(terminal: *Terminal, file: string, wants_releases: bool) -> Result<(), IoError> {
+    var log = StringBuilder.init()
+    defer log.free()
+    if wants_releases { f"{terminal.report_releases()}\n".display(&log) }
+    terminal.write("ready")
+    while let event = terminal.read_event()? {
+        describe(event, &log)
+        if let .Key(KeyEvent { key: .Function(12), kind: .Pressed }) = event { break }
+    }
+    let (columns, rows) = terminal.size()?
+    f"{columns} {rows}\n".display(&log)
+    write_file(file, log.text().bytes())
+}
+
+/// The same without waiting.
+fn poll(terminal: *Terminal, file: string) -> Result<(), IoError> {
+    var log = StringBuilder.init()
+    defer log.free()
+    show(terminal, "ready")?
+    var is_done = false
+    while !is_done {
+        while let key = terminal.try_read_key()? {
+            describe(.Key(key), &log)
+            if key.key == .Function(12) { is_done = true }
+        }
+    }
+    write_file(file, log.text().bytes())
+}
+
+fn draw(terminal: *Terminal, waits: bool) -> Result<(), IoError> {
+    terminal.clear()
+    terminal.move_to(4, 2)
+    terminal.set_style(Style { color: .Red, is_bold: true, is_underlined: true, is_reversed: true })
+    terminal.write("café 界")
+    terminal.set_style(Style { color: .BrightBlue, background: .Rgb(10, 200, 30) })
+    terminal.write(f"{1 + 1}")
+    terminal.set_style(Style { color: .Palette(200) })
+    terminal.show_cursor(false)
+    terminal.flush()?
+    if waits { _ = terminal.read_key()? }
+}

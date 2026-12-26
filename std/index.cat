@@ -5,6 +5,7 @@
 
 export import c
 export import platform
+export import terminal
 export import output.{stdout, stderr, print, print_part, print_error}
 export import iterators.{Filter, Map, Enumerate, Zip, Take, Skip}
 export import sorting

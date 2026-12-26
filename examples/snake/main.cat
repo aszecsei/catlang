@@ -1,0 +1,145 @@
+// Snake, in a terminal. The arrow keys or WASD turn the snake, R starts again, and Q or Escape ends the game.
+
+import std.{Duration, IoError, List, Random, print, sleep}
+import std.terminal.{Key, Style, Terminal, TextColor}
+
+let WIDTH = 30
+let HEIGHT = 16
+
+let GROUND = TextColor.Rgb(38, 44, 40)
+let BODY = TextColor.Rgb(120, 190, 90)
+let HEAD = TextColor.Rgb(180, 230, 120)
+let FOOD = TextColor.Rgb(220, 80, 70)
+
+struct Cell { x: i32, y: i32 }
+
+implement Equal for Cell
+
+struct Game {
+    /// From the tail to the head.
+    snake: List<Cell>
+    food: Cell
+    direction: Cell
+    /// The direction of the next step. It can change several times before the snake moves.
+    turn: Cell
+    score: usize = 0
+    is_over: bool = false
+    rng: Random
+}
+
+implement Game {
+    fn init() -> Game {
+        var game = Game {
+            snake: List.init(), food: Cell { x: 0, y: 0 }
+            direction: Cell { x: 1, y: 0 }, turn: Cell { x: 1, y: 0 }
+            rng: Random.from_system()
+        }
+        for x in 4..8 { game.snake.push(Cell { x: x, y: HEIGHT / 2 }) }
+        game.place_food()
+        game
+    }
+
+    fn free(self: *Self) { self.snake.free() }
+
+    fn steer(self: *Self, x: i32, y: i32) {
+        // The snake cannot turn back into itself.
+        if x != -self.direction.x || y != -self.direction.y { self.turn = Cell { x, y } }
+    }
+
+    fn step(self: *Self) {
+        if self.is_over { return }
+        self.direction = self.turn
+        let head = self.snake[self.snake.len() - 1]
+        let next = Cell { x: head.x + self.direction.x, y: head.y + self.direction.y }
+
+        let has_eaten = next == self.food
+        // The tail moves away before the head arrives.
+        if !has_eaten { _ = self.snake.remove(0) }
+        if next.x < 0 || next.x >= WIDTH || next.y < 0 || next.y >= HEIGHT || self.covers(next) {
+            self.is_over = true
+            return
+        }
+        self.snake.push(next)
+        if has_eaten {
+            self.score += 1
+            self.place_food()
+        }
+    }
+
+    fn covers(self: *const Self, cell: Cell) -> bool { self.snake.iter().any(part => part == cell) }
+
+    fn place_food(self: *Self) {
+        if self.snake.len() == (WIDTH * HEIGHT) as! usize {
+            self.is_over = true
+            return
+        }
+        while true {
+            self.food = Cell { x: self.rng.range(0..WIDTH), y: self.rng.range(0..HEIGHT) }
+            if !self.covers(self.food) { break }
+        }
+    }
+}
+
+fn main() -> Result<(), IoError> {
+    let score = Terminal.with(terminal => play(terminal))?
+    print(f"Your score: {score}")
+}
+
+fn play(terminal: *Terminal) -> Result<usize, IoError> {
+    var game = Game.init()
+    defer game.free()
+    terminal.show_cursor(false)
+
+    while true {
+        while let event = terminal.try_read_key()? {
+            match event.key {
+                case .Up | .Char('w') => game.steer(0, -1)
+                case .Down | .Char('s') => game.steer(0, 1)
+                case .Left | .Char('a') => game.steer(-1, 0)
+                case .Right | .Char('d') => game.steer(1, 0)
+                case .Char('r') => {
+                    game.free()
+                    game = Game.init()
+                }
+                case .Char('q') | .Escape => { return .Ok(game.score) }
+                default => {}
+            }
+        }
+        game.step()
+        draw(terminal, &game)?
+        // The snake becomes faster while it grows.
+        sleep(Duration.from_seconds(0.06 + 0.8 / (10 + game.score) as! f32))
+    }
+    panic("the game ends with `return`")
+}
+
+fn draw(terminal: *Terminal, game: *const Game) -> Result<(), IoError> {
+    terminal.set_style(Style {})
+    terminal.clear()
+
+    let (columns, rows) = terminal.size()?
+    if columns < (WIDTH * 2) as! usize || rows < (HEIGHT + 1) as! usize {
+        terminal.write("Please make the window larger.")
+        return terminal.flush()
+    }
+
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH { draw_cell(terminal, Cell { x, y }, GROUND) }
+    }
+    for part in game.snake { draw_cell(terminal, part, BODY) }
+    draw_cell(terminal, game.snake[game.snake.len() - 1], HEAD)
+    draw_cell(terminal, game.food, FOOD)
+
+    terminal.set_style(Style { is_bold: true })
+    terminal.move_to(0, HEIGHT as! usize)
+    terminal.write(f"Score {game.score}")
+    if game.is_over { terminal.write("  Game over. R: again, Q: quit") }
+    terminal.flush()
+}
+
+/// A character is about twice as high as it is wide, so two spaces make a square.
+fn draw_cell(terminal: *Terminal, cell: Cell, color: TextColor) {
+    terminal.move_to((cell.x * 2) as! usize, cell.y as! usize)
+    terminal.set_style(Style { background: color })
+    terminal.write("  ")
+}

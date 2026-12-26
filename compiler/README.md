@@ -17,7 +17,7 @@ dotnet compiler/bin/Release/net10.0/catc.dll emit-c game --platform switch -o ga
 
 `check --platform linux` finds mistakes in code that is only for another platform.
 
-The first line of the C code names the libraries to link. `--platform` takes any name, which `is_platform` in `std.platform` compares with. The C types in `std.c` have the sizes of Windows for `windows`, and those of Linux for every other name. Files, time, arguments, and threads use `runtime/system.c`, which supports only Windows, Linux, and macOS.
+The first line of the C code names the libraries to link. `--platform` takes any name, which `is_platform` in `std.platform` compares with. The C types in `std.c` have the sizes of Windows for `windows`, and those of Linux for every other name. Files, time, arguments, threads, and the terminal use `runtime/system.c`, which supports only Windows, Linux, and macOS.
 
 A debug build, which is the default, detects memory that is used after it was freed, and memory that is never freed. Its messages name the lines that allocated and freed the memory. `--release` leaves these checks out.
 
@@ -35,7 +35,7 @@ The compiler grows in stages. Each one ends with programs that run. The parser a
 | 4. Generics (done) | type parameters, type aliases, `Option`, `Result`, `?` `!` `??`, `errdefer`, `as`, casts of pointers, `offset`, `slice_from`, `size_of`, `params`, type joins | errors work as specified |
 | 5. Interfaces (done) | named interfaces, what a type parameter requires, a `main` that fails with any `Display` type, operators, the other automatic implementations, functions inside functions, closures, iterators, `chars()`, `dyn`, formatted literals, specialization | `for` works over any type |
 | 6. Whole programs (done) | modules, `private`, libraries, `extern "C"`, annotations, allocators | a program can open a raylib window |
-| 7. Standard library (done) | `std`, written in CatLang, with threads and `Atomic` | both programs in `examples/` run |
+| 7. Standard library (done) | `std`, written in CatLang, with threads and `Atomic` | the programs in `examples/` run |
 
 ## Source files
 
@@ -58,7 +58,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Program.fs` | the command line |
 | `runtime/core.cat` | the part of the language that is written in CatLang: `Option`, `Result`, the interfaces, the iterators of slices, conversion to text, and `Allocator` |
 | `runtime/runtime.c` | C code that is part of every program, including the heap |
-| `runtime/system.c` | files, time, arguments, and threads, for programs that use these parts of the standard library |
+| `runtime/system.c` | files, time, arguments, threads, and the terminal, for programs that use these parts of the standard library |
 | `../std/` | the standard library, which the build copies next to the compiler. `index.cat` exports what the other files declare |
 | `../math/` | the math library, which the build copies in the same way |
 
@@ -67,6 +67,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 ```text
 python tools/run_tests.py            all tests
 python tools/run_tests.py loops      the tests with "loops" in their path
+python tools/test_terminal.py        the tests of std.terminal
 ```
 
 A test is a CatLang program in `tests/`, in the folder of the stage that it belongs to. Its comments say what must happen:
@@ -86,3 +87,5 @@ A test is a CatLang program in `tests/`, in the folder of the stage that it belo
 A folder with a file `main.cat` is one program. `{dir}` in its options stands for the folder. `{temp}` in the options of any program stands for a new folder that is deleted afterwards. If it contains C files, the program can use them with `@link("native")`.
 
 A program with mistakes or warnings must have exactly the ones in its comments. Every other program runs in a debug build and in a release build. The tests also parse `examples/` and the code blocks in `docs/`.
+
+`std.terminal` needs a terminal, which these tests do not have. `test_terminal.py` therefore starts `tools/terminal/program.cat` in a pseudo-terminal, sends keys to it, and checks what it received and whether it restored the terminal. It runs on Windows and Linux.

@@ -1,0 +1,569 @@
+// Keys and drawing in a terminal. docs/std.md describes this module.
+//
+// runtime/system.c changes the settings of the terminal, and gives the input as bytes in the form that terminals use. This
+// file decodes them. It understands the keyboard protocol of kitty, https://sw.kovidgoyal.net/kitty/keyboard-protocol/, and
+// the older forms of other terminals.
+
+import system.{Instant, IoError}
+import text
+import text.{StringBuilder}
+
+@link("cat_system")
+extern "C" {
+    private fn cat_sys_terminal_open() -> i32
+    private fn cat_sys_terminal_close()
+    private fn cat_sys_terminal_size(columns: *usize, rows: *usize) -> i32
+    private fn cat_sys_terminal_read(buffer: *u8, size: usize, count: *usize, is_resized: *bool, milliseconds: i32) -> i32
+    private fn cat_sys_terminal_write(bytes: *const u8, size: usize) -> i32
+    private fn cat_sys_terminal_report_releases() -> bool
+    private fn cat_sys_terminal_colors() -> i32
+}
+
+private let NOT_A_TERMINAL: i32 = -1
+private let IN_USE: i32 = -2
+private let ENDED: i32 = -3
+
+private fn check(code: i32) -> Result<(), IoError> {
+    if code == 0 { return .Ok(()) }
+    return .Err(if code == NOT_A_TERMINAL { .NotATerminal } else if code == ENDED { .InputEnded } else { .Other(code) })
+}
+
+// --- Events ---
+
+enum Key {
+    Char(char)
+    Enter, Escape, Backspace, Tab
+    Up, Down, Left, Right
+    Home, End, PageUp, PageDown, Insert, Delete
+    Function(u8)  // F1 is Function(1)
+}
+enum KeyKind { Pressed, Repeated, Released }
+
+struct KeyEvent {
+    key: Key
+    ctrl: bool = false, alt: bool = false, shift: bool = false, super: bool = false
+    kind: KeyKind = .Pressed
+}
+enum TerminalEvent { Key(KeyEvent), Resized }
+
+implement Equal for Key
+implement Equal for KeyKind
+implement Equal for KeyEvent
+implement Display for Key
+implement Display for KeyKind
+implement Display for KeyEvent
+
+// --- Styles ---
+
+enum TextColor {
+    Default
+    Black, Red, Green, Yellow, Blue, Magenta, Cyan, White
+    BrightBlack, BrightRed, BrightGreen, BrightYellow, BrightBlue, BrightMagenta, BrightCyan, BrightWhite
+    Palette(u8)
+    Rgb(u8, u8, u8)
+}
+struct Style {
+    color: TextColor = .Default, background: TextColor = .Default
+    is_bold: bool = false, is_underlined: bool = false, is_reversed: bool = false
+}
+
+implement Equal for TextColor
+implement Equal for Style
+
+// --- The terminal ---
+
+struct Terminal {
+    /// What `flush` sends.
+    private output: StringBuilder
+    private input: [256]u8
+    private start: usize
+    private end: usize
+    /// When the last bytes arrived.
+    private arrived: Instant
+    private has_ended: bool
+    private is_resized: bool
+    private has_releases: bool
+    /// The number of a key that is held, and the code point of its character. Shift can be released before the key.
+    private held: [16](u32, u32)
+    private is_open: bool
+}
+
+// Escape is also the start of the codes for other keys. If nothing follows it for so many seconds, it is the key.
+private let ESCAPE_TIME: f32 = 0.03
+
+implement Terminal {
+    fn with<R, E, F: fn(*Terminal) -> Result<R, E>>(body: F) -> Result<R, E | IoError> {
+        var terminal = Terminal.open()?
+        defer terminal.close()
+        return .Ok(body(&terminal)?)
+    }
+
+    fn open() -> Result<Terminal, IoError> {
+        let code = cat_sys_terminal_open()
+        if code == IN_USE { panic("a terminal is already open") }
+        check(code)?
+        return .Ok(Terminal {
+            output: StringBuilder.init(), input: default(), start: 0, end: 0, arrived: Instant.now()
+            has_ended: false, is_resized: false, has_releases: false, held: default(), is_open: true
+        })
+    }
+
+    fn close(self: *Self) {
+        if !self.is_open { return }
+        self.is_open = false
+        cat_sys_terminal_close()
+        self.output.free()
+    }
+
+    private fn require_open(self: *const Self) { if !self.is_open { panic("this terminal is closed") } }
+
+    // --- Reading ---
+
+    fn read_event(self: *Self) -> Result<?TerminalEvent, IoError> {
+        self.flush()?
+        match self.next_event(true) {
+            case .Err(.InputEnded) => .Ok(.None)
+            case result => result
+        }
+    }
+    fn try_read_event(self: *Self) -> Result<?TerminalEvent, IoError> { self.next_event(false) }
+
+    fn read_key(self: *Self) -> Result<?KeyEvent, IoError> {
+        while let event = self.read_event()? {
+            if let .Key(key) = event { return .Ok(key) }
+        }
+        return .Ok(.None)
+    }
+    fn try_read_key(self: *Self) -> Result<?KeyEvent, IoError> {
+        while let event = self.try_read_event()? {
+            if let .Key(key) = event { return .Ok(key) }
+        }
+        return .Ok(.None)
+    }
+
+    fn report_releases(self: *Self) -> bool {
+        self.require_open()
+        if !self.has_releases { self.has_releases = cat_sys_terminal_report_releases() }
+        self.has_releases
+    }
+
+    private fn next_event(self: *Self, waits: bool) -> Result<?TerminalEvent, IoError> {
+        self.require_open()
+        while true {
+            if self.is_resized {
+                self.is_resized = false
+                return .Ok(TerminalEvent.Resized)
+            }
+
+            var limit: i32 = if waits { -1 } else { 0 }
+            if self.start < self.end {
+                let age = (Instant.now() - self.arrived).seconds()
+                let (found, size) = decode(self.input[self.start..self.end], self.has_ended || age >= ESCAPE_TIME)
+                self.start += size
+                match found {
+                    case .Key(key) => {
+                        if let event = self.complete(key) { return .Ok(TerminalEvent.Key(event)) }
+                        continue
+                    }
+                    case .Nothing => { continue }
+                    case .Unfinished => { if waits { limit = ((ESCAPE_TIME - age) * 1000.0) as! i32 + 1 } }
+                }
+            }
+
+            let waiting = self.end - self.start
+            for i in 0..waiting { self.input[i] = self.input[self.start + i] }
+            self.start = 0
+            self.end = waiting
+
+            var count: usize = 0
+            let code = cat_sys_terminal_read(&self.input[waiting], self.input.len() - waiting, &count, &self.is_resized, limit)
+            if code == ENDED && waiting > 0 && !self.has_ended {
+                // What is left is complete.
+                self.has_ended = true
+                continue
+            }
+            check(code)?
+            if count > 0 {
+                self.end += count
+                self.arrived = Instant.now()
+            } else if !waits && !self.is_resized {
+                return .Ok(.None)
+            }
+        }
+        panic("this loop ends only with a result")
+    }
+
+    /// What the program sees of a key.
+    private fn complete(self: *Self, key: DecodedKey) -> ?KeyEvent {
+        var event = key.event
+        if !self.has_releases {
+            if event.kind == .Released { return .None }
+            event.kind = .Pressed
+            return event
+        }
+        if let .Char(c) = event.key {
+            for &held in self.held {
+                if event.kind == .Pressed && (held.0 == 0 || held.0 == key.code) {
+                    *held = (key.code, u32(c))
+                    break
+                }
+                if event.kind != .Pressed && held.0 == key.code {
+                    event.key = .Char(held.1 as! char)
+                    if event.kind == .Released { held.0 = 0 }
+                    break
+                }
+            }
+        }
+        event
+    }
+
+    // --- Drawing ---
+
+    fn size(self: *const Self) -> Result<(usize, usize), IoError> {
+        self.require_open()
+        var (columns, rows) = (usize(0), usize(0))
+        check(cat_sys_terminal_size(&columns, &rows))?
+        return .Ok((columns, rows))
+    }
+
+    fn clear(self: *Self) { self.write("\u{1B}[2J\u{1B}[H") }
+    fn move_to(self: *Self, column: usize, row: usize) { self.write(f"\u{1B}[{row + 1};{column + 1}H") }
+    fn show_cursor(self: *Self, is_visible: bool) { self.write(if is_visible { "\u{1B}[?25h" } else { "\u{1B}[?25l" }) }
+
+    fn set_style(self: *Self, style: Style) {
+        self.write("\u{1B}[0")
+        if style.is_bold { self.write(";1") }
+        if style.is_underlined { self.write(";4") }
+        if style.is_reversed { self.write(";7") }
+        self.write_color(style.color, false)
+        self.write_color(style.background, true)
+        self.write("m")
+    }
+
+    private fn write_color(self: *Self, color: TextColor, is_background: bool) {
+        let first = if is_background { 40 } else { 30 }
+        if color == .Default { return }
+        if let number = basic_number(color) {
+            self.write_basic(number, first)
+            return
+        }
+
+        let known = cat_sys_terminal_colors()
+        match color {
+            case .Rgb(r, g, b) if known == 3 => self.write(f";{first + 8};2;{r};{g};{b}")
+            case .Rgb(r, g, b) if known == 2 => self.write(f";{first + 8};5;{nearest_in_palette((r, g, b))}")
+            case .Palette(number) if known >= 2 => self.write(f";{first + 8};5;{number}")
+            case .Rgb(r, g, b) => self.write_basic(nearest_basic((r, g, b)), first)
+            case .Palette(number) => self.write_basic(if number < 16 { i32(number) } else { nearest_basic(palette_color(number)) }, first)
+            default => {}
+        }
+    }
+    private fn write_basic(self: *Self, number: i32, first: i32) {
+        self.write(f";{if number < 8 { first + number } else { first + 60 + number - 8 }}")
+    }
+
+    fn write(self: *Self, value: dyn const Display) {
+        self.require_open()
+        // The terminal shows what is between these codes at once, if it knows them.
+        if self.output.len() == 0 { self.output.write("\u{1B}[?2026h") }
+        value.display(&self.output)
+    }
+
+    fn flush(self: *Self) -> Result<(), IoError> {
+        self.require_open()
+        if self.output.len() == 0 { return .Ok(()) }
+        self.output.write("\u{1B}[?2026l")
+        let bytes = self.output.text().bytes()
+        let code = cat_sys_terminal_write(bytes.ptr(), bytes.len())
+        self.output.clear()
+        check(code)
+    }
+}
+
+// --- Decoding ---
+
+/// `code` is the number of the key in the protocol of kitty, if it has one.
+private struct DecodedKey { event: KeyEvent, code: u32 = 0 }
+private enum Decoded {
+    Key(DecodedKey)
+    /// Something that is not a key, or that is not known.
+    Nothing
+    /// More bytes have to follow.
+    Unfinished
+}
+
+private let ESCAPE: u8 = 27
+
+private fn plain(key: Key) -> Decoded { .Key(DecodedKey { event: KeyEvent { key: key } }) }
+private fn is_upper(c: char) -> bool { c >= 'A' && c <= 'Z' }
+private fn to_upper(c: char) -> char { if c >= 'a' && c <= 'z' { (u32(c) - 32) as! char } else { c } }
+private fn to_lower(c: char) -> char { if is_upper(c) { (u32(c) + 32) as! char } else { c } }
+
+/// The first key in some bytes, and how many bytes belong to it. If `is_over`, no more bytes belong to the last one.
+private fn decode(bytes: []const u8, is_over: bool) -> (Decoded, usize) {
+    if bytes[0] != ESCAPE { return decode_character(bytes, is_over) }
+    if bytes.len() == 1 { return if is_over { (plain(.Escape), 1) } else { (.Unfinished, 0) } }
+
+    if bytes[1] == 91 { return decode_sequence(bytes, is_over) }
+    if bytes[1] == 79 {
+        if bytes.len() > 2 {
+            return match simple_key(char(bytes[2])) {
+                case .Some(key) => (plain(key), 3)
+                case .None => (.Nothing, 3)
+            }
+        }
+        if !is_over { return (.Unfinished, 0) }
+    }
+
+    // Alt sends an escape character before the key.
+    let (found, size) = decode(bytes[1..], is_over)
+    match found {
+        case .Key(key) => (.Key(with_alt(key)), size + 1)
+        case .Nothing => (.Nothing, size + 1)
+        case .Unfinished => (.Unfinished, 0)
+    }
+}
+
+private fn with_alt(key: DecodedKey) -> DecodedKey {
+    var result = key
+    result.event.alt = true
+    if let .Char(c) = key.event.key {
+        if is_upper(c) {
+            result.event.key = .Char(to_lower(c))
+            result.event.shift = true
+        }
+    }
+    result
+}
+
+private fn with_ctrl(c: char) -> Decoded { .Key(DecodedKey { event: KeyEvent { key: .Char(c), ctrl: true } }) }
+
+private fn decode_character(bytes: []const u8, is_over: bool) -> (Decoded, usize) {
+    let first = bytes[0]
+    let size: usize = match first {
+        case 0xC2..=0xDF => 2
+        case 0xE0..=0xEF => 3
+        case 0xF0..=0xF4 => 4
+        default => 1
+    }
+    let found = match first {
+        case 0 => with_ctrl(' ')
+        case 8 | 127 => plain(.Backspace)
+        case 9 => plain(.Tab)
+        case 13 => plain(.Enter)
+        case 1..=26 => with_ctrl(char(first + 96))
+        case 28 => with_ctrl('\\')
+        case 29 => with_ctrl(']')
+        case 30 => with_ctrl('6')
+        case 31 => with_ctrl('/')
+        case 32..=126 => plain(.Char(char(first)))
+        default => {
+            if bytes.len() < size && !is_over { return (.Unfinished, 0) }
+            if bytes.len() >= size {
+                if let text = string.from_utf8(bytes[..size]) {
+                    var chars = text.chars()
+                    return (plain(.Char(chars.next()!)), size)
+                }
+            }
+            return (plain(.Char('\u{FFFD}')), 1)
+        }
+    }
+    (found, 1)
+}
+
+/// The keys whose code ends with a letter.
+private fn simple_key(letter: char) -> ?Key {
+    match letter {
+        case 'A' => .Up
+        case 'B' => .Down
+        case 'C' => .Right
+        case 'D' => .Left
+        case 'H' => .Home
+        case 'F' => .End
+        case 'M' => .Enter
+        case 'P' => .Function(1)
+        case 'Q' => .Function(2)
+        case 'R' => .Function(3)
+        case 'S' => .Function(4)
+        default => .None
+    }
+}
+
+/// The keys whose code ends with `~`.
+private fn numbered_key(number: u32) -> ?Key {
+    match number {
+        case 1 | 7 => .Home
+        case 2 => .Insert
+        case 3 => .Delete
+        case 4 | 8 => .End
+        case 5 => .PageUp
+        case 6 => .PageDown
+        case 11..=15 => .Function((number - 10) as! u8)
+        case 17..=21 => .Function((number - 11) as! u8)
+        case 23..=26 => .Function((number - 12) as! u8)
+        case 28 | 29 => .Function((number - 13) as! u8)
+        case 31..=34 => .Function((number - 14) as! u8)
+        default => .None
+    }
+}
+
+/// The keys of the protocol of kitty that are not characters. The keys of the number pad are like the others.
+private fn protocol_key(code: u32) -> ?Key {
+    match code {
+        case 9 => .Tab
+        case 13 | 57414 => .Enter
+        case 27 => .Escape
+        case 127 => .Backspace
+        case 57364..=57398 => .Function((code - 57363) as! u8)
+        case 57399..=57408 => .Char((code - 57399 + 48) as! char)
+        case 57409 => .Char('.')
+        case 57410 => .Char('/')
+        case 57411 => .Char('*')
+        case 57412 => .Char('-')
+        case 57413 => .Char('+')
+        case 57415 => .Char('=')
+        case 57416 => .Char(',')
+        case 57417 => .Left
+        case 57418 => .Right
+        case 57419 => .Up
+        case 57420 => .Down
+        case 57421 => .PageUp
+        case 57422 => .PageDown
+        case 57423 => .Home
+        case 57424 => .End
+        case 57425 => .Insert
+        case 57426 => .Delete
+        // Keys such as Caps Lock and Shift itself.
+        case 0..=31 | 57344..=63743 => .None
+        default => .Char((code as char)?)
+    }
+}
+
+/// `ESC [`, numbers, and a letter or `~`. The numbers are the key, the keys that are held with it, and its text.
+private fn decode_sequence(bytes: []const u8, is_over: bool) -> (Decoded, usize) {
+    var numbers: [3][3]u32 = default()
+    var (field, part) = (usize(0), usize(0))
+    var i: usize = 2
+    // The console of Linux sends `ESC [ [ A` for F1.
+    if bytes.len() > 3 && bytes[2] == 91 {
+        let n = bytes[3]
+        return if n >= 65 && n <= 69 { (plain(.Function(n - 64)), 4) } else { (.Nothing, 3) }
+    }
+
+    while i < bytes.len() && bytes[i] >= 32 && bytes[i] < 64 {
+        match char(bytes[i]) {
+            case '0'..='9' => {
+                if field < 3 && part < 3 {
+                    let n = &numbers[field][part]
+                    // No code has more digits.
+                    if *n < 1000000 { *n = *n * 10 + u32(bytes[i] - 48) }
+                }
+            }
+            case ':' => { part += 1 }
+            case ';' => {
+                field += 1
+                part = 0
+            }
+            default => {}
+        }
+        i += 1
+    }
+    if i == bytes.len() || bytes.len() == 3 && bytes[2] == 91 {
+        if bytes.len() > 100 { return (.Nothing, i) }
+        if !is_over { return (.Unfinished, 0) }
+        return if bytes.len() == 2 { (.Key(with_alt(DecodedKey { event: KeyEvent { key: .Char('[') } })), 2) } else { (.Nothing, i) }
+    }
+    if bytes[i] < 64 || bytes[i] > 126 { return (.Nothing, i) }
+    let size = i + 1
+    // An answer of the terminal.
+    if bytes[2] >= 60 && bytes[2] <= 63 { return (.Nothing, size) }
+
+    let last = char(bytes[i])
+    let code = if last == '~' && numbers[0][0] == 27 { numbers[2][0] } else { numbers[0][0] }
+    let key: ?Key = match last {
+        case 'u' => protocol_key(code)
+        case '~' => if numbers[0][0] == 27 { protocol_key(code) } else { numbered_key(code) }
+        case 'Z' => .Tab
+        default => simple_key(last)
+    }
+    if key == .None { return (.Nothing, size) }
+
+    let held = if numbers[1][0] == 0 { u32(0) } else { numbers[1][0] - 1 }
+    var event = KeyEvent {
+        key: key!, ctrl: held & 4 != 0, alt: held & 2 != 0, shift: held & 1 != 0 || last == 'Z', super: held & 8 != 0
+        kind: match numbers[1][1] {
+            case 2 => .Repeated
+            case 3 => .Released
+            default => .Pressed
+        }
+    }
+    if let .Char(c) = event.key {
+        if event.ctrl || event.alt || event.super {
+            if is_upper(c) { event.shift = true }
+            event.key = .Char(to_lower(c))
+        } else {
+            let text = if last == 'u' { numbers[2][0] } else { u32(0) }
+            let shifted = if !event.shift { u32(0) } else if numbers[0][1] != 0 { numbers[0][1] } else { u32(to_upper(c)) }
+            event.key = .Char((if text != 0 { text } else if shifted != 0 { shifted } else { u32(c) }) as char ?? c)
+            event.shift = false
+        }
+    }
+    (.Key(DecodedKey { event: event, code: code }), size)
+}
+
+// --- Colors ---
+
+private fn basic_number(color: TextColor) -> ?i32 {
+    match color {
+        case .Black => 0
+        case .Red => 1
+        case .Green => 2
+        case .Yellow => 3
+        case .Blue => 4
+        case .Magenta => 5
+        case .Cyan => 6
+        case .White => 7
+        case .BrightBlack => 8
+        case .BrightRed => 9
+        case .BrightGreen => 10
+        case .BrightYellow => 11
+        case .BrightBlue => 12
+        case .BrightMagenta => 13
+        case .BrightCyan => 14
+        case .BrightWhite => 15
+        case .Default | .Palette(_) | .Rgb(_, _, _) => .None
+    }
+}
+
+/// The colors with names, as xterm shows them. A theme can change them.
+private let BASIC: [16](u8, u8, u8) = [
+    (0, 0, 0), (205, 0, 0), (0, 205, 0), (205, 205, 0), (0, 0, 238), (205, 0, 205), (0, 205, 205), (229, 229, 229),
+    (127, 127, 127), (255, 0, 0), (0, 255, 0), (255, 255, 0), (92, 92, 255), (255, 0, 255), (0, 255, 255), (255, 255, 255)
+]
+/// The parts of the colors from 16 to 231, which are every combination of these.
+private let LEVELS: [6]u8 = [0, 95, 135, 175, 215, 255]
+
+private fn palette_color(number: u8) -> (u8, u8, u8) {
+    if number < 16 { return BASIC[number] }
+    if number >= 232 {
+        let gray = (number - 232) * 10 + 8
+        return (gray, gray, gray)
+    }
+    let n = number - 16
+    (LEVELS[n / 36], LEVELS[n / 6 % 6], LEVELS[n % 6])
+}
+
+private fn distance(a: (u8, u8, u8), b: (u8, u8, u8)) -> i32 {
+    let (r, g, blue) = (i32(a.0) - i32(b.0), i32(a.1) - i32(b.1), i32(a.2) - i32(b.2))
+    r * r + g * g + blue * blue
+}
+private fn nearest(color: (u8, u8, u8), numbers: Range<i32>) -> i32 {
+    var best = numbers.start
+    for n in numbers {
+        if distance(color, palette_color(n as! u8)) < distance(color, palette_color(best as! u8)) { best = n }
+    }
+    best
+}
+// The colors with names are left out, because a theme can change them.
+private fn nearest_in_palette(color: (u8, u8, u8)) -> i32 { nearest(color, 16..256) }
+private fn nearest_basic(color: (u8, u8, u8)) -> i32 { nearest(color, 0..16) }

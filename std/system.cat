@@ -85,6 +85,10 @@ fn unix_time() -> i64 { cat_sys_unix_time() }
 enum IoError {
     NotFound
     AccessDenied
+    /// `std.terminal` needs a terminal for the input and the output.
+    NotATerminal
+    /// `try_read_key` reports this, because `.None` means that no key is waiting.
+    InputEnded
     Other(i32)
 }
 
@@ -93,6 +97,8 @@ implement Display for IoError {
         match *self {
             case .NotFound => out.write("the file does not exist")
             case .AccessDenied => out.write("access to the file was denied")
+            case .NotATerminal => out.write("the input or the output is not a terminal")
+            case .InputEnded => out.write("the input has ended")
             case .Other(code) => f"the system reported error {code}".display(out)
         }
     }

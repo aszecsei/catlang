@@ -632,6 +632,7 @@ implement Default for dyn Allocator { fn default() -> Self { &core_heap } }
 // --- Output ---
 
 fn core_write(text: string, is_error: bool)
+fn core_before_stop()
 
 struct core_Output { is_error: bool }
 
@@ -718,6 +719,7 @@ fn core_finish<T, E: Display>(result: Result<T, E>) -> i32 {
     match result {
         case .Ok(_) => 0
         case .Err(e) => {
+            core_before_stop()
             var out = core_Output { is_error: true }
             e.display(&out)
             out.write("\n")

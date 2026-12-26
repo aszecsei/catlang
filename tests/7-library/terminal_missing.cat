@@ -1,0 +1,22 @@
+// The tests have no terminal. tools/test_terminal.py tests the rest of std.terminal.
+import std.{IoError, print}
+import std.terminal.{Terminal}
+
+fn main() {
+    match Terminal.open() {
+        case .Ok(_) => print("open")
+        case .Err(problem) => print(problem)
+    }
+    //> the input or the output is not a terminal
+
+    let result = Terminal.with(terminal => {
+        terminal.write("never")
+        terminal.flush()
+    })
+    match result {
+        case .Ok(_) => print("open")
+        case .Err(.NotATerminal) => print("none")
+        case .Err(problem) => print(problem)
+    }
+    //> none
+}

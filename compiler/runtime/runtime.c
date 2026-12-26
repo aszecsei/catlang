@@ -42,6 +42,12 @@ static _Thread_local const char *cat_where;
 static void cat_start_heap(void);
 #endif
 
+/* Restores the terminal, if the program has changed it. A message can be read only afterwards. */
+static void (*cat_before_stop)(void);
+static void cat_core_before_stop(void) {
+    if (cat_before_stop) cat_before_stop();
+}
+
 static int cat_argument_count;
 static char **cat_arguments;
 
@@ -60,6 +66,7 @@ static void cat_start(int argument_count, char **arguments) {
 
 /* `where` is a file and a line, or NULL for code of core.cat. */
 _Noreturn static void cat_panic(const char *where, cat_string message) {
+    cat_core_before_stop();
     fflush(stdout);
 #ifdef CAT_DEBUG
     if (!where) where = cat_where;
@@ -294,11 +301,13 @@ static void cat_bad_access(const void *address) {
 #ifdef _WIN32
 static long __stdcall cat_on_exception(cat_exception_pointers *e) {
     if (e->exception->code == 0xC0000005) cat_bad_access((void *)e->exception->information[1]);
+    cat_core_before_stop();
     return 0; /* EXCEPTION_CONTINUE_SEARCH */
 }
 #else
 static void cat_on_signal(int signal_number, siginfo_t *info, void *context) {
     cat_bad_access(info->si_addr);
+    cat_core_before_stop();
     signal(signal_number, SIG_DFL);
 }
 #endif
@@ -326,6 +335,7 @@ static void cat_start_heap(void) {
 }
 
 static void cat_report_leaks(void) {
+    cat_core_before_stop();
     enum { MOST = 20 };
     struct { const char *where; size_t count, size; } places[MOST];
     size_t used = cat_next_page < cat_page_count ? cat_next_page : cat_page_count;
