@@ -103,6 +103,23 @@ typedef struct {
     const cat_function *table;
 } cat_dyn;
 
+/*
+ * What a shared function needs to know about its type arguments: sizes and offsets, and functions. The function in a slot
+ * takes the dictionary of the slot, the address for its result, and the addresses of its arguments.
+ */
+typedef struct cat_dictionary {
+    const size_t *numbers;
+    const struct cat_slot *slots;
+} cat_dictionary;
+typedef struct cat_slot {
+    cat_function code;
+    const cat_dictionary *dictionary;
+} cat_slot;
+
+/* Memory for a value whose size is known only at runtime. It lasts until the function returns. */
+#define cat_storage(size, align) \
+    ((char *)(((uintptr_t)__builtin_alloca((size) + (align)) + (align) - 1) & ~(uintptr_t)((align) - 1)))
+
 /* --- The heap --- */
 
 static uint8_t *cat_core_address(size_t align) { return (uint8_t *)align; }

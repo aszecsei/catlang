@@ -328,6 +328,24 @@ let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
         | size, alignment -> size * int64 (max length 1), alignment
     | Parameter _ | MemberOf _ -> failwith "the size of a type parameter is not known"
 
+/// Whether a type contains a type parameter.
+let rec dependsOnParameter t =
+    match t with
+    | Parameter _ | MemberOf _ -> true
+    | TupleOf types | JoinOf types -> List.exists dependsOnParameter types
+    | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> dependsOnParameter t
+    | NamedStruct id | NamedEnum id -> List.exists dependsOnParameter id.Args
+    | CFunction(parameters, result) -> List.exists dependsOnParameter (result :: parameters)
+    | DynOf(bound, _) -> bound.Interface.Args @ List.map snd bound.Members |> List.exists dependsOnParameter
+    | _ -> false
+
+/// Whether the layout of a type can depend on a type parameter. The size of an address does not depend on what is there.
+let rec hasUnknownLayout t =
+    match t with
+    | Const t -> hasUnknownLayout t
+    | PointerTo _ | SliceOf _ | DynOf _ | CFunction _ | Optional(PointerTo _ | CFunction _) -> false
+    | t -> dependsOnParameter t
+
 type Variable =
     { Id: int
       Name: string
@@ -436,6 +454,11 @@ and TypedKind =
     | BuildDyn of TypedExpr * table: int
     | HasTable of TypedExpr * table: int
     | CallTable of TypedExpr * slot: int * TypedExpr list
+    /// `Instances` uses these two in shared functions. The slot is the number of a function that depends on the type
+    /// arguments.
+    | CallSlot of slot: int * TypedExpr list
+    /// `FromJoin`. The function in the slot does the same, for a type argument whose value the join does not contain as it is.
+    | FromJoinSlot of TypedExpr * slot: int
     | Panic of TypedExpr
     | Assert of condition: TypedExpr * message: TypedExpr
     | Sequence of TypedStatement list * TypedExpr
@@ -491,13 +514,28 @@ type TypedFunction =
       Linkage: Linkage
       /// `@inline` or `@noinline`
       IsInline: bool option
+      /// `@shared`. It has type parameters then, or is a copy of a function that has.
+      IsShared: bool
       /// `None` for a function that is written in C.
       Body: TypedExpr option }
 
 type TypedGlobal = { Variable: Variable; Start: TypedExpr }
 
+/// The use of a shared function with particular type arguments.
+type SharedCopy =
+    { /// The id of the ordinary copy, which has the same signature.
+      Copy: int
+      /// Replaces the type parameters of the shared function.
+      Resolve: Type -> Type
+      /// The ids of the functions in the slots.
+      Slots: int list }
+
+/// A function that is compiled only once, for all its type arguments. Its types contain type parameters.
+type SharedFunction = { Definition: TypedFunction; Copies: SharedCopy list }
+
 type TypedProgram =
     { Functions: TypedFunction list
+      Shared: SharedFunction list
       Globals: TypedGlobal list
       Layouts: Layouts
       /// The tables of `dyn` values: the type of the value, and the ids of functions that take a pointer to it.

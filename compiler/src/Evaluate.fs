@@ -546,6 +546,7 @@ type Evaluator(source: Source, maxSteps: int64) =
                     fits t (bigint (truncate n))
                 | FloatResult n, t -> FloatResult(round t n)
                 | _ -> failwith "a cast needs a number")
+        | CallSlot _ | FromJoinSlot _ -> failwith "only C code uses the shared functions"
         | CallFunction(id, _, args) ->
             this.All args (this.Call e.Pos id)
         | Panic message ->

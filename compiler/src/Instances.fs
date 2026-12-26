@@ -38,7 +38,10 @@ type private Replacer =
       Call: Pos -> int -> Type list -> TypedExpr list -> Choice<int * TypedExpr list, TypedExpr>
       CallValue: TypedExpr -> TypedExpr list -> Type -> TypedKind
       Table: Bound -> Type -> int
-      Known: TypedExpr -> bool option }
+      Known: TypedExpr -> bool option
+      /// What a shared function does instead of an operation that depends on its type arguments. Its operands are not
+      /// replaced yet.
+      Slot: TypedExpr -> TypedKind option }
 
 /// Replaces every type in an expression, and the target of every call. Code that a known condition excludes is left out, so
 /// the program does not need what it uses.
@@ -52,6 +55,11 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
     | Choose(condition, a, b) when (r.Known condition).IsSome -> only (if r.Known condition = Some true then a else b)
     | ShortCircuit(isAnd, a, b) when (r.Known a).IsSome -> only (if r.Known a = Some isAnd then b else a)
     | _ ->
+
+    let e =
+        match r.Slot e with
+        | Some kind -> { e with Kind = kind }
+        | None -> e
 
     let inside = replace r
     let t = r.Type
@@ -132,6 +140,8 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
         | BuildDyn(e, table) -> BuildDyn(inside e, table)
         | HasTable(e, table) -> HasTable(inside e, table)
         | CallTable(e, slot, args) -> CallTable(inside e, slot, List.map inside args)
+        | CallSlot(slot, args) -> CallSlot(slot, List.map inside args)
+        | FromJoinSlot(e, slot) -> FromJoinSlot(inside e, slot)
         | Panic e -> Panic(inside e)
         | Assert(condition, message) -> Assert(inside condition, inside message)
         | Sequence(statements, value) -> Sequence(List.map statement statements, inside value)
@@ -152,6 +162,28 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
 
     { e with Kind = kind; Type = t e.Type }
 
+/// The operands of an operation that a shared function cannot do itself, because it depends on the type arguments, and the
+/// same operation with other operands.
+let private dependentOperation (e: TypedExpr) : (TypedExpr list * (TypedExpr list -> TypedKind)) option =
+    let depends (operands: TypedExpr list) = dependsOnParameter e.Type || operands |> List.exists (fun o -> dependsOnParameter o.Type)
+    let one operand make = Some([ operand ], fun (operands: TypedExpr list) -> make operands.Head)
+
+    match e.Kind with
+    | CallFunction(id, typeArgs, args) when id >= 0 && List.exists dependsOnParameter typeArgs ->
+        Some(args, fun args -> CallFunction(id, typeArgs, args))
+    | FunctionPointer(id, typeArgs) when id >= 0 && List.exists dependsOnParameter typeArgs -> Some([], fun _ -> e.Kind)
+    | CallValue(callee, args) when depends (callee :: args) ->
+        Some(callee :: args, fun operands -> CallValue(operands.Head, operands.Tail))
+    | CallPointer(callee, args) when depends (callee :: args) ->
+        Some(callee :: args, fun operands -> CallPointer(operands.Head, operands.Tail))
+    | IntoDyn pointer when depends [ pointer ] -> one pointer IntoDyn
+    | RefersTo(value, t) when dependsOnParameter t || depends [ value ] -> one value (fun value -> RefersTo(value, t))
+    | IntoJoin value when depends [ value ] -> one value IntoJoin
+    | HoldsType(value, t) when dependsOnParameter t || depends [ value ] -> one value (fun value -> HoldsType(value, t))
+    | FromJoin value when depends [ value ] -> one value FromJoin
+    | VariantNumber({ Type = (JoinOf _ | Const(JoinOf _)) } as value) when depends [ value ] -> one value VariantNumber
+    | _ -> None
+
 let rec private depthOf t =
     let deepest types = 1 + (types |> List.map depthOf |> List.fold max 0)
 
@@ -169,6 +201,11 @@ type Instances(rules: Rules) =
     /// How to make each copy. The one with the id -1 is the first.
     let makers = ResizeArray<Type list * (unit -> TypedFunction option)>()
     let finished = Dictionary<int, TypedFunction option>()
+    /// The original and the type arguments of each copy of a function of the program.
+    let origins = Dictionary<int, int * Type list>()
+    /// The shared functions, by the id of the original: the functions that fill their slots, which still have type
+    /// parameters, and the copies.
+    let shared = Dictionary<int, TypedFunction * ResizeArray<TypedFunction> * ResizeArray<SharedCopy>>()
     let tables = Dictionary<Bound * Type, int>()
     let tableContents = ResizeArray<Type * int list>()
     /// The functions that each function calls, by their ids.
@@ -220,7 +257,9 @@ type Instances(rules: Rules) =
         | Ordinary args when typeArgs.IsEmpty -> Choice1Of2(need id, args)
         | Ordinary args ->
             let make () = rules.Find id |> Option.map (fun f -> copy 0 (List.zip f.TypeParameters typeArgs |> Map.ofList) f)
-            Choice1Of2(copyOf id typeArgs make, args)
+            let number = copyOf id typeArgs make
+            origins[number] <- (id, typeArgs)
+            Choice1Of2(number, args)
         | Other(id, typeArgs, args) -> call pos id typeArgs args
         | Instead e -> Choice2Of2 e
         | Written make -> Choice1Of2(copyOf id typeArgs (fun () -> Some(copy 0 Map.empty (make ()))), args)
@@ -240,7 +279,76 @@ type Instances(rules: Rules) =
           Call = call
           CallValue = rules.CallValue
           Table = table
-          Known = rules.Known }
+          Known = rules.Known
+          Slot = fun _ -> None }
+
+    /// The one body of a shared function. What depends on the type arguments moves to functions of its own.
+    let share (f: TypedFunction) =
+        let slots = ResizeArray<TypedFunction>()
+        /// Equal operations use the same slot.
+        let numbers = Dictionary<TypedExpr, int>()
+
+        let slotOf (e: TypedExpr) (operands: TypedExpr list) make =
+            let parameters =
+                operands
+                |> List.mapi (fun i o -> { Id = i + 1; Name = "value"; Type = withoutConst o.Type; CanChange = false; IsGlobal = false })
+
+            let body = typed (make (parameters |> List.map (fun p -> typed (Read p) p.Type -1))) e.Type -1
+
+            match numbers.TryGetValue body with
+            | true, number -> number
+            | _ ->
+                let number = slots.Count
+                numbers.Add(body, number)
+
+                slots.Add
+                    { f with
+                        Id = 0
+                        Name = "slot"
+                        Parameters = parameters
+                        Result = e.Type
+                        IsInline = None
+                        IsShared = false
+                        Body = Some body }
+
+                number
+
+        let slot (e: TypedExpr) =
+            dependentOperation e
+            |> Option.map (fun (operands, make) ->
+                let number = slotOf e operands make
+
+                match e.Kind with
+                | FromJoin value -> FromJoinSlot(value, number)
+                | _ -> CallSlot(number, operands))
+
+        let body = f.Body |> Option.map (replace { replacer Map.empty with Slot = slot })
+        { f with Body = body }, slots, ResizeArray()
+
+    /// Adds the copy with this id to the shared function that it belongs to.
+    let addShared number =
+        let id, typeArgs = origins[number]
+        let outer = caller
+        caller <- number
+
+        if not (shared.ContainsKey id) then shared.Add(id, share (rules.Find id).Value)
+        let definition, slots, copies = shared[id]
+        let args = List.zip definition.TypeParameters typeArgs |> Map.ofList
+
+        /// The function for a slot. If it only calls another one with the same arguments, that one can be in the slot.
+        let fill (slot: TypedFunction) =
+            let f = copy 0 args slot
+
+            match f.Body.Value.Kind with
+            | CallFunction(called, _, values) when (values |> List.map _.Kind) = (f.Parameters |> List.map Read) -> called
+            | _ -> add typeArgs (fun () -> Some f)
+
+        copies.Add
+            { Copy = number
+              Resolve = rules.Substitute args
+              Slots = slots |> Seq.map fill |> List.ofSeq }
+
+        caller <- outer
 
     /// An expression whose calls refer to copies.
     member _.Expr(e: TypedExpr) = replace (replacer Map.empty) e
@@ -277,6 +385,7 @@ type Instances(rules: Rules) =
             let id = needed[next]
             let f = (this.Function id).Value
             result.Add f
+            if f.IsShared then addShared id
 
             if id < 0 && fst makers[-1 - id] |> List.exists (fun t -> depthOf t > 64) then
                 endless <- Some { Pos = f.Pos; Message = $"`{f.Name}` calls itself with ever larger type arguments, so it would need copies without end" }
@@ -305,6 +414,7 @@ type Instances(rules: Rules) =
         | None ->
             Ok
                 { Functions = List.ofSeq result
+                  Shared = [ for definition, _, copies in shared.Values -> { Definition = definition; Copies = List.ofSeq copies } ]
                   Globals = globals
                   Layouts = layouts
                   Tables = List.ofSeq tableContents

@@ -30,6 +30,17 @@ let private hasValue t =
     | UnitType | NeverType | Const(UnitType | NeverType) -> false
     | _ -> true
 
+/// A number that a shared function finds in its dictionary, because it depends on the type arguments.
+type private Number =
+    | SizeNumber of Type
+    | AlignmentNumber of Type
+    /// Where a part of a tuple, a struct, or a variant is.
+    | OffsetNumber of Type * variant: int * index: int
+    /// 1 for an option that is stored as an address, and otherwise 0.
+    | AddressNumber of Type
+    /// Where a join contains the value of one of its types, or `SIZE_MAX` if it does not contain it as it is.
+    | MemberNumber of join: Type * Type
+
 /// The type without `const`, which makes no difference in C.
 let rec private plain t =
     match t with
@@ -129,6 +140,27 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
     let functions = program.Functions |> List.map (fun f -> f.Id, f) |> Map.ofList
 
+    /// The shared function that each copy uses.
+    let sharedBy = dict [ for s in program.Shared do for copy in s.Copies -> copy.Copy, s.Definition ]
+    /// The numbers that the shared function that is being written needs.
+    let numbers = List<Number>()
+    let numberPositions = Dictionary<Number, int>()
+    /// The storage for its values of unknown size.
+    let storage = StringBuilder()
+    let mutable isShared = false
+
+    let number n =
+        match numberPositions.TryGetValue n with
+        | true, i -> $"dictionary->numbers[{i}]"
+        | _ ->
+            numbers.Add n
+            numberPositions.Add(n, numbers.Count - 1)
+            $"dictionary->numbers[{numbers.Count - 1}]"
+
+    /// Whether the size of a type depends on the type arguments of a shared function. The C expression for a value or a place of such a
+    /// type is its address.
+    let isUnknown t = hasUnknownLayout (plain t)
+
     /// The names of tuples, structs, enums, arrays, and slices. A pointer needs only the name of the type.
     let declarations = StringBuilder()
     /// Their definitions, in the order in which they need each other.
@@ -149,6 +181,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
     let rec nameOf t =
         match plain t with
         | UnitType | NeverType -> "char"
+        | t when isUnknown t -> "char"
         | PointerTo(t, _) -> $"{nameOf t} *"
         | OptionalPointer t -> nameOf t
         | TupleOf _ | SliceOf _ | ArrayOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ as t ->
@@ -186,6 +219,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
     let rec cType t =
         match plain t with
         | UnitType | NeverType -> "void"
+        | t when isUnknown t -> "char *"
         | OptionalPointer t -> nameOf t
         | TupleOf _ | SliceOf _ | ArrayOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ as t ->
             let name = nameOf t
@@ -350,6 +384,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
     let mutable lastLine = ""
 
+    /// The functions that have an adapter.
+    let adapters = HashSet<int>()
+
     let line (text: string) =
         lastLine <- text
         out.Append(' ', depth * 4).Append(text).Append('\n') |> ignore
@@ -363,11 +400,68 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         temporaries <- temporaries + 1
         $"t{temporaries}"
 
+    /// The address of new storage for a value of unknown size. A function has it from its start to its end, because C has no
+    /// storage that belongs to a block and has a size that is computed.
+    let newStorage t =
+        let name = newTemporary ()
+        let t = plain t
+        storage.Append($"    char *{name} = cat_storage({number (SizeNumber t)}, {number (AlignmentNumber t)});\n") |> ignore
+        name
+
+    let copyValue t target (value: string) = line $"memcpy({target}, {value}, {number (SizeNumber(plain t))});"
+
     /// Stores a C expression in a variable, and gives the name of the variable.
     let hold t (value: string) =
-        let name = newTemporary ()
-        line $"{cType t} {name} = {value};"
-        name
+        if isUnknown t then
+            let name = newStorage t
+            copyValue t name value
+            name
+        else
+            let name = newTemporary ()
+            line $"{cType t} {name} = {value};"
+            name
+
+    /// The C expression for the place at an address.
+    let placeAt t address = if isUnknown t then address else $"(*({cType t} *)({address}))"
+
+    /// Stores a value at an address.
+    let storeAt t address value =
+        if isUnknown t then copyValue t address value
+        elif hasValue t then line $"{placeAt t address} = {value};"
+
+    /// The address of a value, for a function that takes all its arguments in this way.
+    let addressOf t (value: string) =
+        if isUnknown t then value
+        elif hasValue t then $"(char *)&{hold t value}"
+        else "&cat_nothing"
+
+    /// Storage for the result of such a function: its address, and the C expression for its value.
+    let resultStorage t =
+        if isUnknown t then
+            let name = newStorage t
+            name, name
+        elif hasValue t then
+            let name = newTemporary ()
+            line $"{cType t} {name};"
+            $"(char *)&{name}", name
+        else
+            "&cat_nothing", ""
+
+    /// Calls the function in a slot of the dictionary.
+    let callSlot slot (args: string list) result =
+        let types = "const cat_dictionary *" :: List.replicate (args.Length + 1) "char *" |> String.concat ", "
+        let args = $"dictionary->slots[{slot}].dictionary" :: result :: args |> String.concat ", "
+        line $"((void (*)({types}))dictionary->slots[{slot}].code)({args});"
+
+    /// The number of the variant that a value of unknown size holds.
+    let unknownVariant t place =
+        let t = plain t
+        let tag = if (variantsOf t).Length <= 256 then $"*(uint8_t *)({place})" else $"*(uint32_t *)({place})"
+
+        match t with
+        // With a pointer as its type argument, the option is stored as an address.
+        | Optional t when hasUnknownLayout t -> $"({number (AddressNumber(optionOf t))} ? *(char **)({place}) == 0 : {tag})"
+        | _ -> tag
 
     let failIf condition pos message = line $"if ({condition}) cat_fail({locationOf pos}, \"{Modules.readable message}\");"
 
@@ -507,8 +601,13 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | AddressOf place ->
             let address = this.Place place
             // A value of type () has no memory, but a pointer to it still needs an address.
-            if hasValue place.Type then hold e.Type $"&{address}" else "((char *)&cat_nothing)"
+            if isUnknown place.Type then hold e.Type address
+            elif hasValue place.Type then hold e.Type $"&{address}" else "((char *)&cat_nothing)"
         | Uninitialized when not (hasValue e.Type) -> ""
+        | Uninitialized when isUnknown e.Type ->
+            let name = newStorage e.Type
+            if not isRelease then line $"memset({name}, 0xAA, {number (SizeNumber(plain e.Type))});"
+            name
         | Uninitialized ->
             let name = newTemporary ()
             line $"{cType e.Type} {name};"
@@ -519,6 +618,10 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             let elements = values |> List.map this.Expr
 
             match e.Type with
+            | ArrayOf(t, _) when isUnknown t ->
+                let name = newStorage e.Type
+                for i, value in List.indexed elements do copyValue t $"{name} + {i} * {number (SizeNumber(plain t))}" value
+                name
             | ArrayOf(t, length) when hasValue t && length > 0 ->
                 let elements = String.concat ", " elements
                 hold e.Type $"({cType e.Type}){{ {{ {elements} }} }}"
@@ -531,7 +634,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                     $"{slice}.ptr", $"{slice}.len"
                 | ArrayOf(t, length) ->
                     let place = this.Place whole
-                    (if hasValue t then $"{place}.e" else "(char *)&cat_nothing"), $"((size_t){length})"
+                    (if isUnknown t then place elif hasValue t then $"{place}.e" else "(char *)&cat_nothing"), $"((size_t){length})"
                 | _ -> failwith "only an array or a slice has a part"
 
             let start = start |> Option.map this.Expr |> Option.defaultValue "((size_t)0)"
@@ -554,6 +657,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
             let moved =
                 match whole.Type with
+                | SliceOf(t, _) | ArrayOf(t, _) when isUnknown t -> $"{first} + {start} * {number (SizeNumber(plain t))}"
                 | SliceOf(t, _) | ArrayOf(t, _) when hasValue t -> $"{first} + {start}"
                 | _ -> first
 
@@ -578,10 +682,12 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             hold e.Type $"({cType e.Type}){{ (uint8_t *){text}.ptr, {text}.len }}"
         | HoldsVariant(value, variant) ->
             match plain value.Type with
+            | t when isUnknown t -> hold BoolType $"{unknownVariant t (this.Place value)} == {variant}"
             | OptionalPointer _ -> hold BoolType $"""{this.Place value} {if variant = 0 then "!=" else "=="} 0"""
             | _ -> hold BoolType $"{this.Place value}.tag == {variant}"
         | VariantNumber value ->
             match plain value.Type with
+            | t when isUnknown t -> hold e.Type (unknownVariant t (this.Place value))
             | OptionalPointer _ -> hold e.Type $"{this.Place value} == 0"
             | _ -> hold e.Type $"{this.Place value}.tag"
         | BuildDyn(pointer, table) -> hold e.Type $"(cat_dyn){{ (char *){this.Expr pointer}, table{table} }}"
@@ -614,9 +720,35 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                 |> hold BoolType
             | _ -> "true"
         | IntoJoin value -> this.ChangeJoin value e.Type
+        | CallSlot(slot, args) ->
+            let args = args |> List.map (fun arg -> arg.Type, this.Expr arg) |> List.map (fun (t, value) -> addressOf t value)
+            let address, result = resultStorage e.Type
+            mark e.Pos
+            callSlot slot args address
+            result
+        | FromJoinSlot _ ->
+            let place = this.Place e
+            if hasValue e.Type then hold e.Type place else ""
+        | Build parts when isUnknown e.Type ->
+            let name = newStorage e.Type
+            this.StoreParts name e.Type 0 parts
+            name
         | Build parts -> hold e.Type $"({cType e.Type}){{ {this.Parts parts} }}"
         | BuildVariant(variant, parts) when (match plain e.Type with OptionalPointer _ -> true | _ -> false) ->
             if variant = 0 then this.Expr(snd parts.Head) else $"(({cType e.Type})0)"
+        | BuildVariant(variant, parts) when isUnknown e.Type ->
+            let name = newStorage e.Type
+            let t = plain e.Type
+            let tag = $"""{if (variantsOf t).Length <= 256 then "*(uint8_t *)" else "*(uint32_t *)"}{name} = {variant};"""
+
+            match t with
+            | Optional inner when hasUnknownLayout inner ->
+                let isAddress = number (AddressNumber t)
+                line (if variant = 0 then $"if (!{isAddress}) {tag}" else $"if ({isAddress}) *(char **){name} = 0; else {tag}")
+            | _ -> line tag
+
+            this.StoreParts name t variant parts
+            name
         | BuildVariant(variant, parts) ->
             let contents = this.Parts parts
             let contents = if contents = "0" then "" else $", .as.v{variant} = {{ {contents} }}"
@@ -656,7 +788,8 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             result
         | Convert value ->
             let v = this.Expr value
-            if value.Type = NeverType then (if hasValue e.Type then zero e.Type else "")
+            if isUnknown e.Type then (if value.Type = NeverType then "((char *)&cat_nothing)" else v)
+            elif value.Type = NeverType then (if hasValue e.Type then zero e.Type else "")
             else hold e.Type $"({cType e.Type}){v}"
         | Fits(value, target) ->
             let v = this.Expr value
@@ -672,13 +805,18 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             | _ -> hold e.Type $"({cType e.Type})(uintptr_t){v}"
         | PointsTo(value, t) ->
             let v = hold (IntegerType USize) $"(size_t){this.Expr value}"
-            let alignment = max 1L (snd (sizeAndAlignment program.Layouts t))
+
+            let alignment =
+                if isUnknown t then number (AlignmentNumber(plain t))
+                else string (max 1L (snd (sizeAndAlignment program.Layouts t)))
+
             hold BoolType $"{v} != 0 && {v} %% {alignment} == 0"
         | Offset(pointer, count) ->
             let p = this.Expr pointer
             let n = this.Expr count
 
             match pointer.Type with
+            | PointerTo(t, _) when isUnknown t -> hold e.Type $"{p} + (ptrdiff_t){n} * (ptrdiff_t){number (SizeNumber(plain t))}"
             // A value of type () takes no memory, so all of them have the same address.
             | PointerTo(t, _) when not (hasValue t) -> p
             | _ -> hold e.Type $"{p} + (ptrdiff_t){n}"
@@ -686,6 +824,8 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             let p = this.Expr pointer
             let n = this.Expr count
             hold e.Type $"({cType e.Type}){{ {p}, {n} }}"
+        | SizeOf t when isUnknown t -> number (SizeNumber(plain t))
+        | AlignmentOf t when isUnknown t -> number (AlignmentNumber(plain t))
         | SizeOf t ->
             let size, _ = sizeAndAlignment program.Layouts t
             if hasValue t then line $"_Static_assert(sizeof({cType t}) == {size}, \"size\");"
@@ -830,7 +970,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | ReturnValue value ->
             let v = this.Expr value
             this.RunDeferred(0, this.IsFailure value.Type v)
-            line (if v = "" then "return;" else $"return {v};")
+            this.Return value.Type v
             ""
         | BreakLoop id ->
             let label, around = loops[id]
@@ -853,6 +993,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
     /// The C condition for a returned value that is a failure, or "" if it never is one.
     member private _.IsFailure t value =
         match t with
+        | Outcome _ when isUnknown t -> $"{unknownVariant t value} == 1"
         | Outcome _ -> $"{value}.tag == 1"
         | _ -> ""
 
@@ -913,6 +1054,25 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
     member private this.Place(e: TypedExpr) : string =
         match e.Kind with
         | Read v -> variableName v
+        | Part(inner, i) when isUnknown inner.Type ->
+            placeAt e.Type $"({this.Place inner} + {number (OffsetNumber(plain inner.Type, 0, i))})"
+        | Contents(inner, variant, i) when isUnknown inner.Type ->
+            placeAt e.Type $"({this.Place inner} + {number (OffsetNumber(plain inner.Type, variant, i))})"
+        | FromJoinSlot(inner, slot) ->
+            let join = this.Place inner
+            let offset = number (MemberNumber(plain inner.Type, plain e.Type))
+            let address = newTemporary ()
+            line $"char *{address};"
+            let other, _ = resultStorage e.Type
+            line $"if ({offset} != SIZE_MAX) {address} = {join} + {offset};"
+            line "else {"
+
+            nested (fun () ->
+                callSlot slot [ join ] other
+                line $"{address} = {other};")
+
+            line "}"
+            placeAt e.Type address
         | Part(inner, i) -> $"{this.Place inner}.f{i}"
         | Contents(inner, variant, i) ->
             match plain inner.Type with
@@ -926,20 +1086,22 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | Follow pointer ->
             let pointer = this.Expr pointer
             mark e.Pos
-            $"(*{pointer})"
+            if isUnknown e.Type then pointer else $"(*{pointer})"
         | Element(whole, index, isChecked) ->
             let elements, length =
                 match whole.Type with
                 | SliceOf _ ->
                     let slice = this.Expr whole
                     $"{slice}.ptr", $"{slice}.len"
+                | ArrayOf(t, length) when isUnknown t -> this.Place whole, $"((size_t){length})"
                 | ArrayOf(_, length) -> $"{this.Place whole}.e", $"((size_t){length})"
                 | _ -> failwith "only an array or a slice has elements"
 
             let index = this.Expr index
             if isChecked then line $"if ({index} >= {length}) cat_fail_index({locationOf e.Pos}, {index}, {length});"
             mark e.Pos
-            $"{elements}[{index}]"
+            if isUnknown e.Type then $"({elements} + {index} * {number (SizeNumber(plain e.Type))})"
+            else $"{elements}[{index}]"
         | Constant inner -> this.Place inner
         | Temporary value ->
             let v = this.Expr value
@@ -952,13 +1114,14 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | Evaluate e -> this.Expr e |> ignore
         | Declare(v, start) ->
             let value = this.Expr start
-            if hasValue v.Type then line $"{cType v.Type} {variableName v} = {value};"
+            if isUnknown v.Type then line $"char *{variableName v} = {hold v.Type value};"
+            elif hasValue v.Type then line $"{cType v.Type} {variableName v} = {value};"
         | Store(target, value) ->
             let place = this.Place target
             let value = this.Expr value
             if hasValue target.Type then
                 mark target.Pos
-                line $"{place} = {value};"
+                if isUnknown target.Type then copyValue target.Type place value else line $"{place} = {value};"
         | Deferred _ -> failwith "the enclosing sequence writes deferred statements"
 
     /// The parts of a new value, computed in the order in which they are given.
@@ -967,6 +1130,129 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
               let value = this.Expr part
               if hasValue part.Type then $".f{i} = {value}" ]
         |> fun parts -> if parts.IsEmpty then "0" else String.concat ", " parts
+
+    /// Stores the parts of a new value of unknown size.
+    member private this.StoreParts name t variant (parts: (int * TypedExpr) list) =
+        for i, part in parts do
+            let value = this.Expr part
+            if hasValue part.Type then storeAt part.Type $"({name} + {number (OffsetNumber(plain t, variant, i))})" value
+
+    member private _.Return t (value: string) =
+        if value = "" || not (hasValue t) then line "return;"
+        elif isShared then
+            storeAt t "result" value
+            line "return;"
+        else line $"return {value};"
+
+    /// The one body of a shared function. It takes the addresses of its arguments, and of storage for its result.
+    member private this.Shared(s: SharedFunction) =
+        let f = s.Definition
+        let name = cName "shared" f.Id f.Name
+        let parameters = f.Parameters |> List.mapi (fun i _ -> $", char *a{i}") |> String.concat ""
+        let signature = $"static void {name}(const cat_dictionary *dictionary, char *result{parameters})"
+        prototypes.Append($"{signature};\n") |> ignore
+
+        isShared <- true
+        numbers.Clear()
+        numberPositions.Clear()
+        storage.Clear() |> ignore
+        waiting <- []
+
+        line ""
+        line $"{signature} {{"
+        let start = out.Length
+
+        nested (fun () ->
+            for i, p in List.indexed f.Parameters do
+                if isUnknown p.Type then line $"char *{variableName p} = a{i};"
+                elif hasValue p.Type then line $"""{cType p.Type} {variableName p} = {placeAt p.Type $"a{i}"};"""
+
+            let value = this.Expr f.Body.Value
+            if value <> "" && hasValue f.Result then storeAt f.Result "result" value)
+
+        out.Insert(start, storage.ToString()) |> ignore
+        line "}"
+        lastLine <- ""
+        isShared <- false
+
+        for copy in s.Copies do
+            let id = -copy.Copy
+
+            let slots =
+                copy.Slots
+                |> List.map (fun slot ->
+                    match sharedBy.TryGetValue slot with
+                    | true, other -> $"""{{ (cat_function){cName "shared" other.Id other.Name}, &dictionary{-slot} }}"""
+                    | _ -> $"{{ (cat_function){this.Adapter slot}, 0 }}")
+
+            let table kind name (contents: string list) =
+                if contents.IsEmpty then "0"
+                else
+                    let text = String.concat ", " contents
+                    line $"static const {kind} {name}{id}[] = {{ {text} }};"
+                    $"{name}{id}"
+
+            let numbers = numbers |> Seq.map (this.NumberFor copy.Resolve) |> List.ofSeq |> table "size_t" "numbers"
+            let slots = table "cat_slot" "slots" slots
+            prototypes.Append($"static const cat_dictionary dictionary{id};\n") |> ignore
+            line $"static const cat_dictionary dictionary{id} = {{ {numbers}, {slots} }};"
+
+    /// A number of a dictionary for the actual types, as a C constant.
+    member private _.NumberFor (resolve: Type -> Type) n =
+        let resolve t = plain (resolve t)
+
+        match n with
+        | SizeNumber t -> (match resolve t with t when hasValue t -> $"sizeof({cType t})" | _ -> "0")
+        | AlignmentNumber t -> (match resolve t with t when hasValue t -> $"_Alignof({cType t})" | _ -> "1")
+        | AddressNumber t -> (match resolve t with OptionalPointer _ -> "1" | _ -> "0")
+        | OffsetNumber(t, variant, i) ->
+            let part t path types = if hasValue (List.item i types) then $"offsetof({cType t}, {path}f{i})" else "0"
+
+            match resolve t with
+            | OptionalPointer _ -> "0"
+            | TupleOf types as t -> part t "" types
+            | NamedStruct id as t -> part t "" ((program.Layouts.Struct id) |> List.map _.Type)
+            | t -> part t $"as.v{variant}." (List.item variant (variantsOf t))
+        | MemberNumber(join, t) ->
+            match resolve join, resolve t with
+            | JoinOf _, JoinOf _ -> "SIZE_MAX"
+            | JoinOf types as join, t when hasValue t ->
+                $"offsetof({cType join}, as.v{List.findIndex ((=) t) types}.f0)"
+            | _ -> "0"
+
+    /// A function that takes addresses, as the functions in slots do, and calls an ordinary function.
+    member private _.Adapter id =
+        let f = functions[id]
+        // Every copy of a function of the runtime has the same C name, so this one contains the id.
+        let name = $"""adapter{(if id < 0 then "g" else "f")}{abs id}"""
+
+        if adapters.Add id then
+            let parameters = f.Parameters |> List.mapi (fun i _ -> $", char *a{i}") |> String.concat ""
+
+            let values =
+                f.Parameters
+                |> List.indexed
+                |> List.filter (fun (_, p) -> hasValue p.Type)
+                |> List.map (fun (i, p) -> placeAt p.Type $"a{i}")
+                |> String.concat ", "
+
+            let call = $"{functionName f}({values});"
+            let call = if hasValue f.Result then $"""{placeAt f.Result "result"} = {call}""" else call
+            line $"static void {name}(const cat_dictionary *dictionary, char *result{parameters}) {{ {call} }}"
+
+        name
+
+    /// The body of a function that only calls the shared one.
+    member private _.CallShared(f: TypedFunction, definition: TypedFunction) =
+        let result, value = resultStorage f.Result
+
+        let values =
+            f.Parameters
+            |> List.map (fun p -> if hasValue p.Type then $", (char *)&{variableName p}" else ", &cat_nothing")
+            |> String.concat ""
+
+        line $"""{cName "shared" definition.Id definition.Name}(&dictionary{-f.Id}, {result}{values});"""
+        if value <> "" then line $"return {value};"
 
     member this.Run() : string =
         for f in program.Functions do
@@ -984,10 +1270,15 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             waiting <- []
 
             nested (fun () ->
-                let value = this.Expr f.Body.Value
-                if value <> "" && hasValue f.Result then line $"return {value};")
+                match sharedBy.TryGetValue f.Id with
+                | true, definition -> this.CallShared(f, definition)
+                | _ ->
+                    let value = this.Expr f.Body.Value
+                    if value <> "" && hasValue f.Result then line $"return {value};")
 
             line "}"
+
+        for s in program.Shared do this.Shared s
 
         line ""
         line "int main(int argument_count, char **arguments) {"

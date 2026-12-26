@@ -34,7 +34,7 @@ The compiler grows in stages. Each one ends with programs that run. The parser a
 | 3. Memory (done) | pointers, `const`, methods, embedding, arrays, slices, `bytes()`, `defer`, `uninit` | a program can change data in place |
 | 4. Generics (done) | type parameters, type aliases, `Option`, `Result`, `?` `!` `??`, `errdefer`, `as`, casts of pointers, `offset`, `slice_from`, `size_of`, `params`, type joins | errors work as specified |
 | 5. Interfaces (done) | named interfaces, what a type parameter requires, a `main` that fails with any `Display` type, operators, the other automatic implementations, functions inside functions, closures, iterators, `chars()`, `dyn`, formatted literals, specialization | `for` works over any type |
-| 6. Whole programs (done) | modules, `private`, libraries, `extern "C"`, annotations except `@shared`, allocators | a program can open a raylib window |
+| 6. Whole programs (done) | modules, `private`, libraries, `extern "C"`, annotations, allocators | a program can open a raylib window |
 | 7. Standard library (done) | `std`, written in CatLang, with threads and `Atomic` | both programs in `examples/` run |
 
 ## Source files
@@ -49,12 +49,12 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Parser.fs` | tokens to the syntax tree, with the rules of [grammar.md](../docs/grammar.md) |
 | `Modules.fs` | finds the files of a program, and replaces every name with the full name of what it refers to |
 | `Typed.fs` | the checked program |
-| `Instances.fs` | copies generic functions for the type arguments that a program uses, and finds the implementation that each call of an interface needs |
+| `Instances.fs` | copies generic functions for the type arguments that a program uses, and finds the implementation that each call of an interface needs. For a `@shared` function, it lists what depends on the type arguments |
 | `Derive.fs` | writes the automatic implementations, and those of the built-in types |
 | `Coverage.fs` | whether the arms of a `match` cover every value, which the checker uses |
 | `Evaluate.fs` | runs parts of the checked program to compute global variables, and the lengths of arrays for the checker |
 | `Checker.fs` | the syntax tree to the checked program |
-| `EmitC.fs` | the checked program to C |
+| `EmitC.fs` | the checked program to C. A `@shared` function becomes one C function, which finds sizes, offsets, and functions in a table for each combination of type arguments |
 | `Program.fs` | the command line |
 | `runtime/core.cat` | the part of the language that is written in CatLang: `Option`, `Result`, the interfaces, the iterators of slices, conversion to text, and `Allocator` |
 | `runtime/runtime.c` | C code that is part of every program, including the heap |

@@ -945,7 +945,14 @@ The compiler makes a separate copy of a generic function for each combination of
 
 The [`@shared` annotation](#annotations) on a generic function requests one shared copy instead, which looks up those functions at runtime. This changes how the function is compiled, but not its signature or how it is called.
 
-A shared copy finds the functions of an interface in a table, as a `dyn` value does. It is a compile error to use `@shared` on a function that calls an interface function with type parameters of its own and no body, because the table cannot hold a version for every type argument. Functions that take another `Self`, such as `Comparable.compare`, are allowed, because both values are known to have the same type.
+A shared copy finds the functions of an interface in a table, as a `dyn` value does. The compiler makes one table for each combination of type arguments that the program uses, with exactly the functions that the shared copy calls. A shared function can therefore call every function of an interface, including the ones that a `dyn` value does not have: those that take another `Self`, such as `Comparable.compare`, and those with type parameters of their own.
+
+```
+@shared
+fn largest<T: Comparable>(items: []const T) -> ?T { ... }
+```
+
+Closures and functions inside a shared function are shared too, unless they have an annotation of their own. The functions that it calls are not: each of them has separate copies, unless it is marked with `@shared` itself.
 
 ### Type Aliases
 
@@ -1666,6 +1673,8 @@ struct Vertex { ... }
 | `@link("name", if: condition)` | `extern` blocks | the same, but only if the condition is true |
 
 An annotation is a requirement. If the compiler cannot do what it asks, the program does not compile. For example, `@inline` on a function that calls itself is an error.
+
+A function has at most one of `@inline`, `@noinline`, and `@shared`. `@shared` on a function without type parameters is a compile error. The type parameters of the block or the interface around a function count too.
 
 Except for `@only`, an annotation does not change what the callers of a function or the users of a struct need to know. Anything that they need to know is part of the declaration itself, and is written with a keyword or a type.
 
@@ -2819,7 +2828,7 @@ Whether a program has a value or a pointer to it seldom matters to a reader who 
 
 Separate copies give the fastest code, and make the cost of generic code predictable. If the compiler chose between separate and shared copies on its own, performance would depend on a decision that is not visible in the code. The cost is larger programs and longer compile times, so a function can request a shared copy with an annotation.
 
-This differs from `dyn`, which allows values of different types to be used together. A shared copy still works with one type at a time.
+This differs from `dyn`, which allows values of different types to be used together. A shared copy still works with one type at a time. It is slower, because it reads the sizes of its values from a table and calls even the smallest functions of an interface, so it suits large functions that are used with many types and do not run often.
 
 ### Aliases without requirements
 

@@ -1,0 +1,4 @@
+@shared
+fn plain(x: i32) -> i32 { x }                 // error: `@shared` is for generic functions, and `plain` has no type parameters
+
+fn main() {}

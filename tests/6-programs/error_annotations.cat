@@ -8,7 +8,7 @@ fn g() {}
 struct B { x: i32 }
 @align(3)                                     // error: `@align(n)` needs a power of two that is at most 65536
 struct C { x: i32 }
-@inline @noinline                             // error: a function has only one of `@inline` and `@noinline`
+@inline @noinline                             // error: a function has only one of `@inline`, `@noinline`, and `@shared`
 fn h() {}
 @inline @inline                               // error: `@inline` is written twice
 fn i() {}

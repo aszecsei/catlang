@@ -443,6 +443,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let links = ResizeArray<int * Annotation>()
     /// The functions with `@inline` or `@noinline`.
     let mutable annotatedInline = Map.empty<Name, bool>
+    /// The functions with `@shared`, and the ones inside them.
+    let mutable annotatedShared = Set.empty<Name>
+    /// Whether the body that is being checked belongs to one of them.
+    let mutable isSharedBody = false
     let moduleAt = program.Scopes.ModuleAt
     let mutable nextId = 0
 
@@ -1606,6 +1610,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
           Result = this.ResultOf info.Name.Pos info
           Linkage = OnlyHere
           IsInline = None
+          IsShared = false
           Body = None }
 
     /// What a call of a function means for the actual types.
@@ -1706,6 +1711,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     Result = result
                     Linkage = OnlyHere
                     IsInline = None
+                    IsShared = false
                     Body = Some(typed (CallValue(value, List.map read rest)) result -1) } ]
         | _ ->
             this.TableFunctions t bound
@@ -3512,6 +3518,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                   Result = result
                   Linkage = OnlyHere
                   IsInline = None
+                  IsShared = isSharedBody && not enclosing.IsEmpty
                   Body = Some(typed (Sequence(copies @ declared, markFunctionValue (convert value result))) result e.Pos) }
 
         typed (Build(captured |> List.mapi (fun i (_, _, value) -> i, value))) (NamedStruct id) e.Pos
@@ -3568,6 +3575,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       Result = UnitType
                       Linkage = OnlyHere
                       IsInline = None
+                      IsShared = isSharedBody && not enclosing.IsEmpty
                       Body = Some(typed (Sequence(statements, unitAt e.Pos)) UnitType e.Pos) }
 
         typed (Build(holes |> List.mapi (fun i (value, _) -> i, value))) (NamedStruct id) e.Pos
@@ -4279,6 +4287,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         if not local.IsEmpty then
             let visible = local |> List.fold (fun all (name, f) -> Map.add name f all) scope.Functions
             for _, f in local do f.Visible <- visible
+
+            if isSharedBody then
+                for _, list in local do
+                    for f in list.Declarations do annotatedShared <- annotatedShared.Add f.Name
+
             scope <- { scope with Functions = visible }
 
             for _, f in local do
@@ -4552,7 +4565,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         // Another function can be inferred while the body of this one is being checked.
         let outerResult, outerSelf, outerReturns = expectedResult, selfType, returnTypes.ToArray()
-        let outerNames, outerEnclosing = typeNames, enclosing
+        let outerNames, outerEnclosing, outerShared = typeNames, enclosing, isSharedBody
+        isSharedBody <- annotatedShared.Contains f.Name
         enclosing <- f.TypeParameters
         expectedResult <- result
         selfType <- f.Owner
@@ -4575,6 +4589,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             selfType <- outerSelf
             typeNames <- outerNames
             enclosing <- outerEnclosing
+            isSharedBody <- outerShared
             returnTypes.Clear()
             returnTypes.AddRange outerReturns
 
@@ -4663,6 +4678,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | Written _ when functions.ContainsKey f.Name.Text && functions[f.Name.Text] |> Seq.exists (fun g -> g.Name = f.Name && cFunctions.Contains g) -> ForC
                 | _ -> OnlyHere
 
+            if annotatedShared.Contains f.Name && f.TypeParameters.IsEmpty && f.Body.IsWritten then
+                fail f.Name.Pos $"`@shared` is for generic functions, and `{f.Name.Text}` has no type parameters"
+
             if f.HasMistakes then
                 None
             else
@@ -4685,6 +4703,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       Result = result
                       Linkage = linkage
                       IsInline = annotatedInline.TryFind f.Name
+                      IsShared =
+                        annotatedShared.Contains f.Name && body.IsSome && not (annotatedInline.ContainsKey f.Name) && not f.TypeParameters.IsEmpty
                       Body = body }
         with Failed _ | AlreadyReported as mistake ->
             report mistake
@@ -4973,9 +4993,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ -> ()
 
             match name, a.Args with
-            | ("inline" | "noinline"), [] -> ()
-            | "shared", _ -> unsupported a.Name.Pos "`@shared`"
-            | ("inline" | "noinline"), _ -> fail a.Name.Pos $"`@{name}` has no arguments"
+            | ("inline" | "noinline" | "shared"), [] -> ()
+            | ("inline" | "noinline" | "shared"), _ -> fail a.Name.Pos $"`@{name}` has no arguments"
             | "layout", [ "c" ] -> ()
             | "layout", _ -> fail a.Name.Pos "the only layout is `@layout(c)`"
             | "align", [ n ] when (match System.Int64.TryParse n with | true, n -> n > 0L && n <= 65536L && System.Int64.IsPow2 n | _ -> false) -> ()
@@ -4984,15 +5003,16 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | "link", _ -> fail a.Name.Pos "`@link(\"name\")` needs the name of a library"
             | _ -> ()
 
-    /// `@inline` and `@noinline`
+    /// `@inline`, `@noinline`, and `@shared`
     member private this.FunctionAnnotations (f: Function) annotations =
         this.Annotations "this declaration" [ "inline"; "noinline"; "shared" ] annotations
 
         match annotations |> List.map _.Name.Text with
         | [] -> ()
         | [ name ] when f.Body.IsNone -> fail annotations.Head.Name.Pos $"`@{name}` needs a function with a body"
+        | [ "shared" ] -> annotatedShared <- annotatedShared.Add f.Name
         | [ name ] -> annotatedInline <- annotatedInline.Add(f.Name, (name = "inline"))
-        | _ -> fail annotations[1].Name.Pos "a function has only one of `@inline` and `@noinline`"
+        | _ -> fail annotations[1].Name.Pos "a function has only one of `@inline`, `@noinline`, and `@shared`"
 
     member private this.DeclareCFunction (f: Function) =
         match List.tryLast f.Parameters with

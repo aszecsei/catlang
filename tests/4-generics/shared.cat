@@ -1,0 +1,238 @@
+import std.{List, print}
+
+// One copy of a shared function works with values of every size.
+@shared
+fn swap<T>(a: *T, b: *T) {
+    let old = *a
+    *a = *b
+    *b = old
+}
+
+@shared
+fn largest<T: Comparable>(items: []const T) -> ?T {
+    if items.len() == 0 { return .None }
+    var best = items[0]
+    for item in items {
+        if item > best { best = item }
+    }
+    best
+}
+
+struct Pair<A, B> { first: A, second: B }
+
+@shared
+fn turn<A, B>(pair: Pair<A, B>) -> Pair<B, A> {
+    Pair { first: pair.second, second: pair.first }
+}
+
+@shared
+fn map_all<T, U, F: fn(T) -> U>(items: []const T, f: F) -> List<U> {
+    var result = List<U>.init()
+    for item in items { result.push(f(item)) }
+    result
+}
+
+// An option of a pointer is stored in a different way from other options.
+@shared
+fn or_else<T>(value: ?T, other: T) -> T {
+    match value {
+        case .Some(x) => x
+        case .None => other
+    }
+}
+@shared
+fn only_if<T>(value: T, condition: bool) -> ?T {
+    if condition { value } else { .None }
+}
+
+@shared
+fn first_or<T, E>(items: []const T, error: E) -> Result<T, E> {
+    if items.len() == 0 { return .Err(error) }
+    return .Ok(items[0])
+}
+@shared
+fn first_twice<T, E>(items: []const T, error: E) -> Result<(T, T), E> {
+    let first = first_or(items, error)?
+    return .Ok((first, first))
+}
+
+// A join has a different layout if both types are the same, or if one of them is a join.
+@shared
+fn hold<A, B>(a: A, b: B, first: bool) -> A | B { if first { a } else { b } }
+@shared
+fn is_first<A, B>(value: A | B) -> bool {
+    match value {
+        case _: A => true
+        case _: B => false
+    }
+}
+@shared
+fn replace<A, B>(value: *(A | B), other: A) {
+    match *value {
+        case &a: A => { *a = other }
+        case _: B => {}
+    }
+}
+
+// It can call itself, also with other type arguments.
+@shared
+fn count_down<A: Display, B: Display>(a: A, b: B, n: i32) -> () {
+    if n == 0 { return }
+    print(f"{n}: {a} {b}")
+    count_down(b, a, n - 1)
+}
+
+interface Shape {
+    fn area(self) -> f32
+    // A function with a body can be shared too.
+    @shared
+    fn describe(self) -> string { if self.area() > 10.0 { "large" } else { "small" } }
+}
+struct Square { side: f32 }
+struct Rectangle { width: f32, height: f32, name: string }
+implement Shape for Square { fn area(self) -> f32 { self.side * self.side } }
+implement Shape for Rectangle { fn area(self) -> f32 { self.width * self.height } }
+
+// Its parameter is a type with a table of its own.
+@shared
+fn measure<S: Shape>(shape: *const S) -> f32 {
+    let value: dyn const Shape = shape
+    value.area() + shape.area()
+}
+
+struct Stack<T> { items: [4]T, count: usize }
+implement<T> Stack<T> {
+    @shared
+    fn push(self: *Self, value: T) -> bool {
+        if self.count == self.items.len() { return false }
+        self.items[self.count] = value
+        self.count += 1
+        true
+    }
+    @shared
+    fn last(self: *Self) -> ?*T { if self.count == 0 { .None } else { &self.items[self.count - 1] } }
+}
+
+// A closure and a function inside a shared function are shared too.
+@shared
+fn repeat<T>(value: T, times: usize) -> usize {
+    fn size<U>(value: U) -> usize { size_of<U>() }
+    var total: usize = 0
+    let add = [&total] () => { total += size(value) }
+    for _ in 0..times { add() }
+    total
+}
+
+// The functions of an interface can have type parameters of their own.
+interface Source {
+    fn read<T: Default>(self, other: T) -> (T, T)
+    fn twice<T: Default>(self, other: T) -> ((T, T), (T, T)) { (self.read(other), self.read(other)) }
+}
+struct Zero {}
+struct Named { name: string }
+implement Source for Zero {
+    fn read<T: Default>(self, other: T) -> (T, T) { (default(), other) }
+}
+implement Source for Named {
+    fn read<T: Default>(self, other: T) -> (T, T) {
+        print(self.name)
+        (other, default())
+    }
+}
+@shared
+fn read_both<S: Source, T: Default>(source: S, value: T) -> ((i32, i32), (T, T)) {
+    let read = () => source.read(value)
+    (source.read<i32>(7), read())
+}
+@shared
+fn read_twice<S: Source>(source: S) -> i32 { source.twice<i32>(4).1.0 }
+
+@align(64)
+struct Wide { x: u8 }
+
+// The result can be computed during compilation as well.
+let CONSTANT = turn(Pair { first: 1, second: "one" })
+
+fn main() {
+    var (a, b) = (1, 2)
+    swap(&a, &b)
+    print(f"{a} {b}")                             //> 2 1
+    var (s, t) = ("left", "right")
+    swap(&s, &t)
+    print(f"{s} {t}")                             //> right left
+    var (u, v) = ((), ())
+    swap(&u, &v)
+    var (w, x) = (Wide { x: 1 }, Wide { x: 2 })
+    swap(&w, &x)
+    print(f"{w.x} {x.x}")                         //> 2 1
+
+    print(largest([3, 9, 4])!)                    //> 9
+    print(largest(["cat", "dog", "ant"])!)        //> dog
+    print(largest<f64>([]) == .None)              //> true
+
+    let pair = turn(turn(turn(Pair { first: 1 as! u8, second: 2.5 })))
+    print(f"{pair.first} {pair.second}")          //> 2.5 1
+    print(f"{CONSTANT.first} {CONSTANT.second}")  //> one 1
+
+    var lengths = map_all(["a", "bcd"], x => x.bytes().len())
+    defer lengths.free()
+    print(lengths[1])                             //> 3
+    let factor = 10
+    var tens = map_all([1, 2], (x: i32) => (x * factor, x))
+    defer tens.free()
+    print(tens[1])                                //> (20, 2)
+
+    var number = 5
+    var other = 6
+    print(or_else(only_if(7, false), 8))          //> 8
+    print(or_else(only_if(7, true), 8))           //> 7
+    print(*or_else(only_if(&number, false), &other))   //> 6
+    print(*or_else(only_if(&number, true), &other))    //> 5
+    print(only_if((), true) == .None)             //> false
+    print(only_if(only_if(1, false), true) == .None)   //> false
+
+    print(first_twice([4, 5], "empty") == .Ok((4, 4)))        //> true
+    print(first_twice<string, string>([], "empty") == .Err("empty"))   //> true
+
+    print(hold(1, "a", false) as! string)         //> a
+    print(hold(1, 2, false))                      //> 2
+    print(is_first<i32, string>("a"))             //> false
+    let joined: i32 | string = 1
+    print(is_first<i32 | string, bool>(joined))   //> true
+    print(is_first<i32 | string, bool>(true))     //> false
+    var changing: i32 | string = 1
+    replace<i32, string>(&changing, 2)
+    print(changing as! i32)                       //> 2
+
+    count_down("x", 2.5, 3)
+    //> 3: x 2.5
+    //> 2: 2.5 x
+    //> 1: x 2.5
+
+    let square = Square { side: 2.0 }
+    let rectangle = Rectangle { width: 3.0, height: 5.0, name: "door" }
+    print(square.describe())                      //> small
+    print(rectangle.describe())                   //> large
+    print(measure(&square))                       //> 8.0
+    print(measure(&rectangle))                    //> 30.0
+
+    var stack = Stack<(u8, f64)> { items: uninit, count: 0 }
+    for i in 0..5 { _ = stack.push((i as! u8, 0.5)) }
+    stack.last()!.1 = 1.5
+    print(stack.items[3])                         //> (3, 1.5)
+
+    print(repeat("text", 3))                      //> 48
+    print(repeat(1 as! u8, 3))                    //> 3
+
+    print(read_both(Zero {}, "a"))                //> ((0, 7), (, a))
+    print(read_both(Named { name: "n" }, 2.5))
+    //> n
+    //> n
+    //> ((7, 0), (2.5, 0.0))
+    print(read_twice(Zero {}))                    //> 0
+
+    // It is still a value, like any other function.
+    var turned = map_all([Pair { first: 1, second: true }], turn<i32, bool>)
+    defer turned.free()
+    print(turned[0].first)                        //> true
+}
