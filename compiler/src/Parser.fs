@@ -1251,7 +1251,11 @@ let rec private item c p : Reply<Item> =
                       return TypeAlias(name, typeParams, t)
                   })
               named "interface" (fun name typeParams ->
-                  bracedItems memberDeclaration |> map (fun members -> Interface(name, typeParams, members)))
+                  parser {
+                      let! requires = requirements
+                      let! members = bracedItems memberDeclaration
+                      return Interface(name, typeParams, requires, members)
+                  })
               implementDeclaration
               externDeclaration
               globalDeclaration

@@ -45,6 +45,15 @@ let private integerFits from target =
 /// Whether every character is a value of an integer type.
 let private holdsEveryChar t = maxValue t >= lastChar
 
+/// Makes one requirement of several that name the same interface with the same type arguments.
+let private joinBounds (bounds: Bound list) : Bound list =
+    match bounds with
+    | [] | [ _ ] -> bounds
+    | _ ->
+        bounds
+        |> List.groupBy _.Interface
+        |> List.map (fun (id, group) -> { Interface = id; Members = group |> List.collect _.Members |> List.distinct |> List.sortBy fst })
+
 /// The type inside the options and results that a value can convert to. A literal takes this type.
 let rec private innermost t =
     match t with
@@ -235,6 +244,8 @@ type private InterfaceInfo =
       /// The type parameter that stands for the type that implements the interface.
       Self: Type
       TypeNames: Map<string, Type>
+      /// The interfaces that a type must implement as well.
+      Requires: TypeExpr list
       /// The member types, with what they must implement.
       Members: (Name * TypeExpr list) list
       Functions: Function list }
@@ -384,6 +395,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let searches = HashSet<ImplementBlock * Type>()
     /// What each type parameter must implement.
     let requirements = Dictionary<int, Lazy<Bound list>>()
+    /// What each interface requires, by its id.
+    let requiredInterfaces = Dictionary<int, Bound list>()
+    let unfinishedInterfaces = HashSet<int>()
+    /// The finished results of `RequiredOf`.
+    let requiredOf = Dictionary<Type, Bound list>()
     /// The types with type arguments that are written before all declarations are known.
     let uses = ResizeArray<TypeUse>()
     /// The place that uses an alias whose meaning is being resolved, and the name of the alias.
@@ -814,7 +830,18 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         fail t.Pos $"a `dyn` type must state every member type, as in `dyn {bound.Interface.Name}<{name.Text} = i32>`"
 
             // A call never changes the function that it calls, so every `dyn fn` is `const`.
-            DynOf(bound, isConst || bound.Interface.Id = functionInterface)
+            let result = DynOf(bound, isConst || bound.Interface.Id = functionInterface)
+
+            for required in this.WithRequired result bound |> List.tail do
+                let i = interfacesById[required.Interface.Id]
+
+                // A function that takes another `Self` is not in the table, so its types do not matter.
+                if this.IsWholeDynamic i false then
+                    for name, _ in i.Members do
+                        if not (List.exists (fst >> (=) name.Text) required.Members) then
+                            fail t.Pos $"`{bound.Interface.Name}` requires `{i.Name.Text}`, but does not state its member type `{name.Text}`, so it cannot be used with `dyn`"
+
+            result
         | OptionType inner ->
             match this.Resolve inner with
             | Const _ -> fail inner.Pos "a type argument cannot be `const`. A copy of the value can change anyway"
@@ -1128,8 +1155,45 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | PathType([ name ], _) -> fail t.Pos $"there is no interface `{name.Text}`"
         | _ -> fail t.Pos "this is not an interface"
 
+    /// The interfaces that an interface names in its declaration, for its own `Self` and type parameters.
+    member private this.NamedByInterface(i: InterfaceInfo) : Bound list =
+        match requiredInterfaces.TryGetValue i.Id.Id with
+        | true, bounds -> bounds
+        // The names in a requirement cannot depend on what the interface requires.
+        | _ when not (unfinishedInterfaces.Add i.Id.Id) -> []
+        | _ ->
+            try
+                let bounds = withTypeNames i.TypeNames (Some i.Self) (fun () -> i.Requires |> List.map this.ResolveBound)
+                requiredInterfaces[i.Id.Id] <- bounds
+                bounds
+            finally
+                unfinishedInterfaces.Remove i.Id.Id |> ignore
+
+    /// An interface with every interface that it requires, directly or through others, for a type `t` that implements it.
+    member private this.WithRequired t (bound: Bound) : Bound list =
+        let rec all path (bound: Bound) =
+            match interfacesById.TryGetValue bound.Interface.Id with
+            | true, i when not i.Requires.IsEmpty && not (List.contains i.Id.Id path) ->
+                let args = List.zip (i.Self :: i.Id.Args) (t :: bound.Interface.Args) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
+                bound :: (this.NamedByInterface i |> List.collect (substituteBound args >> all (i.Id.Id :: path)))
+            | _ -> [ bound ]
+
+        match all [] bound with
+        | [ _ ] as one -> one
+        | several -> joinBounds several
+
     /// What a type is known to implement because a declaration requires it.
-    member private _.RequiredOf t : Bound list =
+    member private this.RequiredOf t : Bound list =
+        match requiredOf.TryGetValue t with
+        | true, bounds -> bounds
+        | _ ->
+            let bounds = this.StatedFor t |> List.collect (this.WithRequired t) |> joinBounds
+            // Before that, a requirement can still be incomplete, because another one is being resolved.
+            if knowsImplementations then requiredOf[t] <- bounds
+            bounds
+
+    /// The requirements as they are written.
+    member private _.StatedFor t : Bound list =
         match t with
         | Parameter(id, _) ->
             match requirements.TryGetValue id with
@@ -1253,14 +1317,23 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     this.Matches interfaceId types.Head
                     |> List.filter (fun m ->
                         others |> List.forall (List.exists (fun other -> other.Args = m.Args && members other = members m)))
+                    |> List.filter (fun m ->
+                        let bound = { Interface = { i.Id with Args = m.Args }; Members = [] }
+                        this.WithRequired t bound |> List.tail |> List.forall (fun required -> this.Meets required t))
                     |> List.map (fun m -> { m with Reason = IsBuiltIn })
-            | DynOf(bound, isConst) when bound.Interface.Id = interfaceId ->
-                let member' name = bound.Members |> List.tryFind (fst >> (=) name) |> Option.map snd
+            | DynOf(bound, _) when interfaceId = functionInterface && bound.Interface.Id = interfaceId ->
+                [ { builtIn with Args = bound.Interface.Args; Reason = IsDynamic } ]
+            | DynOf(bound, isConst) when bound.Interface.Id <> functionInterface ->
+                /// Whether every function of an interface and of what it requires can be called through the value.
+                let isWhole (bound: Bound) =
+                    this.WithRequired t bound |> List.forall (fun b -> this.IsWholeDynamic interfacesById[b.Interface.Id] isConst)
 
-                if interfaceId = functionInterface || this.IsWholeDynamic interfacesById[interfaceId] isConst then
-                    [ { Args = bound.Interface.Args; Open = []; Member = member'; Reason = IsDynamic } ]
-                else
-                    []
+                [ for b in this.WithRequired t bound do
+                      if b.Interface.Id = interfaceId && isWhole b then
+                          { Args = b.Interface.Args
+                            Open = []
+                            Member = fun name -> b.Members |> List.tryFind (fst >> (=) name) |> Option.map snd
+                            Reason = IsDynamic } ]
             | NamedStruct id when interfaceId = functionInterface && callables.ContainsKey id.Id ->
                 let c = callables[id.Id]
                 let args = List.zip c.TypeParameters id.Args |> Map.ofList
@@ -1270,8 +1343,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         let written =
             match implementations.TryGetValue interfaceId with
-            // A type parameter stands for some type, so a requirement says more than a block for many types.
-            | true, list when known.IsEmpty ->
+            | true, list when known.IsEmpty || (match t with Parameter _ | MemberOf _ -> true | _ -> false) ->
                 [ for implementation in list do
                       match this.Applies implementation.Block t with
                       | Some args ->
@@ -1291,7 +1363,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       | None -> () ]
             | _ -> []
 
-        known @ written
+        // A type parameter stands for some type, so a requirement says more than a block for many types. The block still
+        // counts for other type arguments of the interface, as in `T * Vec2<T>` if `T` requires only `T * T`.
+        known @ (written |> List.filter (fun w -> known |> List.forall (fun k -> w.Open.IsEmpty && w.Args <> k.Args)))
 
     /// The implementations of an interface with the given arguments that a type has.
     member private this.Find (wanted: TypeId) t : Match list =
@@ -1363,7 +1437,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match args.TryFind id with
             | None -> true
             | Some t ->
-                this.RequiredOf(Parameter(id, ""))
+                // What these interfaces require themselves was checked where the type implements them.
+                this.StatedFor(Parameter(id, ""))
                 |> List.forall (fun bound ->
                     let missing = ids |> Set.filter (args.ContainsKey >> not)
                     let isOpen = bound.Interface.Args @ List.map snd bound.Members |> List.exists (this.Mentions missing)
@@ -1371,7 +1446,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// Finds type parameters in the arguments and the member types of an interface that a type implements.
     member private this.LearnFromImplementation wanted found (pattern: Bound) t =
-        let isOpen = pattern.Interface.Args @ List.map snd pattern.Members |> List.exists (this.Mentions wanted)
+        let missing = wanted |> Set.filter ((found: Dictionary<int, Type>).ContainsKey >> not)
+        let isOpen = not missing.IsEmpty && pattern.Interface.Args @ List.map snd pattern.Members |> List.exists (this.Mentions missing)
 
         if isOpen && t <> NeverType then
             match this.Matches pattern.Interface.Id t |> this.MostSpecific with
@@ -1454,9 +1530,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             this.IsDynamic info isConst
             || (info.OwnTypeParameters > 0 && info.IsMethod && not info.Body.IsMissing))
 
-    /// The functions in the tables of a `dyn` type.
-    member private this.TableFunctions(i: InterfaceInfo) =
-        i.Functions |> List.collect (this.Signatures(InInterface i)) |> List.filter (fun info -> this.IsDynamic info false)
+    /// The functions in the tables of a `dyn` type, each with its interface.
+    member private this.TableFunctions t (bound: Bound) : (TypeId * FunctionInfo) list =
+        [ for b in this.WithRequired t bound do
+              let i = interfacesById[b.Interface.Id]
+
+              for info in i.Functions |> List.collect (this.Signatures(InInterface i)) do
+                  if this.IsDynamic info false then b.Interface, info ]
 
     /// The functions of an interface that a type implements, as candidates for a call.
     member private this.CandidatesOf (i: InterfaceInfo) t name : Candidate list =
@@ -1464,10 +1544,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         let throughDyn =
             match t with
-            | DynOf(bound, _) when bound.Interface.Id = i.Id.Id ->
-                [ for info in this.InterfaceFunctions i name do
-                      if this.IsDynamic info false then
-                          { Info = info; Given = []; Bound = bind bound.Interface.Args; Open = [] } ]
+            | DynOf(bound, _) when bound.Interface.Id <> functionInterface ->
+                [ for b in this.WithRequired t bound do
+                      if b.Interface.Id = i.Id.Id then
+                          for info in this.InterfaceFunctions i name do
+                              if this.IsDynamic info false then
+                                  { Info = info; Given = []; Bound = bind b.Interface.Args; Open = [] } ]
             | _ -> []
 
         let found =
@@ -1509,6 +1591,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | m :: _ -> $". The module `{m}` adds one, so import it"
         | [] -> ""
 
+    /// Whether a `dyn` type is for an interface, or for one that requires it.
+    member private this.IsNamedBy (bound: Bound) (i: InterfaceInfo) =
+        bound.Interface.Id <> functionInterface
+        && this.WithRequired (DynOf(bound, false)) bound |> List.exists (fun b -> b.Interface.Id = i.Id.Id)
+
     /// The declaration of a function of an interface, for the functions that the compiler writes.
     member private this.Declaration(info: FunctionInfo) : TypedFunction =
         { Id = info.Id
@@ -1539,10 +1626,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | _ -> args
 
             match self with
-            | DynOf(bound, _) when bound.Interface.Id = i.Id.Id ->
+            | DynOf(bound, _) when this.IsNamedBy bound i ->
                 if this.IsDynamic info false then
                     let value = throughPointer args.Head
-                    let slot = this.TableFunctions i |> List.findIndex (fun other -> other.Id = id)
+                    let wanted = typeArgs.Tail |> List.take i.Id.Args.Length
+                    let slot = this.TableFunctions self bound |> List.findIndex (fun (owner, other) -> other.Id = id && owner.Args = wanted)
                     Instead(typed (CallTable(value, slot, args.Tail)) result pos)
                 else
                     Ordinary(withPointer ())
@@ -1620,8 +1708,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     IsInline = None
                     Body = Some(typed (CallValue(value, List.map read rest)) result -1) } ]
         | _ ->
-            this.TableFunctions interfacesById[bound.Interface.Id]
-            |> List.map (fun info () -> Derive.throughTable core.Value (this.Declaration info) (t :: bound.Interface.Args))
+            this.TableFunctions t bound
+            |> List.map (fun (owner, info) () -> Derive.throughTable core.Value (this.Declaration info) (t :: owner.Args))
 
     /// The default values of the fields of an actual type.
     member private this.DefaultValues (id: TypeId) variant : TypedExpr option list =
@@ -1717,6 +1805,23 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             implementation.Functions.Value
         | None, _ -> Map.empty
 
+    member private _.CheckRequired(required: TypeExpr) =
+        match required.Kind with
+        | FunctionType _ -> fail required.Pos "an interface cannot require a function type, because only functions and closures implement one"
+        | _ -> ()
+
+    /// An interface that requires itself could never be implemented first.
+    member private this.CheckCircle(i: InterfaceInfo) =
+        let seen = HashSet<int>()
+
+        let rec reaches (other: InterfaceInfo) =
+            this.NamedByInterface other
+            |> List.exists (fun b ->
+                b.Interface.Id = i.Id.Id
+                || (interfacesById.ContainsKey b.Interface.Id && seen.Add b.Interface.Id && reaches interfacesById[b.Interface.Id]))
+
+        if reaches i then fail i.Name.Pos $"`{i.Name.Text}` requires itself"
+
     /// Checks the declaration of an implementation.
     member private this.CheckImplementation(implementation: Implementation) =
         let bound = this.BoundOf implementation
@@ -1741,6 +1846,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ -> this.Matches i.Id.Id target |> List.exists (fun m -> match m.Reason with Declared _ -> false | _ -> m.Args = bound.Interface.Args)
 
         if isGiven then fail pos $"{typeName target} already implements `{boundName bound}`"
+
+        for required in this.WithRequired target bound |> List.tail do
+            if not (this.Meets required target) then
+                fail pos $"`{i.Name.Text}` requires `{boundName required}`, but {typeName target} does not implement it"
 
         /// The implementations that come before this one, so that every pair is looked at once.
         for other in implementations[i.Id.Id] |> Seq.takeWhile (fun other -> other <> implementation) do
@@ -1835,7 +1944,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         for p, t in List.zip typeUse.Declared typeUse.Args do
             // Whether an alias accepts a type is known only where the program uses the alias.
             if aliasParameters.IsEmpty || not (this.Mentions aliasParameters t) then
-                for bound in this.RequiredOf p do
+                for bound in this.StatedFor p do
                     let bound = substituteBound meaning bound
 
                     if not (this.Meets bound t) then
@@ -3811,7 +3920,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         // The function finds the value through the `dyn` value, which does not have to be changed itself.
         | DynOf(bound, isFixed), parameter when
             (match interfaceOf.TryGetValue f.Info.Id with
-             | true, i -> i.Id.Id = bound.Interface.Id
+             | true, i -> this.IsNamedBy bound i
              | _ -> false)
             ->
             match parameter with
@@ -3927,7 +4036,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 fail pos $"the type `{typeName p}` of `{what}` is not known here. Write the type arguments, as in `{what}<{example}>`"
 
         for p in wanted do
-            for bound in this.RequiredOf p do
+            for bound in this.StatedFor p do
                 let t = args[idOf p]
                 let bound = bound |> substituteBound outer |> substituteBound args
 
@@ -4993,7 +5102,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             let parameters, _ = this.DeclareTypeParams Map.empty typeParams
             aliases.Add(name.Text, (typeParams, parameters, t))
-        | Interface(name, typeParams, members) ->
+        | Interface(name, typeParams, requires, members) ->
             checkTypeName name
             let self = Parameter(newId (), "Self")
             let parameters, names = withTypeNames Map.empty (Some self) (fun () -> this.DeclareTypeParams Map.empty typeParams)
@@ -5005,6 +5114,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                   Name = name
                   Self = self
                   TypeNames = names
+                  Requires = requires
                   Members =
                     members
                     |> List.choose (function
@@ -5251,7 +5361,19 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         if isClean () then
             let all = [ for list in implementations.Values do yield! list ]
-            forEach requirements.Values (fun bounds -> bounds.Value |> ignore)
+
+            // Looking for an implementation can declare the type parameters of others.
+            let mutable checkedCount = 0
+
+            while checkedCount < requirements.Count do
+                let next = requirements.Values |> Seq.skip checkedCount |> Seq.toList
+                checkedCount <- requirements.Count
+                forEach next (fun bounds -> bounds.Value |> ignore)
+
+
+            for i in interfaces.Values do
+                forEach i.Requires this.CheckRequired
+                forEach [ i ] this.CheckCircle
 
             for i in interfaces.Values do
                 forEach i.Members (fun (name, _) -> this.RequiredOf(MemberOf(i.Self, i.Id, name.Text)) |> ignore)

@@ -79,7 +79,8 @@ params = param (',' param)* ','?
 param = '...' / 'self' (':' type)? / NAME ':' 'params'? type ('=' expr)?
 
 type-params = '<' type-param (',' type-param)* ','? '>'
-type-param = NAME (':' type-unary ('+' type-unary)*)?
+type-param = NAME requirements?
+requirements = ':' type-unary ('+' type-unary)*
 
 struct = 'struct' NAME type-params? fields
 fields = '{' NL* (field (comma-or-nl field)* comma-or-nl?)? '}'
@@ -90,10 +91,10 @@ variant = NAME (fields / '(' type (',' type)* ','? ')')?
 
 type-alias = 'type' NAME type-params? '=' type
 
-interface = 'interface' NAME type-params? functions
+interface = 'interface' NAME type-params? requirements? functions
 functions = '{' seps? (member (seps member)*)? seps? '}'
 member = annotation* 'private'? function / member-type
-member-type = 'type' NAME (':' type-unary ('+' type-unary)*)? ('=' type)?
+member-type = 'type' NAME requirements? ('=' type)?
 
 implement = 'implement' type-params? type-unary 'for' type-unary (functions / 'via' NAME)?
           / 'implement' type-params? type-unary functions

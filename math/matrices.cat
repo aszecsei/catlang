@@ -14,20 +14,20 @@ type Mat4f = Mat4<f32>
 
 implement<T: Equal> Equal for Mat3<T>
 implement<T: Display> Display for Mat3<T>
-implement<T: Signed + Default> Default for Mat3<T> {
+implement<T: Signed> Default for Mat3<T> {
     fn default() -> Mat3<T> { Mat3.identity() }
 }
 
-implement<T: Add<T, Result = T> + Mul<T, Result = T>> Mul<Vec3<T>> for Mat3<T> {
+implement<T: Number> Mul<Vec3<T>> for Mat3<T> {
     type Result = Vec3<T>
     fn mul(self, v: Vec3<T>) -> Vec3<T> { self.x * v.x + self.y * v.y + self.z * v.z }
 }
-implement<T: Add<T, Result = T> + Mul<T, Result = T>> Mul<Mat3<T>> for Mat3<T> {
+implement<T: Number> Mul<Mat3<T>> for Mat3<T> {
     type Result = Mat3<T>
     fn mul(self, other: Mat3<T>) -> Mat3<T> { Mat3 { x: self * other.x, y: self * other.y, z: self * other.z } }
 }
 
-implement<T: Signed + Default> Mat3<T> {
+implement<T: Signed> Mat3<T> {
     fn identity() -> Mat3<T> { Mat3.from_scale(Vec2.splat(T.one())) }
     fn from_translation(v: Vec2<T>) -> Mat3<T> {
         let (zero, one) = (T.default(), T.one())
@@ -39,7 +39,7 @@ implement<T: Signed + Default> Mat3<T> {
     }
 }
 
-implement<T: Signed + Default + Add<T, Result = T> + Mul<T, Result = T>> Mat3<T> {
+implement<T: Signed> Mat3<T> {
     fn transform_point(self, p: Vec2<T>) -> Vec2<T> { (self * p.extend(T.one())).xy() }
     fn transform_direction(self, d: Vec2<T>) -> Vec2<T> { (self * d.extend(T.default())).xy() }
 }
@@ -54,12 +54,11 @@ implement<T> Mat3<T> {
     }
 }
 
-implement<T: Number + Signed + Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T>> Mat3<T> {
+implement<T: Signed> Mat3<T> {
     fn determinant(self) -> T { self.x.dot(self.y.cross(self.z)) }
 }
 
-implement<T: Number + Signed + Float + Default + Equal +
-    Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T> + Div<T, Result = T>> Mat3<T> {
+implement<T: Float> Mat3<T> {
     fn inverse(self) -> ?Mat3<T> {
         let determinant = self.determinant()
         if determinant == T.default() { return .None }
@@ -72,7 +71,7 @@ implement<T: Number + Signed + Float + Default + Equal +
     }
 }
 
-implement<T: Float + Signed + Default + Neg<Result = T>> Mat3<T> {
+implement<T: Float> Mat3<T> {
     fn from_angle(angle: T) -> Mat3<T> {
         let zero = T.default()
         let (s, c) = (T.sine(angle), T.cosine(angle))
@@ -80,7 +79,7 @@ implement<T: Float + Signed + Default + Neg<Result = T>> Mat3<T> {
     }
 }
 
-implement<T: Signed + Default + Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T>> Mat3<T> {
+implement<T: Signed> Mat3<T> {
     fn from_quat(q: Quat<T>) -> Mat3<T> { Mat3 { x: q * Vec3.right(), y: q * Vec3.up(), z: q * Vec3.back() } }
 }
 
@@ -88,22 +87,22 @@ implement<T: Signed + Default + Add<T, Result = T> + Sub<T, Result = T> + Mul<T,
 
 implement<T: Equal> Equal for Mat4<T>
 implement<T: Display> Display for Mat4<T>
-implement<T: Signed + Default> Default for Mat4<T> {
+implement<T: Signed> Default for Mat4<T> {
     fn default() -> Mat4<T> { Mat4.identity() }
 }
 
-implement<T: Add<T, Result = T> + Mul<T, Result = T>> Mul<Vec4<T>> for Mat4<T> {
+implement<T: Number> Mul<Vec4<T>> for Mat4<T> {
     type Result = Vec4<T>
     fn mul(self, v: Vec4<T>) -> Vec4<T> { self.x * v.x + self.y * v.y + self.z * v.z + self.w * v.w }
 }
-implement<T: Add<T, Result = T> + Mul<T, Result = T>> Mul<Mat4<T>> for Mat4<T> {
+implement<T: Number> Mul<Mat4<T>> for Mat4<T> {
     type Result = Mat4<T>
     fn mul(self, other: Mat4<T>) -> Mat4<T> {
         Mat4 { x: self * other.x, y: self * other.y, z: self * other.z, w: self * other.w }
     }
 }
 
-implement<T: Signed + Default> Mat4<T> {
+implement<T: Signed> Mat4<T> {
     fn identity() -> Mat4<T> { Mat4.from_scale(Vec3.splat(T.one())) }
     fn from_translation(v: Vec3<T>) -> Mat4<T> {
         let zero = T.default()
@@ -126,7 +125,7 @@ implement<T: Signed + Default> Mat4<T> {
     }
 }
 
-implement<T: Signed + Default + Add<T, Result = T> + Mul<T, Result = T>> Mat4<T> {
+implement<T: Signed> Mat4<T> {
     fn transform_point(self, p: Vec3<T>) -> Vec3<T> { (self * p.extend(T.one())).xyz() }
     fn transform_direction(self, d: Vec3<T>) -> Vec3<T> { (self * d.extend(T.default())).xyz() }
 }
@@ -142,12 +141,12 @@ implement<T> Mat4<T> {
     }
 }
 
-implement<T: Number + Signed + Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T>> Mat4<T> {
+implement<T: Signed> Mat4<T> {
     fn determinant(self) -> T { self.x.dot(cofactors(self.y, self.z, self.w)) }
 }
 
 /// What the determinant multiplies each component of a column by, for the other three columns in order.
-private fn cofactors<T: Number + Signed + Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T>>(
+private fn cofactors<T: Signed>(
     a: Vec4<T>,
     b: Vec4<T>,
     c: Vec4<T>
@@ -167,8 +166,7 @@ private fn cofactors<T: Number + Signed + Add<T, Result = T> + Sub<T, Result = T
     }
 }
 
-implement<T: Number + Signed + Float + Default + Equal + Comparable + Neg<Result = T> +
-    Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T> + Div<T, Result = T>> Mat4<T> {
+implement<T: Float> Mat4<T> {
     fn inverse(self) -> ?Mat4<T> {
         let determinant = self.determinant()
         if determinant == T.default() { return .None }
@@ -223,7 +221,7 @@ implement<T: Number + Signed + Float + Default + Equal + Comparable + Neg<Result
 }
 
 /// `scale` and `offset` turn the z axis into the depth.
-private fn perspective_with<T: Float + Signed + Default + Mul<T, Result = T> + Div<T, Result = T>>(
+private fn perspective_with<T: Float>(
     fov: T,
     aspect: T,
     scale: T,
@@ -234,12 +232,12 @@ private fn perspective_with<T: Float + Signed + Default + Mul<T, Result = T> + D
     Mat4 {
         x: Vec4 { x: height / aspect, y: zero, z: zero, w: zero }
         y: Vec4 { x: zero, y: height, z: zero, w: zero }
-        z: Vec4 { x: zero, y: zero, z: scale, w: T.minus_one() }
+        z: Vec4 { x: zero, y: zero, z: scale, w: -T.one() }
         w: Vec4 { x: zero, y: zero, z: offset, w: zero }
     }
 }
 
-private fn orthographic_with<T: Float + Signed + Default + Add<T, Result = T> + Sub<T, Result = T> + Div<T, Result = T>>(
+private fn orthographic_with<T: Float>(
     left: T,
     right: T,
     bottom: T,
@@ -257,7 +255,7 @@ private fn orthographic_with<T: Float + Signed + Default + Add<T, Result = T> + 
     }
 }
 
-implement<T: Signed + Default + Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T>> Mat4<T> {
+implement<T: Signed> Mat4<T> {
     fn from_quat(q: Quat<T>) -> Mat4<T> {
         let zero = T.default()
         let turn = Mat3.from_quat(q)

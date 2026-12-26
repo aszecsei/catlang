@@ -1,0 +1,144 @@
+import std.{print}
+
+interface Named { fn name(self: *const Self) -> string }
+
+/// Requires another interface, and one that the compiler can write.
+interface Widget: Named + Display {
+    fn width(self: *const Self) -> i32
+    fn describe(self: *const Self) { print(f"{self.name()} is {self.width()} wide: {*self}") }
+}
+
+/// Requires others through `Widget`.
+interface Clickable: Widget {
+    fn click(self: *Self)
+}
+
+struct Button { clicks: i32 = 0 }
+implement Display for Button
+implement Named for Button { fn name(self: *const Self) -> string { "button" } }
+implement Widget for Button { fn width(self: *const Self) -> i32 { 80 } }
+implement Clickable for Button { fn click(self: *Self) { self.clicks += 1 } }
+
+struct Label {}
+implement Display for Label { fn display(self: *const Self, out: dyn Writer) { out.write("text") } }
+implement Named for Label { fn name(self: *const Self) -> string { "label" } }
+implement Widget for Label { fn width(self: *const Self) -> i32 { 30 } }
+
+fn show<T: Display>(x: *const T) { print(f"<{*x}>") }
+fn show_name<T: Named>(x: *const T) { print(x.name()) }
+fn show_widget<T: Widget>(x: *const T) {
+    x.describe()
+    show(x)
+    show_name(x)
+}
+fn click_twice<T: Clickable>(x: *T) {
+    x.click()
+    x.click()
+    show_widget(x)
+}
+
+// --- Operators and member types ---
+
+interface Number: Default + Comparable + Add<Self, Result = Self> + Mul<Self, Result = Self> {
+    fn one() -> Self
+}
+implement Number for i32 { fn one() -> i32 { 1 } }
+implement Number for f32 { fn one() -> f32 { 1.0 } }
+
+struct Pair<T> { a: T, b: T }
+implement<T: Default> Default for Pair<T>
+implement<T: Equal> Equal for Pair<T>
+implement<T: Comparable> Comparable for Pair<T>
+implement<T: Number> Add<Pair<T>> for Pair<T> {
+    type Result = Pair<T>
+    fn add(self, other: Pair<T>) -> Pair<T> { Pair { a: self.a + other.a, b: self.b + other.b } }
+}
+implement<T: Number> Mul<Pair<T>> for Pair<T> {
+    type Result = Pair<T>
+    fn mul(self, other: Pair<T>) -> Pair<T> { Pair { a: self.a * other.a, b: self.b * other.b } }
+}
+implement<T: Number> Number for Pair<T> { fn one() -> Pair<T> { Pair { a: T.one(), b: T.one() } } }
+
+fn power<T: Number>(x: T, n: i32) -> T {
+    var result = T.one()
+    for _ in 0..n { result = result * x }
+    if result < x { x } else { result }
+}
+fn sum<T: Number>(items: []const T) -> T {
+    var total: T = default()
+    for item in items { total += item }
+    total
+}
+// It can also state what `Number` requires already.
+fn twice<T: Number + Add<T, Result = T> + Comparable>(x: T) -> T { x + x }
+
+// --- Type parameters of an interface ---
+
+interface Source<T>: Iterator<Item = T> { fn left(self: *const Self) -> i32 }
+struct Countdown { from: i32 }
+implement Iterator for Countdown {
+    type Item = i32
+    fn next(self: *Self) -> ?i32 {
+        if self.from == 0 { return .None }
+        self.from -= 1
+        self.from + 1
+    }
+}
+implement Source<i32> for Countdown { fn left(self: *const Self) -> i32 { self.from } }
+
+fn first<T, S: Source<T>>(source: *S) -> ?T { source.next() }
+fn take_all(source: dyn Source<i32>) -> i32 {
+    var total = 0
+    while let x = source.next() { total = total * 10 + x }
+    total + source.left()
+}
+
+// An interface can only join others.
+interface Key: Hash + Equal {}
+implement Key for string {}
+fn same<K: Key>(a: K, b: K) -> bool { a == b }
+
+fn main() {
+    var button = Button {}
+    click_twice(&button)
+    //> button is 80 wide: Button { clicks: 2 }
+    //> <Button { clicks: 2 }>
+    //> button
+
+    // Everything that an interface requires can be called through a `dyn` value too.
+    let label = Label {}
+    let widgets: [2]dyn const Widget = [&button, &label]
+    for w in widgets {
+        print(f"{w.name()} {w.width()} {w}")
+        w.describe()
+        show_widget(&w)
+    }
+    //> button 80 Button { clicks: 2 }
+    //> button is 80 wide: Button { clicks: 2 }
+    //> button is 80 wide: Button { clicks: 2 }
+    //> <Button { clicks: 2 }>
+    //> button
+    //> label 30 text
+    //> label is 30 wide: text
+    //> label is 30 wide: text
+    //> <text>
+    //> label
+    let clickable: dyn Clickable = &button
+    clickable.click()
+    print(clickable)                         //> Button { clicks: 3 }
+    let named: dyn const Named = &clickable
+    print(named.name())                      //> button
+
+    print(power(3, 4))                       //> 81
+    print(power(0.5, 0))                     //> 1.0
+    print(sum([1.5, 2.5]))                   //> 4.0
+    let p = power(Pair { a: 2, b: 3 }, 2)
+    print(p.a + p.b)                         //> 13
+    print(twice(4))                          //> 8
+
+    var countdown = Countdown { from: 4 }
+    print(first(&countdown) ?? 0)            //> 4
+    print(countdown.left())                  //> 3
+    print(take_all(&countdown))              //> 321
+    print(same("a", "a"))                    //> true
+}

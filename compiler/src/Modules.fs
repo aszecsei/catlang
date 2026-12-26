@@ -130,7 +130,7 @@ let private cTypes platform =
 let private declaredNames (item: Item) =
     match item.Declaration with
     | FunctionItem f -> [ f.Name ]
-    | Struct(name, _, _) | Enum(name, _, _) | TypeAlias(name, _, _) | Interface(name, _, _) | ExternUnion(name, _) -> [ name ]
+    | Struct(name, _, _) | Enum(name, _, _) | TypeAlias(name, _, _) | Interface(name, _, _, _) | ExternUnion(name, _) -> [ name ]
     | Extern(_, members) -> members |> List.choose (function FunctionMember(_, _, f) -> Some f.Name | _ -> None)
     | Global(_, NameBinding name, _, _) -> [ name ]
     | Global(_, binding, _, _) -> boundNames binding
@@ -958,9 +958,9 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
             | TypeAlias(name, typeParams, t) ->
                 let env, typeParams = this.TypeParams env typeParams
                 TypeAlias(unique name, typeParams, this.Type env t)
-            | Interface(name, typeParams, members) ->
+            | Interface(name, typeParams, requires, members) ->
                 let env, typeParams = this.TypeParams env typeParams
-                Interface(unique name, typeParams, this.Members env members)
+                Interface(unique name, typeParams, List.map (this.Type env) requires, this.Members env members)
             | Implement(typeParams, name, target, body) ->
                 let env, typeParams = this.TypeParams env typeParams
 

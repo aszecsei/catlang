@@ -1,0 +1,20 @@
+interface Named { fn name(self: *const Self) -> string }
+interface Widget: Named + Equal {}
+interface Reader: Iterator {}
+struct Button {}
+implement Equal for Button
+implement Named for Button { fn name(self: *const Self) -> string { "b" } }
+implement Widget for Button {}
+struct Other {}
+fn show<T: Widget>(x: *const T) {}
+
+fn main() {
+    let button = Button {}
+    show(&button)
+    let w: dyn const Widget = &button
+    _ = w.name()
+    show(&w)                   // error: needs a type that implements `Widget`
+    let other = Other {}
+    show(&other)               // error: needs a type that implements `Widget`
+    _ = Button {} < Button {}  // error: no order
+}

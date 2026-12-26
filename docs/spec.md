@@ -1007,6 +1007,36 @@ An implementation can replace a provided function with its own version, unless t
 
 A provided function with type parameters can be called through a `dyn` value, because its body is known. A function with type parameters but no body cannot.
 
+#### Required Interfaces
+
+An interface can require others, which are written after its name and joined with `+`:
+
+```
+interface Widget: Named + Display {
+    fn width(self: *const Self) -> i32
+    fn describe(self: *const Self) { print(f"{self.name()}: {*self}") }
+}
+```
+
+A type can implement `Widget` only if it also implements `Named` and `Display`. Each has its own `implement` declaration. Otherwise the implementation of `Widget` is a compile error.
+
+A type parameter that requires `Widget` therefore has everything that `Widget` requires, directly or through other interfaces. The functions with a body in `Widget` can use it too. This gives a short name to a long list of requirements:
+
+```
+interface Number: Default + Comparable + Add<Self, Result = Self> + Mul<Self, Result = Self> {}
+implement Number for f32 {}
+
+fn sum_of_squares<T: Number>(items: []const T) -> T {
+    var total: T = default()
+    for x in items { total += x * x }
+    total
+}
+```
+
+Even an interface without functions of its own must be implemented by a declaration, as here for `f32`.
+
+An interface cannot require itself, directly or through others, and it cannot require a [function type](#function-types).
+
 #### Member Types
 
 An interface can declare types as well as functions. Each implementation then states which type it uses:
@@ -1241,6 +1271,8 @@ The `&` shows that the function receives a reference. A value that is not a poin
 A function that takes another `Self` or returns one, such as `Comparable.compare`, cannot be called through a `dyn` value, because the type of the other value is not known during compilation. The other functions of the interface can still be called.
 
 `dyn Widget` implements `Widget` if every function of `Widget` can be called through a `dyn` value. It can then be used as the type argument of generic code that requires `Widget`.
+
+A `dyn` value can also call the functions of every interface that its interface [requires](#required-interfaces), and implements these interfaces under the same condition. `dyn Widget` implements `Widget` only if this condition is true for everything that `Widget` requires. The type must know every member type, so an interface such as `interface Reader: Iterator` cannot be used with `dyn`, but `interface Reader: Iterator<Item = u8>` can.
 
 An interface name without `dyn` is not the type of a value. It can only state a requirement on a type parameter.
 
@@ -2804,6 +2836,12 @@ Connecting libraries is ordinary work in a game, so the program that uses two li
 ### Pointers convert to interface values
 
 A `dyn` value is a pointer that also knows its functions, so converting a pointer to one loses nothing that the receiver asks for. The `dyn` in the signature already shows where runtime lookup begins. The `&` is still written, as in closures and loops, because the receiver gets a reference that must stay valid.
+
+### Interfaces that require others
+
+Generic code for numbers needs many operators, and a function that calls another one must repeat its requirements. A required interface states the list once. It reuses the form of the requirements on a type parameter. The cost is that adding a requirement to an interface can stop existing types from implementing it.
+
+A type does not implement such an interface automatically when it has everything that is required, because an implementation is always a declaration. The interface can stand for a promise that its requirements do not show.
 
 ### Function bodies in interfaces
 

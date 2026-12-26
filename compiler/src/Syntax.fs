@@ -198,7 +198,7 @@ and Declaration =
     | Struct of Name * TypeParam list * Field list
     | Enum of Name * TypeParam list * EnumVariant list
     | TypeAlias of Name * TypeParam list * TypeExpr
-    | Interface of Name * TypeParam list * Member list
+    | Interface of Name * TypeParam list * requires: TypeExpr list * Member list
     | Implement of TypeParam list * interfaceName: TypeExpr option * target: TypeExpr * ImplementBody
     | ExternUnion of Name * Field list
     | Extern of abi: string * Member list

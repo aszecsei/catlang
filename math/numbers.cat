@@ -5,8 +5,8 @@
 
 import std
 
-interface Number {
-    fn product(a: Self, b: Self) -> Self
+interface Number: Equal + Default + Comparable + Add<Self, Result = Self> + Sub<Self, Result = Self> +
+    Mul<Self, Result = Self> + Div<Self, Result = Self> {
     /// The difference without its sign, which also works for types without negative numbers.
     fn gap(a: Self, b: Self) -> Self
     fn as_f32(x: Self) -> f32
@@ -14,13 +14,12 @@ interface Number {
     fn as_i32(x: Self) -> i32
 }
 
-interface Signed {
+interface Signed: Number + Neg<Result = Self> {
     fn magnitude(x: Self) -> Self
     fn one() -> Self
-    fn minus_one() -> Self
 }
 
-interface Float {
+interface Float: Signed {
     fn from_f32(x: f32) -> Self
     fn root(x: Self) -> Self
     fn sine(x: Self) -> Self
@@ -36,77 +35,66 @@ interface Float {
 }
 
 implement Number for i8 {
-    fn product(a: i8, b: i8) -> i8 { a * b }
     fn gap(a: i8, b: i8) -> i8 { if a < b { b - a } else { a - b } }
     fn as_f32(x: i8) -> f32 { f32(x) }
     fn as_f64(x: i8) -> f64 { f64(x) }
     fn as_i32(x: i8) -> i32 { x as! i32 }
 }
 implement Number for i16 {
-    fn product(a: i16, b: i16) -> i16 { a * b }
     fn gap(a: i16, b: i16) -> i16 { if a < b { b - a } else { a - b } }
     fn as_f32(x: i16) -> f32 { f32(x) }
     fn as_f64(x: i16) -> f64 { f64(x) }
     fn as_i32(x: i16) -> i32 { x as! i32 }
 }
 implement Number for i32 {
-    fn product(a: i32, b: i32) -> i32 { a * b }
     fn gap(a: i32, b: i32) -> i32 { if a < b { b - a } else { a - b } }
     fn as_f32(x: i32) -> f32 { f32(x) }
     fn as_f64(x: i32) -> f64 { f64(x) }
     fn as_i32(x: i32) -> i32 { x }
 }
 implement Number for i64 {
-    fn product(a: i64, b: i64) -> i64 { a * b }
     fn gap(a: i64, b: i64) -> i64 { if a < b { b - a } else { a - b } }
     fn as_f32(x: i64) -> f32 { f32(x) }
     fn as_f64(x: i64) -> f64 { f64(x) }
     fn as_i32(x: i64) -> i32 { x as! i32 }
 }
 implement Number for u8 {
-    fn product(a: u8, b: u8) -> u8 { a * b }
     fn gap(a: u8, b: u8) -> u8 { if a < b { b - a } else { a - b } }
     fn as_f32(x: u8) -> f32 { f32(x) }
     fn as_f64(x: u8) -> f64 { f64(x) }
     fn as_i32(x: u8) -> i32 { x as! i32 }
 }
 implement Number for u16 {
-    fn product(a: u16, b: u16) -> u16 { a * b }
     fn gap(a: u16, b: u16) -> u16 { if a < b { b - a } else { a - b } }
     fn as_f32(x: u16) -> f32 { f32(x) }
     fn as_f64(x: u16) -> f64 { f64(x) }
     fn as_i32(x: u16) -> i32 { x as! i32 }
 }
 implement Number for u32 {
-    fn product(a: u32, b: u32) -> u32 { a * b }
     fn gap(a: u32, b: u32) -> u32 { if a < b { b - a } else { a - b } }
     fn as_f32(x: u32) -> f32 { f32(x) }
     fn as_f64(x: u32) -> f64 { f64(x) }
     fn as_i32(x: u32) -> i32 { x as! i32 }
 }
 implement Number for u64 {
-    fn product(a: u64, b: u64) -> u64 { a * b }
     fn gap(a: u64, b: u64) -> u64 { if a < b { b - a } else { a - b } }
     fn as_f32(x: u64) -> f32 { f32(x) }
     fn as_f64(x: u64) -> f64 { f64(x) }
     fn as_i32(x: u64) -> i32 { x as! i32 }
 }
 implement Number for usize {
-    fn product(a: usize, b: usize) -> usize { a * b }
     fn gap(a: usize, b: usize) -> usize { if a < b { b - a } else { a - b } }
     fn as_f32(x: usize) -> f32 { f32(x) }
     fn as_f64(x: usize) -> f64 { f64(x) }
     fn as_i32(x: usize) -> i32 { x as! i32 }
 }
 implement Number for f32 {
-    fn product(a: f32, b: f32) -> f32 { a * b }
     fn gap(a: f32, b: f32) -> f32 { (a - b).abs() }
     fn as_f32(x: f32) -> f32 { x }
     fn as_f64(x: f32) -> f64 { f64(x) }
     fn as_i32(x: f32) -> i32 { x as! i32 }
 }
 implement Number for f64 {
-    fn product(a: f64, b: f64) -> f64 { a * b }
     fn gap(a: f64, b: f64) -> f64 { (a - b).abs() }
     fn as_f32(x: f64) -> f32 { f32(x) }
     fn as_f64(x: f64) -> f64 { x }
@@ -116,32 +104,26 @@ implement Number for f64 {
 implement Signed for i8 {
     fn magnitude(x: i8) -> i8 { x.abs() }
     fn one() -> i8 { 1 }
-    fn minus_one() -> i8 { -1 }
 }
 implement Signed for i16 {
     fn magnitude(x: i16) -> i16 { x.abs() }
     fn one() -> i16 { 1 }
-    fn minus_one() -> i16 { -1 }
 }
 implement Signed for i32 {
     fn magnitude(x: i32) -> i32 { x.abs() }
     fn one() -> i32 { 1 }
-    fn minus_one() -> i32 { -1 }
 }
 implement Signed for i64 {
     fn magnitude(x: i64) -> i64 { x.abs() }
     fn one() -> i64 { 1 }
-    fn minus_one() -> i64 { -1 }
 }
 implement Signed for f32 {
     fn magnitude(x: f32) -> f32 { x.abs() }
     fn one() -> f32 { 1.0 }
-    fn minus_one() -> f32 { -1.0 }
 }
 implement Signed for f64 {
     fn magnitude(x: f64) -> f64 { x.abs() }
     fn one() -> f64 { 1.0 }
-    fn minus_one() -> f64 { -1.0 }
 }
 
 implement Float for f32 {

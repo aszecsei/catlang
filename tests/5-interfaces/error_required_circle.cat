@@ -1,0 +1,8 @@
+interface A: B {}                 // error: `A` requires itself
+interface B: C<i32> {}            // error: `B` requires itself
+interface C<T>: A {}              // error: `C` requires itself
+interface D<T>: D<?T> {}          // error: `D` requires itself
+interface E: fn(i32) -> i32 {}    // error: cannot require a function type
+interface F: Missing {}           // error: there is no interface `Missing`
+interface G: A {}
+fn main() {}

@@ -1,0 +1,17 @@
+interface Named { fn name(self: *const Self) -> string }
+interface Widget: Named { fn width(self: *const Self) -> i32 }
+interface Clickable: Widget { fn click(self: *Self) }
+interface Scalar: Add<Self, Result = Self> {}
+
+struct A {}
+struct B {}
+struct C<T> { value: T }
+implement Named for B { fn name(self: *const Self) -> string { "b" } }
+implement Widget for A { fn width(self: *const Self) -> i32 { 1 } }     // error: `Widget` requires `Named`, but A
+implement Clickable for B { fn click(self: *Self) {} }                  // error: `Clickable` requires `Widget`, but B
+implement Scalar for string {}                                          // error: `Scalar` requires `Add<string, Result = string>`
+implement<T> Named for C<T> { fn name(self: *const Self) -> string { "c" } }
+implement<T: Named> Widget for C<T> { fn width(self: *const Self) -> i32 { 1 } }
+implement<T> Clickable for C<T> { fn click(self: *Self) {} }            // error: `Clickable` requires `Widget`, but C<T>
+
+fn main() {}

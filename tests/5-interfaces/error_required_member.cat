@@ -1,0 +1,3 @@
+interface Reader: Iterator {}
+fn read(r: dyn Reader) {}      // error: does not state its member type `Item`
+fn main() {}

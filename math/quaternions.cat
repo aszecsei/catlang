@@ -9,11 +9,11 @@ type Quatf = Quat<f32>
 
 implement<T: Equal> Equal for Quat<T>
 implement<T: Display> Display for Quat<T>
-implement<T: Signed + Default> Default for Quat<T> {
+implement<T: Signed> Default for Quat<T> {
     fn default() -> Quat<T> { Quat.identity() }
 }
 
-implement<T: Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T>> Mul<Quat<T>> for Quat<T> {
+implement<T: Number> Mul<Quat<T>> for Quat<T> {
     type Result = Quat<T>
     fn mul(self, r: Quat<T>) -> Quat<T> {
         Quat {
@@ -25,7 +25,7 @@ implement<T: Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T>> Mul<Q
     }
 }
 
-implement<T: Signed + Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T>> Mul<Vec3<T>> for Quat<T> {
+implement<T: Signed> Mul<Vec3<T>> for Quat<T> {
     type Result = Vec3<T>
     fn mul(self, v: Vec3<T>) -> Vec3<T> {
         // The same as q * v * q.inverse(), with fewer multiplications.
@@ -36,7 +36,7 @@ implement<T: Signed + Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = 
     }
 }
 
-implement<T: Signed + Default> Quat<T> {
+implement<T: Signed> Quat<T> {
     fn identity() -> Quat<T> { Quat { x: T.default(), y: T.default(), z: T.default(), w: T.one() } }
 }
 
@@ -44,8 +44,7 @@ implement<T: Neg<Result = T>> Quat<T> {
     fn inverse(self) -> Quat<T> { Quat { x: -self.x, y: -self.y, z: -self.z, w: self.w } }
 }
 
-implement<T: Number + Signed + Float + Default + Equal + Comparable + Neg<Result = T> +
-    Add<T, Result = T> + Sub<T, Result = T> + Mul<T, Result = T> + Div<T, Result = T>> Quat<T> {
+implement<T: Float> Quat<T> {
     /// `axis` must have the length 1.
     fn from_axis_angle(axis: Vec3<T>, angle: T) -> Quat<T> {
         let half = angle * T.from_f32(0.5)
@@ -85,7 +84,7 @@ implement<T: Number + Signed + Float + Default + Equal + Comparable + Neg<Result
         let x = self * Vec3.right()
         let y = self * Vec3.up()
         let z = self * Vec3.back()
-        let pitch = T.arcsine(std.clamp(-z.y, T.minus_one(), T.one()))
+        let pitch = T.arcsine(std.clamp(-z.y, -T.one(), T.one()))
 
         // The rotation looks straight up or down, so yaw and roll turn around the same line.
         if T.magnitude(z.y) > T.from_f32(0.999999) { return (T.angle_of(-x.z, x.x), pitch, T.default()) }

@@ -1,0 +1,20 @@
+import std.{print}
+
+struct Pair<T> { a: T, b: T }
+implement<T: Display> Display for Pair<T>
+implement<T: Mul<T, Result = T>> Mul<T> for Pair<T> {
+    type Result = Pair<T>
+    fn mul(self, k: T) -> Pair<T> { Pair { a: self.a * k, b: self.b * k } }
+}
+// `T` requires `Mul<T>`, but this is for another type on the right.
+implement<T: Mul<T, Result = T>> Mul<Pair<T>> for T {
+    type Result = Pair<T>
+    fn mul(self, pair: Pair<T>) -> Pair<T> { pair * self }
+}
+
+fn scale<T: Mul<T, Result = T>>(k: T, pair: Pair<T>) -> Pair<T> { k * pair * (k * k) }
+
+fn main() {
+    print(scale(2, Pair { a: 1, b: 3 }))        //> Pair { a: 8, b: 24 }
+    print(0.5 * Pair { a: 1.0, b: 3.0 })        //> Pair { a: 0.5, b: 1.5 }
+}
