@@ -765,21 +765,33 @@ The mouse is best as a convenience, next to keys that can do everything importan
 
 #### Pasted text
 
-This section is a design, and is not implemented yet. How a program asks for these events is still open.
+This section is a design, and is not implemented yet.
 
 ```
 enum TerminalEvent { Key(KeyEvent), Mouse(MouseEvent), Paste(string), Resized }
-```
 
-Without this event, pasted text arrives as single keys, and a line break in it looks like Enter. `Paste` contains the whole text, so a program can tell it from typed keys:
-
-```
-match event {
-    case .Paste(text) => document.insert(cursor, text)
-    case .Key(key) => { handle(key) }
-    default => {}
+implement Terminal {
+    fn report_pastes(self: *Self, is_on: bool)
 }
 ```
+
+Pasted text usually arrives as single keys, and a line break in it looks like Enter. After `report_pastes(true)`, it arrives as one event with the whole text, so a program can tell it from typed keys:
+
+```
+terminal.report_pastes(true)
+
+while let event = terminal.read_event()? {
+    match event {
+        case .Paste(text) => document.insert(cursor, text)
+        case .Key(key) => { handle(key) }
+        default => {}
+    }
+}
+```
+
+A program has to ask for this event, because `read_key` skips it like every other event that is not a key. A program that reads only keys would otherwise lose the text. `report_pastes(false)` and closing the terminal turn the event off again.
+
+`report_pastes` does not tell whether it worked, because a terminal does not always say whether it marks pasted text. If it does not, the text still arrives as keys.
 
 The text belongs to the terminal, and is valid until the next call that reads an event or closes the terminal. A program that needs it for longer makes a copy. Nothing has to be freed, so a program can ignore the event.
 
