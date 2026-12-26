@@ -1,0 +1,325 @@
+"""Test the language server `catc lsp`.
+
+The first part asks about a small program and changes it. The second part leaves something out of the project's own files, as
+happens while somebody types, and checks that the server still answers. It also compares the mistakes of the server with the
+ones of `catc check`.
+
+Usage: python tools/test_lsp.py [--quick]     --quick leaves out the second part
+"""
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from lsp_client import CATC, ROOT, Client
+
+MAIN = '''import shapes.{Shape, area_of}
+import std.{List}
+import std.terminal
+
+/// How fast
+/// everything moves.
+let SPEED = 2.5
+global var total = 0
+
+/// Something with a name.
+struct Pet {
+    /// Never empty.
+    name: string
+    age: i32 = 1
+}
+
+implement Pet {
+    /// Makes it older.
+    @inline
+    fn grow(self: *Self, years: i32 = 1) { self.age += years }
+    fn next_age(self: *const Self) { self.age + 1 }
+}
+
+fn biggest<T: Comparable>(a: T, b: T) -> T { if a.compare(b) == .Greater { a } else { b } }
+
+fn pick(x: i32) -> i32 { x }
+fn pick(x: string) -> string { x }
+
+fn main() {
+    var pet = Pet { name: "Tom" }
+    pet.grow(2)
+    let square = Shape.Square(3.0)
+    match square {
+        case .Square(side) => print_all(side)
+        default => {}
+    }
+    let area = area_of(square) * SPEED
+    let add = (n: i32) => n + pet.age
+    total += add(biggest(1, 2)) + pick(3)
+    _ = pick(pet.name)
+    _ = shapes_text(area)
+    var list: List<Pet> = List.init()
+    defer list.free()
+    list.push(pet)
+    _ = pet.next_age()
+}
+
+fn print_all(value: f32) { _ = value }
+fn shapes_text(value: f32) -> bool { value > 1.0 }
+'''
+
+SHAPES = '''/// A flat thing.
+enum Shape {
+    /// All sides are equal.
+    Square(f32)
+    Box { width: f32, height: f32 }
+}
+
+fn area_of(shape: Shape) -> f32 {
+    match shape {
+        case .Square(side) => side * side
+        case .Box { width, height } => width * height
+    }
+}
+'''
+
+failures = []
+count = 0
+
+
+def check(what, found, wanted):
+    global count
+    count += 1
+    if found != wanted:
+        failures.append(f"{what}:\n    found  {found!r}\n    wanted {wanted!r}")
+
+
+def place(text, mark, part=None):
+    """The position of a part of a text that occurs only once."""
+    assert text.count(mark) == 1, f"{mark!r} occurs {text.count(mark)} times"
+    offset = text.index(mark) + (mark.index(part) if part else 0)
+    return text.count("\n", 0, offset), offset - (text.rfind("\n", 0, offset) + 1)
+
+
+def code(text, comment=""):
+    return f"```catlang\n{text}\n```" + (f"\n\n{comment}" if comment else "")
+
+
+def test_answers():
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder).resolve()
+        main, shapes = folder / "main.cat", folder / "shapes.cat"
+        main.write_text(MAIN, encoding="utf-8", newline="\r\n")
+        shapes.write_text(SHAPES, encoding="utf-8")
+        client = Client(folder)
+        client.open(main)
+        check("a program without mistakes", client.mistakes(main), [])
+
+        def hover(mark, part=None, text=MAIN, path=main):
+            return client.hover(path, place(text, mark, part))
+
+        def definition(mark, part=None):
+            found = client.about("definition", main, place(MAIN, mark, part))
+            return found and (found["uri"].rsplit("/", 1)[1], found["range"]["start"]["line"], found["range"]["start"]["character"])
+
+        check("a variable", hover("pet.grow(2)"), code("var pet: Pet"))
+        check("a declaration", hover("let square", "square"), code("let square: Shape"))
+        check("a global constant", hover("* SPEED", "SPEED"), code("let SPEED: f32", "How fast\neverything moves."))
+        check("a global variable", hover("total += "), code("global var total: i32"))
+        check("a method", hover("pet.grow(2)", "grow"), code("fn grow(self: *Self, years: i32 = 1)", "Makes it older."))
+        check("an inferred result", hover("pet.next_age()", "next_age"), code("fn next_age(self: *const Self) -> i32"))
+        check("an overloaded function", hover("pick(pet.name)"), code("fn pick(x: string) -> string"))
+        check("the other overloaded function", hover("+ pick(3)", "pick"), code("fn pick(x: i32) -> i32"))
+        check("a type parameter", hover("biggest<T: Comparable>", "T"), code("T: Comparable"))
+        check("an interface", hover("T: Comparable", "Comparable"), code("interface Comparable { fn compare(self, other: Self) -> Ordering }"))
+        check("a parameter", hover("self.age += years", "years"), code("years: i32"))
+        check("a captured variable", hover("n + pet.age", "pet"), code("var pet: Pet"))
+        check("a parameter of a closure", hover("=> n + pet", "n"), code("n: i32"))
+        check("a field", hover("pick(pet.name)", "name"), code("name: string", "Never empty."))
+        check("a field in a value", hover('Pet { name: "Tom" }', "name"), code("name: string", "Never empty."))
+        check("a variant", hover("Shape.Square(3.0)", "Square"), code("Shape.Square(f32)", "All sides are equal."))
+        check("a variant in a pattern", hover("case .Square(side)", "Square"), code("Shape.Square(f32)", "All sides are equal."))
+        check("a name in a pattern", hover("print_all(side)", "side"), code("let side: f32"))
+        check("a struct", hover("List<Pet>", "Pet"),
+              code("struct Pet {\n    /// Never empty.\n    name: string\n    age: i32 = 1\n}", "Something with a name."))
+        check("an imported name", hover("{Shape, area_of}", "area_of"), code("fn area_of(shape: Shape) -> f32"))
+        check("a module", hover("import std.terminal", "terminal"), code("module std.terminal"))
+        check("the end of a name", client.hover(main, (lambda p: (p[0], p[1] + 3))(place(MAIN, "pet.grow(2)"))), code("var pet: Pet"))
+        check("a keyword", hover("fn main", "fn"), None)
+
+        check("the place of a variable", definition("pet.grow(2)"), ("main.cat", *place(MAIN, "var pet", "pet")))
+        check("the place of a variant", definition("Shape.Square(3.0)", "Square"), ("shapes.cat", *place(SHAPES, "Square(f32)")))
+        check("the place of a function", definition("area_of(square)"), ("shapes.cat", *place(SHAPES, "area_of")))
+        check("the place of a module", definition("import shapes", "shapes"), ("shapes.cat", 0, 0))
+        check("a place in std", definition("list.push", "push")[0], "list.cat")
+        check("a place in the language", definition("T: Comparable", "Comparable")[0], "core.cat")
+
+        tokens = client.tokens(main)
+        for mark, part, kind in [
+            ("import std.terminal", "terminal", "namespace"), ("struct Pet", "Pet", "struct declaration"),
+            ("age: i32 = 1", None, "property declaration"), ("{ self.age += years }", "years", "parameter"),
+            ("var pet", "pet", "variable declaration"), ("let square", "square", "variable declaration readonly"),
+            ("== .Greater", "Greater", "enumMember"), ("a.compare(b)", "compare", "method"), ("(a: T", "T", "typeParameter"),
+            ("fn main", "main", "function declaration"), ("T: Comparable", "Comparable", "interface"), ("Shape.Square(3.0)", None, "enum"),
+        ]:
+            check(f"the color of {part or mark}", tokens.get(place(MAIN, mark, part), (0, "nothing"))[1], kind)
+
+        def names(entries):
+            return [(e["name"], names(e["children"])) if e["children"] else e["name"] for e in entries]
+
+        check("the outline", names(client.about("documentSymbol", main)), [
+            "SPEED", "total", ("Pet", ["name", "age"]), ("Pet", ["grow", "next_age"]), "biggest", "pick", "pick", "main",
+            "print_all", "shapes_text"])
+        client.open(shapes)
+        check("the outline of an enum", names(client.about("documentSymbol", shapes)), [("Shape", ["Square", "Box"]), "area_of"])
+        check("a shorthand field", hover("=> width * height", "width", SHAPES, shapes), code("let width: f32"))
+
+        # A mistake in another file that is open, which nobody has saved.
+        client.change(shapes, SHAPES.replace("Square(f32)", "Square(bool)"))
+        client.mistakes(main)
+        check("a mistake because of another file", [d["message"] for d in client.diagnostics[main.as_uri()]][:1], ["expected bool, but this is f32"])
+        client.change(shapes, SHAPES)
+        check("the mistake is gone", client.mistakes(main), [])
+
+        client.change(main, MAIN.replace("pet.grow(2)", 'pet.grow("two")\n    let unknown = nothing\n    unknown.x()'))
+        found = client.mistakes(main)
+        check("mistakes", [(d["message"], d["severity"]) for d in found],
+              [("expected i32, but this is string", 1), ("there is no variable `nothing`", 1)])
+        line, character = place(MAIN, "pet.grow(2)")
+        check("the place of a mistake", found[0]["range"],
+              {"start": {"line": line, "character": character + 9}, "end": {"line": line, "character": character + 14}})
+
+        # The rest of a file with a mistake in the syntax keeps its symbols, and has no other mistakes.
+        broken = MAIN.replace("pet.grow(2)", "pet.").replace("+ pick(3)", '+ pick(3) + "text"')
+        client.change(main, broken)
+        check("a mistake in the syntax", len(client.mistakes(main)), 1)
+        check("a symbol after it", hover("let area = area_of", "area_of", broken), code("fn area_of(shape: Shape) -> f32"))
+
+        # So does one with a mistake in a declaration, which normally ends the check.
+        broken = MAIN.replace("age: i32 = 1", "age: i32 = 1, home: House")
+        client.change(main, broken)
+        check("a mistake in a declaration", [d["message"] for d in client.mistakes(main)], ["there is no type `House`"])
+        check("a local variable in spite of it", hover("value > 1.0", "value", broken), code("value: f32"))
+        broken = MAIN.replace("import shapes.{Shape, area_of}", "import shapes.{Shape, area_off}")
+        client.change(main, broken)
+        check("a mistake in an import", len(client.mistakes(main)) > 0, True)
+        check("a symbol in spite of it", hover("list.push(pet)", "pet", broken), code("var pet: Pet"))
+        client.change(main, MAIN.replace("age: i32 = 1", "age: i32 = 1, other: Pet"))
+        check("a type that contains itself", len(client.mistakes(main)), 1)
+
+        client.change(main, "")
+        check("an empty file", (client.mistakes(main), client.about("documentSymbol", main)), ([], []))
+        client.change(main, 'let text = "\U0001F431" // \U0001F431\nlet n: i32 = "\U0001F431"\nfn main() {}\n')
+        check("a wide character", client.mistakes(main)[0]["range"]["end"], {"line": 1, "character": 17})
+        client.close(main)
+        client.close(shapes)
+        try:
+            client.request("textDocument/rename", {})
+            check("an unknown request", "an answer", "an error")
+        except RuntimeError as error:
+            check("an unknown request", str(error), "catc has no method textDocument/rename")
+        check("the end", client.stop(), (0, ""))
+
+
+def test_std():
+    """The project's own libraries, and core.cat, have no mistakes."""
+    client = Client(ROOT)
+    files = [*sorted((ROOT / "std").glob("*.cat")), *sorted((ROOT / "math").glob("*.cat")), ROOT / "compiler/runtime/core.cat",
+             CATC.parent / "std/list.cat", CATC.parent / "core/core.cat"]
+    for path in files:
+        client.open(path)
+        check(f"mistakes in {path.name}", client.mistakes(path), [])
+        client.close(path)
+    check("the end", client.stop(), (0, ""))
+
+
+def test_same_mistakes(programs):
+    """The server reports what `catc check` reports for the programs in tests/, which are files or folders with a main.cat."""
+    client = Client(ROOT)
+    found = []
+    for program in programs:
+        path = program / "main.cat" if program.is_dir() else program
+        done = subprocess.run(["dotnet", str(CATC), "check", str(program)], capture_output=True, timeout=60)
+        lines = re.findall(r"^(.*?\.cat):(\d+):(\d+): (?:error|warning): (.*?)\r?$", done.stderr.decode("utf-8", "replace"), re.M)
+        client.diagnostics.clear()
+        client.open(path)
+        client.mistakes(path)
+        shown = [(uri.rsplit("/", 1)[1], str(d["range"]["start"]["line"] + 1), str(d["range"]["start"]["character"] + 1), d["message"])
+                 for uri, all in client.diagnostics.items() for d in all]
+        client.close(path)
+        # Editors also show files without `main`.
+        wanted = [(Path(line[0]).name, *line[1:]) for line in lines if line[3] != "the program has no function `main`"]
+        found.append((f"the mistakes in {program.relative_to(ROOT).as_posix()}", sorted(shown), sorted(wanted)))
+    found.append(("the end", client.stop(), (0, "")))
+    return found
+
+
+def test_typing(paths, seed):
+    """Leaves out a part of each file, in several ways. The server must answer every time."""
+    client = Client(ROOT)
+    chance = random.Random(seed)
+    found = []
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        client.open(path)
+        words = [m.span() for m in re.finditer(r"\w+|[^\w\s]", text)]
+        for _ in range(6):
+            if not words:
+                break
+            first, last = chance.choice(words)
+            way = chance.randrange(4)
+            changed = [text[:first], text[:first] + text[last:], text[:first] + "x" + text[last:],
+                       text[:last] + text[last:].split("\n", 1)[-1]][way]
+            client.change(path, changed)
+            try:
+                client.mistakes(path)
+                client.about("documentSymbol", path)
+                line, start = changed.count("\n", 0, first), changed.rfind("\n", 0, first) + 1
+                client.hover(path, (line, first - start))
+            except (EOFError, RuntimeError, BrokenPipeError, OSError) as error:
+                found.append((f"{path.relative_to(ROOT).as_posix()} changed in way {way} at {first}", str(error)[-1500:], "an answer"))
+                if client.process.poll() is not None:
+                    client = Client(ROOT)
+                    client.open(path)
+        client.close(path)
+    code, log = client.stop()
+    found.append(("the end", code, 0))
+    return found, log
+
+
+def main():
+    test_answers()
+    test_std()
+
+    if "--quick" not in sys.argv:
+        tests = sorted((ROOT / "tests").rglob("*.cat"))
+        folders = {p.parent for p in tests if p.name == "main.cat"}
+        programs = [p for p in tests if not folders & set(p.parents)] + sorted(folders)
+        # The server gets no options here.
+        programs = [p for p in programs if "// options:" not in (p / "main.cat" if p in folders else p).read_text(encoding="utf-8")]
+        others = [p for folder in ("examples", "std", "math") for p in sorted((ROOT / folder).rglob("*.cat"))]
+        workers = max(2, min(8, (os.cpu_count() or 4) // 2))
+        logs = []
+        with ThreadPoolExecutor(workers) as pool:
+            same = [pool.submit(test_same_mistakes, programs[i::workers]) for i in range(workers)]
+            typing = [pool.submit(test_typing, (tests + others)[i::workers], i) for i in range(workers)]
+            for job in same:
+                for result in job.result():
+                    check(*result)
+            for job in typing:
+                results, log = job.result()
+                for result in results:
+                    check(*result)
+                logs.append(log)
+
+        # The checker can miss something after a mistake, but it says so.
+        stops = re.findall(r"the checker stopped after a mistake: (.*)", "".join(logs))
+        print(f"the checker stopped early {len(stops)} times", *sorted(set(stops))[:5], sep="\n    ")
+
+    print("\n".join(failures[:30]))
+    print(f"{count} checks of the language server, {len(failures)} failures")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

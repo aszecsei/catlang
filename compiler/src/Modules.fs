@@ -10,6 +10,7 @@ open System.Collections.Generic
 open System.IO
 open System.Text.RegularExpressions
 open CatLang.Syntax
+open CatLang.Symbols
 
 /// Stands between the path of a module and a name in it. No source text contains it.
 let private separator = '\u0001'
@@ -60,7 +61,10 @@ type Program =
       Files: SourceFile list
       Scopes: Scopes
       /// The unique name of the function `main` that starts the program.
-      Main: string option }
+      Main: string option
+      /// Whether it can have no function `main`.
+      IsLibrary: bool
+      Symbols: Recorder }
 
 /// Where the modules of a program or of a library are.
 type private Root = { Folder: string; Library: string option }
@@ -136,6 +140,19 @@ let private declaredNames (item: Item) =
     | Global(_, binding, _, _) -> boundNames binding
     | _ -> []
 
+/// The symbol of one of these names.
+let private declaredSymbol (item: Item) (name: Name) : Symbol option =
+    let make kind = Some { symbol kind name with IsGlobal = true }
+
+    match item.Declaration with
+    | FunctionItem _ | Extern _ -> make FunctionSymbol
+    | Struct _ | ExternUnion _ -> make StructSymbol
+    | Enum _ -> make EnumSymbol
+    | TypeAlias _ -> make AliasSymbol
+    | Interface _ -> make InterfaceSymbol
+    | Global(isVar, _, _, _) -> make VariableSymbol |> Option.map (fun s -> { s with CanChange = isVar })
+    | _ -> None
+
 let rec private namesOf binding =
     match binding with
     | NameBinding name -> [ name.Text ]
@@ -157,7 +174,7 @@ let rec namesIn (p: Pattern) =
     | ShortVariantPattern(_, p) | PathPattern(_, p) -> payload p
     | NamePattern(_, name, _) -> [ name.Text ]
 
-type private Loader(coreNames: Set<string>, platform: string, program: Root, libraries: Map<string, Root>, bundled: Set<string>, readFile: string -> string) =
+type private Loader(coreNames: Set<string>, platform: string, program: Root, libraries: Map<string, Root>, bundled: Set<string>, readFile: string -> string, symbols: Recorder) =
     let errors = ResizeArray<Diagnostic>()
     let files = ResizeArray<SourceFile>()
     let modules = Dictionary<string, Module option>()
@@ -288,6 +305,7 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
 
                     if modules.ContainsKey path then fail name.Pos $"there are two modules `{path}`"
                     let inner = this.New(path, m.Root, Some m)
+                    symbols.DeclareModule path (symbol ModuleSymbol name)
                     add name { Found = InModule inner; IsPrivate = item.IsPrivate }
                     spans.Add((item.Pos, stop, path))
                     this.Declare inner contents stop)
@@ -300,7 +318,10 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
                             { Pos = name.Pos
                               Message = $"`{name.Text}` is part of the language and always in scope, so it cannot be declared again" }
                     else
-                        add name { Found = Declared $"{m.Path}{separator}{name.Text}"; IsPrivate = item.IsPrivate }
+                        let unique = $"{m.Path}{separator}{name.Text}"
+                        // Functions can have the same name. The checker finds out which one a call means.
+                        if (symbols.Global unique).IsNone then declaredSymbol item name |> Option.iter (symbols.Declare unique)
+                        add name { Found = Declared unique; IsPrivate = item.IsPrivate }
 
     /// Whether the conditions of a declaration are true.
     member private this.IsKept (m: Module) (item: Item) =
@@ -447,6 +468,7 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
 
         let m = this.New(modulePath, root, None)
         let file, items = this.AddFile(path, shortPath, readFile path)
+        symbols.DeclareModule modulePath (symbol ModuleSymbol { Text = modulePath.Substring(modulePath.LastIndexOf '.' + 1); Pos = file.Start })
         if root = program && not (shortPath.Contains '/') then top.Add m |> ignore
         let stop = file.Start + file.Text.Length + 1
         spans.Add((file.Start, stop, modulePath))
@@ -490,12 +512,14 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
     member this.LoadCTypes() =
         let c = this.New("std.c", libraries["std"], None)
         let file, items = this.AddFile("std/c.cat", "std/c.cat", cTypes platform)
+        symbols.DeclareModule "std.c" (symbol ModuleSymbol { Text = "c"; Pos = file.Start })
         spans.Add((file.Start, file.Start + file.Text.Length + 1, "std.c"))
         // `char` is a built-in type, but `c.char` cannot be mistaken for it.
         c.Items <- items
 
         for item in items do
             for name in declaredNames item do
+                declaredSymbol item name |> Option.iter (symbols.Declare $"std.c{separator}{name.Text}")
                 c.Names.Add(name.Text, { Found = Declared $"std.c{separator}{name.Text}"; IsPrivate = false })
 
     // --- Names ---
@@ -509,8 +533,18 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
         if leftOut.Contains((m.Path, name)) then fail pos $"there is no `{name}` here{this.LeftOut}"
         m.Parent |> Option.iter (fun parent -> this.CheckLeftOut parent name pos)
 
+    member private _.Record pos (found: Found) =
+        match found with
+        | Declared unique -> symbols.UseGlobal pos unique
+        | InModule m -> symbols.UseModule pos m.Path
+
     /// A name in a module, from another module.
     member private this.Member (user: Module) (m: Module) (name: Name) : Found =
+        let found = this.FindMember user m name
+        this.Record name.Pos found
+        found
+
+    member private this.FindMember (user: Module) (m: Module) (name: Name) : Found =
         match m.Names.TryGetValue name.Text with
         | true, entry when entry.IsPrivate && not (this.CanUsePrivate user.Path m.Path) ->
             fail name.Pos $"`{name.Text}` is private to the module `{m.Path}`"
@@ -591,7 +625,13 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
         let name = path |> List.map _.Text |> String.concat "."
 
         match this.Resolve m root all with
-        | Some found -> found
+        | Some found ->
+            // `std` and `std.terminal` in the path `std.terminal` are modules as well.
+            for i in 1 .. path.Length - 1 do
+                symbols.UseModule path[i - 1].Pos (pathOf root (List.truncate (i - path.Length + rest.Length) all))
+
+            symbols.UseModule last.Pos found.Path
+            found
         | None ->
             let folder = folderOf root (List.truncate (all.Length - 1) all)
             let isFolder = Directory.Exists(folderOf root all)
@@ -692,14 +732,18 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
     member private this.Path (env: Env) isHidden (names: Name list) : Name list =
         let rec follow (found: Found) (at: Name) rest =
             match found, rest with
-            | Declared unique, _ -> { at with Text = unique } :: rest
+            | Declared unique, _ ->
+                symbols.Move names.Head.Pos at.Pos
+                { at with Text = unique } :: rest
             | InModule m, next :: rest -> follow (this.Member env.Module m next) next rest
             | InModule m, [] -> fail at.Pos $"`{m.Path}` is a module"
 
         match names with
         | first :: rest when not (isHidden first.Text) ->
             match this.Lookup env.Module first.Text with
-            | Some found -> follow found first rest
+            | Some found ->
+                this.Record first.Pos found
+                follow found first rest
             | None ->
                 this.CheckLeftOut env.Module first.Text first.Pos
 
@@ -740,7 +784,9 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
         match e.Kind with
         | Name name when not (env.Locals.Contains name || env.TypeParams.Contains name) ->
             match this.Lookup env.Module name with
-            | Some found -> expr found e
+            | Some found ->
+                this.Record e.Pos found
+                expr found e
             | None ->
                 this.CheckLeftOut env.Module name e.Pos
 
@@ -750,7 +796,10 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
                 Choice2Of2 e
         | Access(inner, name) ->
             match this.ModuleOrExpr env inner with
-            | Choice1Of2 m -> expr (this.Member env.Module m name) e
+            | Choice1Of2 m ->
+                let found = this.Member env.Module m name
+                (match found with Declared _ -> symbols.Move e.Pos name.Pos | InModule _ -> ())
+                expr found e
             | Choice2Of2 inner -> Choice2Of2 { e with Kind = Access(inner, name) }
         | Name _ -> Choice2Of2 e
         | _ -> Choice2Of2(this.Expr env e)
@@ -1090,19 +1139,33 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
                 | _ -> []
           CanUsePrivate = this.CanUsePrivate }
 
-/// Loads a program. `path` is a file, or a folder that contains the whole program. A program that starts with a file consists
-/// of that file and of the modules that it imports.
-let load (coreItems: Item list) (platform: string) (path: string) (libraries: (string * string) list) (readFile: string -> string) =
+/// What `loadAll` loads. A program that starts with a file consists of that file and of the modules that it imports.
+type Target =
+    | ProgramAt of path: string
+    /// All the modules of the library in a folder, which has the name of the folder.
+    | LibraryAt of folder: string
+
+/// Loads a program or a library, as far as that is possible, and gives its mistakes.
+let loadAll (symbols: Recorder) (coreItems: Item list) (platform: string) (target: Target) (libraries: (string * string) list) (readFile: string -> string) =
+    let path = match target with ProgramAt path | LibraryAt path -> path
     let isFolder = Directory.Exists path
     let folder = if isFolder then path else Path.GetDirectoryName(Path.GetFullPath path)
-    let program = { Folder = folder; Library = None }
+    let own = match target with ProgramAt _ -> None | LibraryAt _ -> Some(Path.GetFileName(Path.TrimEndingDirectorySeparator folder))
+    let program = { Folder = folder; Library = own }
+    let libraries = (own |> Option.map (fun name -> name, folder) |> Option.toList) @ libraries
+
+    for item in coreItems do
+        for name in declaredNames item do
+            declaredSymbol item name |> Option.iter (symbols.Declare name.Text)
+
     let coreNames = coreItems |> List.collect declaredNames |> List.map _.Text |> set
     let libraries = libraries |> List.map (fun (name, folder) -> name, { Folder = folder; Library = Some name }) |> Map.ofList
     // These libraries are next to the compiler. A program can replace `math`, but not `std`.
     let provided name = { Folder = Path.Combine(AppContext.BaseDirectory, name); Library = Some name }
     let bundled = set [ "math" ] |> Set.filter (libraries.ContainsKey >> not)
-    let libraries = bundled |> Set.fold (fun all name -> Map.add name (provided name) all) (libraries.Add("std", provided "std"))
-    let loader = Loader(coreNames, platform, program, libraries, bundled, readFile)
+    let libraries = bundled |> Set.fold (fun all name -> Map.add name (provided name) all) libraries
+    let libraries = if libraries.ContainsKey "std" then libraries else libraries.Add("std", provided "std")
+    let loader = Loader(coreNames, platform, program, libraries, bundled, readFile, symbols)
 
     if isFolder then
         loader.LoadFolder program []
@@ -1111,13 +1174,19 @@ let load (coreItems: Item list) (platform: string) (path: string) (libraries: (s
         loader.LoadFile program [ moduleName platform name |> Option.defaultValue name ] path |> ignore
 
     loader.LoadCTypes()
-    loader.CheckLibraries()
+    if own.IsNone then loader.CheckLibraries()
     loader.ImportAll()
 
     let items = loader.Items()
     let main = loader.Main()
 
-    if loader.Errors.Count > 0 then
-        Error(loader.Files, loader.Errors |> Seq.distinct |> Seq.sortBy _.Pos |> Seq.toList)
-    else
-        Ok ({ Items = items; Files = loader.Files; Scopes = loader.Scopes; Main = main }: Program)
+    let program: Program =
+        { Items = items; Files = loader.Files; Scopes = loader.Scopes; Main = main; IsLibrary = own.IsSome || symbols.GoesOn; Symbols = symbols }
+
+    program, loader.Errors |> Seq.distinct |> Seq.sortBy _.Pos |> Seq.toList
+
+/// Loads a program. `path` is a file, or a folder that contains the whole program.
+let load coreItems platform path libraries readFile =
+    match loadAll (Recorder false) coreItems platform (ProgramAt path) libraries readFile with
+    | program, [] -> Ok program
+    | program, mistakes -> Error(program.Files, mistakes)

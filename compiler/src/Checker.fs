@@ -5,6 +5,7 @@ module CatLang.Checker
 
 open System.Collections.Generic
 open CatLang.Syntax
+open CatLang.Symbols
 open CatLang.Typed
 open CatLang.Evaluate
 open CatLang.Instances
@@ -368,6 +369,11 @@ let rec private markFunctionValue (e: TypedExpr) : TypedExpr =
 
 type private Checker(coreItems: Item list, program: Modules.Program, options: Options, lineOf: Pos -> Pos -> string, warnings: ResizeArray<Diagnostic>) as this =
     let errors = ResizeArray<Diagnostic>()
+    let symbols = program.Symbols
+    /// The symbols of local variables and of type parameters, by their ids.
+    let localSymbols = Dictionary<int, Symbol>()
+    /// The member types that implementations state, each with the start of its `implement` block.
+    let statedMembers = ResizeArray<Pos * Name>()
     let functions = Dictionary<string, ResizeArray<Function>>()
     /// Every function of an `implement` block, by its name.
     let methods = Dictionary<string, ResizeArray<ImplementBlock * Function>>()
@@ -588,6 +594,53 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let newVariable (name: Name) t canChange : Variable =
         { Id = newId (); Name = name.Text; Type = t; CanChange = canChange; IsGlobal = false }
 
+    let describe t = lazy (if t = NeverType then "" else typeName t)
+
+    /// A variable that the program declares, and not the compiler.
+    let declareVariable kind (name: Name) t canChange : Variable =
+        let v = newVariable name t canChange
+        let symbol = { symbol kind name with Type = describe t; CanChange = canChange }
+        localSymbols[v.Id] <- symbol
+        if name.Text <> "_" then symbols.Use name.Pos symbol
+        v
+
+    let useLocal pos id =
+        match localSymbols.TryGetValue id with
+        | true, symbol -> symbols.Use pos symbol
+        | _ -> ()
+
+    let useFunction pos (info: FunctionInfo) =
+        let result = lazy (match info.Result with Some t -> (describe t).Value | None -> "")
+        let kind = if info.IsMethod then MethodSymbol else FunctionSymbol
+        let name = { info.Name with Text = Modules.shortName info.Name.Text }
+        symbols.Use pos { symbol kind name with Type = result; IsGlobal = true }
+
+    /// Remembers which function the name at a position means, if the expression calls one.
+    let useCalled pos (e: TypedExpr) =
+        match e.Kind with
+        | CallFunction(id, _, _) -> useFunction pos infos[id]
+        | _ -> ()
+
+        e
+
+    /// The functions that a name could mean. The call decides, but if it has a mistake, one of them is better than nothing.
+    let useCandidates pos (candidates: Candidate list) =
+        candidates |> List.tryHead |> Option.iter (fun c -> useFunction pos c.Info)
+        candidates
+
+    /// `variant` is the number of the variant that the field belongs to, if it is not one of a struct.
+    let useField pos (id: TypeId) (variant: int option) index t =
+        let fields =
+            match types.TryGetValue id.Name, variant with
+            | (true, StructDeclaration(_, _, fields)), None -> fields
+            | (true, EnumDeclaration(_, _, variants)), Some i ->
+                match variants[i].Payload with
+                | StructPayload fields -> fields
+                | _ -> []
+            | _ -> []
+
+        fields |> List.tryItem index |> Option.iter (fun f -> symbols.Use pos { symbol FieldSymbol f.Name with Type = describe t })
+
     let bind (scope: Scope) (v: Variable) =
         if v.Name = "_" then scope else { scope with Variables = scope.Variables.Add(v.Name, v) }
 
@@ -690,12 +743,25 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | Some closure -> hasVariable closure.Outside name
             | None -> false)
 
+    /// The variable that a name means, without capturing it.
+    let rec findLocal (scope: Scope) name =
+        match scope.Variables.TryFind name, scope.Closure with
+        | Some v, _ -> Some v
+        | None, Some closure -> findLocal closure.Outside name
+        | None, None -> None
+
     /// The enum and its variant that `Direction.North` or `.North` names.
     let findVariant pos (id: TypeId) (name: Name) =
         let variants = layouts.Enum id
 
         match variants |> List.tryFindIndex (fun v -> v.Name = name.Text) with
-        | Some i -> i, variants[i]
+        | Some i ->
+            match types.TryGetValue id.Name with
+            | true, EnumDeclaration(_, _, declared) ->
+                symbols.Use pos { symbol VariantSymbol declared[i].Name with Type = describe (NamedEnum id) }
+            | _ -> ()
+
+            i, variants[i]
         | None -> fail pos $"`{id.Name}` has no variant `{name.Text}`"
 
     /// Whether an expression is written like something that can be assigned to.
@@ -825,6 +891,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match selfType, members with
             | None, _ -> fail t.Pos "`Self` is only allowed inside an `implement` block or an interface"
             | Some _, first :: rest when typeNames.ContainsKey $"Self.{first.Text}" ->
+                // The block around this has such a member, so it is the last one with it that starts before.
+                statedMembers
+                |> Seq.filter (fun (start, name) -> name.Text = first.Text && start <= first.Pos)
+                |> Seq.sortBy fst
+                |> Seq.tryLast
+                |> Option.iter (fun (_, name) -> symbols.Use first.Pos (symbol MemberTypeSymbol name))
+
                 rest |> List.fold this.MemberNamed typeNames[$"Self.{first.Text}"]
             | Some t, _ -> members |> List.fold this.MemberNamed t
         | ConstType inner -> Const(withoutConst (this.Resolve inner))
@@ -874,6 +947,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | PathType _ -> unsupported t.Pos "this type"
 
     member private this.NamedType pos name (args: Type list) =
+        this.UseType pos name
+
         let declared, count =
             match typeNames.TryFind name, numberType name, name with
             | Some t, _, _ -> Some t, 0
@@ -918,6 +993,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 usedAlias <- outer
                 unfinishedAliases.Remove name |> ignore
 
+    member private _.UseType pos name =
+        match typeNames.TryFind name with
+        | Some(Parameter(id, _)) -> useLocal pos id
+        | Some _ -> ()
+        | None -> symbols.Global name |> Option.iter (symbols.Use pos)
+
     /// Checks type arguments, or remembers them until the implementations are known.
     member private this.Use pos name declared args =
         if args <> declared then
@@ -935,6 +1016,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             |> List.map (fun p ->
                 if outer.ContainsKey p.Name.Text then fail p.Name.Pos $"there are two type parameters `{p.Name.Text}`"
                 Parameter(newId (), p.Name.Text))
+
+        for p, t in List.zip parameters declared do
+            let symbol = symbol TypeParameterSymbol p.Name
+            localSymbols[idOf t] <- symbol
+            symbols.Use p.Name.Pos symbol
 
         let names = List.fold2 (fun names (p: TypeParam) t -> Map.add p.Name.Text t names) outer parameters declared
         let self = selfType
@@ -1065,6 +1151,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.TypeNamed (scope: Scope) (e: Expr) : Type option =
         match e.Kind with
         | Name name when not (hasVariable scope name) ->
+            if typeNames.ContainsKey name || types.ContainsKey name || aliases.ContainsKey name then this.UseType e.Pos name
+
             match types.TryGetValue name with
             | _ when typeNames.ContainsKey name -> Some typeNames[name]
             // The type arguments are found from the context.
@@ -1120,7 +1208,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | Some path ->
                 let step (value: TypedExpr) (i, t) =
                     match value.Type with
-                    | NamedStruct id -> this.CheckField id i name
+                    | NamedStruct id ->
+                        useField name.Pos id None i t
+                        this.CheckField id i name
                     | _ -> ()
 
                     placeOf (Part(value, i)) t pos
@@ -1140,6 +1230,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match t.Kind with
         | PathType([ name ], args) when interfaces.ContainsKey name.Text ->
             let i = interfaces[name.Text]
+            symbols.Global name.Text |> Option.iter (symbols.Use name.Pos)
 
             let resolve (t: TypeExpr) =
                 match this.Resolve t with
@@ -1154,8 +1245,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             for arg in members do
                 let name = arg.Member.Value
 
-                if not (i.Members |> List.exists (fun (other, _) -> other.Text = name.Text)) then
-                    fail name.Pos $"`{i.Name.Text}` has no member type `{name.Text}`"
+                match i.Members |> List.tryFind (fun (other, _) -> other.Text = name.Text) with
+                | Some(declared, _) -> symbols.Use name.Pos (symbol MemberTypeSymbol declared)
+                | None -> fail name.Pos $"`{i.Name.Text}` has no member type `{name.Text}`"
 
             { Interface = { i.Id with Args = positional |> List.map (fun arg -> resolve arg.Type) }
               Members = members |> List.map (fun arg -> arg.Member.Value.Text, resolve arg.Type) |> List.sortBy fst }
@@ -1504,7 +1596,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                               { i.Id with Args = args } ]
 
         match candidates with
-        | [ id ] -> this.MemberType t id name.Text
+        | [ id ] ->
+            interfacesById[id.Id].Members
+            |> List.tryFind (fun (other, _) -> other.Text = name.Text)
+            |> Option.iter (fun (declared, _) -> symbols.Use name.Pos (symbol MemberTypeSymbol declared))
+
+            this.MemberType t id name.Text
         | [] -> fail name.Pos $"{typeName t} has no member type `{name.Text}`"
         | _ -> fail name.Pos $"{typeName t} has several member types `{name.Text}`, because it implements several interfaces with one"
 
@@ -2329,11 +2426,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | t -> placeOf (Read v) t pos
 
         match scope.Variables.TryFind name, scope.Closure with
-        | Some v, _ -> Some(read v)
+        | Some v, _ ->
+            useLocal pos v.Id
+            Some(read v)
         | None, None -> None
         | None, Some closure ->
             match closure.Captured |> Seq.tryFind (fun (other, _, _) -> other = name) with
-            | Some(_, v, _) -> Some(read v)
+            | Some(_, v, _) ->
+                useLocal pos v.Id
+                Some(read v)
             | None ->
                 this.Variable closure.Outside pos name
                 |> Option.map (fun value ->
@@ -2341,6 +2442,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     let value = if isReference && value.Type <> NeverType then addressOf value else value
                     let v = newVariable { Text = name; Pos = pos } value.Type false
                     (if isReference then references else captures).Add v.Id |> ignore
+                    symbols.TryFind pos |> Option.iter (fun symbol -> localSymbols[v.Id] <- symbol)
                     closure.Captured.Add((name, v, value))
                     read v)
 
@@ -2349,6 +2451,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             fail pos "`_` is not a variable, so it cannot be read"
         elif globals.ContainsKey name then
             let g = this.Global pos globals[name]
+            symbols.Global name |> Option.iter (symbols.Use pos)
             placeOf (Read g.Variable) g.Variable.Type pos
         elif (numberType name).IsSome || types.ContainsKey name then
             fail pos $"`{name}` is a type, not a value"
@@ -2763,7 +2866,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             test, bindings, Coverage.Built(constructor, List.init count shape)
 
         /// The pattern of each named field. `{ health }` is short for `{ health: health }`.
-        let fieldPatterns owner (layout: FieldLayout list) makePart (fields: (Name * Pattern option) list) =
+        let fieldPatterns owner id variantIndex (layout: FieldLayout list) makePart (fields: (Name * Pattern option) list) =
             for name, group in fields |> List.groupBy (fun (name, _) -> name.Text) do
                 if group.Length > 1 then fail (fst group[1]).Pos $"the field `{name}` is listed twice"
 
@@ -2772,6 +2875,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 match layout |> List.tryFindIndex (fun f -> f.Name = name.Text) with
                 | None -> fail name.Pos $"`{owner}` has no field `{name.Text}`"
                 | Some i ->
+                    useField name.Pos id variantIndex i layout[i].Type
                     let short: Pattern = { Kind = NamePattern(false, name, None); Pos = name.Pos }
                     i, makePart i layout[i].Type, inner |> Option.defaultValue short)
 
@@ -2797,7 +2901,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     |> parts count (Coverage.OfVariant i)
                 | Some(Fields _) when not layout.HasNames -> fail pos $"`.{name.Text}` has no named fields"
                 | Some(Fields fields) ->
-                    fieldPatterns name.Text layout.Fields part fields |> parts count (Coverage.OfVariant i)
+                    fieldPatterns name.Text id (Some i) layout.Fields part fields |> parts count (Coverage.OfVariant i)
 
             both holds test, bindings, shape
 
@@ -2846,7 +2950,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 fail pos "this value is a copy, so `&` in the pattern has nothing to point to"
             | NamePattern(true, name, None), _ ->
                 let pointer = addressOf subject
-                None, [ newVariable name pointer.Type false, pointer ], Coverage.Anything
+                None, [ declareVariable VariableSymbol name pointer.Type false, pointer ], Coverage.Anything
             | NamePattern(byRef, name, Some written), JoinOf types ->
                 let t = this.ResolveVariable written
                 let wanted = membersOf t
@@ -2867,7 +2971,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | NamePattern(_, _, Some written), t ->
                 fail written.Pos $"a pattern with a type is for a join of types, but this is {typeName t}"
             | NamePattern(false, name, None), _ ->
-                let v = newVariable name subject.Type false
+                let v = declareVariable VariableSymbol name subject.Type false
                 None, (if name.Text = "_" then [] else [ v, subject ]), Coverage.Anything
             | LiteralPattern e, _ ->
                 let value, shape = literal e
@@ -2908,15 +3012,18 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | ShortVariantPattern _, PointerTo _ -> fail pos "this is a pointer. Add `*` before the value to look behind it"
             | ShortVariantPattern(name, _), t -> fail pos $"{typeName t} has no variant `{name.Text}`"
             | PathPattern(_, _), PointerTo _ -> fail pos "this is a pointer. Add `*` before the value to look behind it"
-            | PathPattern([ owner; name ], payload), NamedEnum id when owner.Text = id.Name -> variant id name payload
+            | PathPattern([ owner; name ], payload), NamedEnum id when owner.Text = id.Name ->
+                this.UseType owner.Pos owner.Text
+                variant id name payload
             | PathPattern([ owner ], Some(Fields fields)), NamedStruct id when owner.Text = id.Name ->
                 let layout = (layouts.Struct id)
+                this.UseType owner.Pos owner.Text
 
                 for name, _ in fields do
                     layout |> List.tryFindIndex (fun f -> f.Name = name.Text) |> Option.iter (fun i -> this.CheckField id i name)
 
                 fields
-                |> fieldPatterns id.Name layout (fun i t -> placeOf (Part(subject, i)) t pos)
+                |> fieldPatterns id.Name id None layout (fun i t -> placeOf (Part(subject, i)) t pos)
                 |> parts layout.Length Coverage.Whole
             // `raylib.KEY_UP`
             | PathPattern([ name ], None), t when globals.ContainsKey name.Text -> this.ConstantPattern subject t name
@@ -3046,7 +3153,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | Some(Choice1Of2 values) ->
                 List.map2 (fun (f: FieldLayout) value -> this.Expect scope f.Type value) layout.Fields values |> List.indexed
             | Some(Choice2Of2 _) when not layout.HasNames -> fail pos $"`{full}` has no named fields"
-            | Some(Choice2Of2 fields) -> this.FieldValues scope false pos (fun _ _ -> ()) full layout.Fields fieldDefaults[id.Id, i] (this.TypeNamesOf id) fields
+            | Some(Choice2Of2 fields) -> this.FieldValues scope false pos (fun index (field: Name) -> useField field.Pos id (Some i) index layout.Fields[index].Type) full layout.Fields fieldDefaults[id.Id, i] (this.TypeNamesOf id) fields
 
         typed (BuildVariant(i, parts)) (NamedEnum id) pos
 
@@ -3117,12 +3224,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         match layout |> List.tryFindIndex (fun f -> f.Name = name.Text) with
                         | None -> fail name.Pos $"`{id.Name}` has no field `{name.Text}`"
                         | Some i ->
+                            useField name.Pos id None i layout[i].Type
                             let value = defaultArg value { Kind = Name name.Text; Pos = name.Pos }
                             typed (Build [ i, this.Expect scope layout[i].Type value ]) (NamedStruct id) pos
                     | _ -> fail pos "a value of a union has exactly one field"
                 else
 
-                let values = this.FieldValues scope isStart pos (this.CheckField id) id.Name layout fieldDefaults[id.Id, 0] (this.TypeNamesOf id) fields
+                let checkField i (name: Name) =
+                    useField name.Pos id None i layout[i].Type
+                    this.CheckField id i name
+
+                let values = this.FieldValues scope isStart pos checkField id.Name layout fieldDefaults[id.Id, 0] (this.TypeNamesOf id) fields
                 typed (Build values) (NamedStruct id) pos
             | Some(NamedEnum id), _ -> fail pos $"`{id.Name}` is an enum, so a value needs the name of a variant"
             | _, Name name -> fail pos $"there is no struct `{name}`"
@@ -3146,7 +3258,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         let start, stop = this.RangeEnds scope sequence.Pos None start stop
 
-        let variable = newVariable name start.Type false
+        let variable = declareVariable VariableSymbol name start.Type false
         let loop = { Id = newId (); Label = label |> Option.map _.Text }
         let body = this.UnitBlock (bind { scope with Loops = loop :: scope.Loops } variable) body
         typed (RangeLoop(loop.Id, variable, start, stop, inclusive, body)) UnitType pos
@@ -3362,10 +3474,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | TypeArgs(inner, args) -> inner, args |> List.map (this.TypeArgument scope)
             | _ -> e, []
 
-        let name, candidates =
+        let name, namePos, candidates =
             match callee.Kind with
-            | Name name -> name, this.NamedCandidates scope e.Pos name
-            | Access(owner, name) -> name.Text, this.QualifiedCandidates scope owner name
+            | Name name -> name, e.Pos, this.NamedCandidates scope e.Pos name
+            | Access(owner, name) -> name.Text, name.Pos, this.QualifiedCandidates scope owner name
             | _ -> failwith "this is not a function"
 
         /// The type arguments with which a function has the expected parameters.
@@ -3418,6 +3530,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         match fitting with
         | [ info, args ] ->
+            useFunction namePos info
             let id, isNew = this.MadeType info.Id (info.TypeParameters |> List.map (substitute args)) [] $"the function `{name}`" []
 
             if isNew then
@@ -3455,6 +3568,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | _ -> fail e.Pos "the type of a parameter is not known here. Write it after the pattern")
 
         for name in byReference do
+            findLocal scope name.Text |> Option.iter (fun v -> useLocal name.Pos v.Id)
             if not (hasVariable scope name.Text) then fail name.Pos $"there is no local variable `{name.Text}`"
 
         /// Checks the body, which happens twice if the type of the result is not known.
@@ -3467,7 +3581,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 |> List.map (fun ((binding, _), t) ->
                     match binding with
                     | NameBinding name ->
-                        let v = newVariable name t false
+                        let v = declareVariable ParameterSymbol name t false
                         v, [ v, None ]
                     | _ ->
                         let v = newVariable { Text = "_"; Pos = e.Pos } t false
@@ -3762,7 +3876,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match callee.Kind with
         | Name name when hasVariable scope name -> this.CallValue scope pos (this.Infer scope None callee) args
         | Name name when (this.FunctionsIn scope name).IsSome ->
-            this.CallOverloaded scope expected pos name (this.NamedCandidates scope callee.Pos name) typeArgs args
+            let candidates = this.NamedCandidates scope callee.Pos name |> useCandidates callee.Pos
+            this.CallOverloaded scope expected pos name candidates typeArgs args |> useCalled callee.Pos
         | Name "default" ->
             if not args.IsEmpty then fail pos $"`default` takes no arguments, but this call has {args.Length}"
 
@@ -3826,7 +3941,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | IntegerType _, (IntegerType _ as target) -> typed (Wrap value) target pos
             | from, target -> fail pos $"`wrap` converts between integers, but this is {typeName from} to {typeName target}"
         | Access(owner, name) when (this.TypeNamed scope owner).IsSome || this.IsInterface scope owner ->
-            this.CallOverloaded scope expected pos name.Text (this.QualifiedCandidates scope owner name) typeArgs args
+            let candidates = this.QualifiedCandidates scope owner name |> useCandidates name.Pos
+            this.CallOverloaded scope expected pos name.Text candidates typeArgs args |> useCalled name.Pos
         | Access(value, name) -> this.CallMethod scope expected pos (this.Infer scope None value) name typeArgs args
         | Name name -> fail callee.Pos $"there is no function `{name}`"
         | _ -> this.CallValue scope pos (this.Infer scope None callee) args
@@ -3945,7 +4061,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | [] when not (isPlace receiver) ->
                     fail pos $"`{name.Text}` can change its value, but this one has no variable. Store it with `var` first"
                 | [] -> fail pos $"`{name.Text}` can change its value, but {(obstacle receiver).Value}"
-                | adapted -> this.CallOverloaded scope expected pos name.Text adapted typeArgs args
+                | adapted ->
+                    this.CallOverloaded scope expected pos name.Text (useCandidates name.Pos adapted) typeArgs args |> useCalled name.Pos
 
     /// Gives a method the value before the dot, or the address of it.
     member private this.TryAdapt (receiver: TypedExpr) (f: Candidate) =
@@ -4413,7 +4530,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                             fields |> List.collect (fun (name, inner) -> inner |> Option.map names |> Option.defaultValue [ name ])
 
                     for name in names binding do
-                        scope <- bind scope (newVariable name NeverType true)
+                        scope <- bind scope (declareVariable VariableSymbol name NeverType true)
                 | ExprStatement _ when i = last -> value <- Some(typed UnitValue NeverType statement.Pos)
                 | _ -> ())
 
@@ -4469,11 +4586,19 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         if whole.Type <> NeverType && (Coverage.uncovered layouts whole.Type [ shape ]).IsSome then
             fail pattern.Pos "this pattern does not match every value. Use `if let` or `match`"
 
-        arm.Bindings |> List.map (fun (v, value) -> { v with CanChange = isVar }, value)
+        arm.Bindings
+        |> List.map (fun (v, value) ->
+            match localSymbols.TryGetValue v.Id with
+            | true, symbol when isVar ->
+                localSymbols[v.Id] <- { symbol with CanChange = true }
+                symbols.Use symbol.Pos localSymbols[v.Id]
+            | _ -> ()
+
+            { v with CanChange = isVar }, value)
 
     member private this.Local isVar binding (start: TypedExpr) =
         match binding with
-        | NameBinding name -> [ newVariable name start.Type isVar, start ]
+        | NameBinding name -> [ declareVariable VariableSymbol name start.Type isVar, start ]
         | _ ->
             let whole = newVariable { Text = "_"; Pos = start.Pos } start.Type false
             (whole, start) :: this.Divide isVar binding whole start.Pos
@@ -4590,6 +4715,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             g.Result <- Some result
             g.IsBeingInferred <- false
+
+            symbols.Global g.Name.Text
+            |> Option.iter (fun symbol -> symbols.Declare g.Name.Text { symbol with Type = describe result.Variable.Type })
             result
 
     member private this.TypedGlobalOf(v: Variable) : TypedGlobal option =
@@ -4625,7 +4753,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     // --- Functions ---
 
     member private this.CheckBody (f: FunctionInfo) (result: Type option) =
-        let parameters = f.Parameters |> List.map (fun (name, t) -> newVariable name t false)
+        let parameters = f.Parameters |> List.map (fun (name, t) -> declareVariable ParameterSymbol name t false)
         let scope = List.fold bind { emptyScope () with Functions = f.Locals } parameters
 
         // Another function can be inferred while the body of this one is being checked.
@@ -4754,7 +4882,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                 let parameters, body =
                     match f.Body with
-                    | Missing | InRuntime | InC -> f.Parameters |> List.map (fun (name, t) -> newVariable name t false), None
+                    | Missing | InRuntime | InC -> f.Parameters |> List.map (fun (name, t) -> declareVariable ParameterSymbol name t false), None
                     | _ ->
                         let parameters, body, _ = this.CheckBody f (Some result)
                         parameters, Some(markFunctionValue (convert body result))
@@ -4920,6 +5048,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                   HasMistakes = false }
 
             infos.Add(info.Id, info)
+            useFunction info.Name.Pos info
 
             match List.tryLast parameters with
             | Some(_, _, Some value) -> info :: make (List.take (parameters.Length - 1) parameters) (FillsIn(info, value))
@@ -5179,7 +5308,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     match m with
                     | FunctionMember(_, true, f) -> fail f.Name.Pos "a function of an interface cannot be `private`, because the interface declares who can call it"
                     | FunctionMember(annotations, _, f) -> this.FunctionAnnotations f annotations
-                    | _ -> ()
+                    | TypeMember(name, _, _) ->
+                        statedMembers.Add((item.Pos, name))
+                        symbols.Use name.Pos (symbol MemberTypeSymbol name)
             | _ -> ()
         | Import _ | Module _ -> failwith "`Modules` replaces these"
         | TypeAlias(name, typeParams, t) ->
@@ -5205,6 +5336,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     |> List.choose (function
                         | TypeMember(name, required, t) ->
                             if t.IsSome then fail name.Pos "an interface only names a member type. Each implementation states which type it is"
+                            symbols.Use name.Pos (symbol MemberTypeSymbol name)
                             Some(name, required)
                         | _ -> None)
                   Functions = members |> List.choose (function FunctionMember(_, _, f) -> Some f | _ -> None) }
@@ -5284,7 +5416,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             fieldDefaults[(owner, index)] <- fields |> List.map _.Default
             fields |> List.iteri (fun i f -> if f.IsPrivate then privateFields.Add((owner, i)) |> ignore)
-            fields |> List.map (fun f -> { Name = f.Name.Text; Type = this.Resolve f.Type }: FieldLayout)
+            fields
+            |> List.map (fun f ->
+                let t = this.Resolve f.Type
+                symbols.Use f.Name.Pos { symbol FieldSymbol f.Name with Type = describe t }
+                { Name = f.Name.Text; Type = t }: FieldLayout)
 
         match declared with
         | StructDeclaration(id, _, list) ->
@@ -5302,6 +5438,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 if group.Length > 1 then fail group[1].Pos $"there are two variants `{name}`"
 
             for v in variants do
+                symbols.Use v.Name.Pos { symbol VariantSymbol v.Name with Type = describe (NamedEnum id) }
+
                 match v.Payload with
                 | StructPayload list ->
                     for f in list do
@@ -5381,14 +5519,35 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             for item in items do
                 try
                     action item
-                with Failed _ | AlreadyReported as mistake ->
-                    report mistake
+                with
+                | Failed _ | AlreadyReported as mistake -> report mistake
+                // After a mistake, something that this needs can be missing.
+                | _ when symbols.GoesOn && errors.Count > 0 -> ()
 
-        let isClean () = errors.Count = 0
+        /// The mistakes to report, if the checker goes on after them.
+        let mutable reported: (Diagnostic list * Diagnostic list) option = None
+        /// Whether something contains itself, so that the checker could go on forever.
+        let mutable hasCircle = false
+
+        /// Whether the next step can start.
+        let isClean () =
+            if errors.Count > 0 && reported.IsNone then reported <- Some(Seq.toList errors, Seq.toList warnings)
+            errors.Count = 0 || symbols.GoesOn && not hasCircle
+
+        let forEachWithoutCircle items action =
+            let before = errors.Count
+            forEach items action
+            hasCircle <- hasCircle || errors.Count > before
         /// These are reported together with the ones in signatures, so that they do not hide them.
         let aliasMistakes = ResizeArray<exn>()
         let mainName = defaultArg program.Main ""
-        let failed () = Error(errors |> Seq.sortBy _.Pos |> Seq.toList)
+        let failed () =
+            match reported with
+            | Some(mistakes, earlierWarnings) when symbols.GoesOn ->
+                warnings.Clear()
+                warnings.AddRange earlierWarnings
+                Error(mistakes |> List.sortBy _.Pos)
+            | _ -> Error(errors |> Seq.sortBy _.Pos |> Seq.toList)
 
         // Each step needs the results of the ones before it, for every declaration of the file.
         forEach coreItems (this.DeclareName true)
@@ -5423,7 +5582,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | Struct(name, _, _) | Enum(name, _, _) -> Some(name.Text, name.Pos)
                     | _ -> None)
 
-            forEach named this.CheckSize
+            forEachWithoutCircle named this.CheckSize
 
             if isClean () then
                 forEach types.Values (function
@@ -5458,7 +5617,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             for i in interfaces.Values do
                 forEach i.Requires this.CheckRequired
-                forEach [ i ] this.CheckCircle
+                forEachWithoutCircle [ i ] this.CheckCircle
 
             for i in interfaces.Values do
                 forEach i.Members (fun (name, _) -> this.RequiredOf(MemberOf(i.Self, i.Id, name.Text)) |> ignore)
@@ -5513,6 +5672,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         if isClean () then
             match functions.TryGetValue mainName with
+            | false, _ when program.IsLibrary -> ()
             | true, mains when mains.Count = 1 && mains[0].Parameters.IsEmpty && mains[0].TypeParams.IsEmpty -> ()
             | true, mains -> report (Failed { Pos = mains[0].Name.Pos; Message = "a program has one `main`, which takes no parameters" })
             | _ -> report (Failed { Pos = 0; Message = "the program has no function `main`" })
@@ -5529,12 +5689,28 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             // A body can contain functions of its own.
             while not unchecked.IsEmpty do
                 let count = infos.Count
-                for id in unchecked do this.CheckedFunction id |> ignore
+                forEach unchecked (this.CheckedFunction >> ignore)
                 unchecked <- infos.Keys |> Seq.skip count |> Seq.toList
 
-            let forC =
+            let forC () =
                 [ for f in cFunctions do
                       if f.Body.IsSome then (this.FunctionsNamed f.Name.Text |> List.find (fun info -> info.Body.IsWritten)).Id ]
+
+            let finish start =
+                if errors.Count > 0 then
+                    failed ()
+                else
+                    try
+                        instances.Program(globals, layouts, forC (), List.ofSeq libraries, start) |> Result.mapError List.singleton
+                    with Failed d ->
+                        Error [ d ]
+
+            match functions.TryGetValue mainName with
+            // The declarations have mistakes, and only the symbols were still missing.
+            | _ when reported.IsSome -> failed ()
+            | false, _ when program.IsLibrary -> finish (unitAt 0)
+            | false, _ -> failed ()
+            | _ ->
 
             let main = (this.FunctionsNamed mainName).Head
             let pos = main.Name.Pos
@@ -5553,13 +5729,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     report (Failed { Pos = pos; Message = $"`main` returns {typeName t}, but it must return nothing or a Result<(), E>" })
                     run
 
-            if isClean () then
-                try
-                    instances.Program(globals, layouts, forC, List.ofSeq libraries, start) |> Result.mapError List.singleton
-                with Failed d ->
-                    Error [ d ]
-            else
-                failed ()
+            finish start
 
 /// `coreItems` are the declarations of `core.cat`. `lineOf` describes the line of the second position, for a message about the
 /// first one. `warnings` receives what is not a mistake, but might not be what the programmer means.

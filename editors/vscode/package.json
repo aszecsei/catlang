@@ -1,18 +1,27 @@
 {
   "name": "catlang",
   "displayName": "CatLang",
-  "description": "Syntax highlighting for CatLang",
-  "version": "0.1.0",
+  "description": "Syntax highlighting, mistakes, and symbols for CatLang",
+  "version": "0.2.0",
   "publisher": "catlang",
   "private": true,
-  "engines": { "vscode": "^1.90.0" },
-  "categories": ["Programming Languages"],
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./extension.js",
   "contributes": {
     "languages": [
       {
         "id": "catlang",
-        "aliases": ["CatLang"],
-        "extensions": [".cat"],
+        "aliases": [
+          "CatLang"
+        ],
+        "extensions": [
+          ".cat"
+        ],
         "configuration": "./language-configuration.json"
       }
     ],
@@ -22,6 +31,51 @@
         "scopeName": "source.catlang",
         "path": "./syntaxes/catlang.tmLanguage.json"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "catlang.restart",
+        "title": "Restart the Language Server",
+        "category": "CatLang"
+      }
+    ],
+    "configuration": {
+      "title": "CatLang",
+      "properties": {
+        "catlang.compiler": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "The compiler, as a program or a `catc.dll`. If this is empty, it is the one in the repository that contains this extension, or else `catc`."
+        },
+        "catlang.arguments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "machine-overridable",
+          "markdownDescription": "Options for `catc lsp`, such as `[\"--lib\", \"physics=path/to/physics\"]` or `[\"--platform\", \"linux\"]`. Paths start at the first folder that is open."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[catlang]": {
+        "editor.semanticHighlighting.enabled": true
+      }
+    }
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "The settings of the folder cannot choose the compiler or its options.",
+      "restrictedConfigurations": [
+        "catlang.compiler",
+        "catlang.arguments"
+      ]
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^12.0.0"
   }
 }

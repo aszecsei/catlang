@@ -44,6 +44,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 | File | Purpose |
 | --- | --- |
 | `Syntax.fs` | the syntax tree |
+| `Symbols.fs` | what each name in a program refers to, for editors. `Modules.fs` and `Checker.fs` fill it in |
 | `Lexer.fs` | text to tokens, including the rules for line ends |
 | `Combinators.fs` | parser combinators that work on tokens, and recovery after a mistake |
 | `Parser.fs` | tokens to the syntax tree, with the rules of [grammar.md](../docs/grammar.md) |
@@ -55,6 +56,8 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Evaluate.fs` | runs parts of the checked program to compute global variables, and the lengths of arrays for the checker |
 | `Checker.fs` | the syntax tree to the checked program |
 | `EmitC.fs` | the checked program to C. A `@shared` function becomes one C function, which finds sizes, offsets, and functions in a table for each combination of type arguments |
+| `Analysis.fs` | checks a program without building it, for the command line and for editors |
+| `Server.fs` | the language server |
 | `Program.fs` | the command line |
 | `runtime/core.cat` | the part of the language that is written in CatLang: `Option`, `Result`, the interfaces, the iterators of slices, conversion to text, and `Allocator` |
 | `runtime/runtime.c` | C code that is part of every program, including the heap |
@@ -64,13 +67,27 @@ They are listed in the order in which they are compiled, so each one uses only t
 
 ## Editors
 
-`editors/vscode` is an extension for VS Code. It colors CatLang code, comments and uncomments lines, and closes brackets. This opens VS Code with the extension, without installing it:
+`catc lsp` is a language server. It answers an editor through standard input and output, with the Language Server Protocol. It shows mistakes and warnings while somebody types, the declaration and the `///` comment of a name, the place of its declaration, the outline of a file, and colors for what a name means.
+
+`editors/vscode` is an extension for VS Code that uses it. It needs Node.js once, for the library that connects them. These commands prepare it, and open VS Code with the extension without installing it:
 
 ```text
+dotnet build compiler -c Release
+npm install --prefix editors/vscode
 code --extensionDevelopmentPath=<full path of this repository>/editors/vscode
 ```
 
-The colors come from patterns in `syntaxes/catlang.tmLanguage.json`, which know nothing about what a name refers to.
+The extension runs a copy of the compiler in this repository, so that the compiler can be built again in the meantime. The command "CatLang: Restart the Language Server" then uses the new one. The setting `catlang.compiler` selects another compiler, and `catlang.arguments` gives options such as `--lib` and `--platform` to `catc lsp`.
+
+An editor opens files, and the server finds the program that a file belongs to:
+
+- A folder with one function `main` directly in it is a program of all the modules in it.
+- If a folder has several, each file with a `main` is a program of its own.
+- Without a `main`, the modules in a folder are a library with the name of the folder.
+
+A file with a mistake in the syntax or in an import still has symbols, but no other mistakes, because most of them would only be consequences.
+
+The first colors come from patterns in `syntaxes/catlang.tmLanguage.json`, which know nothing about what a name refers to. The server then adds its own.
 
 ## Tests
 
@@ -78,6 +95,7 @@ The colors come from patterns in `syntaxes/catlang.tmLanguage.json`, which know 
 python tools/run_tests.py            all tests
 python tools/run_tests.py loops      the tests with "loops" in their path
 python tools/test_terminal.py        the tests of std.terminal
+python tools/test_lsp.py             the language server; --quick leaves out the part that takes a minute
 python tools/check_highlighting.py   the colors of the VS Code extension; needs VS Code
 ```
 

@@ -4,9 +4,9 @@ module CatLang.Program
 open System
 open System.Diagnostics
 open System.IO
-open System.Reflection
 open System.Text.RegularExpressions
 open CatLang.Syntax
+open CatLang.Analysis
 
 let private usage =
     """usage: catc <command> <file or folder> [options]
@@ -19,6 +19,8 @@ commands:
   check    report the mistakes in a program
   emit-c   print the C code that a program becomes. It begins with the libraries that it needs
   parse    check only the syntax of .cat files, and of the code blocks in .md files
+  lsp      answer the questions of an editor through standard input and output (Language Server Protocol). It takes
+           options, but no file
 
 options:
   -o <file>          where `build` puts the program, or `emit-c` the C code
@@ -30,14 +32,6 @@ options:
   --check-overflow   stop the program if an integer operation overflows
   --evaluation-steps <n>
                      how long the computation of a global variable can run (default 10000000)"""
-
-/// Source text with line ends as `\n`, so that positions are the same on every platform.
-let private readSource (path: string) = File.ReadAllText(path).Replace("\r\n", "\n")
-
-let private lineOf (src: string) (pos: Pos) = 1 + (src.AsSpan(0, max 0 (min pos src.Length)).Count '\n')
-
-/// The file that contains a position. The start of the program stands for a mistake that has no place.
-let private fileOf (files: Modules.SourceFile list) pos = files |> List.findBack (fun f -> f.Start <= pos)
 
 let private reportAs (kind: string) (files: Modules.SourceFile list) (diagnostics: Diagnostic list) =
     for d in diagnostics do
@@ -78,12 +72,6 @@ let private parseOnly (paths: string list) =
 
     if failures > 0 then 1 else 0
 
-/// A file that is part of the compiler.
-let private resource (name: string) =
-    use stream = Assembly.GetExecutingAssembly().GetManifestResourceStream name
-    use reader = new StreamReader(stream)
-    reader.ReadToEnd().Replace("\r\n", "\n")
-
 let private startProcess (file: string) (args: string list) =
     use p = Process.Start(ProcessStartInfo(file, args, UseShellExecute = false))
     p.WaitForExit()
@@ -91,13 +79,6 @@ let private startProcess (file: string) (args: string list) =
 
 /// The name in `@link` that stands for system.c, which the standard library uses.
 let private systemPart = "cat_system"
-
-/// The name of this computer's platform.
-let private thisPlatform =
-    if OperatingSystem.IsWindows() then "windows"
-    elif OperatingSystem.IsMacOS() then "macos"
-    elif OperatingSystem.IsLinux() then "linux"
-    else "unknown"
 
 /// The libraries that the C code of a program needs. `names` are the ones of `@link`.
 let private linkedLibraries platform (names: string list) =
@@ -130,8 +111,7 @@ let private compileC (isRelease: bool) (names: string list) (folders: string lis
         File.Delete source
 
 let private compile command (arguments: string list) (path: string) (output: string option) platform libraries folders (options: Checker.Options) =
-    // `is_platform` in std/platform.cat compares with this name.
-    let coreItems = Parser.parseCore (resource "core.cat" + $"\nlet core_platform = \"{platform}\"\n")
+    let coreItems = coreItems platform
 
     match Modules.load coreItems platform path libraries readSource with
     | Error(files, diagnostics) ->
@@ -140,12 +120,6 @@ let private compile command (arguments: string list) (path: string) (output: str
     | Ok loaded ->
 
     let files = loaded.Files
-
-    /// The line of a position, for a message about something at another position.
-    let describe (about: Pos) (pos: Pos) =
-        let file = fileOf files (max 0 pos)
-        let line = lineOf file.Text (pos - file.Start)
-        if file.Start = (fileOf files about).Start then $"line {line}" else $"{file.ShortPath}, line {line}"
 
     let location (pos: Pos) =
         if pos < 0 then
@@ -159,21 +133,7 @@ let private compile command (arguments: string list) (path: string) (output: str
 
     let warnings = ResizeArray<Diagnostic>()
 
-    let result =
-            Checker.check options describe warnings coreItems loaded
-            |> Result.bind (fun program ->
-                let functions = program.Functions |> List.map (fun f -> f.Id, f) |> dict
-                let tables = List.toArray program.Tables
-                let global' (v: Typed.Variable) = program.Globals |> List.tryFind (fun g -> g.Variable.Id = v.Id)
-
-                let source: Evaluate.Source =
-                    { Layouts = program.Layouts
-                      Function = fun id -> Some functions[id]
-                      Global = global'
-                      Table = fun number -> snd tables[number] }
-
-                Evaluate.Evaluator(source, options.EvaluationSteps).Globals program.Globals describe
-                |> Result.map (fun globals -> program, globals))
+    let result = check options warnings coreItems loaded
 
     reportAs "warning" files (warnings |> Seq.sortBy _.Pos |> Seq.toList)
 
@@ -265,6 +225,7 @@ let private run (args: string[]) : int =
         | ("run" | "build"), Ok(_, _, platform, _, _, _) when platform <> thisPlatform ->
             fail $"`{command}` makes a program for this computer, whose platform is `{thisPlatform}`. For `{platform}`, use `emit-c`, and the C compiler of that platform"
         | ("run" | "build" | "check" | "emit-c"), Ok([ file ], output, platform, libraries, folders, options) -> compile command programArgs file output platform libraries folders options
+        | "lsp", Ok([], None, platform, libraries, _, options) -> Server.run options platform libraries
         | _ -> fail usage
     | [] -> fail usage
 

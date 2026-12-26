@@ -14,6 +14,7 @@
 
   <ItemGroup>
     <Compile Include="src/Syntax.fs" />
+    <Compile Include="src/Symbols.fs" />
     <Compile Include="src/Lexer.fs" />
     <Compile Include="src/Combinators.fs" />
     <Compile Include="src/Parser.fs" />
@@ -25,10 +26,14 @@
     <Compile Include="src/Evaluate.fs" />
     <Compile Include="src/Checker.fs" />
     <Compile Include="src/EmitC.fs" />
+    <Compile Include="src/Analysis.fs" />
+    <Compile Include="src/Server.fs" />
     <Compile Include="src/Program.fs" />
     <EmbeddedResource Include="runtime/runtime.c" LogicalName="runtime.c" />
     <EmbeddedResource Include="runtime/system.c" LogicalName="system.c" />
     <EmbeddedResource Include="runtime/core.cat" LogicalName="core.cat" />
+    <!-- Editors show the declarations in it. -->
+    <Content Include="runtime/core.cat" Link="core/core.cat" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../std/**/*.cat" LinkBase="std" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../math/**/*.cat" LinkBase="math" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

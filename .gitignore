@@ -3,3 +3,4 @@ obj/
 __pycache__/
 *.exe
 *.pdb
+node_modules/
