@@ -1,0 +1,2 @@
+let (WIDTH, HEIGHT) = (800, 600)
+private let (hidden, SHOWN) = (1, 2)

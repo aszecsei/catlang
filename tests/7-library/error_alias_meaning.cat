@@ -1,0 +1,8 @@
+import std.{HashMap, List}
+
+type Counts<T: Hash + Equal> = HashMap<T, i32>
+type Missing<T> = HashMap<T, i32>             // error: `HashMap` needs a type that implements `Hash`, but T does not
+type Partly<T: Equal> = List<Counts<T>>       // error: `Counts` needs a type that implements `Hash`, but T does not
+fn f<T: Equal>(counts: *Counts<T>) {}         // error: `Counts` needs a type that implements `Hash`, but T does not
+
+fn main() {}

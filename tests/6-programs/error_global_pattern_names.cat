@@ -1,0 +1,4 @@
+let (a, b) = (1, 2)
+let (c, b) = (1, 2)                           // error: `b`
+let (d, d) = (1, 2)                           // error: `d`
+fn main() {}

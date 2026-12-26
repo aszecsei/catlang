@@ -1,0 +1,13 @@
+struct Point { x: i32, y: i32 }
+
+let (a, b) = (1, 2)
+let (c, a2) = (1, 2, 3)                       // error: 3
+let (f, g) = (g, 1)                           // error: Write the type of the whole value after the pattern
+let Point { x, z } = Point { x: 1, y: 2 }     // error: `z`
+let (h, i): (i32, i32) = (i, 1)
+let (j, k): (i32, string) = (1, 2)            // error: string
+
+fn main() {
+    a = 3                                     // error: `a` is fixed
+    let sum = a + b + c
+}

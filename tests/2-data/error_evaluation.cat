@@ -7,7 +7,7 @@ let C = COUNT + 1                        // error: it uses `COUNT`, which can ch
 global var COUNT = 1
 let D = forever()                        // error: it takes more than 10000000 steps
 let E: i32 = F                           // error: the starting value of `E` depends on itself
-let F: i32 = E                           // error: the starting value of `F` depends on itself
+let F: i32 = E  // the same mistake, so it is not reported again
 let G = checked(-1)                      // error: it stops with "negative" (line 16)
 
 fn loud(n: i32) -> i32 { print(n); n }

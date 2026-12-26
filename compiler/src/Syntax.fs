@@ -209,3 +209,12 @@ and ImplementBody =
     | Members of Member list
     | Automatic
     | Via of Name
+
+/// The names that a binding declares. `_` is not one.
+let rec boundNames binding : Name list =
+    match binding with
+    | NameBinding { Text = "_" } -> []
+    | NameBinding name -> [ name ]
+    | TupleBinding parts -> List.collect boundNames parts
+    | StructBinding(_, fields) ->
+        fields |> List.collect (fun (name, inner) -> inner |> Option.defaultValue (NameBinding name) |> boundNames)

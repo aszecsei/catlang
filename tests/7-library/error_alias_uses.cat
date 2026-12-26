@@ -1,0 +1,7 @@
+import std.{HashMap}
+
+type Counts<T: Hash + Equal> = HashMap<T, i32>
+
+fn main() {
+    var counts = Counts<f32>.init()           // error: `Counts` needs a type that implements `Hash`, but f32 does not
+}

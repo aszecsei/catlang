@@ -1,0 +1,8 @@
+import std.{HashMap, List}
+
+type Counts<T: Hash + Equal> = HashMap<T, i32>
+struct NoHash { x: i32 }
+
+struct Bad { counts: Counts<NoHash> }         // error: `Counts` needs a type that implements `Hash`, but NoHash does not
+
+fn main() {}

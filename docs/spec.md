@@ -847,6 +847,19 @@ The [`@shared` annotation](#annotations) on a generic function requests one shar
 
 A shared copy finds the functions of an interface in a table, as a `dyn` value does. It is a compile error to use `@shared` on a function that calls an interface function with type parameters of its own and no body, because the table cannot hold a version for every type argument. Functions that take another `Self`, such as `Comparable.compare`, are allowed, because both values are known to have the same type.
 
+### Type Aliases
+
+`type` gives a type another name:
+
+```
+type Position = (f32, f32)
+type Counts<T: Hash + Equal> = HashMap<T, u32>
+```
+
+An alias is not a new type. A `Position` is a `(f32, f32)`, so each can be used where the other is expected. An alias cannot refer to itself.
+
+An alias with type parameters is a [generic definition](#generics), so it states what it requires of them. `type Counts<T> = HashMap<T, u32>` is a compile error, because `HashMap` needs more of `T` than the alias does.
+
 ### Interfaces
 
 An interface declares a set of functions that a type can implement. A declared type implements an interface only through an explicit declaration. Having functions with matching names and signatures is not enough.
@@ -1469,6 +1482,13 @@ global var config = load_config("game.cfg")  // error: reads a file
 ```
 
 No code runs before `main`. Every global variable has its starting value when the program starts, so the order of declarations and imports has no effect. If the starting values of two global variables depend on each other, neither can be computed, and the program does not compile.
+
+A global variable can be declared with a pattern, like a [local one](#destructuring). All the variables of a `global var` can change:
+
+```
+let (WIDTH, HEIGHT) = window_size()
+global var (score, lives) = (0, 3)
+```
 
 A global variable that needs a value from runtime can have an [option](#option) type, start as missing, and be assigned later.
 

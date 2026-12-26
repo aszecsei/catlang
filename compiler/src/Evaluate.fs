@@ -95,6 +95,8 @@ type Source =
 type Evaluator(source: Source, maxSteps: int64) =
     let results = Dictionary<int, Cell>()
     let inProgress = HashSet<int>()
+    /// The global variables whose mistakes are reported already.
+    let failed = HashSet<int>()
     let mutable variables = Dictionary<int, Cell>()
     let mutable leaving = Staying
     let mutable steps = 0L
@@ -199,6 +201,7 @@ type Evaluator(source: Source, maxSteps: int64) =
     member private this.Global pos (v: Variable) : Cell =
         match results.TryGetValue v.Id with
         | true, value -> value
+        | _ when failed.Contains v.Id -> impossible pos ""
         | _ ->
             match source.Global v with
             | Some g -> this.Start g
@@ -714,7 +717,10 @@ type Evaluator(source: Source, maxSteps: int64) =
 
                   match this.Try(fun () -> this.Start g) with
                   | Ok value -> g.Variable, value
+                  | Error(_, "") -> failed.Add g.Variable.Id |> ignore
                   | Error(pos, reason) ->
+                      failed.Add g.Variable.Id |> ignore
+
                       errors.Add
                           { Pos = g.Start.Pos
                             Message = $"this value cannot be computed during compilation: {reason} ({lineOf g.Start.Pos pos})" } ]

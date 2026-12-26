@@ -1,0 +1,2 @@
+type A<T: Missing> = ?T                       // error: there is no interface `Missing`
+fn main() {}

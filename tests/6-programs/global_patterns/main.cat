@@ -1,0 +1,40 @@
+import std.{print}
+import sizes
+import sizes.{HEIGHT}
+
+struct Point { x: i32, y: i32 }
+struct Line { from: Point, to: Point }
+
+fn divide(a: i32, b: i32) -> (i32, i32) { (a / b, a % b) }
+
+// The parts can be used before the declaration, and by other global variables.
+let AREA = WIDTH2 * HEIGHT2
+let (WIDTH2, HEIGHT2) = (sizes.WIDTH / 2, HEIGHT / 2)
+
+let (quotient, rest) = divide(17, 5)
+let (LENGTH, _): (usize, i32) = (3, 0)
+let Point { x, y: down } = Point { x: 3, y: 4 }
+let Line { from: Point { x: start, y: _ }, to } = Line { from: Point { x: 1, y: 2 }, to: Point { x: 5, y: 6 } }
+let ((a, _), (_, b)): ((u8, u8), (u8, f32)) = ((1, 2), (3, 4))
+let (_, only) = (1, "only")
+let (_, another) = (1, "another")
+
+global var (score, lives) = (0, 3)
+global var (grid, count): ([3]i32, usize) = ([1, 2, 3], 0)
+global var target = &lives
+
+let table: [LENGTH]i32 = [7, 8, 9]
+
+fn main() {
+    print(AREA)                               //> 120000
+    print(f"{quotient} {rest} {x} {down}")    //> 3 2 3 4
+    print(f"{start} {to.x} {to.y}")           //> 1 5 6
+    print(f"{a} {b} {only} {another}")        //> 1 4.0 only another
+    print(table[2])                           //> 9
+
+    score += 10
+    *target -= 1
+    grid[1] = 20
+    count = grid.len()
+    print(f"{score} {lives} {grid[1]} {count}")  //> 10 2 20 3
+}

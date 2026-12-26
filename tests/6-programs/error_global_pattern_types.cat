@@ -1,0 +1,2 @@
+let (string, e) = (1, 2)                      // error: `string` is a built-in type
+fn main() {}

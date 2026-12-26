@@ -1,0 +1,5 @@
+fn parse(text: string) -> i32 { panic(text) }
+let (d, e) = (parse("no"), 1)                 // error: this value cannot be computed during compilation
+let (h, i): (i32, i32) = (i, 1)               // error: depends on itself
+let (l, m) = (1, 2)
+fn main() {}

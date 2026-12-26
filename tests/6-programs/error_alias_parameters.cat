@@ -1,0 +1,2 @@
+type B<T, T> = (T, T)                         // error: there are two type parameters `T`
+fn main() {}

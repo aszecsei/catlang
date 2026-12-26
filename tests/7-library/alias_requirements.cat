@@ -1,0 +1,32 @@
+import std.{HashMap, List, print}
+
+type Counts<T: Hash + Equal> = HashMap<T, i32>
+type CountsOf<T: Hash + Equal> = List<Counts<T>>
+type Pairs<A, B: Display> = List<(A, B)>
+type Largest<T: Comparable + Hash + Equal> = Counts<T>
+
+fn count<T: Hash + Equal>(items: []const T) -> Counts<T> {
+    var counts = Counts<T>.init()
+    for item in items { counts[item] = (counts[item] ?? 0) + 1 }
+    counts
+}
+
+fn main() {
+    let words = ["a", "b", "a"]
+    var counts = count(words[..])
+    defer counts.free()
+    print(counts["a"] ?? 0)                   //> 2
+
+    var all = CountsOf<string>.init()
+    defer all.free()
+    all.push(counts)
+    print(all.len())                          //> 1
+
+    var pairs: Pairs<f32, i32> = Pairs<f32, i32>.init()
+    defer pairs.free()
+    pairs.push((1.5, 2))
+    print(pairs[0].1)                         //> 2
+
+    let largest: Largest<string> = counts
+    print(largest.len())                      //> 2
+}

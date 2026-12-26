@@ -191,6 +191,12 @@ and [<ReferenceEquality>] private LocalFunctions =
 
 type private GlobalInfo =
     { Name: Name
+      /// The hidden variable that holds the whole value, if this one is declared by a pattern.
+      Whole: GlobalInfo option
+      /// The pattern that divides the value, if this is a hidden variable.
+      Binding: Binding option
+      /// The starting values of the variables that the pattern declares, once its type is known.
+      mutable Parts: Map<string, TypedExpr>
       IsVar: bool
       Annotation: TypeExpr option
       Start: Expr
@@ -350,7 +356,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let checkedFunctions = Dictionary<int, TypedFunction option>()
     let globals = Dictionary<string, GlobalInfo>()
     let types = Dictionary<string, DeclaredType>()
-    let aliases = Dictionary<string, TypeParam list * TypeExpr>()
+    /// The type parameters of an alias, and its meaning.
+    let aliases = Dictionary<string, TypeParam list * Type list * TypeExpr>()
     let unfinishedAliases = HashSet<string>()
     let interfaces = Dictionary<string, InterfaceInfo>()
     let interfacesById = Dictionary<int, InterfaceInfo>()
@@ -367,6 +374,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let requirements = Dictionary<int, Lazy<Bound list>>()
     /// The types with type arguments that are written before all declarations are known.
     let uses = ResizeArray<Pos * TypeId>()
+    let aliasUses = ResizeArray<Pos * string * Type list>()
+    /// The meaning of an alias is checked once, for any type arguments that it accepts.
+    let mutable isInAlias = false
     let mutable knowsImplementations = false
     let callables = Dictionary<int, Callable>()
     /// The types of closures, functions, and formatted literals, by what they are made from.
@@ -818,7 +828,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 match types.TryGetValue name, aliases.TryGetValue name with
                 | (true, StructDeclaration(id, _, _)), _ -> Some(NamedStruct { id with Args = args }), id.Args.Length
                 | (true, EnumDeclaration(id, _, _)), _ -> Some(NamedEnum { id with Args = args }), id.Args.Length
-                | _, (true, (parameters, _)) -> None, parameters.Length
+                | _, (true, (parameters, _, _)) -> None, parameters.Length
                 | _ when interfaces.ContainsKey name ->
                     fail pos $"`{name}` is an interface, not the type of a value. Write `dyn {name}`, or use a type parameter that requires it"
                 | _ -> fail pos $"there is no type `{name}`"
@@ -829,17 +839,28 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         match declared with
         | Some(NamedStruct id | NamedEnum id as t) when not id.Args.IsEmpty ->
-            if knowsImplementations then this.CheckUse(pos, id) else uses.Add((pos, id))
+            if isInAlias then ()
+            elif knowsImplementations then this.CheckUse(pos, id)
+            else uses.Add((pos, id))
+
             t
         | Some t -> t
         | None ->
-            let parameters, meaning = aliases[name]
+            let parameters, declared, meaning = aliases[name]
+
+            if not isInAlias && args <> declared then
+                if knowsImplementations then this.CheckAliasUse(pos, name, args) else aliasUses.Add((pos, name, args))
+
             if not (unfinishedAliases.Add name) then fail pos $"the type `{name}` refers to itself"
+
+            let outer = isInAlias
+            isInAlias <- outer || args <> declared
 
             try
                 withTypeNames (List.zip (parameters |> List.map (fun p -> p.Name.Text)) args |> Map.ofList) None (fun () ->
                     this.Resolve meaning)
             finally
+                isInAlias <- outer
                 unfinishedAliases.Remove name |> ignore
 
     /// The type parameters of a declaration, and their names.
@@ -1770,18 +1791,25 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.CheckUse(pos, id: TypeId) =
         match types.TryGetValue id.Name with
         | true, (StructDeclaration(declared, _, _) | EnumDeclaration(declared, _, _)) when declared <> id ->
-            let args = List.zip (List.map idOf declared.Args) id.Args |> Map.ofList
-
-            for p, t in List.zip declared.Args id.Args do
-                for bound in this.RequiredOf p do
-                    let bound = substituteBound args bound
-
-                    if not (this.Meets bound t) then
-                        if boundName bound = "core_AtomicValue" then
-                            fail pos $"an `Atomic` can hold an integer, a bool, or a pointer, but not {typeName t}"
-
-                        fail pos $"`{id.Name}` needs a type that implements `{boundName bound}`, but {typeName t} does not"
+            this.CheckTypeArguments pos id.Name declared.Args id.Args
         | _ -> ()
+
+    member private this.CheckAliasUse(pos, name, args) =
+        let _, declared, _ = aliases[name]
+        this.CheckTypeArguments pos name declared args
+
+    member private this.CheckTypeArguments pos name (declared: Type list) (args: Type list) =
+        let meaning = List.zip (List.map idOf declared) args |> Map.ofList
+
+        for p, t in List.zip declared args do
+            for bound in this.RequiredOf p do
+                let bound = substituteBound meaning bound
+
+                if not (this.Meets bound t) then
+                    if boundName bound = "core_AtomicValue" then
+                        fail pos $"an `Atomic` can hold an integer, a bool, or a pointer, but not {typeName t}"
+
+                    fail pos $"`{name}` needs a type that implements `{boundName bound}`, but {typeName t} does not"
 
     // --- Expressions ---
 
@@ -4121,7 +4149,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | t -> fail e.Pos $"the value of this statement ({typeName t}) is not used. Write `_ = ...` to discard it"
 
     /// The variables that a declaration creates, in order, with their starting values.
-    member private this.Local isVar binding (start: TypedExpr) =
+    /// The variables that a pattern declares, with their values. `whole` holds the value that it divides.
+    member private this.Divide isVar binding (whole: Variable) pos =
         let rec toPattern binding : Pattern =
             let kind =
                 match binding with
@@ -4134,21 +4163,24 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 match binding with
                 | NameBinding name -> name.Pos
                 | StructBinding(path, _) -> path.Head.Pos
-                | TupleBinding _ -> start.Pos
+                | TupleBinding _ -> pos
 
             { Kind = kind; Pos = pos }
 
+        let pattern = toPattern binding
+        let arm, _, shape = this.Arm (emptyScope ()) (typed (Read whole) whole.Type pos) pattern
+
+        if whole.Type <> NeverType && (Coverage.uncovered layouts whole.Type [ shape ]).IsSome then
+            fail pattern.Pos "this pattern does not match every value. Use `if let` or `match`"
+
+        arm.Bindings |> List.map (fun (v, value) -> { v with CanChange = isVar }, value)
+
+    member private this.Local isVar binding (start: TypedExpr) =
         match binding with
         | NameBinding name -> [ newVariable name start.Type isVar, start ]
         | _ ->
             let whole = newVariable { Text = "_"; Pos = start.Pos } start.Type false
-            let pattern = toPattern binding
-            let arm, _, shape = this.Arm (emptyScope ()) (typed (Read whole) whole.Type start.Pos) pattern
-
-            if start.Type <> NeverType && (Coverage.uncovered layouts start.Type [ shape ]).IsSome then
-                fail pattern.Pos "this pattern does not match every value. Use `if let` or `match`"
-
-            (whole, start) :: (arm.Bindings |> List.map (fun (v, value) -> { v with CanChange = isVar }, value))
+            (whole, start) :: this.Divide isVar binding whole start.Pos
 
     member private this.Assign scope (target: Expr) op (value: Expr) =
         match target.Kind, op with
@@ -4214,6 +4246,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match g.Result with
         | Some result -> result
         | None when g.IsBeingInferred ->
+            if g.Whole.IsSome || g.Binding.IsSome then
+                fail pos $"the type of `{g.Name.Text}` depends on itself. Write the type of the whole value after the pattern"
+
             fail pos $"the type of `{g.Name.Text}` depends on itself. Write it after the name, as in `{g.Name.Text}: i32`"
         | None ->
             g.IsBeingInferred <- true
@@ -4227,18 +4262,32 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       IsGlobal = true }
                   Start = start }
 
+            let divide (whole: TypedGlobal) =
+                match g.Binding with
+                | Some binding ->
+                    g.Parts <- this.Divide false binding whole.Variable g.Start.Pos |> List.map (fun (v, value) -> v.Name, value) |> Map.ofList
+                | None -> ()
+
+                whole
+
             let result =
                 try
                     // With a written type, the starting value is checked after the other code can use the variable.
-                    match g.Annotation with
-                    | Some t ->
+                    match g.Whole, g.Annotation with
+                    | Some whole, _ ->
+                        this.Global pos whole |> ignore
+
+                        match whole.Parts.TryFind g.Name.Text with
+                        | Some start -> make start.Type start
+                        | None -> raise AlreadyReported
+                    | None, Some t ->
                         let t = this.Resolve t
-                        let unfinished = make t (unitAt g.Start.Pos)
+                        let unfinished = divide (make t (unitAt g.Start.Pos))
                         g.Result <- Some unfinished
                         { unfinished with Start = this.Outside(fun () -> this.ExpectStart (emptyScope ()) t g.Start) }
-                    | None ->
+                    | None, None ->
                         let start = this.Outside(fun () -> this.InferStart (emptyScope ()) None g.Start)
-                        make start.Type start
+                        divide (make start.Type start)
                 with Failed _ | AlreadyReported as mistake ->
                     report mistake
                     make NeverType (typed UnitValue NeverType g.Start.Pos)
@@ -4773,19 +4822,34 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match item.Declaration with
         | Struct(name, typeParams, fields) -> declareType name typeParams (fun id -> StructDeclaration(id, typeParams, fields)) |> ignore
         | Enum(name, typeParams, variants) -> declareType name typeParams (fun id -> EnumDeclaration(id, typeParams, variants)) |> ignore
-        | Global(isVar, NameBinding name, t, start) ->
-            if globals.ContainsKey name.Text then fail name.Pos $"`{name.Text}` is already declared"
+        | Global(isVar, binding, t, start) ->
+            let declare (name: Name) isVar whole binding =
+                if globals.ContainsKey name.Text then fail name.Pos $"`{name.Text}` is already declared"
 
-            globals.Add(
-                name.Text,
-                { Name = name
-                  IsVar = isVar
-                  Annotation = t
-                  Start = start
-                  Result = None
-                  IsBeingInferred = false }
-            )
-        | Global _ -> unsupported item.Pos "patterns in global variables"
+                let info =
+                    { Name = name
+                      Whole = whole
+                      Binding = binding
+                      Parts = Map.empty
+                      IsVar = isVar
+                      Annotation = t
+                      Start = start
+                      Result = None
+                      IsBeingInferred = false }
+
+                globals.Add(name.Text, info)
+                info
+
+            match binding with
+            | NameBinding name -> declare name isVar None None |> ignore
+            | _ ->
+                let names = boundNames binding
+                // A program cannot use this name. The spaces make it different from the names of similar patterns.
+                let shown = names |> List.map (fun n -> Modules.shortName n.Text) |> String.concat ", "
+                let mutable text = $"({shown})"
+                while globals.ContainsKey text do text <- text + " "
+                let whole = declare { Text = text; Pos = start.Pos } false None (Some binding)
+                for name in names do declare name isVar (Some whole) None |> ignore
         | FunctionItem f ->
             if not (functions.ContainsKey f.Name.Text) then functions[f.Name.Text] <- ResizeArray()
             functions[f.Name.Text].Add f
@@ -4816,10 +4880,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | TypeAlias(name, typeParams, t) ->
             checkTypeName name
 
-            for p in typeParams do
-                if not p.Requires.IsEmpty then unsupported p.Name.Pos "requirements in a type alias"
-
-            aliases.Add(name.Text, (typeParams, t))
+            let parameters, _ = this.DeclareTypeParams Map.empty typeParams
+            aliases.Add(name.Text, (typeParams, parameters, t))
         | Interface(name, typeParams, members) ->
             checkTypeName name
             let self = Parameter(newId (), "Self")
@@ -5084,7 +5146,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             forEach all (fun implementation -> this.BoundOf implementation |> ignore)
             knowsImplementations <- true
-            if isClean () then forEach uses this.CheckUse
+            if isClean () then
+                forEach aliasUses this.CheckAliasUse
+                forEach uses this.CheckUse
             if isClean () then forEach all this.CheckImplementation
 
         if isClean () then
@@ -5094,8 +5158,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     if types.ContainsKey f.Name.Text || aliases.ContainsKey f.Name.Text || globals.ContainsKey f.Name.Text || interfaces.ContainsKey f.Name.Text then
                         fail f.Name.Pos $"`{f.Name.Text}` is already declared"
 
-                | Global(_, NameBinding name, _, _) when types.ContainsKey name.Text || interfaces.ContainsKey name.Text ->
-                    fail name.Pos $"`{name.Text}` is already declared"
+                | Global(_, binding, _, _) ->
+                    for name in boundNames binding do
+                        if types.ContainsKey name.Text || interfaces.ContainsKey name.Text then
+                            fail name.Pos $"`{name.Text}` is already declared"
                 | _ -> ())
 
             forEach functions.Keys (fun name -> this.FunctionsNamed name |> this.RequireDistinct)
@@ -5113,11 +5179,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 entry.Value |> Seq.toList |> List.collect (fun (block, f) -> this.Signatures (InBlock block) f) |> this.RequireDistinct)
 
             forEach aliases (fun entry ->
-                let parameters, _ = entry.Value
-
-                if parameters.IsEmpty then
-                    let pos = (snd entry.Value).Pos
-                    this.NamedType pos entry.Key [] |> ignore)
+                let _, parameters, meaning = entry.Value
+                this.NamedType meaning.Pos entry.Key parameters |> ignore)
 
         if isClean () then
             match functions.TryGetValue mainName with

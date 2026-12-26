@@ -118,6 +118,7 @@ let private declaredNames (item: Item) =
     | Struct(name, _, _) | Enum(name, _, _) | TypeAlias(name, _, _) | Interface(name, _, _) | ExternUnion(name, _) -> [ name ]
     | Extern(_, members) -> members |> List.choose (function FunctionMember(_, _, f) -> Some f.Name | _ -> None)
     | Global(_, NameBinding name, _, _) -> [ name ]
+    | Global(_, binding, _, _) -> boundNames binding
     | _ -> []
 
 let rec private namesOf binding =
@@ -763,7 +764,16 @@ type private Loader(coreNames: Set<string>, program: Root, libraries: Map<string
 
                 Extern(abi, members)
             | Global(isVar, binding, t, e) ->
-                let binding = match binding with NameBinding name -> NameBinding(unique name) | _ -> this.Binding env binding
+                let rec rename binding =
+                    match binding with
+                    | NameBinding { Text = "_" } -> binding
+                    | NameBinding name -> NameBinding(unique name)
+                    | TupleBinding parts -> TupleBinding(List.map rename parts)
+                    | StructBinding(path, fields) ->
+                        let field (name, inner) = name, Some(rename (Option.defaultValue (NameBinding name) inner))
+                        StructBinding(path, List.map field fields)
+
+                let binding = match binding with NameBinding name -> NameBinding(unique name) | _ -> rename (this.Binding env binding)
                 Global(isVar, binding, Option.map (this.Type env) t, this.Expr env e)
             | Import _ | Module _ | ElidedItem -> item.Declaration
 
