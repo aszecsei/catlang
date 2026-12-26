@@ -145,6 +145,44 @@ Angles are in radians, as in the [math functions](std.md#math-functions) of `std
 let aim = Vec2.from_angle(90.0.to_radians())  // points along the y axis
 ```
 
+## Matrices
+
+A matrix describes how to move, turn, and scale points:
+
+```
+@layout(c) struct Mat4<T> { x: Vec4<T>, y: Vec4<T>, z: Vec4<T>, w: Vec4<T> }
+```
+
+Each field is a column. The columns `x`, `y`, and `z` are the results for the three axes, and `w` is the result for the origin.
+
+### Multiplication
+
+Here `m` and `n` are matrices, and `v` is a vector:
+
+| Expression | Result |
+| --- | --- |
+| `m * v` | the vector `v`, changed by `m` |
+| `m * n` | the matrix that does the same as `n` followed by `m` |
+
+The vector is always on the right, and `v * m` is a compile error. A product of several matrices is therefore read from right to left:
+
+```
+let clip = projection * view * model * point  // model is applied first
+```
+
+Unlike for vectors, `*` does not work on each component.
+
+### Matrices in shaders
+
+A matrix is stored column by column. GLSL and HLSL read matrices in this order by default, so a program can give them a matrix without changing it:
+
+| Language | `m * v` in a shader |
+| --- | --- |
+| GLSL | `m * v` |
+| HLSL | `mul(m, v)` |
+
+An HLSL shader that uses `mul(v, m)` needs the transposed matrix. The same is true of a C library that stores its matrices row by row.
+
 ## Rationale
 
 ### One generic type for each size
@@ -158,3 +196,9 @@ Scaling by a different amount in each direction is common in games, and shader l
 ### `normalize` accepts the zero vector
 
 A zero vector has no direction, but it is common: a player who presses no keys gives one. A plain division would give components that are not numbers, and these would spread to every position that is computed from them. An option for every call would add a step to the most common use, and stopping the program would be too strict for a normal state of a game. The cost is that `normalize` can hide a mistake if a direction is required, so `try_normalize` exists for that case.
+
+### Matrices are on the left of vectors
+
+OpenGL, GLSL, and most texts about mathematics write `m * v`, so formulas can be copied without reversing them. Other libraries, such as DirectXMath, write `v * m`, which puts the steps in the order in which they happen. If both were allowed, a wrong order would give a wrong picture instead of an error. The cost is that the last step is written first.
+
+`*` is the matrix product, although it works on each component of a vector. The product of the components of two matrices is rarely useful, while the matrix product is the main operation on matrices.
