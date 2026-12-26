@@ -545,13 +545,15 @@ The module `std.terminal` is for programs that react to single keys in a termina
 ### Reading keys
 
 ```
-enum Key { ... }
+enum Key { Char(char), Enter, Escape, Backspace, Tab, Up, Down, Left, Right }
 
 implement Terminal {
     fn read_key(self: *Self) -> Result<?Key, IoError>
     fn try_read_key(self: *Self) -> Result<?Key, IoError>
 }
 ```
+
+The list of keys is not complete yet.
 
 `read_key` waits for the next key. As in `read_line` and `read_char`, `.None` is the end of the input:
 
