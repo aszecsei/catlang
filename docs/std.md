@@ -19,9 +19,16 @@ The library covers what programs of any kind need:
 | Numbers | math functions, random numbers, `OrderedFloat` |
 | C | names for the types of C |
 
-Vectors, matrices, quaternions, and colors are not part of `std`. A second library that is provided with the language contains them, so that game libraries can share these types, and programs that do not need them do not depend on them. It has its own document.
+Vectors, matrices, quaternions, and colors are not part of `std`. A second library that is provided with the language contains them, so that game libraries can share these types, and programs that do not need them do not depend on them. It has its [own document](math.md).
 
 Windows, graphics, sound, and input are left to other libraries, because they change quickly and differ between platforms.
+
+These modules are possible later additions to `std`:
+
+| Module | Contents |
+| --- | --- |
+| `std.terminal` | reading single keys in a terminal, including the arrow keys, without waiting for Enter |
+| `std.crypto` | secure random numbers |
 
 ## Conventions
 
