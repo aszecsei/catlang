@@ -31,6 +31,7 @@ fn main() -> Result<(), IoError> {
         while let event = terminal.read_event()? {
             match event {
                 case .Mouse(mouse) => picture.handle(terminal, mouse)
+                case .Paste(_) => {}
                 case .Resized => { picture.draw(terminal)? }
                 case .Key(key) => match key.key {
                     case .Char('q') | .Escape => { break }

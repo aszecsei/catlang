@@ -1,0 +1,98 @@
+// A prompt with one line, which shows the last command below it. Pasted text stays in the line, and its line breaks appear as
+// ⏎, so that only the Enter key runs a command. Escape, or the command `quit`, ends the program.
+
+import std.{IoError, List, StringBuilder, max}
+import std.terminal.{Key, KeyEvent, Style, Terminal}
+
+let MARK = "> "
+
+struct Prompt {
+    line: List<char>
+    /// The position of the next character, from 0 to the length of the line.
+    cursor: usize = 0
+    last: StringBuilder
+}
+
+fn main() -> Result<(), IoError> {
+    Terminal.with(terminal => {
+        var prompt = Prompt { line: List.init(), last: StringBuilder.init() }
+        defer prompt.free()
+
+        terminal.report_pastes(true)
+        prompt.draw(terminal)?
+        while let event = terminal.read_event()? {
+            match event {
+                case .Paste(text) => { for c in text.chars() { prompt.insert(c) } }
+                case .Key(KeyEvent { key: .Escape }) => { break }
+                case .Key(KeyEvent { key: .Enter }) => {
+                    prompt.run()
+                    if prompt.last.text() == "quit" { break }
+                }
+                case .Key(KeyEvent { key: .Char(c), ctrl: false, alt: false, super: false }) => prompt.insert(c)
+                case .Key(KeyEvent { key }) => prompt.edit(key)
+                default => {}
+            }
+            prompt.draw(terminal)?
+        }
+    })?
+}
+
+implement Prompt {
+    fn free(self: *Self) {
+        self.line.free()
+        self.last.free()
+    }
+
+    fn insert(self: *Self, c: char) {
+        // Pasted text can contain codes that would change the terminal.
+        let is_control = c < ' ' || c >= '\u{7F}' && c < '\u{A0}'
+        if is_control && c != '\n' { return }
+        self.line.insert(self.cursor, c)
+        self.cursor += 1
+    }
+
+    fn edit(self: *Self, key: Key) {
+        match key {
+            case .Left if self.cursor > 0 => { self.cursor -= 1 }
+            case .Right if self.cursor < self.line.len() => { self.cursor += 1 }
+            case .Home => { self.cursor = 0 }
+            case .End => { self.cursor = self.line.len() }
+            case .Backspace if self.cursor > 0 => {
+                self.cursor -= 1
+                _ = self.line.remove(self.cursor)
+            }
+            case .Delete if self.cursor < self.line.len() => { _ = self.line.remove(self.cursor) }
+            default => {}
+        }
+    }
+
+    fn run(self: *Self) {
+        self.last.clear()
+        for c in self.line { c.display(&self.last) }
+        self.line.clear()
+        self.cursor = 0
+    }
+
+    fn draw(self: *const Self, terminal: *Terminal) -> Result<(), IoError> {
+        let (columns, _) = terminal.size()?
+        terminal.set_style(Style {})
+        terminal.clear()
+        if self.last.len() > 0 { terminal.write(f"\n\nYou entered:\n{self.last.text()}") }
+
+        terminal.move_to(0, 0)
+        terminal.set_style(Style { color: .BrightGreen, is_bold: true })
+        terminal.write(MARK)
+
+        // Only the part around the cursor is visible if the line is too long.
+        let width = max(columns, 10) - MARK.bytes().len() - 1
+        let first = if self.cursor > width { self.cursor - width } else { usize(0) }
+        for i in first..self.line.len() {
+            if i - first >= width { break }
+            let c = self.line[i]
+            terminal.set_style(if c == '\n' { Style { color: .BrightYellow } } else { Style {} })
+            terminal.write(if c == '\n' { '⏎' } else { c })
+        }
+        terminal.move_to(MARK.bytes().len() + self.cursor - first, 0)
+        terminal.flush()
+    }
+}

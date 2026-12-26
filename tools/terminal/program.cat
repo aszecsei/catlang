@@ -1,6 +1,6 @@
 // What tools/test_terminal.py runs. The first argument selects what happens, and the second one is a file for the results.
 
-import std.{IoError, StringBuilder, args, print, write_file}
+import std.{Duration, IoError, StringBuilder, args, print, sleep, write_file}
 import std.terminal.{KeyEvent, MouseEvent, Style, Terminal, TerminalEvent}
 
 fn main() -> Result<(), IoError> {
@@ -8,6 +8,7 @@ fn main() -> Result<(), IoError> {
     var words = args()
     let mode = words.next() ?? ""
     let file = words.next() ?? ""
+    let option = words.next() ?? ""
     match mode {
         case "keys" => Terminal.with(terminal => record(terminal, file, false))?
         case "releases" => Terminal.with(terminal => record(terminal, file, true))?
@@ -16,6 +17,11 @@ fn main() -> Result<(), IoError> {
             record(terminal, file, false)?
         })?
         case "unmouse" => Terminal.with(terminal => { terminal.report_mouse(.Everything) })?
+        case "paste" => Terminal.with(terminal => {
+            terminal.report_pastes(true)
+            record(terminal, file, option == "releases")?
+        })?
+        case "unpaste" => Terminal.with(terminal => { terminal.report_pastes(true) })?
         case "poll" => Terminal.with(terminal => poll(terminal, file))?
         case "draw" => Terminal.with(terminal => draw(terminal, file == "wait"))?
         case "again" => {
@@ -54,6 +60,11 @@ fn show(terminal: *Terminal, text: string) -> Result<(), IoError> {
 fn describe(event: TerminalEvent, out: *StringBuilder) {
     match event {
         case .Resized => out.write("Resized\n")
+        case .Paste(text) => {
+            out.write("Paste ")
+            for c in text.chars() { if c == '\n' { out.write("|") } else { c.display(out) } }
+            out.write("\n")
+        }
         case .Mouse(MouseEvent { kind, column, row, ctrl, alt, shift }) => {
             f"{if ctrl { "Ctrl+" } else { "" }}{if alt { "Alt+" } else { "" }}{if shift { "Shift+" } else { "" }}{kind} {column} {row}\n".display(out)
         }
@@ -77,6 +88,9 @@ fn record(terminal: *Terminal, file: string, wants_releases: bool) -> Result<(),
         describe(event, &log)
         match event {
             case .Key(KeyEvent { key: .Function(12), kind: .Pressed }) => { break }
+            case .Key(KeyEvent { key: .Function(7) }) => terminal.report_pastes(false)
+            case .Key(KeyEvent { key: .Function(8) }) => terminal.report_pastes(true)
+            case .Key(KeyEvent { key: .Function(9) }) => sleep(Duration.from_seconds(0.5))
             case .Key(KeyEvent { key: .Function(1) }) => terminal.report_mouse(.Nothing)
             case .Key(KeyEvent { key: .Function(2) }) => terminal.report_mouse(.Buttons)
             case .Key(KeyEvent { key: .Function(3) }) => terminal.report_mouse(.Drags)
@@ -84,8 +98,7 @@ fn record(terminal: *Terminal, file: string, wants_releases: bool) -> Result<(),
             default => {}
         }
     }
-    let (columns, rows) = terminal.size()?
-    f"{columns} {rows}\n".display(&log)
+    if let (columns, rows) = terminal.size() { f"{columns} {rows}\n".display(&log) }
     write_file(file, log.text().bytes())
 }
 

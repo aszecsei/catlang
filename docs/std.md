@@ -536,7 +536,7 @@ The specification describes how to write [code for some platforms](spec.md#platf
 
 ## Terminal
 
-The module `std.terminal` is for programs that react to single keys and draw on the whole screen of a terminal, such as a menu, an editor, or a game without a window. The programs `examples/snake` and `examples/paint` use it.
+The module `std.terminal` is for programs that react to single keys and draw on the whole screen of a terminal, such as a menu, an editor, or a game without a window. The programs `examples/snake`, `examples/paint`, and `examples/prompt` use it.
 
 ### Opening the terminal
 
@@ -677,7 +677,7 @@ If the user changes to another window while a key is held, its release might nev
 ### Other events
 
 ```
-enum TerminalEvent { Key(KeyEvent), Mouse(MouseEvent), Resized }
+enum TerminalEvent { Key(KeyEvent), Mouse(MouseEvent), Paste(string), Resized }
 
 implement Terminal {
     fn read_event(self: *Self) -> Result<?TerminalEvent, IoError>
@@ -685,7 +685,7 @@ implement Terminal {
 }
 ```
 
-These functions are like `read_key` and `try_read_key`, but they also report what is not a key. [`Mouse`](#the-mouse) arrives only if the program asks for it. `Resized` means that the size of the window has changed, so a program that waits can draw again:
+These functions are like `read_key` and `try_read_key`, but they also report what is not a key. [`Mouse`](#the-mouse) and [`Paste`](#pasted-text) arrive only if the program asks for them. `Resized` means that the size of the window has changed, so a program that waits can draw again:
 
 ```
 while let event = terminal.read_event()? {
@@ -693,7 +693,7 @@ while let event = terminal.read_event()? {
         case .Resized => { draw(terminal)? }
         case .Key(KeyEvent { key: .Escape }) => { break }
         case .Key(key) => { handle(key) }
-        case .Mouse(_) => {}
+        case .Mouse(_) | .Paste(_) => {}
     }
 }
 ```
@@ -765,11 +765,7 @@ The mouse is best as a convenience, next to keys that can do everything importan
 
 #### Pasted text
 
-This section is a design, and is not implemented yet.
-
 ```
-enum TerminalEvent { Key(KeyEvent), Mouse(MouseEvent), Paste(string), Resized }
-
 implement Terminal {
     fn report_pastes(self: *Self, is_on: bool)
 }
@@ -793,9 +789,13 @@ A program has to ask for this event, because `read_key` skips it like every othe
 
 `report_pastes` does not tell whether it worked, because a terminal does not always say whether it marks pasted text. If it does not, the text still arrives as keys.
 
+On Windows, a program can use only one of `report_pastes` and [`report_releases`](#released-keys). The first call wins: after `report_releases` has returned `true`, pasted text still arrives as keys, and while pastes are reported, `report_releases` returns `false`. Some combinations are also missing while pastes are reported, as in other terminals without the protocol of kitty.
+
 The text belongs to the terminal, and is valid until the next call that reads an event or closes the terminal. A program that needs it for longer makes a copy. Nothing has to be freed, so a program can ignore the event.
 
-Every line break in the text is a single `'\n'`, and bytes that are not valid text become `'\u{FFFD}'`. The event arrives when the text is complete.
+Every line break in the text is a single `'\n'`, and bytes that are not valid text become `'\u{FFFD}'`. The text can contain other control characters, and even codes that change the terminal, so a program does not `write` it without removing them.
+
+The event arrives when the text is complete, however long that takes. If the end of the text never arrives, everything that follows belongs to it, but Ctrl+C still ends the program.
 
 ### Drawing
 

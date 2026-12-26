@@ -368,8 +368,15 @@ static int32_t cat_write_terminal(const char *bytes, size_t size) {
     return 0;
 }
 
+static uint32_t cat_uses_pastes, cat_uses_mouse;
+/* Codes for the terminal do not contain released keys, so only one of the two is possible. */
+static bool cat_uses_releases;
+
 static void cat_restore_terminal(void) {
     if (!__atomic_exchange_n(&cat_terminal_open, 0, __ATOMIC_ACQ_REL)) return;
+    if (__atomic_exchange_n(&cat_uses_pastes, 0, __ATOMIC_ACQ_REL)) cat_write_terminal("\x1b[?2004l", 8);
+    cat_uses_mouse = 0;
+    cat_uses_releases = false;
     cat_write_terminal(CAT_LEAVE_SCREEN, strlen(CAT_LEAVE_SCREEN));
     SetConsoleMode(cat_console_in, cat_old_in);
     SetConsoleMode(cat_console_out, cat_old_out);
@@ -536,42 +543,99 @@ static size_t cat_write_mouse(cat_console_event *event, char *buffer) {
     return length;
 }
 
+/*
+ * Pasted text. The console removes the marks around it, unless it gives the input as codes for terminals, like other systems.
+ * Its characters arrive as keys without a number. There is a form of these codes that also contains released keys, but the
+ * terminal around the console gets the code that selects it too, and would not return to its own form afterwards.
+ */
+
+/* The most bytes that one event can add. */
+enum { CAT_EVENT_SIZE = 128 };
+
+/* Writes the character of a key that belongs to a code or to a text. */
+static size_t cat_write_character(cat_console_event *event, uint8_t *buffer) {
+    static unsigned half;
+    unsigned key = event->as.key.key, character = event->as.key.character;
+    bool is_down = event->as.key.is_down != 0;
+    /* A character that was typed as a number with Alt arrives when Alt is released. */
+    if (key == 0x12 ? is_down || !character : !is_down || (key && !character)) return 0;
+    if (character >= 0xD800 && character < 0xDC00) {
+        half = character;
+        return 0;
+    }
+    if (character >= 0xDC00 && character < 0xE000) {
+        if (!half) return 0;
+        character = 0x10000 + ((half - 0xD800) << 10) + (character - 0xDC00);
+    }
+    half = 0;
+    if (character < 0x80) {
+        buffer[0] = character;
+        return 1;
+    }
+    size_t size = character < 0x800 ? 2 : character < 0x10000 ? 3 : 4;
+    for (size_t i = size - 1; i > 0; i--, character >>= 6) buffer[i] = 0x80 | (character & 0x3F);
+    buffer[0] = (size == 2 ? 0xC0 : size == 3 ? 0xE0 : 0xF0) | character;
+    return size;
+}
+
+static bool cat_set_console_input(void) {
+    /* A console that selects text with the mouse does not report it. */
+    unsigned long mode = cat_uses_mouse ? 0x1 | 0x8 | 0x10 | 0x80 : CAT_CONSOLE_INPUT;
+    return SetConsoleMode(cat_console_in, cat_uses_pastes ? mode | 0x200 : mode) != 0;
+}
+
 /* The console has no levels, so std/terminal.cat leaves out what the program does not want. */
 void cat_sys_terminal_report_mouse(int32_t level) {
     cat_held_buttons = 0;
-    /* A console that selects text with the mouse does not report it. */
-    SetConsoleMode(cat_console_in, level ? 0x1 | 0x8 | 0x10 | 0x80 : CAT_CONSOLE_INPUT);
+    cat_uses_mouse = level != 0;
+    cat_set_console_input();
+}
+
+void cat_sys_terminal_report_pastes(bool is_on) {
+    if (cat_uses_releases) return;
+    cat_uses_pastes = is_on;
+    /* An old console does not have these codes, and still sends the text as keys. */
+    if (!cat_set_console_input()) {
+        cat_uses_pastes = 0;
+        cat_set_console_input();
+        return;
+    }
+    cat_write_terminal(is_on ? "\x1b[?2004h" : "\x1b[?2004l", 8);
 }
 
 /* Waits until there are bytes, the size has changed, or the time is over. A negative time is no limit. */
 int32_t cat_sys_terminal_read(uint8_t *buffer, size_t size, size_t *count, bool *is_resized, int32_t milliseconds) {
     int64_t end = cat_sys_clock() + (int64_t)milliseconds * 1000000;
+    static cat_console_event events[512];
+    static unsigned long next, available;
     static unsigned repeats;
-    static bool has_mouse;
-    static cat_console_event event;
     *count = 0;
     *is_resized = false;
     for (;;) {
-        while (repeats && size - *count >= 48) {
-            repeats--;
-            *count += cat_write_key(&event, buffer + *count, size - *count);
+        /* The rest waits for the next call. */
+        if (*count && size - *count < CAT_EVENT_SIZE) return 0;
+        if (next == available) {
+            int64_t left = milliseconds < 0 ? 0 : (end - cat_sys_clock() + 999999) / 1000000;
+            bool has_result = *count || *is_resized;
+            unsigned long state = WaitForSingleObject(cat_console_in, has_result ? 0 : milliseconds < 0 ? 0xFFFFFFFF : left > 0 ? (unsigned long)left : 0);
+            if (state == 258 /* WAIT_TIMEOUT */) return 0;
+            next = available = 0;
+            /* A long text has very many events. */
+            if (state != 0 || !ReadConsoleInputW(cat_console_in, events, cat_uses_pastes ? 512 : 1, &available)) return has_result ? 0 : CAT_INPUT_ENDED;
+            continue;
         }
-        if (has_mouse && size - *count >= CAT_MOUSE_SIZE) {
-            has_mouse = false;
-            *count += cat_write_mouse(&event, (char *)buffer + *count);
+
+        cat_console_event *event = &events[next];
+        if (event->type == 1) {
+            if (!repeats) repeats = event->as.key.repeat ? event->as.key.repeat : 1;
+            for (; repeats && (!*count || size - *count >= CAT_EVENT_SIZE); repeats--)
+                *count += cat_uses_pastes ? cat_write_character(event, buffer + *count) : cat_write_key(event, buffer + *count, size - *count);
+            if (repeats) return 0;
         }
-        int64_t left = milliseconds < 0 ? 0 : (end - cat_sys_clock() + 999999) / 1000000;
-        bool has_result = *count || *is_resized;
-        if (repeats || has_mouse) return 0;
-        unsigned long state = WaitForSingleObject(cat_console_in, has_result ? 0 : milliseconds < 0 ? 0xFFFFFFFF : left > 0 ? (unsigned long)left : 0);
-        if (state == 258 /* WAIT_TIMEOUT */) return 0;
-        unsigned long length = 0;
-        if (state != 0 || !ReadConsoleInputW(cat_console_in, &event, 1, &length)) return has_result ? 0 : CAT_INPUT_ENDED;
-        if (event.type == 1) repeats = event.as.key.repeat ? event.as.key.repeat : 1;
-        if (event.type == 2) has_mouse = true;
+        if (event->type == 2) *count += cat_write_mouse(event, (char *)buffer + *count);
         /* Without the focus, a console does not notice that a key is released. */
-        if (event.type == 16) memset(cat_is_held, 0, sizeof cat_is_held);
-        if (event.type == 4) {
+        if (event->type == 16) memset(cat_is_held, 0, sizeof cat_is_held);
+        if (event->type == 4) {
             size_t columns, rows;
             if (cat_sys_terminal_size(&columns, &rows) == 0 && (columns != cat_columns || rows != cat_rows)) {
                 cat_columns = columns;
@@ -579,6 +643,7 @@ int32_t cat_sys_terminal_read(uint8_t *buffer, size_t size, size_t *count, bool 
                 *is_resized = true;
             }
         }
+        next++;
     }
 }
 
@@ -587,11 +652,12 @@ int32_t cat_sys_terminal_read(uint8_t *buffer, size_t size, size_t *count, bool 
  * key is released at once, so only the terminals that are known to do it count.
  */
 bool cat_sys_terminal_report_releases(void) {
-    if (getenv("WT_SESSION")) return true;
+    if (cat_uses_pastes) return false;
+    if (getenv("WT_SESSION")) return cat_uses_releases = true;
     void *user = LoadLibraryA("user32.dll");
     int(__stdcall *class_name)(void *, char *, int) = user ? (int(__stdcall *)(void *, char *, int))GetProcAddress(user, "GetClassNameA") : NULL;
     char name[64] = "";
-    return class_name && class_name(GetConsoleWindow(), name, sizeof name) && strcmp(name, "ConsoleWindowClass") == 0;
+    return cat_uses_releases = class_name && class_name(GetConsoleWindow(), name, sizeof name) && strcmp(name, "ConsoleWindowClass") == 0;
 }
 
 /* 3 if a terminal has exact colors, 2 if it has 256, and 1 if it has 16. */
@@ -619,14 +685,14 @@ static pthread_mutex_t cat_input_lock = PTHREAD_MUTEX_INITIALIZER, cat_output_lo
 static pthread_cond_t cat_input_arrived;
 
 /* The lock protects these. */
-static uint8_t cat_input[65536];
-static size_t cat_input_length;
+static uint8_t *cat_input;
+static size_t cat_input_start, cat_input_length, cat_input_capacity;
 static bool cat_input_has_ended, cat_size_has_changed;
 /* Whether the terminal knows the protocol of kitty: -1 until it has answered. */
 static int cat_has_protocol;
 
 /* Used by the handlers of signals too, so it can only call functions that are allowed there. */
-static uint32_t cat_uses_protocol, cat_uses_mouse;
+static uint32_t cat_uses_protocol, cat_uses_mouse, cat_uses_pastes;
 #define CAT_MOUSE_OFF "\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l"
 
 static int32_t cat_write_all(const char *bytes, size_t size) {
@@ -655,6 +721,7 @@ static void cat_restore_terminal(void) {
     if (!__atomic_exchange_n(&cat_terminal_open, 0, __ATOMIC_ACQ_REL)) return;
     if (__atomic_exchange_n(&cat_uses_protocol, 0, __ATOMIC_ACQ_REL)) cat_write_all("\x1b[<u", 4);
     if (__atomic_exchange_n(&cat_uses_mouse, 0, __ATOMIC_ACQ_REL)) cat_write_all(CAT_MOUSE_OFF, sizeof CAT_MOUSE_OFF - 1);
+    if (__atomic_exchange_n(&cat_uses_pastes, 0, __ATOMIC_ACQ_REL)) cat_write_all("\x1b[?2004l", 8);
     cat_write_all(CAT_LEAVE_SCREEN, sizeof CAT_LEAVE_SCREEN - 1);
     tcsetattr(0, TCSAFLUSH, &cat_old_settings);
 }
@@ -701,11 +768,35 @@ static void cat_check_sequence(const char *text) {
     }
 }
 
+/* Keeps a byte for the program, which has the lock. If a program does not read its input, the newest keys are lost, but never a
+ * part of a pasted text. */
+static void cat_keep_input(uint8_t byte, bool is_pasting) {
+    if (cat_input_start + cat_input_length == cat_input_capacity) {
+        if (cat_input_start) {
+            memmove(cat_input, cat_input + cat_input_start, cat_input_length);
+            cat_input_start = 0;
+        }
+        if (cat_input_length > cat_input_capacity / 2) {
+            size_t capacity = cat_input_capacity ? cat_input_capacity * 2 : 65536;
+            uint8_t *larger = is_pasting ? realloc(cat_input, capacity) : NULL;
+            if (larger) {
+                cat_input = larger;
+                cat_input_capacity = capacity;
+            }
+        }
+        if (cat_input_length == cat_input_capacity) return;
+    }
+    cat_input[cat_input_start + cat_input_length++] = byte;
+}
+
 static void *cat_read_terminal(void *argument) {
     char sequence[64];
     size_t length = 0;
     /* 1 after an escape character, and 2 inside a control sequence. */
     int state = 0;
+    /* How much of `ESC [ 200 ~` or `ESC [ 201 ~` has arrived, and whether a pasted text is between them. */
+    size_t mark = 0;
+    bool is_start = false, is_pasting = false;
     struct pollfd sources[] = {{0, POLLIN, 0}, {cat_wake_pipe[0], POLLIN, 0}};
     for (;;) {
         if (poll(sources, 2, -1) < 0) {
@@ -731,8 +822,19 @@ static void *cat_read_terminal(void *argument) {
             cat_input_has_ended = true;
             sources[0].fd = -1;
         }
-        /* If a program does not read its input, the newest keys are lost. */
-        for (ssize_t i = 0; i < count && cat_input_length < sizeof cat_input; i++) cat_input[cat_input_length++] = bytes[i];
+        for (ssize_t i = 0; i < count; i++) {
+            cat_keep_input(bytes[i], is_pasting);
+            if (mark == 4 && (bytes[i] == '0' || bytes[i] == '1')) {
+                is_start = bytes[i] == '0';
+                mark++;
+            } else {
+                mark = bytes[i] == 27 ? 1 : mark && mark != 4 && bytes[i] == "\x1b[20?~"[mark] ? mark + 1 : 0;
+            }
+            if (mark == 6) {
+                is_pasting = is_start && __atomic_load_n(&cat_uses_pastes, __ATOMIC_ACQUIRE);
+                mark = 0;
+            }
+        }
         pthread_cond_broadcast(&cat_input_arrived);
         pthread_mutex_unlock(&cat_input_lock);
 
@@ -797,7 +899,12 @@ int32_t cat_sys_terminal_open(void) {
         pthread_condattr_destroy(&attributes);
         is_prepared = true;
     }
-    cat_input_length = 0;
+    if (!cat_input) {
+        cat_input = malloc(65536);
+        if (!cat_input) return ENOMEM;
+        cat_input_capacity = 65536;
+    }
+    cat_input_start = cat_input_length = 0;
     cat_input_has_ended = cat_size_has_changed = false;
     cat_has_protocol = -1;
 
@@ -872,9 +979,9 @@ int32_t cat_sys_terminal_read(uint8_t *buffer, size_t size, size_t *count, bool 
     *is_resized = cat_size_has_changed;
     cat_size_has_changed = false;
     *count = cat_input_length < size ? cat_input_length : size;
-    memcpy(buffer, cat_input, *count);
+    memcpy(buffer, cat_input + cat_input_start, *count);
     cat_input_length -= *count;
-    memmove(cat_input, cat_input + *count, cat_input_length);
+    cat_input_start = cat_input_length ? cat_input_start + *count : 0;
     int32_t result = !*count && !*is_resized && cat_input_has_ended ? CAT_INPUT_ENDED : 0;
     pthread_mutex_unlock(&cat_input_lock);
     return result;
@@ -897,6 +1004,12 @@ void cat_sys_terminal_report_mouse(int32_t level) {
     if (level) __atomic_store_n(&cat_uses_mouse, 1, __ATOMIC_RELEASE);
     cat_write_terminal(codes[level], strlen(codes[level]));
     if (!level) __atomic_store_n(&cat_uses_mouse, 0, __ATOMIC_RELEASE);
+}
+
+void cat_sys_terminal_report_pastes(bool is_on) {
+    if (is_on) __atomic_store_n(&cat_uses_pastes, 1, __ATOMIC_RELEASE);
+    cat_write_terminal(is_on ? "\x1b[?2004h" : "\x1b[?2004l", 8);
+    if (!is_on) __atomic_store_n(&cat_uses_pastes, 0, __ATOMIC_RELEASE);
 }
 
 /* 3 if a terminal has exact colors, 2 if it has 256, and 1 if it has 16. */

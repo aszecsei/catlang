@@ -126,7 +126,8 @@ else:
             self.slave, self.seen = slave, b""
 
         def send(self, data):
-            os.write(self.master, data)
+            while data:
+                data = data[os.write(self.master, data):]
 
         def resize(self, columns, rows):
             fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
@@ -164,11 +165,11 @@ def expect(what, actual, expected):
         raise AssertionError(f"{what}:\n    expected {expected!r}\n    but got  {actual!r}")
 
 
-def keys(program, mode, sent, expected, before=None, env=None):
+def keys(program, mode, sent, expected, before=None, env=None, option=""):
     """Sends parts of the input one after the other, and compares the events that the program saw."""
     with tempfile.TemporaryDirectory() as folder:
         file = Path(folder) / "log"
-        session = Session([program, mode, file], env=env)
+        session = Session([program, mode, file, option], env=env)
         if before:
             before(session)
         wait_for(session, b"ready")
@@ -286,6 +287,13 @@ def test_windows_releases(program):
     keys(program, "releases", parts, expected, env={"WT_SESSION": "test"})
 
 
+def test_releases_with_pastes(program):
+    """Windows can only do one of them, and the first one wins."""
+    keys(program, "paste", [paste(b"a")], ["false", "Paste a"] + END, env={"WT_SESSION": "test"}, option="releases")
+    keys(program, "releases", [F8, paste(b"a\r")], ["true", "Function(8)", "Function(8) Released", "Char(a)", "Char(a) Released", "Enter", "Enter Released"] + END,
+         env={"WT_SESSION": "test"})
+
+
 def mouse(code, column, row, is_down=True):
     return f"\x1b[<{code};{column};{row}{'M' if is_down else 'm'}".encode()
 
@@ -349,6 +357,62 @@ def test_mouse_codes(program):
     expect("levels", after(lambda s: s.send(b"\x03"), -signal.SIGINT), [1003])
 
 
+def paste(text):
+    return b"\x1b[200~" + text + b"\x1b[201~"
+
+
+# F7 turns the events for pasted text off, F8 turns them on, and F9 lets the program sleep.
+F7, F8, F9 = b"\x1b[18~", b"\x1b[19~", b"\x1b[20~"
+PASTES = [
+    (paste(b"hello"), ["Paste hello"]), (b"\r", ["Enter"]), (paste(b"a\rb\r\nc\n\r"), ["Paste a|b|c||"]),
+    (paste("é€😀".encode()), ["Paste é€😀"]), (paste(b""), ["Paste "]),
+    (b"x" + paste(b"y") + b"z", ["Char(x)", "Paste y", "Char(z)"]), (paste(b"1") + paste(b"2"), ["Paste 1", "Paste 2"]),
+    (F7, ["Function(7)"]), (paste(b"q\r"), ["Char(q)", "Enter"]), (F8, ["Function(8)"]), (paste(b"on"), ["Paste on"]),
+]
+UNIX_PASTES = [
+    (paste(b"a\xffb\xe2\x82"), ["Paste a\ufffdb\ufffd\ufffd"]), (paste(b"\x1b[A\x1b[20\x1b"), ["Paste \x1b[A\x1b[20\x1b"]),
+    # The marks and the text can arrive in parts, however long that takes.
+    (lambda s: [s.send(b"\x1b[20"), time.sleep(0.005), s.send(b"0~a")], []), (b"b\x1b[2", []), (b"01~c", ["Paste ab", "Char(c)"]),
+]
+
+
+def test_paste(program):
+    parts, expected = sent(PASTES + ([] if IS_WINDOWS else UNIX_PASTES))
+    keys(program, "paste", parts, expected + END)
+
+
+def test_long_paste(program):
+    """No part is lost, even if the program does not read its input for a moment."""
+    text = "".join(f"{i} é " for i in range(1500 if IS_WINDOWS else 40000))
+    keys(program, "paste", [F9 + paste(text.encode()), lambda s: time.sleep(2)], ["Function(9)", "Paste " + text] + END)
+
+
+def test_keys_with_pastes(program):
+    """Everything else is the same while the events for pasted text are on."""
+    # One of them has a mark for pasted text.
+    parts, expected = sent(PLAIN + ([] if IS_WINDOWS else [case for case in UNIX if b"200~" not in case[0]]))
+    keys(program, "paste", parts, expected + END)
+
+
+def test_mouse_with_pastes(program):
+    parts, expected = sent(MOUSE)
+    keys(program, "paste", [F4] + parts, ["Function(4)"] + expected + END)
+
+
+def test_unfinished_paste(program):
+    """The end of the input is the end of the text."""
+    with tempfile.TemporaryDirectory() as folder:
+        file = Path(folder) / "log"
+        session = Session(["sh", "-c", 'trap "" HUP; exec "$@"', "sh", program, "paste", file])
+        wait_for(session, b"ready")
+        session.send(b"\x1b[200~abc")
+        time.sleep(0.2)
+        os.close(session.slave)
+        os.close(session.master)
+        session.process.wait(10)
+        expect("events", file.read_text("utf-8"), "Paste abc\n")
+
+
 def test_again(program):
     keys(program, "again", [b"a"], ["Char(a)"] + END)
 
@@ -392,6 +456,19 @@ def test_interrupt(program):
     ends(program, "hang", 0xC000013A if IS_WINDOWS else -signal.SIGINT, b"", lambda s: s.send(b"\x03"))
 
 
+def test_interrupt_with_pastes(program):
+    with tempfile.TemporaryDirectory() as folder:
+        session = Session([program, "paste", Path(folder) / "log"])
+        wait_for(session, b"ready")
+        session.send(b"\x1b[200~abc")
+        time.sleep(0.2)
+        session.send(b"\x03")
+        expect("exit code", session.finish(), 0xC000013A if IS_WINDOWS else -signal.SIGINT)
+        check_restored(session, b"")
+        if session.seen.rindex(b"\x1b[?2004l") < session.seen.rindex(b"\x1b[?2004h"):
+            raise AssertionError(f"the terminal still marks pasted text: {session.seen!r}")
+
+
 def test_interrupt_kitty(program):
     def interrupt(session):
         session.send(b"\x1b[?0u\x1b[?62c")
@@ -432,17 +509,18 @@ def test_modes(program):
     """The settings of a console on Windows are the same after every kind of end."""
     script = ("import ctypes,subprocess,sys\nk=ctypes.windll.kernel32\n"
               "def m():\n r=[]\n for h in (-10,-11):\n  n=ctypes.c_ulong(); k.GetConsoleMode(k.GetStdHandle(h),ctypes.byref(n)); r.append(n.value)\n return r\n"
-              "a=m()\nfor x in ('draw','unmouse','forget','stop','fail'):\n subprocess.run([sys.argv[1],x]); print('MODES',x,a==m(),flush=True)\n")
+              "a=m()\nfor x in ('draw','unmouse','unpaste','forget','stop','fail'):\n subprocess.run([sys.argv[1],x]); print('MODES',x,a==m(),flush=True)\n")
     session = Session([sys.executable, "-c", script, program])
     expect("exit code", session.finish(), 0)
-    for mode in ("draw", "unmouse", "forget", "stop", "fail"):
+    for mode in ("draw", "unmouse", "unpaste", "forget", "stop", "fail"):
         if f"MODES {mode} True".encode() not in session.seen:
             raise AssertionError(f"the settings are different after `{mode}`: {session.seen!r}")
 
 
-BOTH = [test_keys, test_poll, test_resize, test_no_releases, test_again, test_stop, test_twice, test_forget, test_fail, test_interrupt, test_mouse]
-TESTS = BOTH + ([test_windows_releases, test_draw_windows, test_modes] if IS_WINDOWS else
-                [test_kitty, test_releases, test_end, test_interrupt_kitty, test_terminate, test_draw, test_mouse_codes])
+BOTH = [test_keys, test_poll, test_resize, test_no_releases, test_again, test_stop, test_twice, test_forget, test_fail, test_interrupt, test_mouse, test_paste,
+        test_long_paste, test_keys_with_pastes, test_mouse_with_pastes, test_interrupt_with_pastes]
+TESTS = BOTH + ([test_windows_releases, test_releases_with_pastes, test_draw_windows, test_modes] if IS_WINDOWS else
+                [test_kitty, test_releases, test_end, test_interrupt_kitty, test_terminate, test_draw, test_mouse_codes, test_unfinished_paste])
 
 
 def main():

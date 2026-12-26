@@ -4,6 +4,7 @@
 // file decodes them. It understands the keyboard protocol of kitty, https://sw.kovidgoyal.net/kitty/keyboard-protocol/, and
 // the older forms of other terminals. For the mouse, it understands the form that terminals call SGR.
 
+import list.{List}
 import system.{Instant, IoError}
 import text
 import text.{StringBuilder}
@@ -17,6 +18,7 @@ extern "C" {
     private fn cat_sys_terminal_write(bytes: *const u8, size: usize) -> i32
     private fn cat_sys_terminal_report_releases() -> bool
     private fn cat_sys_terminal_report_mouse(level: i32)
+    private fn cat_sys_terminal_report_pastes(is_on: bool)
     private fn cat_sys_terminal_colors() -> i32
 }
 
@@ -67,7 +69,8 @@ enum MouseReports {
     Everything  // also movement without a button
 }
 
-enum TerminalEvent { Key(KeyEvent), Mouse(MouseEvent), Resized }
+/// The text of `Paste` is valid until the next call that reads an event or closes the terminal.
+enum TerminalEvent { Key(KeyEvent), Mouse(MouseEvent), Paste(string), Resized }
 
 implement Equal for Key
 implement Equal for KeyKind
@@ -120,6 +123,12 @@ struct Terminal {
     private mouse: MouseReports
     /// Some terminals report a movement again although the mouse is still on the same character.
     private last_move: ?MouseEvent
+    private reports_pastes: bool
+    private is_pasting: bool
+    /// The bytes of a pasted text that is not complete.
+    private pasted: List<u8>
+    /// The text of the last `Paste` event.
+    private paste: StringBuilder
     private is_open: bool
 }
 
@@ -139,7 +148,8 @@ implement Terminal {
         check(code)?
         return .Ok(Terminal {
             output: StringBuilder.init(), input: default(), start: 0, end: 0, arrived: Instant.now()
-            has_ended: false, is_resized: false, has_releases: false, held: default(), mouse: .Nothing, last_move: .None, is_open: true
+            has_ended: false, is_resized: false, has_releases: false, held: default(), mouse: .Nothing, last_move: .None
+            reports_pastes: false, is_pasting: false, pasted: List.init(), paste: StringBuilder.init(), is_open: true
         })
     }
 
@@ -148,6 +158,8 @@ implement Terminal {
         self.is_open = false
         cat_sys_terminal_close()
         self.output.free()
+        self.pasted.free()
+        self.paste.free()
     }
 
     private fn require_open(self: *const Self) { if !self.is_open { panic("this terminal is closed") } }
@@ -195,8 +207,17 @@ implement Terminal {
         })
     }
 
+    fn report_pastes(self: *Self, is_on: bool) {
+        self.require_open()
+        if self.reports_pastes == is_on { return }
+        self.reports_pastes = is_on
+        cat_sys_terminal_report_pastes(is_on)
+    }
+
     private fn next_event(self: *Self, waits: bool) -> Result<?TerminalEvent, IoError> {
         self.require_open()
+        self.paste.free()
+        self.paste = StringBuilder.init()
         while true {
             if self.is_resized {
                 self.is_resized = false
@@ -204,7 +225,9 @@ implement Terminal {
             }
 
             var limit: i32 = if waits { -1 } else { 0 }
-            if self.start < self.end {
+            if self.is_pasting {
+                if self.take_pasted() { return .Ok(TerminalEvent.Paste(self.paste.text())) }
+            } else if self.start < self.end {
                 let age = (Instant.now() - self.arrived).seconds()
                 let (found, size) = decode(self.input[self.start..self.end], self.has_ended || age >= ESCAPE_TIME)
                 self.start += size
@@ -215,6 +238,10 @@ implement Terminal {
                     }
                     case .Mouse(event) => {
                         if self.wants(event) { return .Ok(TerminalEvent.Mouse(event)) }
+                        continue
+                    }
+                    case .PasteStart => {
+                        self.is_pasting = self.reports_pastes
                         continue
                     }
                     case .Nothing => { continue }
@@ -229,7 +256,7 @@ implement Terminal {
 
             var count: usize = 0
             let code = cat_sys_terminal_read(&self.input[waiting], self.input.len() - waiting, &count, &self.is_resized, limit)
-            if code == ENDED && waiting > 0 && !self.has_ended {
+            if code == ENDED && (waiting > 0 || self.is_pasting) && !self.has_ended {
                 // What is left is complete.
                 self.has_ended = true
                 continue
@@ -243,6 +270,23 @@ implement Terminal {
             }
         }
         panic("this loop ends only with a result")
+    }
+
+    /// Takes the next part of a pasted text. `true` if the text is complete, which is then in `paste`.
+    private fn take_pasted(self: *Self) -> bool {
+        let bytes = self.input[self.start..self.end]
+        let (size, is_complete) = find_paste_end(bytes)
+        // At the end of the input, the text is what has arrived.
+        let taken = if self.has_ended && !is_complete { bytes.len() } else { size }
+        for byte in bytes[..taken] { self.pasted.push(byte) }
+        self.start += if is_complete { size + PASTE_END.len() } else { taken }
+        if !is_complete && !self.has_ended { return false }
+
+        self.is_pasting = false
+        write_pasted(self.pasted.items(), &self.paste)
+        self.pasted.free()
+        self.pasted = List.init()
+        true
     }
 
     /// Whether the program sees an event. Windows always reports everything, and events can still arrive after a change.
@@ -350,6 +394,7 @@ private struct DecodedKey { event: KeyEvent, code: u32 = 0 }
 private enum Decoded {
     Key(DecodedKey)
     Mouse(MouseEvent)
+    PasteStart
     /// Something else, or something that is not known.
     Nothing
     /// More bytes have to follow.
@@ -383,7 +428,7 @@ private fn decode(bytes: []const u8, is_over: bool) -> (Decoded, usize) {
     let (found, size) = decode(bytes[1..], is_over)
     match found {
         case .Key(key) => (.Key(with_alt(key)), size + 1)
-        case .Mouse(_) | .Nothing => (found, size + 1)
+        case .Mouse(_) | .PasteStart | .Nothing => (found, size + 1)
         case .Unfinished => (.Unfinished, 0)
     }
 }
@@ -402,14 +447,18 @@ private fn with_alt(key: DecodedKey) -> DecodedKey {
 
 private fn with_ctrl(c: char) -> Decoded { .Key(DecodedKey { event: KeyEvent { key: .Char(c), ctrl: true } }) }
 
-private fn decode_character(bytes: []const u8, is_over: bool) -> (Decoded, usize) {
-    let first = bytes[0]
-    let size: usize = match first {
+private fn character_size(first: u8) -> usize {
+    match first {
         case 0xC2..=0xDF => 2
         case 0xE0..=0xEF => 3
         case 0xF0..=0xF4 => 4
         default => 1
     }
+}
+
+private fn decode_character(bytes: []const u8, is_over: bool) -> (Decoded, usize) {
+    let first = bytes[0]
+    let size = character_size(first)
     let found = match first {
         case 0 => with_ctrl(' ')
         case 8 | 127 => plain(.Backspace)
@@ -552,6 +601,7 @@ private fn decode_sequence(bytes: []const u8, is_over: bool) -> (Decoded, usize)
     // An answer of the terminal.
     if bytes[2] >= 60 && bytes[2] <= 63 { return (.Nothing, size) }
 
+    if last == '~' && numbers[0][0] == 200 { return (.PasteStart, size) }
     let code = if last == '~' && numbers[0][0] == 27 { numbers[2][0] } else { numbers[0][0] }
     let key: ?Key = match last {
         case 'u' => protocol_key(code)
@@ -611,6 +661,43 @@ private fn decode_mouse(code: u32, column: u32, row: u32, is_down: bool) -> Deco
         kind: kind, column: (column - 1) as! usize, row: (row - 1) as! usize
         ctrl: code & 16 != 0, alt: code & 8 != 0, shift: code & 4 != 0
     })
+}
+
+private let PASTE_END: [6]u8 = [27, 91, 50, 48, 49, 126]
+
+/// Where the end of a pasted text is, or where it could start if more bytes follow.
+private fn find_paste_end(bytes: []const u8) -> (usize, bool) {
+    for i in 0..bytes.len() {
+        if bytes[i] != ESCAPE { continue }
+        var length: usize = 0
+        while length < PASTE_END.len() && i + length < bytes.len() && bytes[i + length] == PASTE_END[length] { length += 1 }
+        if length == PASTE_END.len() { return (i, true) }
+        if i + length == bytes.len() { return (i, false) }
+    }
+    (bytes.len(), false)
+}
+
+/// Makes text from the bytes that a terminal has sent. Most of them send `\\r` for a line break.
+private fn write_pasted(bytes: []const u8, out: *StringBuilder) {
+    var i: usize = 0
+    while i < bytes.len() {
+        let first = bytes[i]
+        if first == 13 {
+            out.write("\n")
+            i += if i + 1 < bytes.len() && bytes[i + 1] == 10 { 2 } else { 1 }
+            continue
+        }
+        let size = character_size(first)
+        if i + size <= bytes.len() {
+            if let text = string.from_utf8(bytes[i..i + size]) {
+                out.write(text)
+                i += size
+                continue
+            }
+        }
+        out.write("\u{FFFD}")
+        i += 1
+    }
 }
 
 // --- Colors ---
