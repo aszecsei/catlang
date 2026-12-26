@@ -247,6 +247,50 @@ An HLSL shader that uses `mul(v, m)` needs the transposed matrix. The same is tr
 
 A `Mat3f` has no space between its columns. In uniform and constant buffers, GLSL and HLSL usually start each column at a multiple of 16 bytes, so a program should put a `Mat4f` there instead.
 
+## Quaternions
+
+A quaternion describes a rotation in 3D. It takes less memory than a matrix, and two of them can be blended smoothly:
+
+```
+@layout(c) struct Quat<T> { x: T, y: T, z: T, w: T }
+```
+
+The components are `f32` or `f64`, and `Quatf` is the short name for a `Quat<f32>`. A program rarely needs the components themselves. A quaternion is a rotation only if its length is 1, which is true for every result of the functions below, apart from small rounding errors.
+
+`Quat` implements `Equal` and `Display`, as vectors do. It also implements `Default`, and `default()` is the rotation that changes nothing. A quaternion and the one with the opposite sign in every component describe the same rotation, but they are not equal.
+
+### Creating rotations
+
+| Function | Result |
+| --- | --- |
+| `Quat.identity()` | the rotation that changes nothing |
+| `Quat.from_axis_angle(axis, angle)` | turns around a `Vec3`, which must have the length 1 |
+| `Quat.from_to(a, b)` | the shortest rotation from the direction `a` to the direction `b`. Both must have the length 1. If they are opposite, it turns around any axis at a right angle to them |
+
+Angles are in radians. A positive angle around the z axis turns from the x axis towards the y axis, as [`rotate`](#angles) and `Mat3.from_angle` do. Around the x axis it turns from y towards z, and around the y axis from z towards x.
+
+### Using rotations
+
+Here `q` and `r` are quaternions, and `v` is a `Vec3`:
+
+| Code | Result |
+| --- | --- |
+| `q * v` | the vector `v`, turned by `q` |
+| `q * r` | the rotation that does the same as `r` followed by `q` |
+| `q.inverse()` | the opposite rotation |
+| `q.slerp(r, t)` | a rotation between `q` and `r`, which is `q` if `t` is 0 and `r` if `t` is 1. It turns the shorter way at a constant speed |
+| `q.normalize()` | `q` with the length 1 |
+| `Mat3.from_quat(q)` `Mat4.from_quat(q)` | the matrix with the same rotation |
+
+```
+let turn = Quat.from_axis_angle(Vec3 { x: 0.0, y: 1.0, z: 0.0 }, speed * dt)
+self.rotation = (turn * self.rotation).normalize()
+
+let model = Mat4.from_translation(self.position) * Mat4.from_quat(self.rotation)
+```
+
+Rounding errors grow if a rotation is multiplied again and again, as in this example. `normalize` removes them. It gives the identity if the length is 0.
+
 ## Rationale
 
 ### One generic type for each size
@@ -282,3 +326,9 @@ A matrix of zeros moves every point to the origin, so an object with a forgotten
 ### `inverse` gives an option
 
 `normalize` can replace a missing direction with the zero vector, because that means no movement. A missing inverse has no such replacement: any other matrix would put objects in wrong places. The cost is a `!` in code that knows that its matrix has an inverse.
+
+### Quaternions apply to vectors directly
+
+`q * v` is allowed for a `Vec3`, although a `Mat4` does not allow it. A rotation does not move anything, so points and directions have the same result and nothing can be confused.
+
+`inverse` gives a quaternion instead of an option, because every rotation can be undone.
