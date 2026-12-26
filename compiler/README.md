@@ -62,12 +62,23 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `../std/` | the standard library, which the build copies next to the compiler. `index.cat` exports what the other files declare |
 | `../math/` | the math library, which the build copies in the same way |
 
+## Editors
+
+`editors/vscode` is an extension for VS Code. It colors CatLang code, comments and uncomments lines, and closes brackets. This opens VS Code with the extension, without installing it:
+
+```text
+code --extensionDevelopmentPath=<full path of this repository>/editors/vscode
+```
+
+The colors come from patterns in `syntaxes/catlang.tmLanguage.json`, which know nothing about what a name refers to.
+
 ## Tests
 
 ```text
 python tools/run_tests.py            all tests
 python tools/run_tests.py loops      the tests with "loops" in their path
 python tools/test_terminal.py        the tests of std.terminal
+python tools/check_highlighting.py   the colors of the VS Code extension; needs VS Code
 ```
 
 A test is a CatLang program in `tests/`, in the folder of the stage that it belongs to. Its comments say what must happen:

@@ -1,0 +1,152 @@
+{
+  "name": "CatLang",
+  "scopeName": "source.catlang",
+  "patterns": [{ "include": "#code" }],
+  "repository": {
+    "code": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#literals" },
+        { "include": "#declarations" },
+        { "include": "#words" },
+        { "include": "#operators" }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.documentation.catlang", "match": "///.*$" },
+        { "name": "comment.line.double-slash.catlang", "match": "//.*$" },
+        { "include": "#block-comment" }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.catlang",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [{ "include": "#block-comment" }]
+    },
+    "literals": {
+      "patterns": [
+        { "include": "#formatted-string" },
+        {
+          "name": "string.quoted.double.catlang",
+          "begin": "(?:(?<!\\w)(c))?\"",
+          "beginCaptures": { "1": { "name": "storage.type.string.catlang" } },
+          "end": "\"|$",
+          "patterns": [{ "include": "#escape" }]
+        },
+        {
+          "name": "string.quoted.single.catlang",
+          "match": "'(?:(\\\\u\\{[0-9A-Fa-f]+\\}|\\\\[nt\"'\\\\])|[^\\\\'\\n])'",
+          "captures": { "1": { "name": "constant.character.escape.catlang" } }
+        },
+        {
+          "comment": "After a dot, digits are the position of a tuple's part, as in `pair.0.1`.",
+          "match": "(?<=[^.]\\.)[0-9][0-9_]*",
+          "name": "constant.numeric.integer.catlang"
+        },
+        { "name": "constant.numeric.hex.catlang", "match": "\\b0x[0-9A-Fa-f_]+\\b" },
+        { "name": "constant.numeric.binary.catlang", "match": "\\b0b[01_]+\\b" },
+        {
+          "name": "constant.numeric.float.catlang",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?\\b"
+        },
+        { "name": "constant.numeric.integer.catlang", "match": "\\b[0-9][0-9_]*\\b" }
+      ]
+    },
+    "escape": {
+      "patterns": [
+        { "name": "constant.character.escape.catlang", "match": "\\\\(?:u\\{[0-9A-Fa-f]+\\}|[nt\"'\\\\])" },
+        { "name": "invalid.illegal.escape.catlang", "match": "\\\\[^\\n]" }
+      ]
+    },
+    "formatted-string": {
+      "name": "string.quoted.double.format.catlang",
+      "begin": "(?<!\\w)(f)\"",
+      "beginCaptures": { "1": { "name": "storage.type.string.catlang" } },
+      "end": "\"|$",
+      "patterns": [
+        { "include": "#escape" },
+        { "name": "constant.character.escape.catlang", "match": "\\{\\{|\\}\\}" },
+        {
+          "name": "meta.embedded.expression.catlang",
+          "begin": "\\{",
+          "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.catlang" } },
+          "end": "(:[^}\"\\n]*)?(\\})",
+          "endCaptures": {
+            "1": { "name": "constant.other.format.catlang" },
+            "2": { "name": "punctuation.section.embedded.end.catlang" }
+          },
+          "patterns": [{ "include": "#nested" }, { "include": "#code" }]
+        }
+      ]
+    },
+    "nested": {
+      "comment": "Brackets inside a hole of a formatted literal, whose `}` and `:` do not end the hole.",
+      "patterns": [
+        { "begin": "\\{", "end": "\\}", "patterns": [{ "include": "#nested" }, { "include": "#code" }] },
+        { "begin": "\\(", "end": "\\)", "patterns": [{ "include": "#nested" }, { "include": "#code" }] },
+        { "begin": "\\[", "end": "\\]", "patterns": [{ "include": "#nested" }, { "include": "#code" }] }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([\\p{L}_]\\w*)",
+          "captures": {
+            "1": { "name": "storage.type.function.catlang" },
+            "2": { "name": "entity.name.function.catlang" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|union|interface|type)\\s+([\\p{L}_]\\w*)",
+          "captures": {
+            "1": { "name": "storage.type.catlang" },
+            "2": { "name": "entity.name.type.catlang" }
+          }
+        },
+        {
+          "match": "(@)\\s*([\\p{L}_]\\w*)",
+          "captures": {
+            "1": { "name": "punctuation.definition.annotation.catlang" },
+            "2": { "name": "storage.modifier.annotation.catlang" }
+          }
+        },
+        { "name": "keyword.control.catlang", "match": "\\bdefault(?=\\s*=>)" }
+      ]
+    },
+    "words": {
+      "patterns": [
+        { "name": "keyword.operator.cast.catlang", "match": "\\bas(?:!|\\b)" },
+        {
+          "name": "keyword.control.catlang",
+          "match": "\\b(?:break|case|continue|defer|else|errdefer|for|if|in|match|return|while)\\b"
+        },
+        { "name": "keyword.control.import.catlang", "match": "\\b(?:export|import|module)\\b" },
+        { "name": "storage.type.catlang", "match": "\\b(?:enum|fn|implement|interface|let|struct|type|union|var|via)\\b" },
+        {
+          "name": "storage.modifier.catlang",
+          "match": "\\b(?:const|dyn|embed|extern|global|params|private|unchecked)\\b"
+        },
+        { "name": "constant.language.catlang", "match": "\\b(?:false|true|uninit)\\b" },
+        { "name": "variable.language.catlang", "match": "\\bself\\b" },
+        { "name": "support.type.catlang", "match": "\\bSelf\\b" },
+        {
+          "name": "support.type.primitive.catlang",
+          "match": "\\b(?:i8|i16|i32|i64|u8|u16|u32|u64|usize|f32|f64|bool|char|string|Never)\\b"
+        },
+        { "name": "variable.other.constant.catlang", "match": "\\b[A-Z][A-Z0-9_]+\\b" },
+        { "name": "entity.name.type.catlang", "match": "\\b[A-Z]\\w*" },
+        { "name": "entity.name.function.call.catlang", "match": "\\b[\\p{L}_]\\w*(?=\\()" },
+        { "name": "variable.other.catlang", "match": "\\b[\\p{L}_]\\w*" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.arrow.catlang", "match": "=>|->" },
+        { "name": "keyword.operator.catlang", "match": "\\.\\.=?|[-+*/%&|^<>=!~?]+" },
+        { "name": "punctuation.catlang", "match": "[.,:;@()\\[\\]{}]" }
+      ]
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "name": "catlang",
+  "displayName": "CatLang",
+  "description": "Syntax highlighting for CatLang",
+  "version": "0.1.0",
+  "publisher": "catlang",
+  "private": true,
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "catlang",
+        "aliases": ["CatLang"],
+        "extensions": [".cat"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "catlang",
+        "scopeName": "source.catlang",
+        "path": "./syntaxes/catlang.tmLanguage.json"
+      }
+    ]
+  }
+}
