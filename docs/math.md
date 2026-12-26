@@ -59,7 +59,63 @@ Each component follows the rules for [its type of number](spec.md#numeric-types)
 
 ### Functions
 
-Functions whose result needs a floating-point type, such as the length of a vector, exist only for vectors of `f32` and `f64`.
+Here `a`, `b`, and `v` are vectors. Functions whose result needs a floating-point type exist only for vectors of `f32` and `f64`.
+
+These functions work for every type of number, except that `abs` needs a type with negative numbers:
+
+| Function | Result |
+| --- | --- |
+| `a.dot(b)` | the dot product |
+| `v.length_squared()` | the square of the length, which is faster to compute than the length |
+| `a.distance_squared(b)` | the square of the distance |
+| `a.min(b)` `a.max(b)` | the smaller or the larger value of each component |
+| `v.clamp(low, high)` | each component, limited to the range between the components of `low` and `high` |
+| `v.abs()` | each component without its sign |
+
+These functions need `f32` or `f64`:
+
+| Function | Result |
+| --- | --- |
+| `v.length()` | the length of the vector |
+| `v.normalize()` | the vector with the same direction and the length 1, or the zero vector if the length of `v` is 0 |
+| `v.try_normalize()` | the same as an [option](spec.md#option), which is `.None` if the length of `v` is 0 |
+| `v.limit_length(max)` | `v`, or a vector with the same direction and the length `max` if `v` is longer |
+| `a.distance(b)` | the distance between two points |
+| `a.lerp(b, t)` | the point between `a` and `b`, which is `a` if `t` is 0 and `b` if `t` is 1 |
+| `v.reflect(normal)` | the direction of `v` after it bounces off a surface. `normal` is the direction that the surface faces, and must have the length 1 |
+| `v.floor()` `v.ceil()` `v.round()` | each component, rounded |
+
+`lerp` does not limit `t`, so other values give points on the same line outside `a` and `b`.
+
+`normalize` suits movement, where no direction means no movement:
+
+```
+self.position += direction.normalize() * speed * dt
+```
+
+Use `try_normalize` if the program needs a direction:
+
+```
+let aim = (target - position).try_normalize() ?? Vec2 { x: 1.0, y: 0.0 }
+```
+
+A `Vec3` also has the function `a.cross(b)`, which gives the cross product: a vector at a right angle to both. It works for every type with negative numbers.
+
+### Angles
+
+A `Vec2` of `f32` or `f64` converts to and from an angle:
+
+| Function | Result |
+| --- | --- |
+| `v.angle()` | the angle from the x axis to `v`, from `-PI` to `PI`. It is 0 for the zero vector |
+| `Vec2.from_angle(angle)` | the vector of length 1 with this angle |
+| `v.rotate(angle)` | `v`, turned by an angle |
+
+Angles are in radians, as in the [math functions](std.md#math-functions) of `std`. A positive angle turns from the x axis towards the y axis. This looks counterclockwise if y points up, and clockwise if y points down, as it does on most screens.
+
+```
+let aim = Vec2.from_angle(90.0.to_radians())  // points along the y axis
+```
 
 ## Rationale
 
@@ -70,3 +126,7 @@ A game uses vectors of floating-point numbers for positions, and vectors of inte
 ### `*` works on each component
 
 Scaling by a different amount in each direction is common in games, and shader languages such as GLSL and HLSL give `*` this meaning. All four operators then follow one rule. The cost is that a reader can expect a dot product. The types usually show this mistake, because a dot product is a number and not a vector.
+
+### `normalize` accepts the zero vector
+
+A zero vector has no direction, but it is common: a player who presses no keys gives one. A plain division would give components that are not numbers, and these would spread to every position that is computed from them. An option for every call would add a step to the most common use, and stopping the program would be too strict for a normal state of a game. The cost is that `normalize` can hide a mistake if a direction is required, so `try_normalize` exists for that case.
