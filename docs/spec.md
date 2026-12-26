@@ -1375,13 +1375,14 @@ A call such as `button.on_click(3)` calls the value of a field if the type has n
 
 A function value implements only the function type that has exactly its parameter types and return type. Automatic conversions do not apply to them.
 
-A closure gets its type from the place where it is used, so its body is checked against the return type that is needed there, like the body of a named function. If that type is a `Result` or an option, the body can give just the value, even if the type arguments are not known yet. An error type that nothing decides is `Never`, because the closure cannot fail:
+A closure gets its type from the place where it is used, so its body is checked against the return type that is needed there, like the body of a named function. If that type is a `Result` or an option, the body can give just the value, even if the type arguments are not known yet. An error type that nothing decides is `Never`, because the closure cannot fail. A closure that always leaves in another way, such as with `panic`, has no result, so a result type that nothing decides is `Never` too:
 
 ```
 fn retry<R, E, F: fn() -> Result<R, E>>(body: F) -> Result<R, E | TooManyTries> { ... }
 
 retry(() => load(path)?)  // E is the error type of load
 retry(() => 5)            // E is Never, so the result is a Result<i32, TooManyTries>
+retry(() => { panic("not written yet") })  // R and E are Never
 ```
 
 The compiler provides the implementations of function types (see [Implementations Without a Declaration](#implementations-without-a-declaration)).

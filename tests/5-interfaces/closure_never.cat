@@ -1,0 +1,68 @@
+import std.{List, print}
+
+struct Closed {}
+implement Display for Closed { fn display(self: *const Self, out: dyn Writer) { out.write("closed") } }
+
+fn with<R, E, F: fn(i32) -> Result<R, E>>(is_open: bool, body: F) -> Result<R, E | Closed> {
+    if !is_open { return .Err(Closed {}) }
+    return .Ok(body(1)?)
+}
+fn run<R, F: fn() -> R>(is_open: bool, body: F) -> ?R { if is_open { body() } else { .None } }
+fn find<R, F: fn() -> ?R>(is_open: bool, body: F) -> ?R { if is_open { body() } else { .None } }
+@shared
+fn shared<R: Display, F: fn() -> R>(is_open: bool, body: F) { if is_open { print(body()) } }
+
+fn choose<R, F: fn() -> R, G: fn() -> R>(is_first: bool, first: F, second: G) -> R { if is_first { first() } else { second() } }
+fn attempt<R, E, F: fn() -> Result<R, E>, G: fn() -> Result<R, E>>(first: F, second: G) -> Result<R, E> {
+    if let .Ok(value) = first() { return .Ok(value) }
+    second()
+}
+fn handle<E, F: fn() -> Result<i32, E>, G: fn(E) -> i32>(body: F, on_error: G) -> i32 {
+    match body() {
+        case .Ok(value) => value
+        case .Err(error) => on_error(error)
+    }
+}
+fn risky(code: i32) -> Result<i32, Closed> { if code > 0 { .Err(Closed {}) } else { .Ok(7) } }
+
+fn is_empty<T>(value: ?T) -> bool { if let .Some(_) = value { false } else { true } }
+fn or_else<T, F: fn() -> T>(value: ?T, other: F) -> T { if let .Some(own) = value { own } else { other() } }
+implement<T, E> Result<T, E> { fn has_failed(self) -> bool { if let .Err(_) = self { true } else { false } } }
+fn stop() -> Never { panic("never called") }
+
+fn main() {
+    // A closure that always stops the program has no result, so its type is `Never`.
+    match with(false, n => { panic("not written yet") }) {
+        case .Err(error) => print(error)
+    }
+    //> closed
+    print(is_empty(run(false, () => panic("a"))))   //> true
+    print(is_empty(run(false, stop)))               //> true
+    print(is_empty(find(false, () => panic("b"))))  //> true
+    shared(false, () => panic("c"))
+    let numbers = [1, 2]
+    print(numbers[..0].iter().map(n => panic("d")).count())  //> 0
+
+    // Another function can decide the type, in any order.
+    print(choose(false, () => panic("e"), () => 5))     //> 5
+    print(choose(true, () => 6, () => panic("f")))      //> 6
+    print(attempt(() => risky(1), () => 8) ?? 0)        //> 8
+    print(attempt(() => 9, () => risky(1)) ?? 0)        //> 9
+
+    // Nothing decides the type of the error, but the second closure needs it.
+    print(handle(() => 10, error => 0))                 //> 10
+    print(handle(() => risky(1), error => 11))          //> 11
+
+    // A type with `Never` in it has its methods.
+    print(with(false, n => { panic("h") }).has_failed())  //> true
+    print(with(true, n => n).has_failed())              //> false
+
+    // The type of an ordinary argument can contain `Never` too.
+    print(or_else(run(false, () => panic("g")), () => 13))          //> 13
+
+    // The context can decide the type too.
+    let number: ?i32 = run(false, () => panic("g"))
+    print(number ?? 12)                                 //> 12
+
+    _ = with(true, n => { panic("not written yet") })  // stops: not written yet
+}

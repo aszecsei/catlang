@@ -500,12 +500,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ -> false)
 
     /// Finds type parameters: `pattern` contains them, and `actual` is the type of a value that has to convert to it.
-    let rec learn (wanted: Set<int>) (found: Dictionary<int, Type>) pattern actual =
-        let learn = learn wanted found
+    /// `whenNever` gets the parameters for which the value has the type `Never`, which decides nothing: it fits every type.
+    let rec learnAlso whenNever (wanted: Set<int>) (found: Dictionary<int, Type>) pattern actual =
+        let learn = learnAlso whenNever wanted found
 
         match pattern, actual with
         | Parameter(id, _), _ when wanted.Contains id ->
-            if not (found.ContainsKey id) && actual <> NeverType then found[id] <- withoutConst actual
+            if actual = NeverType then whenNever id
+            elif not (found.ContainsKey id) then found[id] <- withoutConst actual
         | Const p, a -> learn p (withoutConst a)
         | PointerTo(p, _), PointerTo(a, _)
         | SliceOf(p, _), SliceOf(a, _)
@@ -530,6 +532,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Optional p, a
         | Outcome(p, _), a -> learn p a
         | _ -> ()
+
+    let learn wanted found pattern actual = learnAlso ignore wanted found pattern actual
+
+    /// For a type that has to be the same as the pattern, so `Never` is a type like any other.
+    let learnExactly wanted (found: Dictionary<int, Type>) pattern actual =
+        learnAlso (fun id -> found.TryAdd(id, NeverType) |> ignore) wanted found pattern actual
 
     let commonType a b =
         if convertsTo a b then Some b
@@ -1382,7 +1390,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | Declared(implementation, args) ->
                     let ids = m.Open |> List.map idOf |> set
                     let found = Dictionary()
-                    List.iter2 (learn ids found) m.Args wanted.Args
+                    List.iter2 (learnExactly ids found) m.Args wanted.Args
                     let opened = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
                     let all = Map.fold (fun all id t -> Map.add id t all) args opened
 
@@ -1420,7 +1428,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let ids = parameters |> List.map idOf |> List.filter (fun id -> not (args.ContainsKey id)) |> set
             let found = Dictionary()
             let actual = bound.Args |> List.map (substitute args)
-            List.iter2 (learn ids found) actual wanted.Args
+            List.iter2 (learnExactly ids found) actual wanted.Args
             let opened = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
             let all = Map.fold (fun all id t -> Map.add id t all) args opened
             List.map (substitute opened) actual = wanted.Args && this.MeetsRequirements(ids, all)
@@ -2956,7 +2964,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       let typedArm, inner, shape = this.Arm scope subject (defaultArg arm.Pattern everything)
 
                       if subject.Type <> NeverType && not (Coverage.isUseful layouts subject.Type (List.rev earlier) shape) then
-                          fail arm.Pos "this arm can never be used, because the arms above it match everything that it matches"
+                          if Coverage.isUseful layouts subject.Type [] shape then
+                              fail arm.Pos "this arm can never be used, because the arms above it match everything that it matches"
+                          else
+                              fail arm.Pos $"this arm can never be used, because no {typeName subject.Type} matches it: `Never` has no values"
 
                       let guard = arm.Guard |> Option.map (this.Expect inner BoolType)
                       if guard.IsNone then earlier <- shape :: earlier
@@ -3958,6 +3969,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.Solve scope pos (outer: Map<int, Type>) (wanted: Type list) (known: (Type * Type) list) (pairs: (Type * Expr) list) result expected what =
         let ids = wanted |> List.map idOf |> Set.ofList
         let found = Dictionary<int, Type>()
+        /// Type parameters for which some argument has `Never`. They are `Never` if nothing else decides them.
+        let never = HashSet<int>()
+        let learnArgument = learnAlso (never.Add >> ignore) ids found
 
         for p, t in known do
             found[idOf p] <- t
@@ -3969,7 +3983,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let whole, parts = pairs |> List.partition (fst >> isWhole)
 
             for pattern, value in parts do
-                learn ids found pattern value.Type
+                learnArgument pattern value.Type
 
             let settled = Set.ofSeq found.Keys
 
@@ -3979,7 +3993,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 if not (settled.Contains id) then
                     match found.TryGetValue id with
                     | true, t -> found[id] <- commonType t value.Type |> Option.defaultValue t
-                    | _ -> learn ids found pattern value.Type
+                    | _ -> learnArgument pattern value.Type
 
             this.LearnFromRequirements outer ids found
 
@@ -3995,6 +4009,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 |> List.tryPick (function FunctionBound(parameters, result) -> Some(parameters, result) | _ -> None)
             | FunctionTarget(parameters, result) -> Some(parameters, result)
             | _ -> None
+
+        /// Functions whose result leaves a type open because it is `Never`. Another function can still decide the type.
+        let waiting = List<Type * Expr>()
+        let isOpen id = never.Contains id && not (found.ContainsKey id)
 
         /// Checks a closure, or selects a function, when the other arguments have decided what its parameters are.
         let learnFromFunction (pattern, arg: Expr) =
@@ -4030,11 +4048,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 this.SignatureOf value.Type
                 |> Option.iter (fun (actual, actualResult) ->
                     if actual.Length = parameters.Length then List.iter2 (learn ids found) parameters actual
-                    learn ids found result actualResult
-
-                    match result, actualResult with
-                    | Outcome(_, Parameter(id, _)), Outcome(_, NeverType) when ids.Contains id -> found.TryAdd(id, NeverType) |> ignore
-                    | _ -> ())
+                    learnArgument result actualResult
+                    if this.Mentions (Set.filter isOpen ids) result then waiting.Add(pattern, arg))
 
                 match pattern with
                 | Parameter(id, _) -> found[id] <- value.Type
@@ -4058,7 +4073,25 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             learnFrom (infer decimals)
             learnFrom (infer others)
 
-        if found.Count < ids.Count then List.iter learnFromFunction functions
+        /// What no other function has decided is `Never`. Now that everything is known, the functions get their final types.
+        let settle () =
+            let all = waiting.ToArray()
+            waiting.Clear()
+            for id in never do found.TryAdd(id, NeverType) |> ignore
+            this.LearnFromRequirements outer ids found
+            for func in all do
+                match fst func with
+                | Parameter(id, _) when ids.Contains id -> found.Remove id |> ignore
+                | _ -> ()
+                learnFromFunction func
+
+        if found.Count < ids.Count then
+            for func in functions do
+                // The parameters of a closure have to be known before it is checked.
+                let needed = match functionTypeOf (fst func) with Some(parameters, _) -> parameters | None -> []
+                if needed |> List.exists (this.Mentions(Set.filter isOpen ids)) then settle ()
+                learnFromFunction func
+            settle ()
 
         let example = wanted |> List.map (fun p -> if found.ContainsKey(idOf p) then typeName found[idOf p] else "i32") |> String.concat ", "
         let args = solved ()
@@ -4917,7 +4950,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let target, parameters, _ = this.Target block
             let ids = parameters |> List.map idOf |> set
             let found = Dictionary()
-            learn ids found target t
+            learnExactly ids found target t
             let solved () = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
 
             // The arguments of `List.new()` are still open. The block must leave them open too.
