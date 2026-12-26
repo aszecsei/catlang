@@ -141,12 +141,6 @@ let rec private isShortVariant (e: Expr) =
     | Call(inner, _) | StructValue(inner, _) -> isShortVariant inner
     | _ -> false
 
-/// Whether the type of an expression can depend on its context.
-let rec private isFlexible (e: Expr) =
-    match e.Kind with
-    | Tuple parts -> List.exists isFlexible parts
-    | _ -> isShortVariant e || (literalType e).IsSome
-
 let private quantity count what = if count = 1 then $"1 {what}" else $"{count} {what}s"
 
 /// Explains a mistake that is easy to make: a block that ends with a variant on a line of its own.
@@ -2924,7 +2918,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | [] ->
                     fail pos $"`{operatorText op}` does not apply to {typeName first.Type}, because it does not implement `{name}`"
                 | candidates ->
-                    if not (isFlexible right || this.NeedsContext scope right) then known[right] <- (scope, second)
+                    if not (this.IsFlexible scope right || this.NeedsContext scope right) then known[right] <- (scope, second)
                     call first candidates
             | _ ->
 
@@ -3423,13 +3417,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match this.OpenParameters(NamedEnum id) with
             | [] -> id, layout
             | parameters ->
-                let pairs =
-                    match contents with
-                    | Some(Choice1Of2 values) when values.Length = layout.Fields.Length ->
-                        List.map2 (fun (f: FieldLayout) value -> f.Type, value) layout.Fields values
-                    | Some(Choice2Of2 fields) -> this.FieldPairs layout.Fields fields
-                    | _ -> []
-
+                let pairs = this.VariantPairs layout contents
                 let args = this.Solve scope pos Map.empty parameters [] pairs (Some(NamedEnum id)) expected $"{id.Name}.{name.Text}"
                 let id = { id with Args = id.Args |> List.map (substitute args) }
                 id, List.item i (layouts.Enum id)
@@ -3489,12 +3477,19 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             i, withTypeNames typeNames None (fun () -> this.Expect (emptyScope ()) f.Type value.Value)))
 
     /// The types of the fields that a struct value writes, with their values.
-    member private _.FieldPairs (layout: FieldLayout list) fields =
+    member private _.FieldPairs (layout: FieldLayout list) (fields: (Name * Expr option) list) : (Type * Expr) list =
         fields
         |> List.choose (fun (name: Name, value) ->
             layout
             |> List.tryFind (fun f -> f.Name = name.Text)
             |> Option.map (fun f -> f.Type, defaultArg value { Kind = Name name.Text; Pos = name.Pos }))
+
+    member private this.VariantPairs (layout: VariantLayout) (contents: Choice<Expr list, (Name * Expr option) list> option) : (Type * Expr) list =
+        match contents with
+        | Some(Choice1Of2 values) when values.Length = layout.Fields.Length ->
+            List.map2 (fun (f: FieldLayout) value -> f.Type, value) layout.Fields values
+        | Some(Choice2Of2 fields) -> this.FieldPairs layout.Fields fields
+        | _ -> []
 
     member private this.StructValue scope isStart expected pos owner fields =
         (match owner.Kind with
@@ -3681,6 +3676,38 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Uninit | Array [] -> true
         | Call({ Kind = Name "default" }, []) -> true
         | _ -> isShortVariant arg || this.IsFunctionValue scope arg || this.IsOpenCall scope arg
+
+    /// Whether the type of an expression can depend on its context. A range, an array, or a value of a generic type gets its
+    /// type from its parts, so it depends on the context only if none of them has a type of its own.
+    member private this.IsFlexible scope (e: Expr) =
+        let isOpen (e: Expr) = this.IsFlexible scope e || this.NeedsContext scope e && not (this.IsFunctionValue scope e)
+
+        /// Whether nothing in these fields decides the type arguments of a value of the type.
+        let leavesOpen t (pairs: (Type * Expr) list) =
+            match this.OpenParameters t with
+            | [] -> false
+            | parameters ->
+                let ids = parameters |> List.map idOf |> Set.ofList
+                pairs |> List.forall (fun (pattern, value) -> not (this.Mentions ids pattern) || isOpen value)
+
+        let variantLeavesOpen owner (name: Name) contents =
+            match this.VariantOwner scope owner name with
+            | Some id -> leavesOpen (NamedEnum id) (this.VariantPairs (snd (findVariant name.Pos id name)) contents)
+            | None -> false
+
+        match e.Kind with
+        | Tuple parts -> List.exists (this.IsFlexible scope) parts
+        | Range(Some start, Some stop, _) -> isOpen start && isOpen stop
+        | Array values -> List.forall isOpen values
+        | _ when isShortVariant e || (literalType e).IsSome -> true
+        | Call({ Kind = Access(owner, name) }, values) -> variantLeavesOpen owner name (Some(Choice1Of2 values))
+        | StructValue({ Kind = Access(owner, name) }, fields) when (this.VariantOwner scope owner name).IsSome ->
+            variantLeavesOpen owner name (Some(Choice2Of2 fields))
+        | StructValue(owner, fields) ->
+            match this.TypeNamed scope owner with
+            | Some(NamedStruct id as t) -> leavesOpen t (this.FieldPairs (layouts.Struct id) fields)
+            | _ -> false
+        | _ -> false
 
     /// Whether this is a call without arguments whose type arguments only the context can decide, such as `Vec3.up()`.
     member private this.IsOpenCall scope (e: Expr) =
@@ -4528,13 +4555,51 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 this.LearnFromRequirements outer ids found
 
         let functions, others = pairs |> List.partition (fun (_, arg) -> this.IsFunctionValue scope arg)
-        let fixedTypes, flexible = others |> List.filter (snd >> this.NeedsContext scope >> not) |> List.partition (snd >> isFlexible >> not)
+        let fixedTypes, flexible = others |> List.filter (snd >> this.NeedsContext scope >> not) |> List.partition (snd >> this.IsFlexible scope >> not)
         if not wanted.IsEmpty then learnFrom (infer fixedTypes)
 
-        match result, expected with
-        | Some pattern, Some expected ->
+        let learnFromContext pattern expected =
             learn ids found pattern expected
             this.LearnFromRequirements outer ids found
+
+        /// Whether the type parameters that are known so far meet their requirements, and accept the arguments that depend on
+        /// their context.
+        let isPossible () =
+            let types = solved ()
+            let isKnown t = not (this.Mentions (ids |> Set.filter (types.ContainsKey >> not)) t)
+
+            let meets p =
+                this.StatedFor p
+                |> List.map (substituteBound outer >> substituteBound types)
+                |> List.forall (fun bound -> not (isKnown (DynOf(bound, true))) || this.Meets bound types[idOf p])
+
+            let accepts (pattern, arg) =
+                let t = substitute types pattern
+                not (isKnown t) || succeeds (fun () -> this.ExpectStart scope t arg |> ignore; true)
+
+            wanted |> List.filter (idOf >> types.ContainsKey) |> List.forall meets && List.forall accepts flexible
+
+        /// The types whose values convert to this one because it can carry them, after the type itself.
+        let rec carried t =
+            match t with
+            | Optional value | Outcome(value, _) -> t :: carried value
+            | _ -> [ t ]
+
+        match result, expected with
+        | Some(Parameter(id, _) as pattern), Some expected when ids.Contains id && not (found.ContainsKey id) && not flexible.IsEmpty ->
+            // The result can convert to the expected type, so the type parameter does not have to be that type.
+            let before = Seq.toList found
+
+            let fits t =
+                learnFromContext pattern t
+
+                isPossible ()
+                || (found.Clear()
+                    for entry in before do found.Add(entry.Key, entry.Value)
+                    false)
+
+            carried (withoutConst expected) |> List.exists fits |> ignore
+        | Some pattern, Some expected -> learnFromContext pattern expected
         | _ -> ()
 
         if found.Count < ids.Count then
@@ -4700,7 +4765,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                         match known with
                         | Some value when startsAs value.Type t -> true
-                        | Some _ -> canAdapt && isFlexible arg && adapts t arg
+                        | Some _ -> canAdapt && this.IsFlexible scope arg && adapts t arg
                         | None -> adapts t arg)
 
                 if succeeds accepts then Some(form, typeArgs) else None

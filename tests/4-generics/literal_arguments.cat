@@ -1,0 +1,79 @@
+import std.{print}
+
+struct One<T> { value: T, name: string = "" }
+struct Two<T> { a: T, b: T }
+enum Maybe<T> { Some(T), Named { value: T }, Nothing }
+
+implement<T: Display> Display for One<T>
+
+fn start<T>(range: Range<T>) -> T { range.start }
+fn value<T>(one: One<T>) -> T { one.value }
+fn second<T>(two: Two<T>) -> T { two.b }
+fn first<T>(items: []const T) -> T { items[0] }
+fn first_of_two<T>(items: [2]T) -> T { items[0] }
+fn get<T>(maybe: Maybe<T>, otherwise: T) -> T {
+    match maybe {
+        case .Some(value) | .Named { value } => value
+        case .Nothing => otherwise
+    }
+}
+fn same<T>(value: T) -> T { value }
+fn largest<T: Comparable>(items: []const T) -> T {
+    var best = items[0]
+    for item in items { if item > best { best = item } }
+    best
+}
+fn larger<T: Comparable>(a: T, b: T) -> T { if a > b { a } else { b } }
+
+fn kind(range: Range<usize>) -> string { "indexes" }
+fn kind(text: string) -> string { "text" }
+
+fn roll() -> Result<usize, string> { start(2..5) }
+
+fn main() {
+    // Values that consist of literals get their type from the context.
+    let a: usize = start(3..52)
+    print(a)                                     //> 3
+    let b: usize = start(1 + 1..=9)
+    print(b)                                     //> 2
+    let c: u8 = value(One { value: 4, name: "x" })
+    print(c)                                     //> 4
+    let d: usize = value(One { value: default() })
+    print(d)                                     //> 0
+    let e: f64 = second(Two { a: 1, b: 2 })
+    print(e)                                     //> 2.0
+    let f: usize = first([5, 6])
+    print(f)                                     //> 5
+    let g: usize = first_of_two([6, 7])
+    print(g)                                     //> 6
+    let h: usize = get(Maybe.Some(7), 0)
+    print(h)                                     //> 7
+    let i: usize = get(Maybe.Named { value: 8 }, 0)
+    print(i)                                     //> 8
+    let j: Range<usize> = same(0..5)
+    print(j)                                     //> 0..5
+    let k: One<usize> = value(One { value: One { value: 9 } })
+    print(k.value)                               //> 9
+    print(get(Maybe.Some(1), 2.5))               //> 1.0
+    print(kind(0..5))                            //> indexes
+
+    // A part with a type of its own decides.
+    let small: i32 = 3
+    let l: i64 = start(0..small)
+    print(l)                                     //> 0
+    let m: i64 = first([small, 1])
+    print(m)                                     //> 3
+
+    // The result can convert, if the expected type does not suit the arguments or the requirements.
+    let n: f64 = start(1..5)
+    print(n)                                     //> 1.0
+    let o: ?i32 = start(1..5)
+    print(o)                                     //> Some(1)
+    let p: ?usize = start(1..5)
+    print(p)                                     //> Some(1)
+    print(roll())                                //> Ok(2)
+    let q: ?usize = larger(1, 2)
+    print(q)                                     //> Some(2)
+    let r: ?i32 = largest([1, 3, 2])
+    print(r)                                     //> Some(3)
+}

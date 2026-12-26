@@ -892,6 +892,21 @@ The compiler infers type arguments in this order:
 3. from the other arguments, such as literals
 4. from closures
 
+A range, an array, or a value of a generic type counts as a literal if nothing in it has a type of its own:
+
+```
+let i: usize = rng.range(0..52)     // T is usize
+let n: i32 = 52
+let j: i64 = rng.range(0..n)        // T is i32, and the result converts
+```
+
+If the result of a function is just a type parameter, the result can also convert to the type that the context expects. That type is therefore used only if the literals and the requirements of the type parameter allow it. For an `Option` or a `Result`, the type of the value that it carries is tried next. If neither is possible, the literals decide:
+
+```
+let a: ?usize = rng.range(0..52)    // T is usize, because a range needs integers
+let b: f64 = rng.range(0..52)       // T is i32
+```
+
 A call without arguments can be such an argument too, if only its result can decide its type arguments. It then waits for the other arguments:
 
 ```
