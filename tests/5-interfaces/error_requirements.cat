@@ -19,7 +19,7 @@ fn main() {
     _ = c.area()                              // error: several functions `area` accept (), and none is more specific than the others
     print(total([Cat { r: 1.0 }]))            // error: `total` needs a type that implements `Shape`, but Cat does not
     both(Cat { r: 1.0 })                      // error: `both` needs a type that implements `Shape`, but Cat does not
-    _ = sum(["a"].iter())                     // error: `sum` needs a type that implements `Iterator<Item = i32>`, but Items<string> does not
+    _ = sum(["a"].iter())                     // error: `sum` needs a type that implements `Iterator<Item = i32>`, but SliceIter<string> does not
     _ = sum(5)                                // error: `sum` needs a type that implements `Iterator<Item = i32>`, but i32 does not
     let s: Shape = c                          // error: `Shape` is an interface, not the type of a value
     _ = Shape.area(c)

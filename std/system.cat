@@ -63,6 +63,17 @@ implement Duration {
     fn seconds(self) -> f32 { (self.nanoseconds as! f64 / 1000000000.0) as! f32 }
 }
 
+implement Equal for Duration
+implement Comparable for Duration
+implement Add<Duration> for Duration {
+    type Result = Duration
+    fn add(self, other: Duration) -> Duration { Duration { nanoseconds: self.nanoseconds + other.nanoseconds } }
+}
+implement Sub<Duration> for Duration {
+    type Result = Duration
+    fn sub(self, other: Duration) -> Duration { Duration { nanoseconds: self.nanoseconds - other.nanoseconds } }
+}
+
 fn sleep(duration: Duration) { cat_sys_sleep(duration.nanoseconds) }
 fn unix_time() -> i64 { cat_sys_unix_time() }
 

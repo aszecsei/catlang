@@ -80,17 +80,17 @@ implement<T> IndexConst<usize> for List<T> {
     fn index_const(self: *const Self, key: usize) -> *const T { &self.items()[key] }
 }
 implement<T> Iterable for List<T> {
-    type Iter = core_Items<T>
+    type Iter = SliceIter<T>
     fn iter(self: *const Self) -> Self.Iter { self.items().iter() }
 }
 implement<T> IterableRef for List<T> {
-    type RefIter = core_Pointers<T>
+    type RefIter = SliceRefIter<T>
     fn iter_ref(self: *Self) -> Self.RefIter {
         var items = self.items()
         items.iter_ref()
     }
 }
 implement<T> IterableConstRef for List<T> {
-    type ConstRefIter = core_ConstPointers<T>
+    type ConstRefIter = SliceConstRefIter<T>
     fn iter_const_ref(self: *const Self) -> Self.ConstRefIter { self.items().iter_const_ref() }
 }

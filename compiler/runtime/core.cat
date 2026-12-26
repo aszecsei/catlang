@@ -255,11 +255,11 @@ implement<I: Iterator> Iterable for I {
     fn iter(self: *const Self) -> I { *self }
 }
 
-struct core_Items<T> { items: []const T, index: usize }
-struct core_Pointers<T> { items: []T, index: usize }
-struct core_ConstPointers<T> { items: []const T, index: usize }
+struct SliceIter<T> { items: []const T, index: usize }
+struct SliceRefIter<T> { items: []T, index: usize }
+struct SliceConstRefIter<T> { items: []const T, index: usize }
 
-implement<T> Iterator for core_Items<T> {
+implement<T> Iterator for SliceIter<T> {
     type Item = T
     fn next(self: *Self) -> ?T {
         if self.index == self.items.len() { return .None }
@@ -267,7 +267,7 @@ implement<T> Iterator for core_Items<T> {
         unchecked { self.items[self.index - 1] }
     }
 }
-implement<T> Iterator for core_Pointers<T> {
+implement<T> Iterator for SliceRefIter<T> {
     type Item = *T
     fn next(self: *Self) -> ?*T {
         if self.index == self.items.len() { return .None }
@@ -275,7 +275,7 @@ implement<T> Iterator for core_Pointers<T> {
         unchecked { &self.items[self.index - 1] }
     }
 }
-implement<T> Iterator for core_ConstPointers<T> {
+implement<T> Iterator for SliceConstRefIter<T> {
     type Item = *const T
     fn next(self: *Self) -> ?*const T {
         if self.index == self.items.len() { return .None }
@@ -285,24 +285,24 @@ implement<T> Iterator for core_ConstPointers<T> {
 }
 
 implement<T> Iterable for []T {
-    type Iter = core_Items<T>
-    fn iter(self: *const Self) -> Self.Iter { core_Items { items: *self, index: 0 } }
+    type Iter = SliceIter<T>
+    fn iter(self: *const Self) -> Self.Iter { SliceIter { items: *self, index: 0 } }
 }
 implement<T> Iterable for []const T {
-    type Iter = core_Items<T>
-    fn iter(self: *const Self) -> Self.Iter { core_Items { items: *self, index: 0 } }
+    type Iter = SliceIter<T>
+    fn iter(self: *const Self) -> Self.Iter { SliceIter { items: *self, index: 0 } }
 }
 implement<T> IterableRef for []T {
-    type RefIter = core_Pointers<T>
-    fn iter_ref(self: *Self) -> Self.RefIter { core_Pointers { items: *self, index: 0 } }
+    type RefIter = SliceRefIter<T>
+    fn iter_ref(self: *Self) -> Self.RefIter { SliceRefIter { items: *self, index: 0 } }
 }
 implement<T> IterableConstRef for []T {
-    type ConstRefIter = core_Pointers<T>
-    fn iter_const_ref(self: *const Self) -> Self.ConstRefIter { core_Pointers { items: *self, index: 0 } }
+    type ConstRefIter = SliceRefIter<T>
+    fn iter_const_ref(self: *const Self) -> Self.ConstRefIter { SliceRefIter { items: *self, index: 0 } }
 }
 implement<T> IterableConstRef for []const T {
-    type ConstRefIter = core_ConstPointers<T>
-    fn iter_const_ref(self: *const Self) -> Self.ConstRefIter { core_ConstPointers { items: *self, index: 0 } }
+    type ConstRefIter = SliceConstRefIter<T>
+    fn iter_const_ref(self: *const Self) -> Self.ConstRefIter { SliceConstRefIter { items: *self, index: 0 } }
 }
 
 // --- Ranges ---

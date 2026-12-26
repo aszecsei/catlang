@@ -17,6 +17,7 @@ The library covers what programs of any kind need:
 | System | files, printing, command-line arguments, time, the platform |
 | Threads | threads and locks |
 | Numbers | math functions, random numbers, `OrderedFloat` |
+| C | names for the types of C |
 
 Vectors, matrices, quaternions, and colors are not part of `std`. A second library that is provided with the language contains them, so that game libraries can share these types, and programs that do not need them do not depend on them. It has its own document.
 
@@ -67,7 +68,7 @@ let nearest = enemies.iter().min_by(e => distance(e, player))
 Each function in the first group returns a struct that holds the original iterator. For example, `filter` is implemented like this:
 
 ```
-struct Filter<I: Iterator, F: fn(I.Item) -> bool> { source: I, keep: F }
+struct Filter<I: Iterator, F: fn(I.Item) -> bool> { private source: I, private keep: F }
 
 implement<I: Iterator, F: fn(I.Item) -> bool> Iterator for Filter<I, F> {
     type Item = I.Item
@@ -213,7 +214,24 @@ for (name, score) in scores.entries() { *score += 10 }
 
 ### HashSet
 
-`HashSet<T>` stores each value at most once. It has the functions `init`, `free`, `len`, `contains`, `add`, `remove`, and `clear`, and `T` must implement `Hash` and `Equal`.
+`HashSet<T>` stores each value at most once.
+
+```
+struct HashSet<T: Hash + Equal> { ... }
+
+implement<T: Hash + Equal> HashSet<T> {
+    fn init(a: dyn Allocator = default()) -> HashSet<T>
+    fn free(self: *Self)
+
+    fn len(self: *const Self) -> usize
+    fn contains(self: *const Self, value: T) -> bool
+    fn add(self: *Self, value: T)
+    fn remove(self: *Self, value: T) -> bool
+    fn clear(self: *Self)
+}
+```
+
+`add` does nothing if the set has the value already. `remove` tells whether the set had the value. `for value in set` goes through copies of the values, and the order is not defined.
 
 ## Memory
 
@@ -309,13 +327,26 @@ implement string {
     fn trim(self) -> string
     fn lines(self) -> Lines
     fn split(self, separator: char) -> Split
+
+    fn to_c_string(self, a: dyn Allocator = default()) -> []u8
+}
+implement<T: Display> T {
+    fn to_string(self: *const Self, a: dyn Allocator = default()) -> string
 }
 
 implement f32 { fn parse(text: string) -> ?f32 }
 implement i32 { fn parse(text: string) -> ?i32 }
 ```
 
-None of these allocate. The strings that they return are parts of the original text, and dangle when it is freed. The other numeric types have `parse` too.
+Only `to_c_string` and `to_string` allocate. The strings that the other functions return are parts of the original text, and dangle when it is freed.
+
+- `trim` removes spaces, tabs, line ends, and the other white space of ASCII from both ends. Other Unicode spaces stay.
+- `lines` accepts `\n` and the line ends of Windows. A line end at the end of the text does not start another line.
+- `split` keeps empty parts, so `",a,".split(',')` gives three strings: an empty one, `a`, and an empty one.
+- `to_c_string` gives the text and a zero byte. The caller frees the slice.
+- `to_string` gives the text of any value that can be displayed, in memory of its own. The caller frees `text.bytes()`.
+
+Every numeric type has `parse`. The whole text must be a decimal number, without spaces, a `+` in front, or `_` between digits. A number with a decimal point needs digits on both sides of it, and can have an exponent, as in `1.5e3`. The result is `.None` for any other text, and for a number that is too large for the type.
 
 ### StringBuilder
 
@@ -413,6 +444,16 @@ implement Duration {
     fn from_seconds(seconds: f32) -> Duration
     fn seconds(self) -> f32
 }
+implement Equal for Duration
+implement Comparable for Duration
+implement Add<Duration> for Duration {
+    type Result = Duration
+    fn add(self, other: Duration) -> Duration
+}
+implement Sub<Duration> for Duration {
+    type Result = Duration
+    fn sub(self, other: Duration) -> Duration
+}
 
 fn sleep(duration: Duration)
 fn unix_time() -> i64
@@ -430,7 +471,7 @@ while running {
 }
 ```
 
-`Duration` is a separate type, so `sleep(500)` is a compile error, and a reader does not have to know whether a number is in seconds or milliseconds.
+`Duration` is a separate type, so `sleep(500)` is a compile error, and a reader does not have to know whether a number is in seconds or milliseconds. For the same reason, it cannot be displayed. A program displays `duration.seconds()`.
 
 `unix_time` gives the number of seconds since the start of 1970 (UTC), from the clock of the computer. Calendars and time zones are left to other libraries.
 
@@ -465,9 +506,23 @@ An `if` that uses these values does not hide code from the compiler. Both branch
 
 ### Math functions
 
-The mathematical functions are methods of `f32` and `f64`, such as `x.sqrt()`, `x.sin()`, `x.floor()`, and `x.pow(y)`. Angles are always in radians. `x.to_radians()` and `x.to_degrees()` convert between radians and degrees.
+The mathematical functions are methods of `f32` and `f64`, as in `x.sqrt()`:
 
-Constants belong to the type: `f32.PI`, `f32.TAU` (twice `PI`), and `f32.INFINITY`. `f64` has the same constants.
+| Functions | Purpose |
+| --- | --- |
+| `sqrt`, `cbrt`, `x.pow(y)` | roots and powers |
+| `exp`, `ln`, `log2`, `log10` | the exponential function, and logarithms |
+| `sin`, `cos`, `tan`, `asin`, `acos`, `atan` | trigonometry |
+| `y.atan2(x)` | the angle of the point (`x`, `y`) |
+| `to_radians`, `to_degrees` | conversion of angles |
+| `floor`, `ceil`, `trunc`, `round` | rounding: down, up, toward zero, and to the nearest whole number |
+| `abs` | the value without its sign |
+
+Angles are always in radians. `round` rounds a half away from zero, so `(2.5).round()` is `3.0` and `(-2.5).round()` is `-3.0`.
+
+The signed integers have `abs` too. The smallest value of a type has no positive equivalent, so its `abs` [overflows](spec.md#integer-overflow).
+
+[Constants](spec.md#numeric-types) such as `f32.PI` are part of the language.
 
 ```
 fn min<T: Comparable>(a: T, b: T) -> T
@@ -496,13 +551,15 @@ if let enemy = rng.pick(enemies.items()) { taunt(enemy) }
 | --- | --- |
 | `Random.from_seed(seed)` | a generator that always gives the same numbers for the same seed |
 | `Random.from_system()` | a generator that starts differently each time |
-| `rng.range(values)` | a number from a range |
+| `rng.range(values)` | an integer from a range |
 | `rng.float()` | an `f32` that is at least 0 and less than 1 |
 | `rng.chance(p)` | `true` with the probability `p` |
 | `rng.pick(items)` | a copy of one element, or `.None` if there are no elements |
 | `rng.shuffle(items)` | nothing; it changes the order of the elements |
 
-The numbers for a seed are the same on every platform and in every version of the library, so replays and generated levels stay the same. The algorithm therefore cannot change. A better one would need a new name.
+`range` works for every type that implements the interface `RandomNumber`, which are the integers. A range without any numbers, such as `5..5`, stops the program.
+
+The numbers for a seed are the same on every platform and in every version of the library, so replays and generated levels stay the same. The algorithm, xoshiro256**, therefore cannot change. A better one would need a new name.
 
 A copy of a `Random` gives the same numbers as the original, so a function that uses one takes a `*Random`.
 
@@ -510,7 +567,7 @@ A copy of a `Random` gives the same numbers as the original, so a function that 
 
 ### OrderedFloat
 
-`OrderedFloat<T>` holds an `f32` or an `f64`, and implements `Equal`, `Comparable`, and `Hash`. It can therefore be a key of a `HashMap`. NaN is equal to itself and comes after every other value, and `0.0` is equal to `-0.0`.
+`OrderedFloat<T>` holds an `f32` or an `f64`, and implements `Equal`, `Comparable`, `Hash`, and `Display`. It is written as `OrderedFloat { value: 1.5 }`, and `value` gives the number back. It can therefore be a key of a `HashMap`. NaN is equal to itself and comes after every other value, and `0.0` is equal to `-0.0`.
 
 ## Threads
 
@@ -550,7 +607,7 @@ It follows the ordinary rules for closures. Data that the closure changes is lis
 
 A copy of a `Mutex` is a different lock, so threads that share a lock must use the same `Mutex`, through a global variable or a pointer.
 
-A thread that locks a `Mutex` that it already holds waits forever. Debug builds stop the program with an error message instead.
+A thread that locks a `Mutex` that it already holds waits forever. Debug builds stop the program with an error message instead. They also stop it if a thread unlocks a `Mutex` that it does not hold.
 
 ### Thread
 
@@ -564,6 +621,9 @@ implement<R> Thread<R> {
     fn detach(self)
     fn is_finished(self: *const Self) -> bool
 }
+
+struct ThreadError {}
+implement Display for ThreadError
 
 fn cpu_count() -> usize
 ```
@@ -580,7 +640,7 @@ let level = loader.join()?
 
 `is_finished` does not wait. After it returns `true`, `join` returns at once.
 
-`detach` lets the thread run without anything waiting for it. A program must call either `join` or `detach` once for each thread. Debug builds report a thread for which it called neither.
+`detach` lets the thread run without anything waiting for it. A program must call either `join` or `detach` once for each thread. Otherwise the memory of the thread is never freed, and debug builds report it as a [leak](spec.md#memory-management) at the line that started the thread.
 
 If the system cannot start a thread, `start` stops the program, and `try_start` returns the failure.
 
@@ -612,3 +672,19 @@ while jobs.len() == 0 { jobs_ready.wait(&jobs_lock) }
 ```
 
 Job systems are left to other libraries.
+
+## C Types
+
+The size of some C types depends on the platform. The module `std.c` has a name for each type:
+
+| Names | Type |
+| --- | --- |
+| `c.char`, `c.uchar`, `c.schar` | `u8`, `u8`, `i8` |
+| `c.short`, `c.ushort` | `i16`, `u16` |
+| `c.int`, `c.uint` | `i32`, `u32` |
+| `c.long`, `c.ulong` | `i32` and `u32` on Windows, `i64` and `u64` elsewhere |
+| `c.longlong`, `c.ulonglong` | `i64`, `u64` |
+| `c.size_t`, `c.ptrdiff_t` | `usize`, `i64` |
+| `c.float`, `c.double` | `f32`, `f64` |
+
+These are [aliases](spec.md#type-aliases), so a `c.int` is an `i32`. `c.char` is always `u8`, although C has a signed `char` on some platforms, because C strings in CatLang contain `u8`.

@@ -240,6 +240,16 @@ Functions are first-class values: they can be stored in variables, passed as arg
 
 Integer types are written `i` (signed) or `u` (unsigned) followed by a size in bits. `usize` is described in [Indexes and Lengths](#indexes-and-lengths). Floating-point types are written `f` followed by a size in bits. The numeric types are `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, and `f64`.
 
+Every numeric type has constants, which are written after its name, such as `i32.MAX`:
+
+| Constant | Types | Value |
+| --- | --- | --- |
+| `MAX` | all | the largest value. For `f32` and `f64`, this is the largest one that is not infinite |
+| `MIN` | all | the smallest value. For `f32` and `f64`, this is `-MAX`, and not the smallest positive number |
+| `PI` | `f32`, `f64` | half a turn in radians |
+| `TAU` | `f32`, `f64` | a full turn in radians, which is twice `PI` |
+| `INFINITY` | `f32`, `f64` | infinity |
+
 #### Conversions
 
 A number converts to another numeric type automatically if the other type can represent every value of the original type exactly. Every other numeric conversion must be written explicitly.
@@ -1301,12 +1311,13 @@ The interface provides the others:
 | `create(value)` | allocates a value |
 | `create_uninit<T>()` | allocates a `T` without a defined value |
 | `create_slice(count, value)` | allocates a slice of `count` copies of a value |
+| `create_slice_uninit<T>(count)` | allocates a slice of `count` elements without defined values |
 | `free(ptr)` | frees one value |
 | `free_slice(slice)` | frees a slice |
 
 Each provided function that allocates has a version that starts with `try_`, such as `try_create`. It returns a `Result` with the error type `OutOfMemory`.
 
-`free` and `free_slice` work out the number of bytes from the type and the length. Memory from `create_slice` must therefore be freed with `free_slice`, and must be the whole slice that was allocated.
+`free` and `free_slice` work out the number of bytes from the type and the length. Memory from `create_slice` or `create_slice_uninit` must therefore be freed with `free_slice`, and must be the whole slice that was allocated.
 
 The programmer is responsible for the validity of references. The compiler does not prove that a reference points to live memory, and it does not reject a program because a reference might outlive its memory.
 
@@ -1715,7 +1726,7 @@ var it = enemies.iter_ref()
 while let e = it.next() { ... }
 ```
 
-`iter` provides the elements, and `iter_ref` provides pointers to them. A type that cannot provide pointers, for example because it computes its elements, does not implement `iter_ref`, and `for &e` is then a compile error. Arrays and slices provide both. Ranges provide only `iter`.
+`iter` provides the elements, and `iter_ref` provides pointers to them. A type that cannot provide pointers, for example because it computes its elements, does not implement `iter_ref`, and `for &e` is then a compile error. Arrays and slices provide both. Ranges provide only `iter`. The iterators of arrays and slices are `SliceIter<T>`, `SliceRefIter<T>`, and `SliceConstRefIter<T>`, for code that has to name them.
 
 An iterator can be used in a loop directly, as in `for name in enemies.iter().map(e => e.name)`. Every type that implements `Iterator` also implements `Iterable`, and its `iter` returns a copy of the iterator. The loop therefore does not advance the original.
 
@@ -2370,7 +2381,7 @@ A function that C provides or calls can use only types that have an equivalent i
 
 Any other type is a compile error in the declaration, such as `string`, a slice, or `char`.
 
-The size of some C types depends on the platform. A standard module provides a name for each, such as `c.int`, `c.long`, and `c.size_t`.
+The size of some C types depends on the platform. The module [`std.c`](std.md#c-types) provides a name for each, such as `c.int`, `c.long`, and `c.size_t`.
 
 An `extern union` is a C union. All of its fields share the same memory, and the program can read any of them. The compiler does not check that the field was the last one written.
 

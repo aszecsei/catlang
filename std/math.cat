@@ -96,6 +96,11 @@ implement f64 {
     fn to_degrees(self) -> f64 { self * (180.0 / f64.PI) }
 }
 
+implement i8 { fn abs(self) -> i8 { if self < 0 { -self } else { self } } }
+implement i16 { fn abs(self) -> i16 { if self < 0 { -self } else { self } } }
+implement i32 { fn abs(self) -> i32 { if self < 0 { -self } else { self } } }
+implement i64 { fn abs(self) -> i64 { if self < 0 { -self } else { self } } }
+
 fn lerp(a: f32, b: f32, t: f32) -> f32 { a * (1.0 - t) + b * t }
 fn lerp(a: f64, b: f64, t: f64) -> f64 { a * (1.0 - t) + b * t }
 

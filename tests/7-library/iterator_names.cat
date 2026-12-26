@@ -1,0 +1,25 @@
+import std.{List, print}
+
+// The iterators of slices have names, for a struct that stores one.
+struct Walker { rest: SliceIter<i32> }
+
+fn total(items: SliceIter<i32>) -> i32 { items.fold(0, (sum, x) => sum + x) }
+fn double(items: SliceRefIter<i32>) { items.for_each(x => { *x *= 2 }) }
+fn first(items: SliceConstRefIter<i32>) -> i32 {
+    var items = items
+    *items.next()!
+}
+
+fn main() {
+    var list = List<i32>.init()
+    defer list.free()
+    list.push(1)
+    list.push(2)
+
+    double(list.iter_ref())
+    print(total(list.iter()))                 //> 6
+    let fixed = &list
+    print(first(fixed.iter_const_ref()))  //> 2
+    var walker = Walker { rest: list.iter() }
+    print(walker.rest.next())                 //> Some(2)
+}

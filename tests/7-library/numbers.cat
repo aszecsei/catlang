@@ -22,7 +22,14 @@ fn main() {
     }
     if let _ = u8.parse("256") { failures += 1 }
     if let _ = u8.parse("-1") { failures += 1 }
+    // too large for the type, but not a mistake in the text
+    if let _ = f32.parse("1e99") { failures += 1 }
+    if let _ = f32.parse("-1e99") { failures += 1 }
+    if let _ = f64.parse("1e999") { failures += 1 }
     print(failures)                           //> 0
+    print(f32.parse("3.4028235e38") ?? 0.0)   //> 3.4028235e38
+    print(f64.parse("1e99") ?? 0.0)           //> 1.0e99
+    print(f"{(-3).abs()} {(3).abs()} {i8(-128).abs()} {i64.MAX.abs() == i64.MAX}")  //> 3 3 -128 true
     print(f32.parse("-1.25e2") ?? 0.0)        //> -125.0
     print(f64.parse("0.1") ?? 0.0)            //> 0.1
     print(f64.parse("0.1000000000000000000000000000000000000000000000000000000000000000000000000000001") ?? 0.0)  //> 0.1

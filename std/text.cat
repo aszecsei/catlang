@@ -178,8 +178,19 @@ implement u32 { fn parse(text: string) -> ?u32 { parse_unsigned(text)? as u32 } 
 implement u64 { fn parse(text: string) -> ?u64 { parse_unsigned(text)? as u64 } }
 implement usize { fn parse(text: string) -> ?usize { parse_unsigned(text)? as usize } }
 
-implement f32 { fn parse(text: string) -> ?f32 { with_c_number(text, strtof) } }
-implement f64 { fn parse(text: string) -> ?f64 { with_c_number(text, strtod) } }
+// A number that is too large becomes infinity in C.
+implement f32 {
+    fn parse(text: string) -> ?f32 {
+        let value = with_c_number<f32>(text, strtof)?
+        if value > f32.MAX || value < f32.MIN { .None } else { value }
+    }
+}
+implement f64 {
+    fn parse(text: string) -> ?f64 {
+        let value = with_c_number<f64>(text, strtod)?
+        if value > f64.MAX || value < f64.MIN { .None } else { value }
+    }
+}
 
 private fn count_digits(bytes: []const u8) -> usize {
     var count: usize = 0
