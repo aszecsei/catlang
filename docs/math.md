@@ -311,6 +311,40 @@ let model = Mat4.from_translation(self.position) * Mat4.from_quat(self.rotation)
 
 Rounding errors grow if a rotation is multiplied again and again, as in this example. `normalize` removes them. It gives the identity if the length is 0.
 
+## Cameras
+
+These functions create the matrices of a camera. They need `f32` or `f64`:
+
+| Function | Result |
+| --- | --- |
+| `Mat4.look_at(eye, target, up)` | the view matrix of a camera at the point `eye` that looks at the point `target` |
+| `Mat4.perspective(fov, aspect, near, far)` | a projection that makes distant things smaller. `fov` is the vertical angle that the camera sees, in radians, and `aspect` is the width of the picture divided by its height |
+| `Mat4.orthographic(left, right, bottom, top, near, far)` | a projection that keeps the size of distant things, for 2D and user interfaces |
+| `Mat4.perspective_gl(...)` `Mat4.orthographic_gl(...)` | the same projections for OpenGL |
+
+A view matrix changes positions in the world to positions as seen from the camera, which looks along `-z`. In `look_at`, `eye` and `target` must be different points, and `up` must not be parallel to the line between them. `up` is usually `Vec3.up()`.
+
+```
+let view = Mat4.look_at(camera, player, Vec3.up())
+let projection = Mat4.perspective(60.0.to_radians(), width / height, 0.1, 1000.0)
+let clip = projection * view * position.extend(1.0)
+```
+
+`near` and `far` are distances in front of the camera. A perspective projection needs a `near` greater than 0. Nothing closer than `near` or farther than `far` is visible.
+
+### Choosing a projection
+
+A projection turns the distance from `near` to `far` into a depth. Graphics libraries expect different ranges:
+
+| Functions | Depth | Graphics libraries |
+| --- | --- | --- |
+| `perspective` `orthographic` | from 0 to 1 | Direct3D, Vulkan, Metal, WebGPU |
+| `perspective_gl` `orthographic_gl` | from -1 to 1 | OpenGL, and libraries that use it, such as raylib |
+
+The wrong range does not cause an error. Things near the camera can disappear, or the depth is less precise.
+
+In the result of every projection, y points up. Vulkan expects it to point down, so a Vulkan program must also turn the picture over, for example with a viewport of negative height.
+
 ## Rationale
 
 ### One generic type for each size
@@ -358,3 +392,7 @@ A matrix of zeros moves every point to the origin, so an object with a forgotten
 OpenGL, Godot, and the usual cameras of raylib have the same axes, so positions and cameras need no conversion between them. x points right and y points up, as on paper. Models in the glTF format are right-handed too, so they are never mirrored.
 
 The cost is that forward is negative, and that glTF models face backward until they are turned. With `+z` as forward, one of two other problems would appear. If x still pointed right, the axes would be left-handed, and every glTF model would have to be mirrored. If the axes stayed right-handed, x would point left.
+
+### Two names for each projection
+
+A wrong depth range is hard to notice, so the name of the function shows which one it uses. Most graphics libraries use the range from 0 to 1, so it has the shorter name. The cost is that a program for OpenGL can use the shorter name by mistake.
