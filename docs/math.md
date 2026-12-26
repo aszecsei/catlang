@@ -33,6 +33,34 @@ let speed: Vec2f = Vec2 { x: 3.0, y: 4.0 }
 
 A vector has the same layout as a C struct with the same fields, so it can be passed to a [C function](spec.md#the-c-interface).
 
+Vectors implement these interfaces of the language:
+
+| Interface | Meaning |
+| --- | --- |
+| `Equal` | two vectors are equal if all their components are equal |
+| `Default` | `default()` is the zero vector |
+| `Display` | a vector can be printed |
+| `Hash` | only for vectors of integers, so a `Vec2i` can be a key in a [`HashMap`](std.md#hashmap) |
+
+Vectors do not implement `Comparable`, because points have no obvious order.
+
+### Creating and converting
+
+| Function | Result |
+| --- | --- |
+| `Vec2.splat(k)` | a vector with the value `k` in every component. `Vec3` and `Vec4` have the same function |
+| `v.extend(k)` | a `Vec3` made of a `Vec2` and `k`, or a `Vec4` made of a `Vec3` and `k` |
+| `v.xy()` | the first two components of a `Vec3` or a `Vec4`, as a `Vec2` |
+| `v.xyz()` | the first three components of a `Vec4`, as a `Vec3` |
+| `v.to_f32()` `v.to_f64()` | each component as an `f32` or an `f64`, which can round it |
+| `v.to_i32()` | each component as an `i32`, without its fraction |
+
+`to_i32` works like [`as! i32`](spec.md#conversions) for each component, so a component that does not fit stops the program. It rounds towards zero, which gives -0.5 and 0.5 the same result. To find the tile that contains a point, round down first:
+
+```
+let tile = (position / TILE_SIZE).floor().to_i32()
+```
+
 ### Operators
 
 Here `a` and `b` are vectors of the same type, and `k` is a number of the type of their components:
