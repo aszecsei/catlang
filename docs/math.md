@@ -370,6 +370,49 @@ The wrong range does not cause an error. Things near the camera can disappear, o
 
 In the result of every projection, y points up. Vulkan expects it to point down, so a Vulkan program must also turn the picture over, for example with a viewport of negative height.
 
+## Colors
+
+There are two types of color. `Color` is for storing and drawing, and `LinearColor` is for calculations:
+
+```
+@layout(c) struct Color { r: u8, g: u8, b: u8, a: u8 = 255 }
+@layout(c) struct LinearColor { r: f32, g: f32, b: f32, a: f32 = 1.0 }
+```
+
+The fields are red, green, blue, and alpha. An alpha of 0 is transparent, and the default is opaque.
+
+A `Color` uses sRGB, as most image files and color pickers do. sRGB uses more of its values for dark tones, so a value of 128 is much less than half as bright as 255. Calculations with such values give wrong results: a blend of two colors is usually too dark. The values of a `LinearColor` are proportional to the amount of light. They can be greater than 1, for light that is brighter than the screen can show.
+
+Both types implement `Equal` and `Display`. `Color` also implements `Hash`.
+
+| Function | Result |
+| --- | --- |
+| `color.to_linear()` | the same color as a `LinearColor` |
+| `linear.to_srgb()` | the nearest `Color`. Values below 0 become 0, and values above 1 become 255 |
+
+Alpha is not a brightness, so both functions only change its range, from 0 to 255 or from 0 to 1.
+
+### Calculating with colors
+
+Only `LinearColor` has operators. Here `a` and `b` are linear colors, and `k` is an `f32`:
+
+| Code | Result |
+| --- | --- |
+| `a + b` | adds each component |
+| `a * b` | multiplies each component, for example to apply a light or a tint |
+| `a * k` `k * a` | multiplies each component by `k` |
+| `a.lerp(b, t)` | the blend between `a` and `b`, which is `a` if `t` is 0 and `b` if `t` is 1 |
+
+```
+let paint = Color { r: 230, g: 41, b: 55 }
+let light = LinearColor { r: 1.5, g: 1.5, b: 1.2 }
+
+let lit = paint.to_linear() * light  // still opaque, because both alphas are 1
+let shown = lit.to_srgb()
+```
+
+The operators include alpha, as they include every component of a vector. `lit * 0.5` is therefore darker and also half transparent. To change only the brightness, multiply by a color with an alpha of 1, such as a light.
+
 ## Rationale
 
 ### One generic type for each size
@@ -425,3 +468,7 @@ A wrong depth range is hard to notice, so the name of the function shows which o
 ### Yaw is applied last
 
 The same three angles in another order give another rotation. With this order, yaw always turns around the vertical axis of the world, so a camera without roll stays level. Godot and Unity use the same order by default.
+
+### Two types of color
+
+Bytes in sRGB are small, and they are what files and graphics libraries use, but calculations with them are wrong. With two types, the compiler reports a calculation that mixes them up or that forgets the conversion. A single generic type could not show whether its values are linear. The cost is a conversion before and after each calculation.
