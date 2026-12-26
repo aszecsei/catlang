@@ -89,8 +89,13 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
         | Contents(e, variant, i) -> Contents(inside e, variant, i)
         | HoldsVariant(e, variant) -> HoldsVariant(inside e, variant)
         | VariantNumber e -> VariantNumber(inside e)
+        // A type argument can be `Never`, which is not part of any join.
+        | IntoJoin e when t e.Type = NeverType -> Convert(inside e)
         | IntoJoin e -> IntoJoin(inside e)
+        | HoldsType(value, target) when t target = NeverType ->
+            Sequence([ Evaluate(inside value) ], typed (BoolValue false) BoolType e.Pos)
         | HoldsType(e, target) -> HoldsType(inside e, t target)
+        | FromJoin _ when t e.Type = NeverType -> Uninitialized
         | FromJoin e -> FromJoin(inside e)
         | Follow e -> Follow(inside e)
         | Constant e -> Constant(inside e)

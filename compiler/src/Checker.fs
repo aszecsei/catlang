@@ -1641,6 +1641,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     Ordinary(withPointer ())
             | _ ->
                 match this.Find { i.Id with Args = typeArgs.Tail |> List.take i.Id.Args.Length } self |> this.MostSpecific with
+                // `Never` has no values, so only a function without a receiver could run.
+                | [] when self = NeverType ->
+                    let message = typed (StringValue $"`Never` has no function `{info.Name.Text}`") StringType pos
+                    let stop = typed (Convert(typed (Panic message) NeverType pos)) result pos
+                    Instead(typed (Sequence(List.map Evaluate args, stop)) result pos)
                 | [] -> fail pos $"{typeName self} does not implement `{i.Name.Text}`"
                 | [ { Reason = Declared(implementation, blockArgs) } ] ->
                     match implementation.Body with
@@ -2114,7 +2119,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     c.Parameters |> List.map (substitute args >> Some), Some(substitute args c.Result)
                 | _ -> parameters |> List.map (fun _ -> None), None
 
-            this.Closure scope types result e captures parameters body
+            this.Closure scope types result id e captures parameters body
         | Elided -> fail e.Pos "`...` is only allowed in documentation"
 
     /// Looks at an option or a result: the value itself, its error if it is a result, whether it has a value, and that value.
@@ -3414,7 +3419,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | _ -> fail e.Pos $"several functions `{name}` could be meant here, and the context does not select one"
 
     /// A closure. The types of its parameters and of its result are the ones that the context needs, as far as they are known.
-    member private this.Closure scope (expected: Type option list) (result: Type option) (e: Expr) (byReference: Name list) parameters body : TypedExpr =
+    /// `complete` changes the result that the body gives to the one that the closure has, if the context knows only a part.
+    member private this.Closure scope (expected: Type option list) (result: Type option) complete (e: Expr) (byReference: Name list) parameters body : TypedExpr =
         if expected.Length <> parameters.Length then
             fail e.Pos $"""this closure has {quantity parameters.Length "parameter"}, but the function that it is used for has {expected.Length}"""
 
@@ -3476,7 +3482,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | Some t -> t, check result
             | None ->
                 let _, _, _, value, returns as found = check None
-                let t = this.InferredResult "this closure" value returns
+                let t = this.InferredResult "this closure" value returns |> complete
                 t, (if returns.Length = 0 && value.Type = t then found else check (Some t))
 
         let captured = List.ofSeq closure.Captured
@@ -4001,16 +4007,34 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                 let types = parameters |> List.map ifKnown
 
+                /// A closure for a function type that gives a `Result` or an option can give just the value. If nothing
+                /// decides the type of the error, there is none.
+                let rec complete pattern t =
+                    match pattern, t with
+                    | Outcome(value, _), Outcome(t, error) -> resultOf (complete value t) error
+                    | Outcome(value, error), t ->
+                        match ifKnown error, error with
+                        | Some error, _ -> resultOf (complete value t) error
+                        | None, Parameter _ -> resultOf (complete value t) NeverType
+                        | _ -> t
+                    | Optional value, Optional t -> optionOf (complete value t)
+                    | Optional value, t -> optionOf (complete value t)
+                    | _ -> t
+
                 let value: TypedExpr =
                     match arg.Kind with
-                    | Closure(captures, own, body) -> this.Closure scope types (ifKnown result) arg captures own body
+                    | Closure(captures, own, body) -> this.Closure scope types (ifKnown result) (complete result) arg captures own body
                     | _ -> this.FunctionValue scope arg (Some types)
 
                 this.Remember scope arg value
                 this.SignatureOf value.Type
                 |> Option.iter (fun (actual, actualResult) ->
                     if actual.Length = parameters.Length then List.iter2 (learn ids found) parameters actual
-                    learn ids found result actualResult)
+                    learn ids found result actualResult
+
+                    match result, actualResult with
+                    | Outcome(_, Parameter(id, _)), Outcome(_, NeverType) when ids.Contains id -> found.TryAdd(id, NeverType) |> ignore
+                    | _ -> ())
 
                 match pattern with
                 | Parameter(id, _) -> found[id] <- value.Type

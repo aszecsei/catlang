@@ -562,7 +562,7 @@ Terminal.with(terminal => {
 })?
 ```
 
-The result is the one of the closure. Its errors are joined with `IoError`, so a single `?` handles a failure to open the terminal and a failure in the closure. As in every closure, `return` and `?` inside it leave only the closure.
+The result is the one of the closure. Its errors are joined with `IoError`, so a single `?` handles a failure to open the terminal and a failure in the closure. If nothing in the closure can fail, `IoError` is the only error. As in every closure, `return` and `?` inside it leave only the closure.
 
 `open` and `close` do the same in two steps, for a program that keeps the terminal in a variable or a struct, or that returns from the function while the terminal is open:
 

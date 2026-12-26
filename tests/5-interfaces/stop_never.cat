@@ -1,0 +1,10 @@
+import std.{print}
+
+interface Named { fn name() -> string }
+
+// `Never` can be used for every type parameter, but it has no functions.
+fn show<T: Named>() {
+    print("before")                 //> before
+    print(T.name())                 // stops: `Never` has no function `name`
+}
+fn main() { show<Never>() }

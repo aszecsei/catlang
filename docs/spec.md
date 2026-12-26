@@ -440,6 +440,8 @@ let level = match find_level(id) {
 
 A function that never returns can declare `Never` as its return type.
 
+`Never` can stand for every type parameter, whatever the requirements. It has no implementations of its own: code that needs a value of the type cannot run, and calling any other function of an interface for `Never` stops the program.
+
 ### Structs
 
 A struct is a type made up of named fields. A struct definition contains only data. Functions that belong to the type are declared separately (see [Methods](#methods)). Types share data by composition: a struct can contain other structs as fields. Types share behavior through [interfaces](#interfaces). There is no inheritance, and no struct type is a subtype of another.
@@ -846,7 +848,7 @@ match target {
 
 Arms that cover every variant of the enum cover the enum. `case w: Weapon` also covers it, and holds the whole enum value. If two enums in the join have a variant with the same name, the pattern must include the name of the enum, as in `Weapon.Sword(sharpness)`.
 
-Two joins of the same types are the same type, wherever they are written and whatever the order of the types. `A | B` and `B | A` are one type. A type that appears more than once in a join counts once, so `A | A` is the same type as `A`. This can happen when the types are type parameters.
+Two joins of the same types are the same type, wherever they are written and whatever the order of the types. `A | B` and `B | A` are one type. A type that appears more than once in a join counts once, so `A | A` is the same type as `A`. `Never` has no values and does not count, so `A | Never` is `A` too. Both can happen when the types are type parameters.
 
 A join is compared with other types by its contents. A declared `enum` is not: it is a different type from every other enum, even if the variants are the same.
 
@@ -1372,6 +1374,15 @@ button.on_click(3)  // calls the function in the field
 A call such as `button.on_click(3)` calls the value of a field if the type has no method with that name. If it has both, the call is a compile error, and `(button.on_click)(3)` calls the value of the field.
 
 A function value implements only the function type that has exactly its parameter types and return type. Automatic conversions do not apply to them.
+
+A closure gets its type from the place where it is used, so its body is checked against the return type that is needed there, like the body of a named function. If that type is a `Result` or an option, the body can give just the value, even if the type arguments are not known yet. An error type that nothing decides is `Never`, because the closure cannot fail:
+
+```
+fn retry<R, E, F: fn() -> Result<R, E>>(body: F) -> Result<R, E | TooManyTries> { ... }
+
+retry(() => load(path)?)  // E is the error type of load
+retry(() => 5)            // E is Never, so the result is a Result<i32, TooManyTries>
+```
 
 The compiler provides the implementations of function types (see [Implementations Without a Declaration](#implementations-without-a-declaration)).
 
@@ -2761,6 +2772,10 @@ A present value or a success is the ordinary case, and converting to it cannot l
 ### Inferred error types
 
 The errors that a function can return are already determined by its body, so the compiler can list them more accurately than a programmer. The cost is that a new `?` can widen the error type without a visible change to the signature. A caller that handles the errors with an exhaustive `match` then gets a compile error, which shows where the new error must be handled.
+
+### Closures that cannot fail
+
+A function that runs a closure and passes on its errors needs a type parameter for them. Without a rule for closures that cannot fail, such a function would need a second version, or the closure would have to name an error type that it does not use. `Never` already says that something does not happen, and leaving it out of joins makes the result as simple as if the closure had no error type.
 
 ### Shorthands for missing values
 

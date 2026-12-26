@@ -1,0 +1,85 @@
+import std.{List, print}
+
+struct Closed {}
+struct GameError { code: i32 }
+implement Display for Closed { fn display(self: *const Self, out: dyn Writer) { out.write("closed") } }
+implement Display for GameError { fn display(self: *const Self, out: dyn Writer) { f"error {self.code}".display(out) } }
+
+struct Door { is_open: bool }
+implement Door {
+    // The errors of the body are joined with the ones of the function.
+    fn with<R, E, F: fn(*Door) -> Result<R, E>>(is_open: bool, body: F) -> Result<R, E | Closed> {
+        if !is_open { return .Err(Closed {}) }
+        var door = Door { is_open: true }
+        defer print("shut")
+        return .Ok(body(&door)?)
+    }
+}
+
+fn risky(code: i32) -> Result<i32, GameError> {
+    if code > 0 { return .Err(GameError { code: code }) }
+    return .Ok(7)
+}
+
+// A closure that gives just a value cannot fail, so the only error is the one of `with`.
+fn simple(is_open: bool) -> Result<i32, Closed> { return .Ok(Door.with(is_open, door => 5)? + 1) }
+fn nothing() -> Result<(), Closed> { Door.with(true, door => { print(door.is_open) })? }
+fn passed_on() -> Result<i32, Closed> { Door.with(true, door => 8) }
+fn both(code: i32) -> Result<i32, GameError | Closed> { return .Ok(Door.with(true, door => risky(code)?)?) }
+
+fn describe<R: Display, E: Display, F: fn() -> Result<R, E>>(body: F) {
+    match body() {
+        case .Ok(value) => print(f"ok {value}")
+        case .Err(error) => print(f"failed: {error}")
+    }
+}
+/// Uses the error in every way that a join allows.
+@shared
+fn kind<E, F: fn() -> Result<i32, E>>(body: F) -> string {
+    let result: Result<i32, E | Closed> = if let .Ok(n) = body() { .Ok(n) } else { .Err(Closed {}) }
+    match result {
+        case .Ok(_) => "fine"
+        case .Err(error) => match error {
+            case _: Closed => "closed"
+            case _: E => "own"
+        }
+    }
+}
+fn first<T, U, F: fn(T) -> ?U>(items: []const T, f: F) -> ?U {
+    for item in items { if let found = f(item) { return found } }
+    return .None
+}
+fn or_text(value: i32 | Never) -> i32 { value }
+
+fn main() {
+    describe(() => simple(true))
+    //> shut
+    //> ok 6
+    describe(() => simple(false))                 //> failed: closed
+    _ = nothing()
+    //> true
+    //> shut
+    describe(passed_on)
+    //> shut
+    //> ok 8
+    describe(() => both(0))
+    //> shut
+    //> ok 7
+    describe(() => both(3))
+    //> shut
+    //> failed: error 3
+
+    describe(() => 1)                             //> ok 1
+    describe(() => "text")                        //> ok text
+    describe(() => risky(2))                      //> failed: error 2
+    print(kind(() => 1))                          //> fine
+    print(kind(() => risky(1)))                   //> closed
+
+    // A value converts to an option in the same way.
+    print(first([1, 2], x => x * 10)!)            //> 10
+    print(first(["a", "2"], s => i32.parse(s))!)   //> 2
+    print(first(["a", "2"], s => i32.parse(s)? + 1)!)   //> 3
+
+    // `Never` has no values, so it adds nothing to a join.
+    print(or_text(4))                             //> 4
+}

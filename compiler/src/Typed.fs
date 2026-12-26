@@ -183,10 +183,13 @@ let joinOf types =
         |> List.collect (function
             | JoinOf types -> types
             | t -> [ withoutConst t ])
+        // It has no values, so it adds nothing.
+        |> List.filter ((<>) NeverType)
         |> List.distinct
         |> List.sortBy (fun t -> typeName t, t)
 
     match types with
+    | [] -> NeverType
     | [ t ] -> t
     | _ -> JoinOf types
 
