@@ -699,7 +699,51 @@ while let event = terminal.read_event()? {
 
 `Resized` does not contain the new size, which `size` gives. Several changes that follow each other can arrive as one event.
 
-`read_key` and `try_read_key` skip these events. Later versions can add other events, such as the mouse. A `match` with an arm for every event, as above, is then a compile error that shows where the new event is missing. One that handles only some events and has a `default` arm is not affected.
+`read_key` and `try_read_key` skip these events. Later versions can add other events, such as [the mouse](#the-mouse). A `match` with an arm for every event, as above, is then a compile error that shows where the new event is missing. One that handles only some events and has a `default` arm is not affected.
+
+#### The mouse
+
+This section is a design, and is not implemented yet. How a program asks for these events is still open.
+
+```
+enum TerminalEvent { Key(KeyEvent), Mouse(MouseEvent), Resized }
+
+struct MouseEvent {
+    kind: MouseKind
+    column: usize, row: usize
+    ctrl: bool = false, alt: bool = false, shift: bool = false
+}
+
+enum MouseKind {
+    Pressed(MouseButton)
+    Released(MouseButton)
+    Moved(?MouseButton)  // the button that is held
+    Scrolled(ScrollDirection)
+}
+
+enum MouseButton { Left, Middle, Right, Back, Forward }
+enum ScrollDirection { Up, Down, Left, Right }
+
+implement Equal for MouseEvent
+implement Equal for MouseKind
+implement Equal for MouseButton
+implement Equal for ScrollDirection
+```
+
+The column and the row are those of the character under the mouse, counted as in [`move_to`](#drawing). A pattern names only what matters:
+
+```
+match event {
+    case .Mouse(MouseEvent { kind: .Pressed(.Left), column, row }) => select(column, row)
+    case .Mouse(MouseEvent { kind: .Moved(.Some(.Left)), column, row }) => drag_to(column, row)
+    case .Mouse(MouseEvent { kind: .Scrolled(.Up) }) => { top -= 3 }
+    default => {}
+}
+```
+
+Terminals do not report double clicks. A program that needs them measures the time between two clicks. Many terminals keep some combinations for themselves, such as Shift with a button to select text, so a program should not depend on them.
+
+A program does not get these events unless it asks for them, because the user cannot select text as usual while it does.
 
 ### Drawing
 
