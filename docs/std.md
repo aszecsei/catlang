@@ -558,7 +558,7 @@ While a terminal is open, its settings are different: each key arrives at once, 
 
 ```
 Terminal.with(terminal => {
-    while let key = terminal.read_key()? { menu.handle(key) }
+    while let press = terminal.read_key()? { menu.handle(press) }
 })?
 ```
 
@@ -580,21 +580,30 @@ The settings belong to the terminal and not to the program, so they would stay c
 ### Reading keys
 
 ```
-enum Key { Char(char), Enter, Escape, Backspace, Tab, Up, Down, Left, Right }
+struct KeyPress { key: Key, ctrl: bool = false, alt: bool = false, shift: bool = false, super: bool = false }
+
+enum Key {
+    Char(char)
+    Enter, Escape, Backspace, Tab
+    Up, Down, Left, Right
+    Home, End, PageUp, PageDown, Insert, Delete
+    Function(u8)  // F1 is Function(1)
+}
+
+implement Equal for KeyPress
+implement Equal for Key
 
 implement Terminal {
-    fn read_key(self: *Self) -> Result<?Key, IoError>
-    fn try_read_key(self: *Self) -> Result<?Key, IoError>
+    fn read_key(self: *Self) -> Result<?KeyPress, IoError>
+    fn try_read_key(self: *Self) -> Result<?KeyPress, IoError>
 }
 ```
 
-The list of keys is not complete yet.
-
-`read_key` waits for the next key. As in `read_line` and `read_char`, `.None` is the end of the input:
+`read_key` waits for the next key. As in `read_line` and `read_char`, `.None` is the end of the input. A program that does not need Ctrl, Alt, and Shift looks only at the key:
 
 ```
-while let key = terminal.read_key()? {
-    match key {
+while let press = terminal.read_key()? {
+    match press.key {
         case .Up => { selected -= 1 }
         case .Down => { selected += 1 }
         case .Enter => { break }
@@ -603,15 +612,42 @@ while let key = terminal.read_key()? {
 }
 ```
 
+A pattern names only the fields that matter:
+
+```
+match press {
+    case KeyPress { key: .Char('s'), ctrl: true } => { save() }
+    case KeyPress { key: .Left, ctrl: true } => { previous_word() }
+    case KeyPress { key: .Left } => { previous_character() }
+    case KeyPress { key: .Char(c), ctrl: false, alt: false, super: false } => { insert(c) }
+    default => {}
+}
+```
+
 `try_read_key` does not wait, and `.None` means that no key is waiting. A game can handle every key that has arrived, and then continue:
 
 ```
-while let key = terminal.try_read_key()? { snake.turn(key) }
+while let press = terminal.try_read_key()? { snake.turn(press.key) }
 ```
 
 At the end of the input, `try_read_key` fails with `IoError.InputEnded`. A game whose terminal was closed therefore stops, instead of running forever without a player.
 
-Most terminals report only that a key was pressed, and not that it was released. While a key is held, they report it again and again. A program can therefore not ask whether a key is down, as it can with a library for windows.
+#### Characters
+
+Without Ctrl, Alt, and Super, a `Char` is the character that the user typed. Shift is part of it, so Shift+A is `Char('A')`, and `shift` is `false`.
+
+With one of these keys, a `Char` is the character that the key has without Shift, and `shift` tells whether Shift was held. Ctrl+S is `Char('s')` with `ctrl`, and Ctrl+Shift+S also has `shift`.
+
+`super` is the Windows key, or the Command key of a Mac. The keys of a number pad are the same as the other keys with their meaning.
+
+#### What terminals report
+
+Many terminals cannot report every combination. The library uses the [keyboard protocol of kitty](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) in a terminal that supports it, without any work in the program. In other terminals, some information is missing:
+
+- Some combinations arrive as a different key. Ctrl+I is Tab, and Ctrl+M is Enter.
+- Some keys that are held are not reported. Ctrl+Shift+S is often just Ctrl+S, and Super is usually missing.
+
+A program that should work in every terminal therefore offers another key for such a combination. Keys that the library does not know are left out.
 
 ## Numbers
 
