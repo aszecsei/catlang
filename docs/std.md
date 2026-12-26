@@ -763,6 +763,28 @@ The mouse is best as a convenience, next to keys that can do everything importan
 - Some terminals have no mouse support, and `report_mouse` cannot tell, because a terminal does not always say so.
 - Over a slow connection, the code for a mouse event can arrive in parts. The library then does not recognize it, and the rest of it can appear as typed characters.
 
+#### Pasted text
+
+This section is a design, and is not implemented yet. How a program asks for these events is still open.
+
+```
+enum TerminalEvent { Key(KeyEvent), Mouse(MouseEvent), Paste(string), Resized }
+```
+
+Without this event, pasted text arrives as single keys, and a line break in it looks like Enter. `Paste` contains the whole text, so a program can tell it from typed keys:
+
+```
+match event {
+    case .Paste(text) => document.insert(cursor, text)
+    case .Key(key) => { handle(key) }
+    default => {}
+}
+```
+
+The text belongs to the terminal, and is valid until the next call that reads an event or closes the terminal. A program that needs it for longer makes a copy. Nothing has to be freed, so a program can ignore the event.
+
+Every line break in the text is a single `'\n'`, and bytes that are not valid text become `'\u{FFFD}'`. The event arrives when the text is complete.
+
 ### Drawing
 
 ```
