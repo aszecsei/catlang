@@ -1,0 +1,83 @@
+// The parts of a path. These functions only work with the text, and never look at the disk.
+
+import platform.{WINDOWS}
+import text
+
+private let SLASH: u8 = 47
+private let BACKSLASH: u8 = 92
+private let COLON: u8 = 58
+private let DOT: u8 = 46
+
+private fn is_separator(b: u8) -> bool { b == SLASH || WINDOWS && b == BACKSLASH }
+private fn part(bytes: []const u8) -> string { string.from_utf8(bytes) ?? "" }
+
+/// The length of the part that no `parent_folder` can remove: `/`, or on Windows also `C:\`, `C:`, and `\\server\share\`.
+private fn root_length(bytes: []const u8) -> usize {
+    if bytes.len() == 0 { return 0 }
+    if WINDOWS {
+        if bytes.len() >= 2 && bytes[1] == COLON { return if bytes.len() > 2 && is_separator(bytes[2]) { 3 } else { 2 } }
+        if bytes.len() >= 2 && is_separator(bytes[0]) && is_separator(bytes[1]) {
+            var i: usize = 2
+            for _ in 0..2 {
+                while i < bytes.len() && !is_separator(bytes[i]) { i += 1 }
+                if i < bytes.len() { i += 1 }
+            }
+            return i
+        }
+    }
+    if is_separator(bytes[0]) { 1 } else { 0 }
+}
+
+/// The path without separators at its end, and the start of its last name.
+private fn last_name(path: string) -> ([]const u8, usize) {
+    let bytes = path.bytes()
+    let root = root_length(bytes)
+    var end = bytes.len()
+    while end > root && is_separator(bytes[end - 1]) { end -= 1 }
+    var start = end
+    while start > root && !is_separator(bytes[start - 1]) { start -= 1 }
+    (bytes[..end], start)
+}
+
+/// Where the extension of a name starts. A dot at the start of a name, as in `.gitignore`, does not start one.
+private fn extension_start(name: []const u8) -> usize {
+    var i = name.len()
+    while i > 1 {
+        i -= 1
+        if name[i] == DOT { return if part(name) == ".." { name.len() } else { i } }
+    }
+    name.len()
+}
+
+fn file_name(path: string) -> string {
+    let (bytes, start) = last_name(path)
+    part(bytes[start..])
+}
+fn file_stem(path: string) -> string {
+    let name = file_name(path).bytes()
+    part(name[..extension_start(name)])
+}
+fn file_extension(path: string) -> string {
+    let name = file_name(path).bytes()
+    part(name[extension_start(name)..])
+}
+
+fn parent_folder(path: string) -> string {
+    let (bytes, start) = last_name(path)
+    if start == bytes.len() { return "" }
+    let root = root_length(bytes)
+    var end = start
+    while end > root && is_separator(bytes[end - 1]) { end -= 1 }
+    part(bytes[..end])
+}
+
+fn is_full_path(path: string) -> bool { root_length(path.bytes()) >= if WINDOWS { usize(3) } else { usize(1) } }
+
+fn join_paths(folder: string, path: string, a: dyn Allocator = default()) -> string {
+    let start = folder.bytes()
+    if start.len() == 0 || root_length(path.bytes()) > 0 { return path.to_string(a) }
+    let last = start[start.len() - 1]
+    let is_drive = WINDOWS && start.len() == 2 && last == COLON
+    let separator = if is_separator(last) || is_drive || path == "" { "" } else if WINDOWS { "\\" } else { "/" }
+    f"{folder}{separator}{path}".to_string(a)
+}

@@ -1,0 +1,93 @@
+// The program starts itself.
+import std.{
+    IoError, StringBuilder, args, exit, full_path, print, print_error, program_path, read_input, read_process, run_process,
+    temp_folder
+}
+
+let a: dyn Allocator = default()
+
+fn child(kind: string) -> Result<(), IoError> {
+    if kind == "words" {
+        for word in args() { print(f"<{word}>") }
+        exit(7)
+    }
+    if kind == "much" {
+        // More than fits into a pipe, in both of them.
+        for _ in 0..20000 {
+            print("0123456789")
+            print_error("abcdefghi")
+        }
+    }
+    if kind == "input" {
+        let input = read_input()?
+        print(input.len())
+        a.free_slice(input)
+    }
+    if kind == "folder" {
+        let folder = full_path(".")?
+        print(folder)
+        a.free_slice(folder.bytes())
+    }
+    if kind == "stop" { panic("stopped here") }
+}
+
+fn main() -> Result<(), IoError> {
+    var arguments = args()
+    if let kind = arguments.next() { return child(kind) }
+    let me = program_path()
+
+    let words = ["words", "", "two words", "a\"b", "back\\", "sp ace\\", "\\\"", "caf\u{E9}", "%PATH%", "$HOME", "a&b|c", "*"]
+    print("before")                                //> before
+    print(run_process(me, words[..])?)
+    //> <words>
+    //> <>
+    //> <two words>
+    //> <a"b>
+    //> <back\>
+    //> <sp ace\>
+    //> <\">
+    //> <café>
+    //> <%PATH%>
+    //> <$HOME>
+    //> <a&b|c>
+    //> <*>
+    //> 7
+
+    var much = read_process(me, ["much"])?
+    print(much.exit_code)                          //> 0
+    var lines = 0
+    for b in much.output { if b == 10 { lines += 1 } }
+    for b in much.errors { if b == 10 { lines += 1 } }
+    print(lines)                                   //> 40000
+    much.free()
+
+    var input = read_process(me, ["input"])?
+    print((string.from_utf8(input.output) ?? "").trim())  //> 0
+    input.free()
+
+    let temp = temp_folder()?
+    defer a.free_slice(temp.bytes())
+    var here = read_process(me, ["folder"])?
+    var there = read_process(me, ["folder"], temp)?
+    print(here.output == there.output)             //> false
+    here.free()
+    there.free()
+
+    var stopped = read_process(me, ["stop"])?
+    print(f"{stopped.exit_code} {stopped.errors.len() > 0}")  //> 2 true
+    stopped.free()
+
+    match run_process("catlang-no-such-program", []) {
+        case .Ok(_) => print("found")
+        case .Err(e) => print(e)                   //> the file does not exist
+    }
+    match run_process(me, ["words"], "no-such-folder") {
+        case .Ok(_) => print("started")
+        case .Err(e) => print(e)                   //> the file does not exist
+    }
+    match run_process(me, ["a\u{0}b"]) {
+        case .Ok(_) => print("started")
+        case .Err(.Other(_)) => print("not allowed")  //> not allowed
+        case .Err(e) => print(e)
+    }
+}

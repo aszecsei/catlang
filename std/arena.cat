@@ -23,3 +23,78 @@ implement Allocator for Arena {
     }
     fn free_bytes(self: *Self, ptr: *u8, size: usize) {}
 }
+
+private struct ArenaBlock { memory: []u8, next: ?*ArenaBlock }
+
+struct GrowingArena {
+    private first: ?*ArenaBlock
+    private current: ?*ArenaBlock
+    private used: usize  // in the current block. The blocks after it are empty
+    private block_size: usize
+    private backing: dyn Allocator
+}
+
+implement GrowingArena {
+    fn init(block_size: usize = 65536, backing: dyn Allocator = default()) -> GrowingArena {
+        GrowingArena { first: .None, current: .None, used: 0, block_size, backing }
+    }
+    fn reset(self: *Self) {
+        self.current = self.first
+        self.used = 0
+    }
+    fn free_all(self: *Self) {
+        var next = self.first
+        while let block = next {
+            next = block.next
+            self.backing.free_slice(block.memory)
+            self.backing.free(block)
+        }
+        self.first = .None
+        self.reset()
+    }
+
+    /// Adds a block after the current one, and makes it the current one.
+    private fn add_block(self: *Self, size: usize) -> Result<(), OutOfMemory> {
+        let memory = self.backing.try_create_slice_uninit<u8>(size)?
+        errdefer self.backing.free_slice(memory)
+        let block = self.backing.try_create(ArenaBlock { memory, next: .None })?
+        if let current = self.current {
+            block.next = current.next
+            current.next = block
+        } else {
+            self.first = block
+        }
+        self.current = block
+        self.used = 0
+    }
+}
+implement Allocator for GrowingArena {
+    fn alloc(self: *Self, size: usize, align: usize) -> ?*u8 {
+        while let block = self.current {
+            let address = block.memory.ptr().address() + self.used
+            let padding = (align - address % align) % align
+            let available = block.memory.len() - self.used
+            if padding <= available && size <= available - padding {
+                let place = self.used + padding
+                self.used = place + size
+                return block.memory.ptr().offset(place)
+            }
+            // After `reset`, there can be blocks that are free again.
+            let next = block.next
+            if let _ = next {
+                self.current = next
+                self.used = 0
+            } else {
+                break
+            }
+        }
+        // The padding is less than `align`, so the second attempt always finds enough space.
+        if size > ~usize(0) - align { return .None }
+        let needed = size + align
+        match self.add_block(if needed > self.block_size { needed } else { self.block_size }) {
+            case .Ok(_) => self.alloc(size, align)
+            case .Err(_) => .None
+        }
+    }
+    fn free_bytes(self: *Self, ptr: *u8, size: usize) {}
+}

@@ -1,0 +1,159 @@
+// Folders, and files as a whole. system.cat reads and writes the contents of files.
+
+import list.{List}
+import paths.{parent_folder}
+import sorting
+import system.{IoError}
+import text
+import text.{StringBuilder}
+
+@link("cat_system")
+extern "C" {
+    private fn cat_sys_error_kind(code: i32) -> i32
+    private fn cat_sys_path_kind(path: *const u8) -> i32
+    private fn cat_sys_create_folder(path: *const u8) -> i32
+    private fn cat_sys_delete_file(path: *const u8) -> i32
+    private fn cat_sys_delete_folder(path: *const u8) -> i32
+    private fn cat_sys_read_folder(path: *const u8, entries: *?*u8, length: *usize) -> i32
+    private fn cat_sys_full_path(path: *const u8, result: *?*u8) -> i32
+    private fn cat_sys_temp_folder(result: *?*u8) -> i32
+    private fn cat_sys_variable(name: *const u8, result: *?*u8) -> i32
+    private fn cat_sys_free(memory: ?*u8)
+}
+
+private let FILE: i32 = 1
+private let FOLDER: i32 = 2
+private let INVALID: i32 = 22  // EINVAL has this number on every system
+
+private fn check_io(code: i32) -> Result<(), IoError> {
+    if code == 0 { return .Ok(()) }
+    match cat_sys_error_kind(code) {
+        case 1 => .Err(.NotFound)
+        case 2 => .Err(.AccessDenied)
+        default => .Err(.Other(code))
+    }
+}
+
+/// Calls a C function with a text. C would ignore everything after a zero byte, and so use a different file.
+private fn with_c_text<F: fn(*const u8) -> i32>(text: string, action: F) -> Result<(), IoError> {
+    for b in text.bytes() {
+        if b == 0 { return .Err(.Other(INVALID)) }
+    }
+    let heap: dyn Allocator = default()
+    let copy = text.to_c_string(heap)
+    defer heap.free_slice(copy)
+    check_io(action(copy.ptr()))
+}
+
+/// Copies text from the system, which does not always contain valid UTF-8.
+private fn copy_text(bytes: []const u8, a: dyn Allocator) -> string {
+    if let text = string.from_utf8(bytes) { return text.to_string(a) }
+    var fixed = StringBuilder.init()
+    defer fixed.free()
+    var i: usize = 0
+    while i < bytes.len() {
+        var size: usize = 1
+        while size <= 4 && i + size <= bytes.len() {
+            if let c = string.from_utf8(bytes[i..i + size]) {
+                fixed.write(c)
+                break
+            }
+            size += 1
+        }
+        if size > 4 || i + size > bytes.len() {
+            fixed.write("\u{FFFD}")
+            size = 1
+        }
+        i += size
+    }
+    fixed.text().to_string(a)
+}
+
+/// Copies a text that ends with a zero byte, and frees it.
+private fn take_text(memory: *u8, a: dyn Allocator) -> string {
+    defer cat_sys_free(memory)
+    var length: usize = 0
+    while *memory.offset(length) != 0 { length += 1 }
+    copy_text(slice_from(memory, length), a)
+}
+
+private fn path_kind(path: string) -> i32 {
+    var kind: i32 = 0
+    _ = with_c_text(path, [&kind] p => { kind = cat_sys_path_kind(p); 0 })
+    kind
+}
+
+fn file_exists(path: string) -> bool { path_kind(path) == FILE }
+fn folder_exists(path: string) -> bool { path_kind(path) == FOLDER }
+
+fn delete_file(path: string) -> Result<(), IoError> { with_c_text(path, p => cat_sys_delete_file(p)) }
+fn delete_folder(path: string) -> Result<(), IoError> { with_c_text(path, p => cat_sys_delete_folder(p)) }
+
+fn create_folder(path: string) -> Result<(), IoError> {
+    if folder_exists(path) { return .Ok(()) }
+    let parent = parent_folder(path)
+    if parent != "" { create_folder(parent)? }
+    let result = with_c_text(path, p => cat_sys_create_folder(p))
+    // Another program can have created it in the meantime.
+    if folder_exists(path) { return .Ok(()) }
+    result
+}
+
+struct FolderEntry {
+    name: string
+    is_folder: bool
+    is_link: bool
+}
+struct FolderEntries { private entries: List<FolderEntry>, private allocator: dyn Allocator }
+
+implement FolderEntries {
+    fn free(self: *Self) {
+        for entry in self.entries { self.allocator.free_slice(entry.name.bytes()) }
+        self.entries.free()
+    }
+    fn items(self: *const Self) -> []const FolderEntry { self.entries.items() }
+}
+
+fn read_folder(path: string, a: dyn Allocator = default()) -> Result<FolderEntries, IoError> {
+    var memory: ?*u8 = .None
+    var length: usize = 0
+    with_c_text(path, [&memory, &length] p => cat_sys_read_folder(p, &memory, &length))?
+    defer cat_sys_free(memory)
+
+    var result = FolderEntries { entries: List.init(a), allocator: a }
+    if let start = memory {
+        // Each entry is a byte with two flags, and a name that ends with a zero byte.
+        let bytes: []const u8 = slice_from(start, length)
+        var i: usize = 0
+        while i < length {
+            let flags = bytes[i]
+            let name = i + 1
+            i = name
+            while bytes[i] != 0 { i += 1 }
+            result.entries.push(FolderEntry {
+                name: copy_text(bytes[name..i], a), is_folder: flags & 1 != 0, is_link: flags & 2 != 0
+            })
+            i += 1
+        }
+    }
+    result.entries.items().sort_by(entry => entry.name)
+    result
+}
+
+fn full_path(path: string, a: dyn Allocator = default()) -> Result<string, IoError> {
+    var memory: ?*u8 = .None
+    with_c_text(path, [&memory] p => cat_sys_full_path(p, &memory))?
+    take_text(memory!, a)
+}
+
+fn temp_folder(a: dyn Allocator = default()) -> Result<string, IoError> {
+    var memory: ?*u8 = .None
+    check_io(cat_sys_temp_folder(&memory))?
+    take_text(memory!, a)
+}
+
+fn environment_variable(name: string, a: dyn Allocator = default()) -> ?string {
+    var memory: ?*u8 = .None
+    _ = with_c_text(name, [&memory] n => cat_sys_variable(n, &memory))
+    take_text(memory?, a)
+}

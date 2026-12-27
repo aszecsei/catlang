@@ -1,0 +1,66 @@
+import std.{file_extension, file_name, file_stem, is_full_path, join_paths, parent_folder, print}
+import std.platform.{WINDOWS}
+
+fn show(path: string) {
+    print(f"[{parent_folder(path)}] [{file_name(path)}] [{file_stem(path)}] [{file_extension(path)}] {is_full_path(path)}")
+}
+
+fn show_joined(folder: string, path: string, wanted: string) {
+    let a: dyn Allocator = default()
+    let joined = join_paths(folder, path)
+    defer a.free_slice(joined.bytes())
+    if joined != wanted { print(f"{folder} and {path} gave {joined}") }
+}
+
+// The result on Windows and on other systems.
+fn check(found: string, on_windows: string, elsewhere: string) {
+    let wanted = if WINDOWS { on_windows } else { elsewhere }
+    if found != wanted { print(f"{found} instead of {wanted}") }
+}
+
+fn main() {
+    show("")                       //> [] [] [] [] false
+    show("game.cat")               //> [] [game.cat] [game] [.cat] false
+    show("src/game.linux.cat")     //> [src] [game.linux.cat] [game.linux] [.cat] false
+    show("a//b///")                //> [a] [b] [b] [] false
+    show("caf\u{E9}/.gitignore")   //> [café] [.gitignore] [.gitignore] [] false
+    show("a/..")                   //> [a] [..] [..] [] false
+    show("a.b/c")                  //> [a.b] [c] [c] [] false
+    show("end.")                   //> [] [end.] [end] [.] false
+
+    show_joined("a", "b", if WINDOWS { "a\\b" } else { "a/b" })
+    show_joined("a/", "b", "a/b")
+    show_joined("", "b", "b")
+    show_joined("a", "", "a")
+    show_joined("a", "/b", "/b")
+
+    check(parent_folder("/a"), "/", "/")
+    check(parent_folder("/"), "", "")
+    check(file_name("a\\b"), "b", "a\\b")
+    check(parent_folder("C:\\a"), "C:\\", "")
+    check(parent_folder("C:\\"), "", "")
+    check(parent_folder("C:a"), "C:", "")
+    check(parent_folder("\\\\server\\share\\a"), "\\\\server\\share\\", "")
+    check(parent_folder("\\\\server\\share\\"), "", "")
+    check(f"{is_full_path("/a")} {is_full_path("C:\\a")} {is_full_path("C:a")}".to_text(), "false true false", "true false false")
+    if WINDOWS {
+        show_joined("C:", "a", "C:a")
+        show_joined("a", "D:\\b", "D:\\b")
+    }
+    print("done")                  //> done
+}
+
+global var texts: [64]u8 = default()
+struct Fixed { used: usize }
+implement Writer for Fixed {
+    fn write(self: *Self, text: string) {
+        for b in text.bytes() { texts[self.used] = b; self.used += 1 }
+    }
+}
+implement<T: Display> T {
+    fn to_text(self: *const Self) -> string {
+        var out = Fixed { used: 0 }
+        self.display(&out)
+        string.from_utf8(texts[..out.used]) ?? ""
+    }
+}

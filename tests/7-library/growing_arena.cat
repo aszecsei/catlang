@@ -1,0 +1,68 @@
+import std.{Arena, GrowingArena, HashMap, List, print}
+
+@align(64)
+struct Wide { x: u8 }
+struct Node { value: i32, next: ?*Node }
+
+fn main() {
+    var arena = GrowingArena.init(256)
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+
+    // Nothing moves when the arena grows.
+    var first: ?*Node = .None
+    for i in 0..1000 { first = a.create(Node { value: i, next: first }) }
+    var total = 0
+    var count = 0
+    var next = first
+    while let node = next {
+        total += node.value
+        count += 1
+        next = node.next
+    }
+    print(f"{count} {total}")                         //> 1000 499500
+
+    for _ in 0..5 {
+        _ = a.create(u8(1))
+        if a.create(Wide { x: 2 }).address() % 64 != 0 { print("not aligned") }
+    }
+
+    // More than a block, and then something small again.
+    let large = a.create_slice(5000, u8(7))
+    let small = a.create(u8(3))
+    large[4999] = 9
+    print(f"{large[0]} {large[4999]} {*small}")       //> 7 9 3
+
+    match a.try_create_slice_uninit<u8>(~usize(0)) {
+        case .Ok(_) => print("too much")
+        case .Err(e) => print(e)                      //> out of memory
+    }
+
+    // The same memory is used again.
+    arena.reset()
+    let start = a.create(u8(1))
+    arena.reset()
+    print(a.create(u8(1)).address() == start.address())  //> true
+    var map = HashMap<i32, i32>.init(&arena)
+    for i in 0..500 { map[i] = i * 2 }
+    print(map[499] ?? 0)                              //> 998
+
+    // It can be used again after `free_all`.
+    arena.free_all()
+    print(*a.create(5))                               //> 5
+
+    // After `reset`, an arena does not need more memory for the same work.
+    var backing = Arena.init(4096)
+    defer backing.free_all()
+    var limited = GrowingArena.init(512, &backing)
+    let b: dyn Allocator = &limited
+    for _ in 0..100 {
+        for _ in 0..20 { _ = b.create_slice(100, u8(0)) }
+        limited.reset()
+    }
+    match b.try_create_slice(10000, u8(0)) {
+        case .Ok(_) => print("too much")
+        case .Err(e) => print(e)                      //> out of memory
+    }
+    print(*b.create(6))                               //> 6
+}

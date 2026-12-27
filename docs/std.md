@@ -12,9 +12,9 @@ The library covers what programs of any kind need:
 | --- | --- |
 | Iterators | functions for every iterator |
 | Collections | `List`, a hash map, a hash set |
-| Memory | `Arena`, `Pool` |
+| Memory | `Arena`, `GrowingArena`, `Pool` |
 | Text | parsing, splitting, and `StringBuilder` |
-| System | files, printing, reading input, command-line arguments, time, the platform |
+| System | files, folders, paths, other programs, printing, reading input, command-line arguments, environment variables, time, the platform |
 | Terminal | reading single keys without waiting for Enter, and drawing on the whole screen |
 | Threads | threads and locks |
 | Numbers | math functions, random numbers, secure random numbers, `OrderedFloat` |
@@ -262,6 +262,29 @@ implement Allocator for Arena {
 
 `free_bytes` does nothing. `reset` makes the whole block available again, and `free_all` returns the block to the backing allocator. An arena does not grow: when it is full, `alloc` returns `.None`.
 
+### GrowingArena
+
+A `GrowingArena` is an arena for work whose size is not known in advance, such as reading a level or compiling a program. When its block is full, it takes another one from the backing allocator.
+
+```
+struct GrowingArena { ... }
+
+implement GrowingArena {
+    fn init(block_size: usize = 65536, backing: dyn Allocator = default()) -> GrowingArena
+    fn reset(self: *Self)
+    fn free_all(self: *Self)
+}
+
+implement Allocator for GrowingArena {
+    fn alloc(self: *Self, size: usize, align: usize) -> ?*u8
+    fn free_bytes(self: *Self, ptr: *u8, size: usize)
+}
+```
+
+Values never move when the arena grows, so pointers to them stay valid. A value that is larger than `block_size` gets a block of its own size. `init` does not allocate.
+
+`free_bytes` does nothing. `reset` makes all memory available again and keeps the blocks, so repeating the same work needs no more memory. `free_all` returns the blocks to the backing allocator, and the arena can be used again afterwards. `alloc` returns `.None` only if the backing allocator has no memory left.
+
 ### Pool
 
 A `Pool<T>` holds objects of one type that are added and removed often, such as enemies or bullets. Other code refers to an object by a `Handle<T>`, and the pool can tell whether that object still exists.
@@ -406,6 +429,79 @@ fn write_file(path: string, bytes: []const u8) -> Result<(), IoError>
 
 Only the [terminal](#terminal) reports `NotATerminal` and `InputEnded`. `Other` carries the error code of the operating system. The caller frees the result of `read_file` with `free_slice`.
 
+```
+fn file_exists(path: string) -> bool
+fn folder_exists(path: string) -> bool
+fn delete_file(path: string) -> Result<(), IoError>
+fn create_folder(path: string) -> Result<(), IoError>
+fn delete_folder(path: string) -> Result<(), IoError>
+```
+
+`file_exists` is false for a folder, and `folder_exists` is false for a file. Both follow links, and are also false if the program cannot find out. A file can disappear right after the question, so a program that wants to read a file opens it and handles `NotFound`.
+
+`create_folder` also creates the folders around it, and does nothing if the folder exists. `delete_folder` deletes only an empty folder, so that a wrong path cannot delete much.
+
+### Folders
+
+```
+struct FolderEntry {
+    name: string
+    is_folder: bool
+    is_link: bool
+}
+struct FolderEntries { ... }
+
+implement FolderEntries {
+    fn free(self: *Self)
+    fn items(self: *const Self) -> []const FolderEntry
+}
+
+fn read_folder(path: string, a: dyn Allocator = default()) -> Result<FolderEntries, IoError>
+```
+
+`read_folder` gives the files and folders that are directly in a folder. They are sorted by the bytes of their names, so the order is the same on every computer:
+
+```
+var entries = read_folder("levels")?
+defer entries.free()
+
+for entry in entries.items() {
+    if file_extension(entry.name) == ".level" { print(entry.name) }
+}
+```
+
+`name` is only the name, without the folder. The names dangle after `free`. `is_folder` is also true for a link to a folder. A program that goes through folders inside folders should skip links, because a link can lead back to a folder around it.
+
+A `string` holds only valid Unicode, so invalid parts of a name are replaced with `U+FFFD`. Such a file cannot be opened by this name.
+
+### Paths
+
+```
+fn file_name(path: string) -> string
+fn file_stem(path: string) -> string
+fn file_extension(path: string) -> string
+fn parent_folder(path: string) -> string
+fn is_full_path(path: string) -> bool
+
+fn join_paths(folder: string, path: string, a: dyn Allocator = default()) -> string
+fn full_path(path: string, a: dyn Allocator = default()) -> Result<string, IoError>
+fn temp_folder(a: dyn Allocator = default()) -> Result<string, IoError>
+```
+
+A path is an ordinary `string`. The first four functions give parts of it, which dangle when the path is freed:
+
+| Path | `parent_folder` | `file_name` | `file_stem` | `file_extension` |
+| --- | --- | --- | --- | --- |
+| `src/game.linux.cat` | `src` | `game.linux.cat` | `game.linux` | `.cat` |
+| `src/enemies/` | `src` | `enemies` | `enemies` | |
+| `.gitignore` | | `.gitignore` | `.gitignore` | |
+
+`/` separates names on every platform, and `\` also does on Windows.
+
+`join_paths` puts a separator between the two parts where one is needed. If `path` is a full path, the result is `path`. `full_path` starts at the current folder and removes `.` and `..`, without following links. The file does not have to exist. `full_path(".")` is the current folder. `temp_folder` is the folder of the system for files that are needed only for a short time.
+
+The caller frees the text of these three functions with `free_slice(path.bytes())`.
+
 ## System
 
 ### Printing
@@ -460,6 +556,50 @@ fn program_path() -> string
 ```
 
 `args` does not include the path of the program. The strings stay valid until the program ends.
+
+### Environment variables
+
+```
+fn environment_variable(name: string, a: dyn Allocator = default()) -> ?string
+```
+
+The result is `.None` if there is no variable with this name. The caller frees `text.bytes()`.
+
+### Other programs
+
+```
+struct ProcessOutput {
+    exit_code: i32
+    output: []u8
+    errors: []u8
+    ...
+}
+implement ProcessOutput { fn free(self: *Self) }
+
+fn run_process(program: string, arguments: []const string, folder: string = "") -> Result<i32, IoError>
+fn read_process(
+    program: string, arguments: []const string, folder: string = "", a: dyn Allocator = default()
+) -> Result<ProcessOutput, IoError>
+
+fn exit(code: i32) -> Never
+```
+
+Both functions start a program and wait until it ends. With `run_process`, the program uses the input and the output of this one, and the result is its exit code. With `read_process`, it gets no input, and the result contains what it wrote:
+
+```
+var git = read_process("git", ["rev-parse", "HEAD"])?
+defer git.free()
+
+if git.exit_code == 0 { print(string.from_utf8(git.output) ?? "") }
+```
+
+An exit code other than 0 is not an `IoError`, because its meaning depends on the program. `NotFound` means that the program or `folder` does not exist.
+
+The program starts in `folder`, or in the current folder if it is empty. A name without a folder, such as `git`, is looked up in the folders of the variable `PATH`. It is never looked up in the current folder, where a file from somebody else could have the same name. A path such as `./tool` starts at the current folder of this program, even with another `folder`.
+
+Each argument arrives exactly as it is written. No shell is involved, so spaces, quotes, `*`, and `$HOME` have no special meaning. On Windows, `.bat` and `.cmd` files are rejected, because they would interpret their arguments as commands. On other systems, the exit code of a program that was ended by a signal is 128 plus the number of the signal.
+
+`exit` ends this program at once. Deferred statements do not run, and a debug build does not report memory that was never freed. A `main` that can return is therefore the better choice, unless the program needs a certain exit code.
 
 ### Time
 

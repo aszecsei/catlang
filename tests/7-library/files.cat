@@ -1,0 +1,91 @@
+// options: -- {temp}
+import std.{
+    IoError, args, create_folder, delete_file, delete_folder, environment_variable, file_exists, file_name, folder_exists,
+    full_path, is_full_path, join_paths, print, read_folder, temp_folder, write_file
+}
+import std.platform.{WINDOWS}
+
+let a: dyn Allocator = default()
+
+fn show(result: Result<(), IoError>) {
+    match result {
+        case .Ok(_) => print("ok")
+        case .Err(.Other(_)) => print("another error")
+        case .Err(e) => print(e)
+    }
+}
+
+fn main() -> Result<(), IoError> {
+    var words = args()
+    let root = words.next()!
+    let deep = join_paths(root, "one/two/tr\u{E9}s/")
+    defer a.free_slice(deep.bytes())
+    create_folder(deep)?
+    create_folder(deep)?
+    print(f"{folder_exists(deep)} {file_exists(deep)}")   //> true false
+
+    for name in ["b.cat", "a.cat", "B.txt", "caf\u{E9}.cat"] {
+        let path = join_paths(deep, name)
+        defer a.free_slice(path.bytes())
+        write_file(path, name.bytes())?
+        print(f"{folder_exists(path)} {file_exists(path)}")
+    }
+    //> false true
+    //> false true
+    //> false true
+    //> false true
+    let inner = join_paths(deep, "inner")
+    defer a.free_slice(inner.bytes())
+    create_folder(inner)?
+
+    var entries = read_folder(deep)?
+    for entry in entries.items() { print(f"{entry.name} {entry.is_folder} {entry.is_link}") }
+    //> B.txt false false
+    //> a.cat false false
+    //> b.cat false false
+    //> café.cat false false
+    //> inner true false
+
+    // Only an empty folder can be deleted.
+    show(delete_folder(deep))                             //> another error
+    for entry in entries.items() {
+        let path = join_paths(deep, entry.name)
+        defer a.free_slice(path.bytes())
+        if entry.is_folder { delete_folder(path)? } else { delete_file(path)? }
+    }
+    entries.free()
+    var none = read_folder(deep)?
+    print(none.items().len())                             //> 0
+    none.free()
+    show(delete_folder(deep))                             //> ok
+    show(delete_folder(deep))                             //> the file does not exist
+    show(delete_file(deep))                               //> the file does not exist
+
+    // A zero byte would end the path early.
+    let cut = f"{root}\u{0}x".to_string()
+    defer a.free_slice(cut.bytes())
+    print(folder_exists(cut))                             //> false
+    show(create_folder(cut))                              //> another error
+    match read_folder(deep) {
+        case .Ok(_) => print("found")
+        case .Err(e) => print(e)                          //> the file does not exist
+    }
+
+    let full = full_path("x/../y/./z.cat")?
+    defer a.free_slice(full.bytes())
+    let parent = full_path("y")?
+    defer a.free_slice(parent.bytes())
+    let wanted = join_paths(parent, "z.cat")
+    defer a.free_slice(wanted.bytes())
+    print(f"{is_full_path(full)} {full == wanted}")       //> true true
+    if let .Ok(_) = full_path("") { print("a path") }
+
+    let temp = temp_folder()?
+    defer a.free_slice(temp.bytes())
+    print(folder_exists(temp))                            //> true
+
+    let path = environment_variable("PATH")!
+    defer a.free_slice(path.bytes())
+    print(path != "")                                     //> true
+    if let _ = environment_variable("CATLANG_NO_SUCH_VARIABLE") { print("a variable") }
+}

@@ -28,7 +28,7 @@ catc emit-c game --platform switch -o game.c
 
 `check --platform linux` finds mistakes in code that is only for another platform.
 
-The first line of the C code names the libraries to link. `--platform` takes any name, which `is_platform` in `std.platform` compares with. The C types in `std.c` have the sizes of Windows for `windows`, and those of Linux for every other name. Files, time, arguments, threads, and the terminal use `runtime/system.c`, which supports only Windows, Linux, and macOS.
+The first line of the C code names the libraries to link. `--platform` takes any name, which `is_platform` in `std.platform` compares with. The C types in `std.c` have the sizes of Windows for `windows`, and those of Linux for every other name. Files, folders, other programs, time, arguments, threads, and the terminal use `runtime/system.c`, which supports only Windows, Linux, and macOS.
 
 A debug build, which is the default, detects memory that is used after it was freed, and memory that is never freed. Its messages name the lines that allocated and freed the memory. `--release` leaves these checks out.
 
@@ -105,7 +105,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Program.fs` | the command line |
 | `runtime/core.cat` | the part of the language that is written in CatLang: `Option`, `Result`, the interfaces, the iterators of slices, conversion to text, and `Allocator` |
 | `runtime/runtime.c` | C code that is part of every program, including the heap |
-| `runtime/system.c` | files, time, arguments, threads, and the terminal, for programs that use these parts of the standard library |
+| `runtime/system.c` | files, folders, other programs, time, arguments, threads, and the terminal, for programs that use these parts of the standard library |
 | `../std/` | the standard library, which the build copies next to the compiler. `index.cat` exports what the other files declare |
 | `../math/` | the math library, which the build copies in the same way |
 

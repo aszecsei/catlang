@@ -283,6 +283,606 @@ void cat_sys_mutex_unlock(uint32_t *state, uint32_t *owner) {
     if (__atomic_exchange_n(state, 0, __ATOMIC_RELEASE) == 2) cat_wake_one(state);
 }
 
+/* --- Folders, paths, and the environment ---
+ *
+ * Memory that a function gives to its caller is freed with `cat_sys_free`.
+ */
+
+void cat_sys_free(uint8_t *memory) { free(memory); }
+
+typedef struct {
+    uint8_t *bytes;
+    size_t length, capacity;
+    bool has_failed;
+} cat_buffer;
+
+/* The start of `size` more bytes, or NULL without enough memory. */
+static uint8_t *cat_extend(cat_buffer *buffer, size_t size) {
+    if (buffer->has_failed) return NULL;
+    if (buffer->capacity - buffer->length < size) {
+        size_t capacity = buffer->capacity * 2 + size + 256;
+        uint8_t *bytes = realloc(buffer->bytes, capacity);
+        if (!bytes) {
+            buffer->has_failed = true;
+            return NULL;
+        }
+        buffer->bytes = bytes;
+        buffer->capacity = capacity;
+    }
+    buffer->length += size;
+    return buffer->bytes + buffer->length - size;
+}
+static void cat_append(cat_buffer *buffer, const void *bytes, size_t size) {
+    uint8_t *place = cat_extend(buffer, size);
+    if (place) memcpy(place, bytes, size);
+}
+static void cat_append_byte(cat_buffer *buffer, uint8_t byte) { cat_append(buffer, &byte, 1); }
+
+#ifdef _WIN32
+
+#include <direct.h>
+
+typedef struct {
+    uint32_t attributes, times[6], size[2], tag, reserved;
+    wchar_t name[260], short_name[14];
+} cat_find_data;
+
+__declspec(dllimport) unsigned long __stdcall GetLastError(void);
+__declspec(dllimport) void __stdcall SetLastError(unsigned long);
+__declspec(dllimport) uint32_t __stdcall GetFileAttributesW(const wchar_t *);
+__declspec(dllimport) void *__stdcall FindFirstFileW(const wchar_t *, cat_find_data *);
+__declspec(dllimport) int __stdcall FindNextFileW(void *, cat_find_data *);
+__declspec(dllimport) int __stdcall FindClose(void *);
+__declspec(dllimport) unsigned long __stdcall GetFullPathNameW(const wchar_t *, unsigned long, wchar_t *, wchar_t **);
+__declspec(dllimport) unsigned long __stdcall GetTempPathW(unsigned long, wchar_t *);
+__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableW(const wchar_t *, wchar_t *, unsigned long);
+
+#define CAT_NO_HANDLE ((void *)(intptr_t)-1)
+
+/* The number that C uses for the last error of Windows. */
+static int32_t cat_last_error(void) {
+    switch (GetLastError()) {
+        case 2: case 3: case 123: return ENOENT;  /* no such file, no such folder, not a name */
+        case 5: case 32: return EACCES;           /* denied, or in use by another program */
+        case 8: case 14: return ENOMEM;
+        case 267: return ENOTDIR;
+        default: return EIO;
+    }
+}
+
+static wchar_t *cat_to_wide(const char *text) {
+    int length = MultiByteToWideChar(65001, 0, text, -1, NULL, 0);
+    wchar_t *wide = calloc((size_t)length + 1, sizeof(wchar_t));
+    if (wide) MultiByteToWideChar(65001, 0, text, -1, wide, length);
+    return wide;
+}
+static uint8_t *cat_from_wide(const wchar_t *wide) {
+    int length = WideCharToMultiByte(65001, 0, wide, -1, NULL, 0, NULL, NULL);
+    uint8_t *text = calloc((size_t)length + 1, 1);
+    if (text) WideCharToMultiByte(65001, 0, wide, -1, (char *)text, length, NULL, NULL);
+    return text;
+}
+
+int32_t cat_sys_path_kind(const uint8_t *path) {
+    wchar_t *wide = cat_to_wide((const char *)path);
+    if (!wide) return 0;
+    uint32_t attributes = GetFileAttributesW(wide);
+    free(wide);
+    return attributes == UINT32_MAX ? 0 : attributes & 0x10 ? 2 : 1;
+}
+
+static int32_t cat_change(const uint8_t *path, int (*change)(const wchar_t *)) {
+    wchar_t *wide = cat_to_wide((const char *)path);
+    if (!wide) return ENOMEM;
+    int32_t error = change(wide) == 0 ? 0 : errno ? errno : EIO;
+    free(wide);
+    return error;
+}
+int32_t cat_sys_create_folder(const uint8_t *path) { return cat_change(path, _wmkdir); }
+int32_t cat_sys_delete_file(const uint8_t *path) { return cat_change(path, _wunlink); }
+int32_t cat_sys_delete_folder(const uint8_t *path) { return cat_change(path, _wrmdir); }
+
+int32_t cat_sys_read_folder(const uint8_t *path, uint8_t **entries, size_t *length) {
+    if (!*path) return ENOENT;
+    size_t size = strlen((const char *)path);
+    char *pattern = malloc(size + 3);
+    if (!pattern) return ENOMEM;
+    memcpy(pattern, path, size);
+    char last = pattern[size - 1];
+    strcpy(pattern + size, last == '/' || last == '\\' || last == ':' ? "*" : "\\*");
+    wchar_t *wide = cat_to_wide(pattern);
+    free(pattern);
+    if (!wide) return ENOMEM;
+
+    cat_find_data found;
+    void *search = FindFirstFileW(wide, &found);
+    unsigned long error = GetLastError();
+    free(wide);
+    if (search == CAT_NO_HANDLE) {
+        /* An empty drive does not even contain `.`. If the folder is missing, the number is a different one. */
+        if (error == 2) return 0;
+        SetLastError(error);
+        return cat_last_error();
+    }
+    cat_buffer buffer = {0};
+    do {
+        if (!wcscmp(found.name, L".") || !wcscmp(found.name, L"..")) continue;
+        /* Only a symbolic link and a junction are links. Cloud storage uses the same attribute for other things. */
+        bool is_link = found.attributes & 0x400 && (found.tag == 0xA000000C || found.tag == 0xA0000003);
+        uint8_t *name = cat_from_wide(found.name);
+        if (!name) buffer.has_failed = true;
+        cat_append_byte(&buffer, (found.attributes & 0x10 ? 1 : 0) | (is_link ? 2 : 0));
+        if (name) cat_append(&buffer, name, strlen((char *)name) + 1);
+        free(name);
+    } while (FindNextFileW(search, &found));
+    int32_t result = GetLastError() == 18 /* no more files */ ? 0 : cat_last_error();
+    FindClose(search);
+    if (buffer.has_failed) result = ENOMEM;
+    if (result) {
+        free(buffer.bytes);
+        return result;
+    }
+    *entries = buffer.bytes;
+    *length = buffer.length;
+    return 0;
+}
+
+int32_t cat_sys_full_path(const uint8_t *path, uint8_t **result) {
+    if (!*path) return ENOENT;
+    wchar_t *wide = cat_to_wide((const char *)path);
+    if (!wide) return ENOMEM;
+    unsigned long size = GetFullPathNameW(wide, 0, NULL, NULL);
+    wchar_t *full = size ? calloc((size_t)size + 1, sizeof(wchar_t)) : NULL;
+    int32_t error = !size ? cat_last_error() : !full ? ENOMEM : 0;
+    if (!error) {
+        unsigned long length = GetFullPathNameW(wide, size, full, NULL);
+        if (!length || length >= size) error = EIO;
+    }
+    if (!error && !(*result = cat_from_wide(full))) error = ENOMEM;
+    free(full);
+    free(wide);
+    return error;
+}
+
+int32_t cat_sys_temp_folder(uint8_t **result) {
+    wchar_t folder[262];
+    unsigned long length = GetTempPathW(262, folder);
+    if (!length || length >= 262) return EIO;
+    if (length > 3 && folder[length - 1] == '\\') folder[length - 1] = 0;
+    return (*result = cat_from_wide(folder)) ? 0 : ENOMEM;
+}
+
+int32_t cat_sys_variable(const uint8_t *name, uint8_t **result) {
+    wchar_t *wide = cat_to_wide((const char *)name), *value = NULL;
+    if (!wide) return ENOMEM;
+    /* Another thread can make the value longer between the two calls. */
+    unsigned long size = 0, length;
+    int32_t error = 0;
+    while (true) {
+        SetLastError(0);
+        length = GetEnvironmentVariableW(wide, value, size);
+        if (!length && GetLastError()) error = ENOENT;
+        if (error || (value && length < size)) break;
+        size = length + 1;
+        free(value);
+        if (!(value = calloc(size, sizeof(wchar_t)))) error = ENOMEM;
+        if (error) break;
+    }
+    if (!error && !(*result = cat_from_wide(value))) error = ENOMEM;
+    free(value);
+    free(wide);
+    return error;
+}
+
+#else
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+int32_t cat_sys_path_kind(const uint8_t *path) {
+    struct stat found;
+    return stat((const char *)path, &found) != 0 ? 0 : S_ISDIR(found.st_mode) ? 2 : 1;
+}
+int32_t cat_sys_create_folder(const uint8_t *path) { return mkdir((const char *)path, 0777) == 0 ? 0 : errno; }
+int32_t cat_sys_delete_file(const uint8_t *path) { return unlink((const char *)path) == 0 ? 0 : errno; }
+int32_t cat_sys_delete_folder(const uint8_t *path) { return rmdir((const char *)path) == 0 ? 0 : errno; }
+
+int32_t cat_sys_read_folder(const uint8_t *path, uint8_t **entries, size_t *length) {
+    DIR *folder = opendir((const char *)path);
+    if (!folder) return errno;
+    cat_buffer buffer = {0};
+    int32_t error = 0;
+    while (true) {
+        errno = 0;
+        struct dirent *entry = readdir(folder);
+        if (!entry) {
+            error = errno;
+            break;
+        }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        struct stat found, target;
+        /* It can have been deleted in the meantime. */
+        if (fstatat(dirfd(folder), entry->d_name, &found, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        bool is_link = S_ISLNK(found.st_mode), is_folder = S_ISDIR(found.st_mode);
+        if (is_link) is_folder = fstatat(dirfd(folder), entry->d_name, &target, 0) == 0 && S_ISDIR(target.st_mode);
+        cat_append_byte(&buffer, (is_folder ? 1 : 0) | (is_link ? 2 : 0));
+        cat_append(&buffer, entry->d_name, strlen(entry->d_name) + 1);
+    }
+    closedir(folder);
+    if (buffer.has_failed) error = ENOMEM;
+    if (error) {
+        free(buffer.bytes);
+        return error;
+    }
+    *entries = buffer.bytes;
+    *length = buffer.length;
+    return 0;
+}
+
+/* This does not follow links, so it also works for a file that does not exist yet. */
+int32_t cat_sys_full_path(const uint8_t *path, uint8_t **result) {
+    if (!*path) return ENOENT;
+    char *current = NULL;
+    if (*path != '/' && !(current = getcwd(NULL, 0))) return errno;
+    char *full = malloc((current ? strlen(current) : 0) + strlen((const char *)path) + 3);
+    if (!full) {
+        free(current);
+        return ENOMEM;
+    }
+    size_t length = 0;
+    const char *parts[] = {current ? current : "", (const char *)path};
+    for (int i = 0; i < 2; i++) {
+        for (const char *name = parts[i]; *name;) {
+            size_t size = strcspn(name, "/");
+            if (size == 2 && name[0] == '.' && name[1] == '.') {
+                while (length && full[--length] != '/') {}
+            } else if (size && !(size == 1 && name[0] == '.')) {
+                full[length++] = '/';
+                memcpy(full + length, name, size);
+                length += size;
+            }
+            name += size;
+            if (*name) name++;
+        }
+    }
+    if (!length) full[length++] = '/';
+    full[length] = 0;
+    free(current);
+    *result = (uint8_t *)full;
+    return 0;
+}
+
+static int32_t cat_copy(const char *text, uint8_t **result) { return (*result = (uint8_t *)strdup(text)) ? 0 : ENOMEM; }
+
+int32_t cat_sys_temp_folder(uint8_t **result) {
+    const char *folder = getenv("TMPDIR");
+    int32_t error = cat_copy(folder && *folder ? folder : "/tmp", result);
+    if (error) return error;
+    size_t length = strlen((char *)*result);
+    while (length > 1 && (*result)[length - 1] == '/') (*result)[--length] = 0;
+    return 0;
+}
+
+int32_t cat_sys_variable(const uint8_t *name, uint8_t **result) {
+    const char *value = getenv((const char *)name);
+    return value ? cat_copy(value, result) : ENOENT;
+}
+
+#endif
+
+/* --- Processes --- */
+
+/* The end of a pipe that this program keeps must not get into another program that starts at the same time, because the pipe
+   would then stay open until that one ends. */
+static uint32_t cat_start_state, cat_start_owner;
+
+void cat_sys_exit(int32_t code) { exit(code); }
+
+#ifdef _WIN32
+
+typedef struct {
+    uint32_t size;
+    wchar_t *reserved, *desktop, *title;
+    uint32_t place[7], flags;
+    uint16_t show, reserved_size;
+    uint8_t *reserved_bytes;
+    void *input, *output, *errors;
+} cat_startup;
+typedef struct {
+    void *process, *thread;
+    uint32_t process_id, thread_id;
+} cat_process;
+
+__declspec(dllimport) unsigned long __stdcall SearchPathW(const wchar_t *, const wchar_t *, const wchar_t *, unsigned long, wchar_t *, wchar_t **);
+__declspec(dllimport) int __stdcall CreateProcessW(const wchar_t *, wchar_t *, void *, void *, int, unsigned long, void *, const wchar_t *, cat_startup *, cat_process *);
+__declspec(dllimport) int __stdcall CreatePipe(void **, void **, void *, unsigned long);
+__declspec(dllimport) int __stdcall SetHandleInformation(void *, unsigned long, unsigned long);
+__declspec(dllimport) void *__stdcall CreateFileW(const wchar_t *, unsigned long, unsigned long, void *, unsigned long, unsigned long, void *);
+__declspec(dllimport) int __stdcall ReadFile(void *, void *, unsigned long, unsigned long *, void *);
+__declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
+__declspec(dllimport) int __stdcall GetExitCodeProcess(void *, unsigned long *);
+__declspec(dllimport) void *__stdcall GetConsoleWindow(void);
+
+/* Windows passes all arguments as one text, and every program splits it again. These are the rules of C programs. */
+static void cat_quote(cat_buffer *line, const char *word) {
+    cat_append_byte(line, '"');
+    while (true) {
+        size_t slashes = strspn(word, "\\");
+        word += slashes;
+        /* Backslashes count twice if a quote follows. */
+        for (size_t i = 0; i < (*word == '"' || !*word ? slashes * 2 : slashes); i++) cat_append_byte(line, '\\');
+        if (!*word) break;
+        if (*word == '"') cat_append_byte(line, '\\');
+        cat_append_byte(line, (uint8_t)*word++);
+    }
+    cat_append_byte(line, '"');
+}
+
+/* The full path of a program. A name without a folder is looked up in PATH only, and not in the current folder, where a file
+   from somebody else could have the same name. */
+static int32_t cat_find_program(const char *name, wchar_t **result) {
+    bool has_folder = strpbrk(name, "/\\:") != NULL;
+    uint8_t *variable = NULL;
+    wchar_t *wide = cat_to_wide(name), *path = NULL, *found = NULL;
+    int32_t error = wide ? 0 : ENOMEM;
+    if (!error && !*wide) error = ENOENT;
+    if (!error && has_folder) {
+        path = cat_to_wide(".");
+    } else if (!error) {
+        error = cat_sys_variable((const uint8_t *)"PATH", &variable);
+        if (!error) path = cat_to_wide((char *)variable);
+    }
+    if (!error && !path) error = ENOMEM;
+    /* Windows adds the extension only to a name without a dot, which would miss python3.12.exe. */
+    for (int i = 0; i < 2 && !error && !found; i++) {
+        size_t length = wcslen(wide);
+        wchar_t *full_name = calloc(length + 5, sizeof(wchar_t));
+        if (!full_name) {
+            error = ENOMEM;
+            break;
+        }
+        wcscpy(full_name, wide);
+        if (i == 1) wcscat(full_name, L".exe");
+        unsigned long size = SearchPathW(path, full_name, L".exe", 0, NULL, NULL);
+        if (size && (found = calloc((size_t)size + 1, sizeof(wchar_t)))) SearchPathW(path, full_name, L".exe", size + 1, found, NULL);
+        free(full_name);
+    }
+    if (!error && !found) error = ENOENT;
+    if (!error) {
+        /* The command line of a batch file has other rules, so an argument could contain commands. */
+        size_t length = wcslen(found);
+        while (length && (found[length - 1] == '.' || found[length - 1] == ' ')) length--;
+        if (length >= 4 && (!_wcsnicmp(found + length - 4, L".bat", 4) || !_wcsnicmp(found + length - 4, L".cmd", 4))) error = ENOEXEC;
+    }
+    free(variable);
+    free(wide);
+    free(path);
+    if (error) free(found);
+    else *result = found;
+    return error;
+}
+
+typedef struct {
+    void *pipe;
+    cat_buffer buffer;
+} cat_pipe_reader;
+
+static unsigned long __stdcall cat_read_pipe(void *argument) {
+    cat_pipe_reader *reader = argument;
+    uint8_t bytes[4096];
+    unsigned long count;
+    /* After a failure, it still reads, because the other program would wait otherwise. */
+    while (ReadFile(reader->pipe, bytes, sizeof bytes, &count, NULL)) cat_append(&reader->buffer, bytes, count);
+    return 0;
+}
+
+static void cat_close(void *handle) {
+    if (handle && handle != CAT_NO_HANDLE) CloseHandle(handle);
+}
+
+static int32_t cat_run(const char **words, const char *folder, int32_t *exit_code, cat_buffer *output, cat_buffer *errors) {
+    wchar_t *program = NULL, *line = NULL, *wide_folder = NULL;
+    int32_t error = cat_find_program(words[0], &program);
+    if (error) return error;
+    cat_buffer text = {0};
+    for (const char **word = words; *word; word++) {
+        if (word != words) cat_append_byte(&text, ' ');
+        cat_quote(&text, *word);
+    }
+    cat_append_byte(&text, 0);
+    if (!text.has_failed) line = cat_to_wide((char *)text.bytes);
+    free(text.bytes);
+    if (*folder) wide_folder = cat_to_wide(folder);
+    if (!line || (*folder && !wide_folder)) error = ENOMEM;
+
+    cat_startup startup = {.size = sizeof startup};
+    cat_process process = {0};
+    cat_pipe_reader readers[2] = {{0}};
+    if (!error) {
+        cat_sys_mutex_lock(&cat_start_state, &cat_start_owner);
+        unsigned long flags = 0;
+        if (output) {
+            startup.flags = 0x100; /* use these handles */
+            startup.input = CreateFileW(L"NUL", 0x80000000, 3, NULL, 3, 0, NULL);
+            if (startup.input == CAT_NO_HANDLE || !CreatePipe(&readers[0].pipe, &startup.output, NULL, 0)
+                || !CreatePipe(&readers[1].pipe, &startup.errors, NULL, 0) || !SetHandleInformation(startup.input, 1, 1)
+                || !SetHandleInformation(startup.output, 1, 1) || !SetHandleInformation(startup.errors, 1, 1))
+                error = cat_last_error();
+            /* A program without a console, such as a game, should not open one for a moment. */
+            if (!GetConsoleWindow()) flags = 0x08000000;
+        }
+        if (!error && !CreateProcessW(program, line, NULL, NULL, 1, flags, NULL, wide_folder, &startup, &process)) error = cat_last_error();
+        /* Windows does not tell a missing folder from a file in its place. */
+        if (error == ENOTDIR && !cat_sys_path_kind((const uint8_t *)folder)) error = ENOENT;
+        cat_close(startup.input);
+        cat_close(startup.output);
+        cat_close(startup.errors);
+        cat_sys_mutex_unlock(&cat_start_state, &cat_start_owner);
+    }
+    if (!error) {
+        if (output) {
+            /* Both are read at the same time, because the program would wait if one of them was full. */
+            void *thread = CreateThread(NULL, 0, cat_read_pipe, &readers[1], 0, NULL);
+            /* Without a thread, the program gets an error when it writes messages, instead of waiting forever. */
+            if (!thread) {
+                cat_close(readers[1].pipe);
+                readers[1].pipe = NULL;
+                error = ENOMEM;
+            }
+            cat_read_pipe(&readers[0]);
+            if (thread) {
+                WaitForSingleObject(thread, 0xFFFFFFFF);
+                CloseHandle(thread);
+            }
+            *output = readers[0].buffer;
+            *errors = readers[1].buffer;
+        }
+        unsigned long code = 0;
+        WaitForSingleObject(process.process, 0xFFFFFFFF);
+        if (!GetExitCodeProcess(process.process, &code)) error = cat_last_error();
+        *exit_code = (int32_t)code;
+        CloseHandle(process.process);
+        CloseHandle(process.thread);
+    }
+    cat_close(readers[0].pipe);
+    cat_close(readers[1].pipe);
+    free(program);
+    free(line);
+    free(wide_folder);
+    return error;
+}
+
+#else
+
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#define CAT_ENVIRONMENT (*_NSGetEnviron())
+#else
+extern char **environ;
+#define CAT_ENVIRONMENT environ
+#endif
+
+static void cat_close(int file) {
+    if (file >= 0) close(file);
+}
+
+/* A pipe that other programs do not get. Its numbers are above those of the standard input and output, even if these are closed. */
+static int32_t cat_make_pipe(int *ends) {
+    int low[2];
+    if (pipe(low) != 0) return errno;
+    int32_t error = 0;
+    for (int i = 0; i < 2; i++) {
+        ends[i] = fcntl(low[i], F_DUPFD_CLOEXEC, 3);
+        if (ends[i] < 0) error = errno;
+    }
+    close(low[0]);
+    close(low[1]);
+    return error;
+}
+
+static int32_t cat_run(const char **words, const char *folder, int32_t *exit_code, cat_buffer *output, cat_buffer *errors) {
+    if (!*words[0]) return ENOENT;
+    /* A path means the same program with and without another folder. */
+    uint8_t *program = NULL;
+    if (strchr(words[0], '/')) {
+        int32_t error = cat_sys_full_path((const uint8_t *)words[0], &program);
+        if (error) return error;
+    }
+    posix_spawn_file_actions_t actions;
+    int32_t error = posix_spawn_file_actions_init(&actions);
+    if (error) {
+        free(program);
+        return error;
+    }
+    int out[2] = {-1, -1}, err[2] = {-1, -1};
+    pid_t process = 0;
+    if (*folder) error = posix_spawn_file_actions_addchdir_np(&actions, folder);
+
+    cat_sys_mutex_lock(&cat_start_state, &cat_start_owner);
+    if (output) {
+        if (!error) error = cat_make_pipe(out);
+        if (!error) error = cat_make_pipe(err);
+        if (!error) error = posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+        if (!error) error = posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+        if (!error) error = posix_spawn_file_actions_adddup2(&actions, err[1], 2);
+    }
+    if (!error) error = posix_spawnp(&process, program ? (char *)program : words[0], &actions, NULL, (char *const *)words, CAT_ENVIRONMENT);
+    cat_close(out[1]);
+    cat_close(err[1]);
+    cat_sys_mutex_unlock(&cat_start_state, &cat_start_owner);
+    posix_spawn_file_actions_destroy(&actions);
+    free(program);
+
+    if (!error) {
+        if (output) {
+            /* Both are read at the same time, because the program would wait if one of them was full. */
+            struct pollfd waiting[2] = {{.fd = out[0], .events = POLLIN}, {.fd = err[0], .events = POLLIN}};
+            cat_buffer *buffers[2] = {output, errors};
+            while (waiting[0].fd >= 0 || waiting[1].fd >= 0) {
+                if (poll(waiting, 2, -1) < 0) {
+                    if (errno == EINTR) continue;
+                    error = errno;
+                    break;
+                }
+                for (int i = 0; i < 2; i++) {
+                    if (waiting[i].fd < 0 || !waiting[i].revents) continue;
+                    uint8_t bytes[4096];
+                    ssize_t count = read(waiting[i].fd, bytes, sizeof bytes);
+                    if (count > 0) cat_append(buffers[i], bytes, (size_t)count);
+                    else if (count == 0 || errno != EINTR) waiting[i].fd = -1;
+                }
+            }
+            /* If reading failed, the program gets an error when it writes, instead of waiting forever. */
+            cat_close(out[0]);
+            cat_close(err[0]);
+            out[0] = err[0] = -1;
+        }
+        int status = 0;
+        pid_t done;
+        do done = waitpid(process, &status, 0); while (done < 0 && errno == EINTR);
+        if (done < 0) error = errno;
+        /* Shells use the same number for a program that a signal has ended. */
+        *exit_code = WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+    }
+    cat_close(out[0]);
+    cat_close(err[0]);
+    return error;
+}
+
+#endif
+
+/* `words` are the program and its arguments, each with a zero byte at its end. Without `output`, the program uses the input and the
+   output of this one. */
+int32_t cat_sys_run_process(const uint8_t *words, size_t count, const uint8_t *folder, int32_t *exit_code, uint8_t **output,
+                            size_t *output_length, uint8_t **errors, size_t *errors_length) {
+    const char **list = calloc(count + 1, sizeof(char *));
+    if (!list) return ENOMEM;
+    for (size_t i = 0; i < count; i++) {
+        list[i] = (const char *)words;
+        words += strlen(list[i]) + 1;
+    }
+    /* What was printed before has to be visible before the output of the program. */
+    fflush(stdout);
+    cat_buffer out = {0}, err = {0};
+    int32_t error = cat_run(list, (const char *)folder, exit_code, output ? &out : NULL, output ? &err : NULL);
+    free(list);
+    if (!error && (out.has_failed || err.has_failed)) error = ENOMEM;
+    if (error || !output) {
+        free(out.bytes);
+        free(err.bytes);
+        return error;
+    }
+    *output = out.bytes;
+    *output_length = out.length;
+    *errors = err.bytes;
+    *errors_length = err.length;
+    return 0;
+}
+
 int32_t cat_sys_read_input(uint8_t *buffer, size_t size, size_t *count) {
     /* A question has to be visible before the program waits for the answer. */
     fflush(stdout);

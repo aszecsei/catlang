@@ -1,0 +1,96 @@
+// Starting other programs, and ending this one.
+
+import list.{List}
+import system.{IoError}
+
+@link("cat_system")
+extern "C" {
+    private fn cat_sys_error_kind(code: i32) -> i32
+    private fn cat_sys_run_process(
+        words: *const u8, count: usize, folder: *const u8, exit_code: *i32,
+        output: ?*?*u8, output_length: *usize, errors: *?*u8, errors_length: *usize
+    ) -> i32
+    private fn cat_sys_free(memory: ?*u8)
+    private fn cat_sys_exit(code: i32)
+}
+
+private let INVALID: i32 = 22  // EINVAL has this number on every system
+
+struct ProcessOutput {
+    exit_code: i32
+    output: []u8
+    errors: []u8
+    private allocator: dyn Allocator
+}
+
+implement ProcessOutput {
+    fn free(self: *Self) {
+        self.allocator.free_slice(self.output)
+        self.allocator.free_slice(self.errors)
+    }
+}
+
+/// Adds a word and a zero byte. A zero byte inside the word would make two words out of it.
+private fn add_word(words: *List<u8>, word: string) -> Result<(), IoError> {
+    for b in word.bytes() {
+        if b == 0 { return .Err(.Other(INVALID)) }
+        words.push(b)
+    }
+    words.push(0)
+}
+
+private fn take_bytes(memory: ?*u8, length: usize, a: dyn Allocator) -> []u8 {
+    let copy = a.create_slice_uninit<u8>(length)
+    if let start = memory {
+        for i in 0..length { copy[i] = *start.offset(i) }
+    }
+    cat_sys_free(memory)
+    copy
+}
+
+private fn start(
+    program: string, arguments: []const string, folder: string, is_read: bool, a: dyn Allocator
+) -> Result<ProcessOutput, IoError> {
+    var words = List<u8>.init()
+    defer words.free()
+    // The folder comes first, so that all texts are in one block.
+    add_word(&words, folder)?
+    let first = words.len()
+    add_word(&words, program)?
+    for argument in arguments { add_word(&words, argument)? }
+
+    var exit_code: i32 = 0
+    var output: ?*u8 = .None
+    var errors: ?*u8 = .None
+    var output_length: usize = 0
+    var errors_length: usize = 0
+    let code = cat_sys_run_process(
+        &words[first], arguments.len() + 1, &words[0], &exit_code,
+        if is_read { &output } else { .None }, &output_length, &errors, &errors_length
+    )
+    if code != 0 {
+        return match cat_sys_error_kind(code) {
+            case 1 => .Err(.NotFound)
+            case 2 => .Err(.AccessDenied)
+            default => .Err(.Other(code))
+        }
+    }
+    ProcessOutput {
+        exit_code, output: take_bytes(output, output_length, a), errors: take_bytes(errors, errors_length, a), allocator: a
+    }
+}
+
+fn run_process(program: string, arguments: []const string, folder: string = "") -> Result<i32, IoError> {
+    start(program, arguments, folder, false, default())?.exit_code
+}
+
+fn read_process(
+    program: string, arguments: []const string, folder: string = "", a: dyn Allocator = default()
+) -> Result<ProcessOutput, IoError> {
+    start(program, arguments, folder, true, a)
+}
+
+fn exit(code: i32) -> Never {
+    cat_sys_exit(code)
+    panic("the program did not end")
+}

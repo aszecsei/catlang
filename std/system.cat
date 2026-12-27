@@ -1,4 +1,4 @@
-// Command-line arguments, time, files, and input.
+// Command-line arguments, time, the contents of files, and input.
 
 import list.{List}
 import math.{min}
