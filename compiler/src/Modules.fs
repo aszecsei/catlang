@@ -22,7 +22,7 @@ let shortName (name: string) = name.Substring(name.LastIndexOf separator + 1)
 let moduleOf (name: string) = name.Substring(0, max 0 (name.LastIndexOf separator))
 
 /// The name of a test for a user, such as `waves.tests.later_waves_are_larger`.
-let testName (name: string) = name.Replace(separator, '.')
+let testName (name: string) = name.Replace(separator, '.').TrimStart '.'
 
 let private uniqueName = Regex(@$"([\w.]*){separator}(\w+)")
 

@@ -2,7 +2,11 @@
 
 `purr` is the project and package tool of CatLang. It downloads the packages that a program depends on, compiles C libraries, runs tests, and calls the compiler `catc` with everything that it needs. The [specification](spec.md) defines the language itself.
 
-This document is a draft. `purr` does not exist yet, and every part of its design can still change.
+This document is a draft, and every part of it can still change. So far, `purr` has the commands `new`, `run`, `build`, `check`, and `test`, for packages whose dependencies are all local folders. These parts are missing:
+
+- dependencies from Git, `catlang.lock`, `--locked`, `purr update`, and `purr tree`
+- C libraries
+- the connection to the editor, and the installation with `tools/install.py`. Until then, `python tools/dev.py purr` in the repository of CatLang starts `purr`
 
 ## A First Package
 
@@ -110,7 +114,7 @@ A package is imported by its own name, or by the name after `as`. That name appl
 
 A package can import only what it lists, and the libraries `std` and `math`. If `physics` uses `noise`, a game that uses `physics` cannot import `noise` unless it lists it too. It can still use every value that `physics` returns, and `physics` can pass on declarations with [`export import`](spec.md#exported-imports).
 
-It is an error if two dependencies of a package have the same name. `as` gives one of them another name. A dependency with the name `math` replaces the provided library, but only in the package that lists it.
+It is an error if two dependencies of a package have the same name, or if one has the name of the package itself. `as` gives it another name. If two packages in a build have the same name, messages of the compiler add a number to one of them, as in `noise_2`. A dependency with the name `math` replaces the provided library, but only in the package that lists it.
 
 ### One version
 
@@ -235,7 +239,7 @@ A [test](spec.md#tests) is a function with the annotation `@test`. It can be in 
 | Place | Can use | Suits |
 | --- | --- | --- |
 | the source folder | private declarations of its file | details of one module |
-| the `tests` folder | the public declarations of the package, and the test dependencies | what users of the package rely on |
+| the `tests` folder | the public declarations of the package, and its dependencies of both kinds | what users of the package rely on |
 
 The `tests` folder is a root folder of its own. It imports the package by its name, as another package would, even if the package is a program:
 
@@ -251,7 +255,7 @@ fn loads_the_first_level() -> Result<(), WaveError> {
 }
 ```
 
-`purr test` runs the tests of the package, but not those of its dependencies. `purr test waves` runs only the tests that have `waves` in the name of the test or its module.
+`purr test` runs the tests of the package, but not those of its dependencies. `purr test waves` runs only the tests that have `waves` in the name of the test or its module. The names of tests in the `tests` folder start with `tests`, as in `tests.levels.loads_the_first_level`. Those in the source folder start with the module, as in `waves.tests.later_waves_are_larger`.
 
 All tests are compiled into one program, and each test runs in its own process. A test that fails cannot stop the others, and no test sees the global variables that another one changed. A test fails if its process does not end normally. This includes a failure that it returns, a failed check, and a memory leak that a debug build finds.
 

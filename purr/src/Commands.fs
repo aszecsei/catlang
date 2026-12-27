@@ -1,0 +1,151 @@
+/// The commands of `purr`. Each one gives an exit code.
+module CatLang.Purr.Commands
+
+open System
+open System.Diagnostics
+open System.IO
+open System.Threading
+open CatLang
+open CatLang.Syntax
+open CatLang.Purr.Toml
+open CatLang.Purr.Manifest
+open CatLang.Purr.Packages
+
+let private load () = resolve (findPackage (Directory.GetCurrentDirectory()))
+
+/// Whether a file directly in the source folder declares `main`. A file with a mistake is read as far as possible.
+let private isProgram (build: Build) =
+    Directory.EnumerateFiles(build.Main.Manifest.Source, "*.cat")
+    |> Seq.filter (fun path ->
+        // A name such as `window.linux` is for one platform.
+        match Path.GetExtension(Path.GetFileNameWithoutExtension path) with
+        | "" -> true
+        | platform -> platform = "." + Analysis.thisPlatform)
+    |> Seq.exists (fun path ->
+        fst (Parser.parseFile 0 (Analysis.readSource path))
+        |> List.exists (fun item -> match item.Declaration with FunctionItem f -> f.Name.Text = "main" | _ -> false))
+
+let newPackage isLibrary (name: string) =
+    nameProblem name |> Option.iter problem
+    let folder = Path.Combine(Directory.GetCurrentDirectory(), name)
+    if File.Exists folder || Directory.Exists folder then problem $"there is already a file or a folder {name}"
+    Directory.CreateDirectory(Path.Combine(folder, "src")) |> ignore
+    let write (path: string) (text: string) = File.WriteAllText(Path.Combine(folder, path), text)
+    write ".gitignore" "build/\n"
+    write fileName $"name = \"{name}\"\n"
+
+    if isLibrary then
+        write "src/index.cat" "fn double(n: i32) -> i32 { n * 2 }
+
+module tests {
+    import std.testing.{equal}
+
+    @test
+    fn doubles_a_number() { equal(double(21), 42) }
+}
+"
+        printfn $"created the library {name}. `purr test` runs its test"
+    else
+        write "src/main.cat" $"import std.{{print}}
+
+fn main() {{
+    print(\"Hello from {name}\")
+}}
+"
+        printfn $"created the program {name}. `purr run` starts it"
+
+    0
+
+let check () =
+    let build = load ()
+    if Compiler.check build (isProgram build) then 0 else 1
+
+let build options =
+    let build = load ()
+
+    if not (isProgram build) then
+        if Compiler.check build false then
+            printfn $"checked {build.Main.Manifest.Name}, which is a library, so there is no program to build"
+            0
+        else 1
+    else
+        match Compiler.buildProgram build options with
+        | Some path ->
+            printfn $"built {shownPath path}"
+            0
+        | None -> 1
+
+let run options (args: string list) =
+    let build = load ()
+
+    if not (isProgram build) then
+        problem $"{build.Main.Manifest.Name} is a library, so there is nothing to run. A program has a function `main` in a file directly in `{shownPath build.Main.Manifest.Source}`"
+
+    match Compiler.buildProgram build options with
+    | None -> 1
+    | Some path ->
+        // Ctrl+C is for the program, which can still have something to do.
+        Console.CancelKeyPress.Add(fun e -> e.Cancel <- true)
+        use p = Process.Start(ProcessStartInfo(path, args, WorkingDirectory = build.Main.Manifest.Folder, UseShellExecute = false))
+        p.WaitForExit()
+        p.ExitCode
+
+let test options (jobs: int) (wanted: string option) =
+    let build = load ()
+
+    match Compiler.buildTests build options with
+    | None -> 1
+    | Some path ->
+
+    let folder = build.Main.Manifest.Folder
+    let _, list, _ = Compiler.runAndRead path [] folder
+
+    /// The tests in the source folder have the name of the package in front.
+    let shown (test: string) =
+        let own = build.Main.Id + "."
+        if test.StartsWith own then test.Substring own.Length else $"tests.{test}"
+
+    let all = list.Split('\n', StringSplitOptions.RemoveEmptyEntries) |> Array.map (fun test -> test, shown test)
+    let chosen = match wanted with None -> all | Some part -> all |> Array.filter (fun (_, name) -> name.Contains part)
+
+    match wanted with
+    | Some part when chosen.Length = 0 -> problem $"no test has `{part}` in its name"
+    | _ when chosen.Length = 0 ->
+        printfn "there are no tests"
+        0
+    | _ ->
+
+    use slots = new SemaphoreSlim(jobs)
+
+    let running =
+        chosen |> Array.map (fun (test, name) ->
+            task {
+                do! slots.WaitAsync()
+
+                try
+                    let! result = Tasks.Task.Run(fun () -> Compiler.runAndRead path [ test ] folder)
+                    return name, result
+                finally
+                    slots.Release() |> ignore
+            })
+
+    let mutable failed = 0
+
+    // In the order of the list, so that the output of two runs can be compared.
+    for job in running do
+        let name, (code, output, messages) = job.GetAwaiter().GetResult()
+
+        if code = 0 then
+            printfn $"ok      {name}"
+        else
+            failed <- failed + 1
+            printfn $"FAILED  {name}"
+            let lines = (output + messages).TrimEnd().Split '\n'
+            for line in lines do printfn $"""        {line.TrimEnd '\r'}"""
+            // Windows and Linux have such codes for programs that crash.
+            if code < 0 || code > 2 then printfn $"        it ended with the exit code {code}"
+
+    let count n = if n = 1 then "1 test" else $"{n} tests"
+    printfn ""
+    if failed = 0 then printfn $"{count chosen.Length} passed" else printfn $"{failed} of {count chosen.Length} failed"
+    if failed = 0 then 0 else 1

@@ -1,9 +1,10 @@
-"""Work on the compiler. Every command first builds it from this repository. The installed `catc` stays as it is.
+"""Work on `catc` and `purr`. Every command first builds both from this repository. The installed `catc` stays as it is.
 
 Usage: python tools/dev.py test [--all]        runs every suite. --all also runs the long versions, which take over 20 minutes
        python tools/dev.py test loops ...      runs the test programs with "loops" in their path
        python tools/dev.py run <arguments>     is the same as `catc run <arguments>`
        python tools/dev.py catc <arguments>    is the same as `catc <arguments>`
+       python tools/dev.py purr <arguments>    is the same as `purr <arguments>`, for the package around the current folder
        python tools/dev.py code [folder]       opens VS Code with the extension and the compiler of this repository
 """
 import shutil
@@ -15,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CATC = ROOT / "compiler/bin/Release/net10.0/catc.dll"
+PURR = ROOT / "purr/bin/Release/net10.0/purr.dll"
 EXTENSION = ROOT / "editors/vscode"
 
 
@@ -23,7 +25,7 @@ def suites(is_all):
     size = "--all" if is_all else "--quick"
     found = [("test programs", ["run_tests.py", "--no-build"]), ("grammar", ["check_grammar.py"]),
              ("language server", ["test_lsp.py", size]), ("references", ["test_references.py", size]),
-             ("tools", ["test_tools.py", *(["--all"] if is_all else [])])]
+             ("purr", ["test_purr.py"]), ("tools", ["test_tools.py", *(["--all"] if is_all else [])])]
     if sys.platform != "darwin":
         found.append(("terminal", ["test_terminal.py"]))
     if shutil.which("code"):
@@ -32,7 +34,8 @@ def suites(is_all):
 
 
 def build():
-    done = subprocess.run(["dotnet", "build", str(ROOT / "compiler/catc.fsproj"), "-c", "Release", "-v", "q", "--nologo"],
+    # This also builds the compiler, because `purr` refers to it.
+    done = subprocess.run(["dotnet", "build", str(ROOT / "purr/purr.fsproj"), "-c", "Release", "-v", "q", "--nologo"],
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode:
         sys.exit(done.stdout + done.stderr)
@@ -66,12 +69,20 @@ def test(args):
     return 1 if failed else 0
 
 
-def catc(args):
+def start(program, args):
     build()
     try:
-        return subprocess.run(["dotnet", str(CATC), *args]).returncode
+        return subprocess.run(["dotnet", str(program), *args]).returncode
     except KeyboardInterrupt:
         return 130
+
+
+def catc(args):
+    return start(CATC, args)
+
+
+def purr(args):
+    return start(PURR, args)
 
 
 def code(args):
@@ -88,7 +99,7 @@ def code(args):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
-    commands = {"test": test, "run": lambda args: catc(["run", *args]), "catc": catc, "code": code}
+    commands = {"test": test, "run": lambda args: catc(["run", *args]), "catc": catc, "purr": purr, "code": code}
     if len(sys.argv) < 2 or sys.argv[1] not in commands:
         print(__doc__.strip())
         return 0 if sys.argv[1:] in (["--help"], ["-h"]) else 1

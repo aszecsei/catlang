@@ -10,6 +10,7 @@ python tools/dev.py test loops           runs the test programs with "loops" in 
 python tools/dev.py test --all           also runs the long versions of the suites, which take over 20 minutes
 python tools/dev.py run examples/snake   runs a program
 python tools/dev.py catc emit-c game     does the same for every other command of `catc`
+python tools/dev.py purr test            runs `purr` for the package around the current folder
 python tools/dev.py code my-game         opens VS Code with the extension from this repository
 ```
 
@@ -29,7 +30,7 @@ The first line of the C code names the libraries to link. `--platform` takes any
 
 A debug build, which is the default, detects memory that is used after it was freed, and memory that is never freed. Its messages name the lines that allocated and freed the memory. `--release` leaves these checks out.
 
-`catc --help` lists its other commands and options, and `catc --version` shows its version with the commit that it was built from. Projects and packages are not its job: a separate program, [`purr`](../docs/packages.md), will handle them, so `catc` gets everything on its command line. The environment variable `CATC_CLANG` selects a different Clang.
+`catc --help` lists its other commands and options, and `catc --version` shows its version with the commit that it was built from. Projects and packages are not its job: the separate program [`purr`](../docs/packages.md) handles them. It is in the folder `purr`, and calls `catc`, so `catc` gets everything on its command line. The environment variable `CATC_CLANG` selects a different Clang.
 
 ### Tests in a program
 
@@ -202,6 +203,7 @@ python tools/test_terminal.py        the tests of std.terminal
 python tools/test_lsp.py             the language server; --quick leaves out the part that takes minutes, and --all tries every name
 python tools/test_references.py      references and new names; --quick and --all are similar
 python tools/check_highlighting.py   the colors of the VS Code extension; needs VS Code
+python tools/test_purr.py            `purr`, with packages in a temporary folder
 python tools/test_tools.py           the command line, and install.py in a temporary folder; --all also installs the extension
 ```
 
