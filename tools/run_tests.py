@@ -24,6 +24,7 @@ Usage: python tools/run_tests.py [--no-build] [part of a path ...]
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -68,7 +69,9 @@ def build_native(sources, folder):
         objects.append(Path(folder) / (source.stem + ".o"))
         subprocess.run(["clang", "-c", "-O1", str(source), "-o", str(objects[-1])], check=True)
     library = Path(folder) / ("native.lib" if os.name == "nt" else "libnative.a")
-    subprocess.run(["llvm-ar", "rcs", str(library), *map(str, objects)], check=True)
+    # Linux and macOS have `ar`, but not always `llvm-ar`.
+    archiver = shutil.which("llvm-ar") or "ar"
+    subprocess.run([archiver, "rcs", str(library), *map(str, objects)], check=True)
 
 
 def compare_reports(kind, stderr, expected):
@@ -161,7 +164,7 @@ def main():
     filters = [part for part in sys.argv[1:] if part != "--no-build"]
 
     # Every sample and every code block in the documentation must parse, except for the ones that show mistakes.
-    sources = sorted((ROOT / "examples").rglob("*.cat")) + sorted((ROOT / "docs").glob("*.md"))
+    sources = sorted((ROOT / "examples").rglob("*.cat")) + sorted((ROOT / "docs").rglob("*.md"))
     if not filters:
         _, _, stderr = run("dotnet", CATC, "parse", *sources)
         found = re.findall(r"^(.*?:\d+):\d+: error: (.*)\n    (.*)$", stderr, re.M)

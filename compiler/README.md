@@ -215,6 +215,8 @@ python tools/test_purr.py            `purr`, with packages in a temporary folder
 python tools/test_tools.py           the command line, and install.py in a temporary folder; --all also installs the extension
 ```
 
+GitHub runs the quick versions for every pull request, on Windows, Linux, and macOS. It leaves out the colors, because its computers do not have VS Code, and on macOS also `std.terminal`.
+
 A test is a CatLang program in `tests/`, in the folder of the stage that it belongs to. Its comments say what must happen:
 
 | Comment | Meaning |

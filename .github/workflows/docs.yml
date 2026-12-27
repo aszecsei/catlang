@@ -4,15 +4,15 @@ name: Documentation
 on:
   push:
     branches: [main]
-    paths: &paths
+    paths:
       - docs/**
       - website/**
       - examples/**
       - README.md
       - tools/check_grammar.py
       - .github/workflows/docs.yml
+  # Without a filter, so that main can require this check: one that never starts would block a pull request.
   pull_request:
-    paths: *paths
   workflow_dispatch:
 
 permissions:
@@ -20,6 +20,7 @@ permissions:
 
 jobs:
   build:
+    name: Website
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
