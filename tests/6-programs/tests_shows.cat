@@ -1,0 +1,17 @@
+// options: --tests -- tests_shows.texts
+import std.testing.{shows}
+
+struct Cat { lives: i32 }
+
+implement Display for Cat {
+    fn display(self: *const Self, w: dyn Writer) { f"{self.lives} lives".display(w) }
+}
+
+@test
+fn texts() {
+    let cat = Cat { lives: 9 }
+    shows(cat, "9 lives")
+    shows(f"{cat}, {0.5:.2}", "9 lives, 0.50")
+    shows("", "")
+    shows(cat, "9 Lives")  // stops: expected 9 Lives, but got 9 lives
+}

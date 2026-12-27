@@ -1134,3 +1134,14 @@ equal(waves.len(), 3)
 ```text
 expected 3, but got 2
 ```
+
+```
+fn shows<T: Display>(value: T, expected: string)
+```
+
+`shows` compares the text of a value with a string, and stops the program in the same way if they differ. The value can be anything that implements `Display`, including an f-string:
+
+```
+shows(card, "Ace of Spades")
+shows(f"{ratio:.2}", "0.50")
+```

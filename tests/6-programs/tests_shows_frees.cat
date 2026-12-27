@@ -1,0 +1,6 @@
+// options: --tests -- tests_shows_frees.passes
+import std.testing.{shows}
+
+// A leak would make the test fail.
+@test
+fn passes() { shows(f"{1} and {2}", "1 and 2") }

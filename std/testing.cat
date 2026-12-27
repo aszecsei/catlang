@@ -9,3 +9,11 @@ fn equal<T: Equal + Display>(actual: T, expected: T) {
     f"expected {expected}, but got {actual}".display(&message)
     panic(message.text())
 }
+
+/// Stops the program if the value is not displayed as `expected`, and shows both.
+fn shows<T: Display>(value: T, expected: string) {
+    var text = StringBuilder.init()
+    defer text.free()
+    value.display(&text)
+    equal(text.text(), expected)
+}
