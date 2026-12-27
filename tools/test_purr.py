@@ -4,6 +4,7 @@ Usage: python tools/test_purr.py
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -386,6 +387,131 @@ used_by = ["game"]
     fails_here("a broken catlang.lock", "this is not what `purr` writes", "check")
 
 
+def test_platforms(folder):
+    """Platforms that packages describe, for which `purr` builds, and commands that start programs for them."""
+    this = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+    toy = '[platforms.toy]\ntarget = "thumbv4t-none-eabi"\n'
+    game = folder / "game"
+    write(folder, {
+        "game/src/main.cat": "import std.{print}\nimport place\nfn main() { print(place.NAME) }\n",
+        "game/src/place.cat": 'let NAME = "here"\n',
+        "game/tests/place.cat": 'import std.testing.{equal}\nimport game.place\n@test\nfn is_here() { equal(place.NAME, "here") }\n',
+        "one/catlang.toml": 'name = "one"\n' + toy, "one/src/index.cat": "",
+        "two/catlang.toml": 'name = "two"\n' + toy, "two/src/index.cat": "",
+    })
+
+    def manifest(text, name="game"):
+        write(folder, {f"{name}/catlang.toml": f'name = "{name}"\n{text}'})
+
+    mistakes = {
+        "a platform that nobody describes": ('platform = "moon"\n', "catlang.toml:2:12: error: no package describes the platform `moon`"),
+        "a description as `platform`": ('[platform.toy]\ntarget = "x"\n', "`platform` is the name of the platform to build for"),
+        "no target": ("[platforms.toy]\n", "the platform `toy` needs a `target`"),
+        "an unknown processor": ('[platforms.toy]\ntarget = "z80-none"\n', "the processor of the target `z80-none` is not known"),
+        "an unknown setting": (toy + "flags = []\n", "a platform has no setting `flags`"),
+        "a system that is no bool": (toy + 'system = "no"\n', "`system` is `true` or `false`, without quotes"),
+        "a binary with a system": (toy + 'output = "binary"\n', "so it needs `system = false`"),
+        "an unknown output": (toy + 'output = "rom"\n', '`output` is "program" or "binary", and not "rom"'),
+        "a wrong extension": (toy + 'extension = "../x"\n', "`../x` cannot be the `extension` of a platform"),
+        "the extension of the program": (toy + 'system = false\noutput = "binary"\nextension = ".elf"\n', "needs another `extension`"),
+        "a wrong processor name": (toy + 'cpu = "-x"\n', "`-x` cannot be the `cpu` of a platform"),
+        "a name that `build` uses": ('[platforms.release]\ntarget = "x"\n', "`release` cannot be the name of a platform"),
+        "a command that is a text": ('[run]\ntoy = "x"\n', "the command is a list of a program and its arguments"),
+        "a command without the program": ('[run]\ntoy = ["x"]\n', "the command does not contain `{program}`"),
+    }
+    for what, (text, message) in mistakes.items():
+        manifest(text)
+        fails(what, game, message, "check")
+
+    both = 'dependencies = [{ path = "../one" }, { path = "../two" }]\n'
+    manifest('platform = "toy"\n' + both)
+    fails("two descriptions", game, "the packages one and two both describe the platform `toy`", "check")
+    manifest('platform = "toy"\n' + both + toy + 'base = "linux"\n')
+    check("the description of the package itself", purr(game, "check"), (0, "", ""))
+    manifest(both)
+    check("a platform that is not used", purr(game, "run"), (0, "here\n", ""))
+    fails("no name of a platform", game, "--platform needs the name of a platform", "check", "--platform")
+    outside = Repository(folder / "outside")
+    outside.commit({"catlang.toml": 'name = "outside"\n' + toy + 'script = "../a.ld"\n', "src/index.cat": ""})
+    manifest(f'platform = "toy"\ndependencies = [{{ git = "{outside.address}" }}]\n')
+    code, _, err = purr(game, "check", PURR_DOWNLOADS=str(folder / "downloads"))
+    check("a script outside of the repository", (code, "cannot use a folder outside of it" in err), (1, True))
+
+    # Files for the platform, and for its base.
+    manifest('platform = "toy"\n' + toy + 'base = "linux"\nsystem = false\n')
+    write(game, {"src/place.linux.cat": 'let NAME = 3\n'})
+    if this != "linux":
+        fails("a file for the base", game, "place.cat:4:34: error: expected i32, but this is string", "check")
+    write(game, {"src/place.toy.cat": 'let NAME = "toy"\n'})
+    check("a file for the platform", purr(game, "check"), (0, "", ""))
+    (game / "src/place.linux.cat").unlink()
+    check("tests are for this computer", purr(game, "test")[:2], (0, "ok      tests.place.is_here\n\n1 test passed\n"))
+    fails("tests on the platform", game, "the platform `toy` has no operating system, and tests need one to start", "test", "--platform", "toy")
+    check("this computer instead", purr(game, "run", "--platform", this), (0, "here\n", ""))
+
+    found = subprocess.run(["clang", "--print-prog-name=ld.lld"], capture_output=True, text=True, encoding="utf-8").stdout.strip()
+    if not (os.path.isabs(found) or shutil.which("ld.lld")):
+        print("not run: programs for other platforms, because Clang has no lld on this computer")
+        return
+
+    # Another name for this computer.
+    target = subprocess.run(["clang", "-dumpmachine"], capture_output=True, text=True, encoding="utf-8").stdout.strip()
+    write(game, {"src/place.mine.cat": '@link("adding")\nextern "C" { fn total() -> i32 }\nlet NAME = "mine"\nfn sum() -> i32 { total() }\n',
+                 "src/main.cat": "import std.{print}\nimport place\nfn main() { print(f\"{place.NAME} {place.sum()}\") }\n",
+                 "c/platform.c": "int platform_part(void) { return PART; }\n", "c/include/adding.h": "int platform_part(void);\n",
+                 "c/adding.c": '#include <adding.h>\nint total(void) { return platform_part() + BASE + OWN; }\n'})
+    mine = f"""platform = "mine"
+[platforms.mine]
+base = "{this}"
+target = "{target}"
+sources = ["c/platform.c"]
+include = ["c/include"]
+defines = {{ PART = "100" }}
+[c.adding]
+sources = ["c/adding.c"]
+[c.adding.{this}]
+defines = {{ BASE = "20" }}
+[c.adding.mine]
+defines = {{ OWN = "3" }}
+"""
+    manifest(mine)
+    fails("no command for the platform", game, "The table [run] in catlang.toml names a program that can", "run")
+    manifest(mine + '[run]\nmine = ["{program}"]\n')
+    check("a platform with a base", purr(game, "run"), (0, "mine 123\n", ""))
+    check("its folder", (game / f"build/mine/debug/game{SUFFIX}").is_file(), True)
+    manifest(mine + '[run]\nmine = ["no_such_emulator", "{program}"]\n')
+    fails("a command that does not exist", game, "error: could not start `no_such_emulator`", "run")
+
+    # The example for the Game Boy Advance.
+    shutil.copytree(ROOT / "examples/gba", folder / "gba", ignore=shutil.ignore_patterns("build"))
+    chase = folder / "gba/chase"
+    text = (chase / "catlang.toml").read_text(encoding="utf-8")
+    show = "import sys; print(sys.argv[1].replace(chr(92), '/').rsplit('/', 2)[1:], sys.argv[2:])"
+    write(chase, {"catlang.toml": text.replace('"mgba-qt"', f"'{sys.executable}', \"-c\", \"{show}\"")})
+    check("a command with arguments", purr(chase, "run", "--release", "--", "a b"), (0, "['release', 'chase.gba'] ['a b']\n", ""))
+    rom = (chase / "build/gba/release/chase.gba").read_bytes()
+    header = rom[0xA0:0xC0]
+    check("the header", (header[:5], header[12:16], header[18], (sum(header[:30]) + 0x19) % 256), (b"CHASE", b"CCHE", 0x96, 0))
+    check("the size of the ROM", 2000 < len(rom) < 20000, True)
+    if shutil.which("llvm-objcopy"):
+        subprocess.run(["llvm-objcopy", "-O", "binary", "build/gba/release/chase.elf", "other.gba"], cwd=chase, check=True)
+        check("the same as llvm-objcopy", (chase / "other.gba").read_bytes() == rom, True)
+    parts = lambda: {p.name.split("-")[0] + p.suffix: p.stat().st_mtime_ns for p in (chase / "build/gba/platform").glob("start*.o")}
+    before = parts()
+    start = folder / "gba/platform/c/start.s"
+    start.write_text(start.read_text(encoding="utf-8").replace("    .space 156\n", '    .incbin "logo.bin"\n'), encoding="utf-8")
+    logo = folder / "gba/platform/c/logo.bin"
+    logo.write_bytes(b"\1" * 156)
+    check("a file in assembly code", (purr(chase, "build", "--release")[0], (chase / "build/gba/release/chase.gba").read_bytes()[4:160]), (0, b"\1" * 156))
+    logo.write_bytes(b"\2" * 156)
+    check("the file changed", (purr(chase, "build", "--release")[0], (chase / "build/gba/release/chase.gba").read_bytes()[4:160]), (0, b"\2" * 156))
+    check("it was compiled again", parts() != before, True)
+    script = folder / "gba/platform/c/gba.ld"
+    script.write_text(script.read_text(encoding="utf-8").replace("> iwram AT > rom", "> iwram"), encoding="utf-8")
+    write(chase, {"src/main.cat": (chase / "src/main.cat").read_text(encoding="utf-8").replace("fn main() {", "global var steps = 5\nfn main() {\n    steps += 1\n    print(steps)", 1)})
+    fails("a hole in the binary", chase, "MB of nothing between", "build", "--release")
+
+
 def test_c_libraries(folder):
     """C code and ready-made files, for the libraries that a program uses."""
     platform = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
@@ -533,6 +659,13 @@ def test_editor(folder):
     check("definition in a download", target and target["uri"].rsplit("/", 3)[1:], [commit, "src", "index.cat"])
     client.open(downloaded)
     check("a file in a download", (client.mistakes(downloaded), "height" in (client.hover(downloaded, (1, 28)) or "")), ([], True))
+
+    # The manifest names the platform.
+    write(folder, {"toy/catlang.toml": 'name = "toy"\nplatform = "toy"\n[platforms.toy]\ntarget = "thumbv4t-none-eabi"\nbase = "linux"\nsystem = false\n',
+                   "toy/src/main.cat": "import part\nfn main() { part.start(size_of<usize>()) }\n", "toy/src/part.toy.cat": "fn start(size: usize) {}\n"})
+    path = folder / "toy/src/main.cat"
+    client.open(path)
+    check("a file for the platform of the package", (client.mistakes(path), "usize" in (client.hover(path, (1, 18)) or "")), ([], True))
     client.stop()
 
 
@@ -615,7 +748,7 @@ def test_versions(folder):
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="purr-", ignore_cleanup_errors=True) as temporary:
-        parts = [test_new, test_command_line, test_program, test_tests, test_manifests, test_git, test_versions, test_c_libraries, test_editor]
+        parts = [test_new, test_command_line, test_program, test_tests, test_manifests, test_git, test_versions, test_c_libraries, test_platforms, test_editor]
         folders = [Path(temporary).resolve() / part.__name__ for part in parts]
         for folder in folders:
             folder.mkdir()
