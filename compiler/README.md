@@ -24,6 +24,8 @@ A program can also be a folder, which stands for all the modules in it. A file s
 catc emit-c game --platform switch -o game.c
 ```
 
+`catc link game.c -o game` makes a program from this C code on the computer itself. `purr` builds every program in these two steps, because the first line of the C code says which C libraries it has to provide.
+
 `check --platform linux` finds mistakes in code that is only for another platform.
 
 The first line of the C code names the libraries to link. `--platform` takes any name, which `is_platform` in `std.platform` compares with. The C types in `std.c` have the sizes of Windows for `windows`, and those of Linux for every other name. Files, time, arguments, threads, and the terminal use `runtime/system.c`, which supports only Windows, Linux, and macOS.

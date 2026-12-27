@@ -19,6 +19,7 @@
     <Compile Include="src/Manifest.fs" />
     <Compile Include="src/Lock.fs" />
     <Compile Include="src/Packages.fs" />
+    <Compile Include="src/CLibraries.fs" />
     <Compile Include="src/Compiler.fs" />
     <Compile Include="src/Commands.fs" />
     <Compile Include="src/Program.fs" />

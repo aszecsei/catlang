@@ -37,7 +37,9 @@ let private writeLibraries (path: string) (imports: (string * string) list) (pac
 /// `purr` gives full paths to `catc`, and the user wants to read the ones from the current folder.
 let private shorten (text: string) =
     let current = Path.TrimEndingDirectorySeparator(Directory.GetCurrentDirectory()) + string Path.DirectorySeparatorChar
-    Regex.Replace(text, "(?m)^" + Regex.Escape current, "")
+    let text = Regex.Replace(text, "(?m)^" + Regex.Escape current, "")
+    // The advice of `catc` is an option that `purr` does not have.
+    Regex.Replace(text, "(the program needs the C library `(.+?)`, which was not found)\\. `-L`.*", "$1. No package describes where it is for this platform, or its folder does not contain it. In a manifest, it is described in [c.$2]")
 
 let private start = Regex(@"(?m)^(?=.+?:\d+:\d+: (?:error|warning): )")
 let private place = Regex(@"^.+?:\d+:\d+: (?:error|warning): ")
@@ -98,15 +100,30 @@ let private tests (build: Build) =
 
     [ folder; "--tests-of"; build.Main.Id; "--libraries"; libraries ]
 
-/// Builds the program of a package, and gives its path.
-let buildProgram (build: Build) options =
-    let output = Path.Combine(outputFolder build options, build.Main.Manifest.Name + suffix)
-    if catc [ "build" :: program build @ [ "-o"; output ] @ flags options ] then Some output else None
+/// Builds a program, and gives its path. `catc` first writes it in C, which says what C libraries it needs. This way, only
+/// those have to be compiled.
+let private buildAs (name: string) (build: Build) options args (others: Package list) =
+    let libraries = CLibraries.find build.Main others
+    let folder = outputFolder build options
+    let code, output = Path.Combine(folder, name + ".c"), Path.Combine(folder, name + suffix)
+
+    if not (catc [ "emit-c" :: args @ [ "-o"; code ] @ flags options ]) then None
+    else
+        let used = CatLang.Program.librariesOf (File.ReadLines code |> Seq.head)
+        let folders = CLibraries.prepare (buildFolder build) folder libraries used
+
+        let link =
+            "link" :: code :: "-o" :: output :: (if options.IsRelease then [ "--release" ] else [])
+            @ (folders |> List.collect (fun folder -> [ "-L"; folder ]))
+
+        if catc [ link ] then Some output else None
+
+/// Builds the program of a package.
+let buildProgram (build: Build) options = buildAs build.Main.Manifest.Name build options (program build) build.Others
 
 /// Builds the program that runs the tests of a package.
 let buildTests (build: Build) options =
-    let output = Path.Combine(outputFolder build options, $"{build.Main.Manifest.Name}.tests{suffix}")
-    if catc [ "build" :: tests build @ [ "-o"; output ] @ flags options ] then Some output else None
+    buildAs $"{build.Main.Manifest.Name}.tests" build options (tests build) (build.Others @ build.TestOthers)
 
 /// Checks a package and its tests. If the package is a program, its function `main` needs a check of its own.
 /// The messages of the tests come first, because they also know the packages that only the tests can import.

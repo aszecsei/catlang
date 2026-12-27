@@ -2,10 +2,7 @@
 
 `purr` is the project and package tool of CatLang. It downloads the packages that a program depends on, compiles C libraries, runs tests, and calls the compiler `catc` with everything that it needs. The [specification](spec.md) defines the language itself.
 
-This document is a draft, and every part of it can still change. These parts of `purr` are missing:
-
-- C libraries
-- the connection to the editor, and the installation with `tools/install.py`. Until then, `python tools/dev.py purr` in the repository of CatLang starts `purr`
+This document is a draft, and every part of it can still change. The connection to the editor and the installation with `tools/install.py` are still missing. Until then, `python tools/dev.py purr` in the repository of CatLang starts `purr`
 
 ## A First Package
 
@@ -215,18 +212,34 @@ defines = { NOISE_WINDOWS = "1" }
 | Setting | Meaning |
 | --- | --- |
 | `folder` | the folder that contains the ready-made library |
-| `copy` | files to place next to the finished program, such as a `.dll` |
-| `sources` | the C files to compile |
+| `copy` | files to place next to the finished program, such as a `.dll`. The last part of a path can contain `*` |
+| `sources` | the C files to compile. The last part of a path can contain `*` |
 | `include` | folders in which the C files find their headers |
 | `defines` | macros for the C files |
 
-A library has either `folder` or `sources`. The settings below the name of a [platform](std.md#platforms) are added for that platform. If both places have the same setting, lists and `defines` are joined.
+A library has either `folder` or `sources`. The settings below the name of a [platform](std.md#platforms) are added for that platform. If both places have the same setting, lists and `defines` are joined, and the `folder` of the platform is used.
+
+The paths are relative to the manifest. Those of a package in a repository cannot lead outside of it.
 
 If no package describes a library for the platform, the linker looks for it in the system. Libraries of the system, such as `user32`, therefore need only an `@link`.
 
-A library that the program does not use is neither compiled nor linked. The result of compiling C code is kept until the code or its settings change. C code is always optimized, also in a debug build.
+A library that the program does not use is neither compiled nor linked. The result of compiling C code is kept until the code, a header that it includes, or its settings change. C code is always optimized, also in a debug build.
 
 If two packages describe a library with the same name, it is an error, unless the package that is built describes it as well. Its description then applies everywhere.
+
+raylib, for example, can be compiled as a part of the game. Its repository is in the folder `raylib` here, and the package also contains the `extern` declarations in `src/index.cat`:
+
+```toml
+name = "raylib"
+
+[c.raylib]
+sources = [
+    "raylib/src/rcore.c", "raylib/src/rshapes.c", "raylib/src/rtextures.c", "raylib/src/rtext.c",
+    "raylib/src/rmodels.c", "raylib/src/raudio.c", "raylib/src/utils.c", "raylib/src/rglfw.c",
+]
+include = ["raylib/src", "raylib/src/external/glfw/include"]
+defines = { PLATFORM_DESKTOP = "1", GRAPHICS_API_OPENGL_33 = "1" }
+```
 
 Limits:
 

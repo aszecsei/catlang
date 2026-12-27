@@ -22,6 +22,7 @@ commands:
   build    compile a program
   check    report the mistakes in a program
   emit-c   print the C code that a program becomes. It begins with the libraries that it needs
+  link     make a program from the C code of `emit-c`, for this computer
   parse    check only the syntax of .cat files, and of the code blocks in .md files
   lsp      answer the questions of an editor through standard input and output (Language Server Protocol). It takes
            options, but no file
@@ -123,31 +124,51 @@ let private linkedLibraries platform (names: string list) =
        | "windows" -> "legacy_stdio_definitions" :: (if usesSystem then [ "synchronization"; "shell32" ] else [])
        | _ -> "m" :: (if usesSystem then [ "pthread" ] else []))
 
-let private compileC (isRelease: bool) (names: string list) (folders: string list) (code: string) (output: string) =
+/// The first line of the C code, which names its libraries.
+let private librariesLine names = $"""/* Libraries to link: {String.concat ", " names} */"""
+
+/// The names in this line. The C code of a program begins with it.
+let librariesOf (line: string) : string list =
+    let m = Regex.Match(line, @"^/\* Libraries to link: (.*) \*/$")
+    if m.Success then m.Groups[1].Value.Split(", ", StringSplitOptions.RemoveEmptyEntries) |> List.ofArray else []
+
+/// Compiles a file with C code. `names` are the ones of its first line.
+let private linkC (isRelease: bool) (names: string list) (folders: string list) (source: string) (output: string) =
+    let clang = Environment.GetEnvironmentVariable "CATC_CLANG" |> Option.ofObj |> Option.defaultValue "clang"
+    let libraries =
+        (folders |> List.map (fun folder -> $"-L{folder}"))
+        @ (names |> List.map (function "pthread" -> "-pthread" | name -> $"-l{name}"))
+    // -ffp-contract=off: a result must not depend on whether Clang joins two operations into one.
+    let options = [ "-std=c17"; "-w"; "-ffp-contract=off"; "-fno-strict-aliasing"; (if isRelease then "-O2" else "-O0") ]
+    // Windows looks for shared libraries in the folder of the program by itself.
+    let options =
+        match thisPlatform with
+        | "linux" -> options @ [ "-Wl,-rpath,$ORIGIN" ]
+        | "macos" -> options @ [ "-Wl,-rpath,@executable_path" ]
+        | _ -> options
+
+    try
+        let code, messages = startAndRead clang (options @ [ source; "-o"; output ] @ libraries)
+
+        if code <> 0 then
+            for name in missingLibraries names messages do
+                eprintfn $"the program needs the C library `{name}`, which was not found. `-L` names the folder that contains it, as in `-L path/to/{name}/lib`"
+
+        code
+    with :? ComponentModel.Win32Exception ->
+        eprintfn $"catc needs Clang to build a program, and could not start `{clang}`"
+        1
+
+let private compileC isRelease names folders (code: string) output =
     let source = Path.Combine(Path.GetTempPath(), $"catc-{Guid.NewGuid():N}.c")
     File.WriteAllText(source, code)
 
     try
-        let clang = Environment.GetEnvironmentVariable "CATC_CLANG" |> Option.ofObj |> Option.defaultValue "clang"
-        let libraries =
-            (folders |> List.map (fun folder -> $"-L{folder}"))
-            @ (linkedLibraries thisPlatform names |> List.map (function "pthread" -> "-pthread" | name -> $"-l{name}"))
-        // -ffp-contract=off: a result must not depend on whether Clang joins two operations into one.
-        let options = [ "-std=c17"; "-w"; "-ffp-contract=off"; "-fno-strict-aliasing"; (if isRelease then "-O2" else "-O0") ]
-
-        try
-            let code, messages = startAndRead clang (options @ [ source; "-o"; output ] @ libraries)
-
-            if code <> 0 then
-                for name in missingLibraries (names |> List.filter ((<>) systemPart)) messages do
-                    eprintfn $"the program needs the C library `{name}`, which was not found. `-L` names the folder that contains it, as in `-L path/to/{name}/lib`"
-
-            code
-        with :? ComponentModel.Win32Exception ->
-            eprintfn $"catc needs Clang to build a program, and could not start `{clang}`"
-            1
+        linkC isRelease (linkedLibraries thisPlatform names) folders source output
     finally
         File.Delete source
+
+let private extension = if OperatingSystem.IsWindows() then ".exe" else ""
 
 let private compile command (arguments: string list) (path: string) target (output: string option) platform libraries folders (options: Checker.Options) =
     let coreItems = coreItems platform
@@ -189,13 +210,10 @@ let private compile command (arguments: string list) (path: string) target (outp
             else resource "runtime.c"
 
         let code () = EmitC.emit location runtime options.IsRelease program globals
-        let extension = if OperatingSystem.IsWindows() then ".exe" else ""
-
         match command with
         | "check" -> 0
         | "emit-c" ->
-            let names = linkedLibraries platform program.Libraries |> String.concat ", "
-            let code = $"/* Libraries to link: {names} */\n{code ()}"
+            let code = $"{librariesLine (linkedLibraries platform program.Libraries)}\n{code ()}"
 
             match output with
             | Some file -> File.WriteAllText(file, code)
@@ -355,6 +373,12 @@ let private run (args: string[]) : int =
         | ("run" | "build" | "check" | "emit-c"), [ file ] ->
             let target = if a.HasTests then Modules.TestsAt(file, a.TestedLibrary) else Modules.ProgramAt file
             compile command programArgs file target a.Output a.Platform a.Libraries a.Folders a.Options
+        | "link", [ file ] when File.Exists file ->
+            match Seq.tryHead (File.ReadLines file) with
+            | Some line when line.StartsWith "/* Libraries to link: " ->
+                let output = a.Output |> Option.defaultWith (fun () -> Path.GetFileNameWithoutExtension file + extension)
+                linkC a.Options.IsRelease (librariesOf line) a.Folders file output
+            | _ -> fail $"{file} does not begin like the C code of `emit-c`"
         | "lsp", [] when a.Output.IsNone && not a.HasTests -> Server.run a.Options a.Platform a.Libraries
         | _ -> fail usage
     | [] -> fail usage

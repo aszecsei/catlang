@@ -79,7 +79,7 @@ let private locate (overrides: Dictionary<Key, string>) (user: Origin) (root: st
         | _ -> Choice2Of2(key, address, version)
 
 /// The root of the repository that contains a package.
-let private rootOf origin (folder: string) =
+let rootOf origin (folder: string) =
     match origin with
     | FromRepository(_, address, commit) -> checkout address commit
     | LocalFolder -> folder

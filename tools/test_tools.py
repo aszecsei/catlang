@@ -60,6 +60,11 @@ def test_command_line(folder):
     if IS_WINDOWS:
         check("build a folder", (catc("build", "my.game", folder=folder)[0], names(folder)), (0, {"my.game.exe"}))
 
+    catc("emit-c", "main.cat", "-o", "main.c", folder=game)
+    check("link", (catc("link", "main.c", "-o", "linked" + SUFFIX, folder=game), catc(folder=game, program=(str(game / ("linked" + SUFFIX)),))),
+          ((0, "", ""), (0, "meow\n", "")))
+    check("link something else", catc("link", "main.cat", folder=game), (1, "", "main.cat does not begin like the C code of `emit-c`\n"))
+
     message = "the program needs the C library `missing_cat`, which was not found"
     (game / "main.cat").write_text('@link("missing_cat")\nextern "C" { fn missing_cat() }\nfn main() { missing_cat() }\n', encoding="utf-8")
     code, _, err = catc("build", ".", folder=game)

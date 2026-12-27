@@ -210,7 +210,14 @@ def test_manifests(folder):
         "a source with packages": (name + 'source = "."\n', "contains another package, `vendor/lib`"),
         "a source with the tests": (name + 'source = "src"\ntests = "src/inner"\n', "cannot contain each other"),
         "a backslash": (name + "source = 'src\\inner'\n", "write `/` instead of `\\`"),
-        "C libraries": (name + '[c.raylib]\nfolder = "lib"\n', "cannot provide C libraries yet"),
+        "a C library without files": (name + '[c.raylib]\n', "the C library `raylib` needs `folder` for ready-made files, or `sources`"),
+        "a C library with both": (name + '[c.a]\nfolder = "src"\nsources = ["a.c"]\n', "has both `folder` and `sources`"),
+        "an unknown setting of a C library": (name + '[c.a]\nsorces = ["a.c"]\n', "a C library has no setting `sorces`"),
+        "an unknown setting for a platform": (name + '[c.a.linux]\nsorces = ["a.c"]\n', "a C library has no setting `sorces`"),
+        "sources without a list": (name + '[c.a]\nsources = "a.c"\n', "`sources` is a list"),
+        "a wrong macro": (name + '[c.a]\nsources = ["a.c"]\ndefines = { "A=1 -x" = "1" }\n', "cannot be the name of a macro"),
+        "a C library with a wrong name": (name + '[c."../a"]\nsources = ["a.c"]\n', "cannot be the name of a C library"),
+        "no table for a C library": (name + 'c = { a = "lib" }\n', "is a table, as in [c.a]"),
         "no list": (name + 'dependencies = "../other"\n', "`dependencies` is a list"),
         "an empty dependency": (name + "dependencies = [{ }]\n", "needs `git` or `path`"),
         "an unknown setting of a dependency": (name + 'dependencies = [{ pth = "../other" }]\n', "a dependency has no setting `pth`"),
@@ -362,6 +369,90 @@ used_by = ["game"]
     fails_here("a broken catlang.lock", "this is not what `purr` writes", "check")
 
 
+def test_c_libraries(folder):
+    """C code and ready-made files, for the libraries that a program uses."""
+    platform = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+    write(folder, {
+        "game/catlang.toml": 'name = "game"\ndependencies = [{ path = "../native" }]\n',
+        "game/src/main.cat": "import std.{print}\nimport native\nfn main() { print(native.total()) }\n",
+        "native/catlang.toml": f"""name = "native"
+[c.adding]
+sources = ["c code/a*.c", "c code/other.c"]
+include = ["c code/include"]
+defines = {{ FIRST = "1" }}
+[c.adding.{platform}]
+defines = {{ SECOND = "20" }}
+[c.adding.switch]
+sources = ["missing.c"]
+[c.unused]
+sources = ["c code/broken.c"]
+[c.elsewhere.switch]
+folder = "missing"
+""",
+        "native/src/index.cat": """@link("adding")
+extern "C" { fn native_total(more: i32) -> i32 }
+@link("unused")
+extern "C" { fn native_unused() }
+fn total() -> i32 { native_total(300) }
+fn never() { native_unused() }
+@test
+fn adds() { assert(total() == 4321, "total") }
+""",
+        "native/c code/adding.c": '#include "parts.h"\nint native_total(int more) { return FIRST + SECOND + more + PART + other(); }\n',
+        "native/c code/other.c": "int other(void) { return 0; }\n",
+        "native/c code/include/parts.h": "int other(void);\n#define PART 4000\n",
+        "native/c code/broken.c": "this is not C\n",
+    })
+    game, native = folder / "game", folder / "native"
+    check("C code of a package", purr(game, "run"), (0, "4321\n", ""))
+    check("C code in tests", purr(native, "test")[0], 0)
+    built = game / "build/c/adding"
+    check("a library that nothing uses", (game / "build/c/unused").exists(), False)
+    times = lambda: {p.name.split("-")[0]: p.stat().st_mtime_ns for p in built.glob("*.o")}
+    before = times()
+    check("again", (purr(game, "run", "--release"), times() == before), ((0, "4321\n", ""), True))
+    write(native, {"c code/include/parts.h": "int other(void);\n#define PART 5000\n"})
+    check("a header that changed", purr(game, "run"), (0, "5321\n", ""))
+    after = times()
+    check("only what depends on it", (after["adding"] != before["adding"], after["other"] == before["other"]), (True, True))
+    write(native, {"c code/another.c": "int another;\n"})
+    check("a new file", (purr(game, "run")[1], sorted(times())), ("5321\n", ["adding", "another", "other"]))
+    write(native, {"c code/other.c": "int other(void) { return }\n"})
+    fails("a mistake in C code", game, "could not compile the C library `adding`:\n", "build")
+    write(native, {"c code/other.c": "int other(void) { return 0; }\n"})
+    check("the mistake is gone", purr(game, "run")[1], "5321\n")
+
+    # The same library as ready-made files, which the game chooses for every package.
+    ready = game / "lib"
+    ready.mkdir()
+    library = ("adding.lib" if platform == "windows" else "libadding.a")
+    (ready / library).write_bytes((built / library).read_bytes())
+    text = (game / "catlang.toml").read_text(encoding="utf-8")
+    write(game, {"data/sound.dll": "one", "data/readme.txt": "", "catlang.toml": text + '[c.adding]\nfolder = "lib"\ncopy = ["data/*.dll"]\n'})
+    write(native, {"c code/adding.c": "this would not compile\n"})
+    check("ready-made files", purr(game, "run"), (0, "5321\n", ""))
+    check("files next to the program", [(game / f"build/debug/{name}").exists() for name in ("sound.dll", "readme.txt")], [True, False])
+    write(game, {"data/sound.dll": "two"})
+    check("a new version of the file", (purr(game, "build")[0], (game / "build/debug/sound.dll").read_text()), (0, "two"))
+    (ready / library).unlink()
+    fails("a missing library", game, "needs the C library `adding`, which was not found. No package describes", "build")
+    write(game, {"catlang.toml": text + '[c.adding]\nfolder = "none"\n'})
+    fails("a missing folder", game, "error: there is no folder none", "build")
+    write(game, {"catlang.toml": text + '[c.adding]\nsources = ["none/*.c"]\n'})
+    fails("missing files", game, "error: there is no file ", "build")
+    write(game, {"a.cpp": "", "catlang.toml": text + '[c.adding]\nsources = ["a.cpp"]\n'})
+    fails("C++", game, "a.cpp is not C code", "build")
+
+    write(folder / "second", {"catlang.toml": 'name = "second"\n[c.adding]\nsources = ["a.c"]\n', "src/index.cat": ""})
+    write(game, {"catlang.toml": 'name = "game"\ndependencies = [{ path = "../native" }, { path = "../second" }]\n'})
+    fails("two descriptions", game, "the packages native and second both describe the C library `adding`", "build")
+    outside = Repository(folder / "outside")
+    outside.commit({"catlang.toml": 'name = "outside"\n[c.a]\nsources = ["../a.c"]\n', "src/index.cat": ""})
+    write(game, {"catlang.toml": f'name = "game"\ndependencies = [{{ git = "{outside.address}" }}]\n', "src/main.cat": MAIN})
+    code, _, err = purr(game, "build", PURR_DOWNLOADS=str(folder / "downloads"))
+    check("files outside the repository", (code, "cannot use a folder outside of it" in err), (1, True))
+
+
 def test_versions(folder):
     """Packages that need different versions of the same one."""
     downloads = {"PURR_DOWNLOADS": str(folder / "downloads")}
@@ -441,7 +532,7 @@ def test_versions(folder):
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="purr-", ignore_cleanup_errors=True) as temporary:
-        parts = [test_new, test_command_line, test_program, test_tests, test_manifests, test_git, test_versions]
+        parts = [test_new, test_command_line, test_program, test_tests, test_manifests, test_git, test_versions, test_c_libraries]
         folders = [Path(temporary).resolve() / part.__name__ for part in parts]
         for folder in folders:
             folder.mkdir()
