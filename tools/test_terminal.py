@@ -305,7 +305,7 @@ MOUSE = [
     (mouse(2, 80, 24) + mouse(2, 80, 24, False), ["Pressed(Right) 79 23", "Released(Right) 79 23"]),
     (mouse(1, 5, 6) + mouse(1, 5, 6, False), ["Pressed(Middle) 4 5", "Released(Middle) 4 5"]),
     # Windows joins movements that follow each other at once.
-    (mouse(35, 7, 8), ["Moved(None) 6 7"]), (mouse(35, 8, 8), ["Moved(None) 7 7"]),
+    (mouse(35, 7, 8), ["Moved(None) 6 7"]), (lambda session: time.sleep(0.5), []), (mouse(35, 8, 8), ["Moved(None) 7 7"]),
     # The mouse is still on the same character.
     (mouse(35, 8, 8), []),
     (mouse(0, 8, 8) + mouse(32, 9, 8) + mouse(0, 9, 8, False), ["Pressed(Left) 7 7", "Moved(Some(Left)) 8 7", "Released(Left) 8 7"]),

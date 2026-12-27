@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -620,7 +621,8 @@ def main():
             folder.mkdir()
         with ThreadPoolExecutor() as pool:
             for job in [pool.submit(part, folder) for part, folder in zip(parts, folders)]:
-                job.result()
+                if problem := job.exception():
+                    failures.append("".join(traceback.format_exception(problem)))
     print("\n".join(failures))
     print(f"{count} checks of purr, {len(failures)} failures")
     return 1 if failures else 0

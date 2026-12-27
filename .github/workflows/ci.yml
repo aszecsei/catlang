@@ -1,0 +1,54 @@
+name: CI
+
+# Runs every suite of tools/dev.py on each platform. The branch main can require the one job `CI`, which stands for all of them.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new commit in a pull request replaces the run of the one before.
+concurrency:
+  group: ci-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # The runners also have newer SDKs, and `dotnet` would choose the newest one.
+      - name: Choose the .NET 10 SDK
+        run: dotnet new globaljson --sdk-version 10.0.100 --roll-forward latestFeature
+      # macOS has .NET in a folder where finished programs such as `catc` do not look for it.
+      - name: Tell programs where .NET is
+        if: runner.os == 'macOS'
+        run: echo "DOTNET_ROOT=$(dirname "$(readlink -f "$(command -v dotnet)")")" >> "$GITHUB_ENV"
+      - name: Show the versions
+        run: |
+          dotnet --version
+          clang --version
+      - name: Run the tests
+        run: python tools/dev.py test
+
+  ci:
+    name: CI
+    # Without this, a failed test would skip the job, and GitHub counts a skipped check as passed.
+    if: always()
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the result of the tests
+        run: test "${{ needs.test.result }}" = success

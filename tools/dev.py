@@ -7,6 +7,7 @@ Usage: python tools/dev.py test [--all]        runs every suite. --all also runs
        python tools/dev.py purr <arguments>    is the same as `purr <arguments>`, for the package around the current folder
        python tools/dev.py code [folder]       opens VS Code with the extension and the compiler of this repository
 """
+import os
 import shutil
 import subprocess
 import sys
@@ -57,7 +58,9 @@ def test(args):
     failed = []
     all = suites("--all" in args)
     left_out = {"terminal", "highlighting"} - {name for name, _ in all}
-    with ThreadPoolExecutor(len(all)) as pool:
+    # Most suites use several processors themselves. On a small computer, all of them at once would exceed their time limits.
+    at_once = min(len(all), max(2, (os.cpu_count() or 2) // 2))
+    with ThreadPoolExecutor(at_once) as pool:
         for job in as_completed([pool.submit(start, name, *command) for name, command in all]):
             name, code, text, seconds = job.result()
             print(f"{'FAILED' if code else 'ok    '} {name} ({seconds:.0f} s)", flush=True)

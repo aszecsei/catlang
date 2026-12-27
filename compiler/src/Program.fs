@@ -96,9 +96,13 @@ let private startProcess (file: string) (args: string list) =
 
 /// Runs a program whose messages are also needed here, and shows them. The result is its exit code and the messages.
 let private startAndRead (file: string) (args: string list) =
-    use p = Process.Start(ProcessStartInfo(file, args, UseShellExecute = false, RedirectStandardError = true))
-    let messages = p.StandardError.ReadToEnd()
+    use p = Process.Start(ProcessStartInfo(file, args, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true))
+    // The linker of Visual Studio writes its mistakes to the standard output. Both are read at the same time, because the
+    // program would wait if one of them was full.
+    let output = p.StandardOutput.ReadToEndAsync()
+    let errors = p.StandardError.ReadToEnd()
     p.WaitForExit()
+    let messages = output.Result + errors
     eprintf $"{messages}"
     p.ExitCode, messages
 
@@ -153,7 +157,8 @@ let private linkC (isRelease: bool) (names: string list) (folders: string list) 
             for name in missingLibraries names messages do
                 eprintfn $"the program needs the C library `{name}`, which was not found. `-L` names the folder that contains it, as in `-L path/to/{name}/lib`"
 
-        code
+        // Some versions of Clang end with the number of the linker's message.
+        if code = 0 then 0 else 1
     with :? ComponentModel.Win32Exception ->
         eprintfn $"catc needs Clang to build a program, and could not start `{clang}`"
         1
