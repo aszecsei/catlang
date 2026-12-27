@@ -31,11 +31,40 @@ Mia has 7 lives and says meow
 
 ## Install
 
-You need:
+You need [Clang](https://llvm.org), which `catc` uses to build your programs. On Windows, Clang needs the C++ build tools of Visual Studio.
+
+Download the archive for your computer from the [releases](https://github.com/aszecsei/catlang/releases):
+
+| Archive | Computer |
+| --- | --- |
+| `catlang-windows-x64.zip` | Windows |
+| `catlang-linux-x64.tar.gz` | Linux |
+| `catlang-macos-arm64.tar.gz` | macOS with an Apple processor |
+
+The release `nightly` is the newest state of the language, and changes almost every day.
+
+Unpack the archive, and add its folder `catlang` to your PATH. It contains the compiler `catc`, the package tool `purr`, and the libraries `std` and `math`, which have to stay together. To remove CatLang, delete the folder.
+
+The programs are not signed, so the system can refuse to start them. On macOS, this command allows it:
+
+```text
+xattr -dr com.apple.quarantine catlang
+```
+
+On Windows, open the properties of the archive before you unpack it, and choose "Unblock".
+
+For VS Code, download `catlang.vsix` too, and install it:
+
+```text
+code --install-extension catlang.vsix
+```
+
+### From this repository
+
+You need Clang, and also:
 
 - [Python](https://www.python.org) 3.12 or newer, for the script
 - the [.NET 10 SDK](https://dotnet.microsoft.com/download), which builds the compiler and the package tool
-- [Clang](https://llvm.org), which `catc` uses to build your programs. On Windows, Clang needs the C++ build tools of Visual Studio
 - [Node.js](https://nodejs.org) 22 or newer, only for the extension for VS Code
 
 Then run this in the folder of this repository, and open a new terminal:
@@ -45,8 +74,6 @@ python tools/install.py
 ```
 
 The script copies the compiler `catc`, the package tool `purr`, `std`, and `math` to a folder of their own, adds both programs to your PATH after asking, and installs the extension if you have VS Code. Later changes in the repository do not affect the installed programs. Run the script again to replace it, or with `--remove` to remove everything. `--help` lists its other options.
-
-So far, CatLang was only installed in this way on Windows. The script supports Linux and macOS too, but nobody has tried it there.
 
 ## First steps
 

@@ -1,0 +1,84 @@
+name: Package
+
+# Makes the files of a release with tools/package.py, as the artifact `release`. ci.yml calls this.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The version of the programs, if it is not the one in Directory.Build.props
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    name: Archive (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # The runners also have newer SDKs, and `dotnet` would choose the newest one.
+      - name: Choose the .NET 10 SDK
+        run: dotnet new globaljson --sdk-version 10.0.100 --roll-forward latestFeature
+      - name: Make the archive, and try it
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python tools/package.py --version "$VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: part-${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  extension:
+    name: Extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Make the extension
+        run: python tools/package.py --extension
+      - uses: actions/upload-artifact@v7
+        with:
+          name: part-extension
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  collect:
+    name: Collect
+    needs: [archive, extension]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: part-*
+          path: dist
+          merge-multiple: true
+      - name: Write the checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" .
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: dist/
+          retention-days: 7

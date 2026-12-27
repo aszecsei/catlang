@@ -29,7 +29,14 @@ option for run, build, check, test, and tree:
 
 The commands work in every folder inside a package. A package is a folder with a file catlang.toml."""
 
-let private version = Reflection.Assembly.GetExecutingAssembly().GetName().Version.ToString 3
+/// The version with the start of the commit that `purr` was built from, in the same form as the one of `catc`.
+let private version =
+    let assembly = Reflection.Assembly.GetExecutingAssembly()
+    let text = Reflection.CustomAttributeExtensions.GetCustomAttribute<Reflection.AssemblyInformationalVersionAttribute>(assembly).InformationalVersion
+
+    match text.IndexOf '+' with
+    | -1 -> text
+    | i -> $"{text.Substring(0, i)} ({text.Substring(i + 1, min 7 (text.Length - i - 1))})"
 
 type private Arguments = { Words: string list; IsLibrary: bool; Options: Compiler.Options; Jobs: int option }
 
