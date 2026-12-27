@@ -1,0 +1,225 @@
+import std.{print}
+owned struct Sound { id: i32 }
+implement Sound {
+    fn load(id: i32) -> Result<Sound, string> { if id > 0 { Sound { id } } else { .Err("no sound") } }
+    fn play(self: *const Self) { print(f"play {self.id}") }
+    fn free(self) {
+        let Sound { id } = self
+        print(f"free {id}")
+    }
+}
+fn check(n: i32) -> Result<(), string> { if n > 0 { () } else { .Err("check failed") } }
+
+fn pass(sound: Sound) -> Sound { sound }
+
+fn propagates(a: i32, b: i32) -> Result<(), string> {
+    let sound = Sound.load(a)?
+    defer sound.free()
+    sound.play()
+    check(b)?
+    print("checked")
+}
+
+fn load_two(a: i32, b: i32) -> Result<(Sound, Sound), string> {
+    let first = Sound.load(a)?
+    errdefer first.free()
+    let second = Sound.load(b)?
+    (first, second)
+}
+
+fn register(sound: Sound, n: i32) -> Result<(), string> {
+    defer sound.free()
+    check(n)?
+    sound.play()
+}
+
+fn limited(a: i32, n: i32) -> Result<(), string> {
+    let sound = {
+        let sound = Sound.load(a)?
+        errdefer sound.free()
+        check(a - 1)?
+        sound
+    }
+    return register(sound, n)
+}
+
+// The value of each branch is known to be a success or a failure.
+fn branches(a: i32) -> Result<Sound, string> {
+    let sound = Sound.load(a)?
+    errdefer sound.free()
+    if a == 1 {
+        .Err("one")
+    } else {
+        match a {
+            case 2 => return .Err("two")
+            default => .Ok(sound)
+        }
+    }
+}
+
+fn show(result: Result<(), string>) {
+    match result {
+        case .Ok(_) => print("ok")
+        case .Err(e) => print(e)
+    }
+}
+
+fn early(sound: Sound, n: i32) -> i32 {
+    if n == 0 {
+        sound.free()
+        return 0
+    }
+    sound.play()
+    sound.free()
+    n
+}
+
+owned struct Level { music: Sound, boss: ?Sound }
+
+fn main() {
+    show(propagates(1, 1))
+    //> play 1
+    //> checked
+    //> free 1
+    //> ok
+    show(propagates(2, 0))
+    //> play 2
+    //> free 2
+    //> check failed
+    show(propagates(0, 0))              //> no sound
+
+    match load_two(1, 0) {
+        case .Ok((a, b)) => {
+            a.free()
+            b.free()
+        }
+        case .Err(e) => print(e)
+    }
+    //> free 1
+    //> no sound
+    if let (a, b) = load_two(3, 4) {
+        b.free()                        //> free 4
+        a.free()                        //> free 3
+    }
+    show(limited(1, 1))
+    //> free 1
+    //> check failed
+    show(limited(2, 1))
+    //> play 2
+    //> free 2
+    //> ok
+    show(limited(3, 0))
+    //> free 3
+    //> check failed
+
+    var i = 1
+    while i < 4 {
+        match branches(i) {
+            case .Ok(sound) => sound.free()
+            case .Err(e) => print(e)
+        }
+        i += 1
+    }
+    //> free 1
+    //> one
+    //> free 2
+    //> two
+    //> free 3
+
+    _ = early(Sound { id: 5 }, 0)       //> free 5
+    _ = early(Sound { id: 6 }, 1)
+    //> play 6
+    //> free 6
+
+    // An empty variable can be filled again.
+    var music = Sound { id: 7 }
+    music.free()                        //> free 7
+    music = Sound { id: 8 }
+    music = pass(music)
+
+    // Both branches move it.
+    if i == 4 { music.free() } else { pass(music).free() }  //> free 8
+
+    // A loop can move a variable if it fills it again, or leaves the loop.
+    var turn = Sound { id: 10 }
+    for n in 0..3 {
+        turn.free()
+        turn = Sound { id: 11 + n }
+    }
+    //> free 10
+    //> free 11
+    //> free 12
+    while true {
+        turn.play()                     //> play 13
+        turn.free()                     //> free 13
+        break
+    }
+
+    for n in 0..3 {
+        let sound = Sound { id: 20 + n }
+        defer sound.free()
+        if n == 0 { continue }
+        if n == 2 { break }
+        sound.play()
+    }
+    //> free 20
+    //> play 21
+    //> free 21
+    //> free 22
+
+    // `while let` moves the value of each step.
+    var left = 2
+    while let sound = Sound.load(left) {
+        sound.free()
+        left -= 1
+    }
+    //> free 2
+    //> free 1
+
+    // A `match` that only looks keeps the value.
+    let maybe: ?Sound = Sound { id: 30 }
+    match maybe {
+        case .Some(&s) => s.play()      //> play 30
+        case .None => {}
+    }
+    match maybe {
+        case .Some(_) => print("some")  //> some
+        case .None => {}
+    }
+    if let .Some(Sound { id }) = maybe { print(id) }  //> 30
+    match maybe {
+        case .Some(s) if i == 0 => s.free()
+        case .Some(s) => s.play_and_free()
+        default => {}
+    }
+    //> play 30
+    //> free 30
+
+    let level = Level { music: Sound { id: 31 }, boss: .Some(Sound { id: 32 }) }
+    match level.boss {
+        case .Some(&s) => s.play()      //> play 32
+        case .None => {}
+    }
+    match level {
+        case Level { music, boss: .Some(boss) } => {
+            music.free()                //> free 31
+            boss.free()                 //> free 32
+        }
+        case Level { music, boss: .None } => music.free()
+    }
+
+    // `!` and `??` move the value as well.
+    let backup = Sound.load(0) ?? Sound { id: 40 }
+    backup.free()                       //> free 40
+    Sound.load(41)!.free()              //> free 41
+
+    let last = Sound { id: 50 }
+    let refer = [&last] () => last.play()
+    refer()                             //> play 50
+    let end = (sound: Sound) => sound.free()
+    end(last)                           //> free 50
+}
+implement Sound { fn play_and_free(self) {
+    self.play()
+    self.free()
+} }

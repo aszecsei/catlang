@@ -480,6 +480,8 @@ and TypedArm =
     { /// Whether the pattern matches. `None` if it always does.
       Test: TypedExpr option
       Bindings: (Variable * TypedExpr) list
+      /// The owned structs that the pattern takes apart, for `Ownership`.
+      Apart: TypedExpr list
       Guard: TypedExpr option
       Body: TypedExpr }
 

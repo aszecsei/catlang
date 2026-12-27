@@ -1,0 +1,96 @@
+import std.{print}
+owned struct Sound { id: i32 }
+implement Sound {
+    fn load(id: i32) -> Result<Sound, string> { if id > 0 { Sound { id } } else { .Err("no sound") } }
+    fn play(self: *const Self) { print(f"play {self.id}") }
+    fn free(self) {
+        let Sound { id } = self
+        print(f"free {id}")
+    }
+}
+fn check(n: i32) -> Result<(), string> { if n > 0 { () } else { .Err("check failed") } }
+
+fn play_both(a: Sound, b: Sound) {
+    a.free()
+    b.free()
+}
+fn one_branch(sound: Sound, muted: bool) {
+    if muted { sound.free() }           // error: `sound` is empty after one of the paths that meet here
+    sound.play()
+}
+fn one_arm(sound: Sound, n: i32) {
+    match n {                           // error: `sound` is empty after one of the paths that meet here
+        case 1 => sound.free()
+        default => {}
+    }
+    print("done")
+}
+fn as_value(sound: Sound, n: i32) {      // error: `sound` still holds its value at the end of its block
+    if n > 0 { sound.free() }
+}
+fn right_side(sound: Sound, n: i32) -> bool {
+    n > 0 && {                          // error: `sound` is empty after one of the paths that meet here
+        sound.free()
+        true
+    }
+}
+fn in_loop(sound: Sound) {
+    for i in 0..3 { sound.free() }      // error: the loop moves `sound`, which is from outside the loop
+}
+fn by_continue(sound: Sound, n: i32) {
+    while true {                        // error: the loop moves `sound`, which is from outside the loop
+        if n > 0 {
+            sound.free()
+            continue
+        }
+        sound.free()
+        break
+    }
+}
+fn by_break(sound: Sound, n: i32) {
+    while n > 0 {                       // error: `sound` is empty after one of the paths that meet here
+        sound.free()
+        break
+    }
+}
+fn returned(n: i32) -> i32 {
+    let sound = Sound { id: 1 }
+    if n > 0 { return 1 }               // error: `sound` still holds its value when control leaves here
+    sound.free()
+    0
+}
+fn propagated(n: i32) -> Result<(), string> {
+    let sound = Sound.load(n)?
+    sound.play()
+    check(n)?                           // error: `sound` still holds its value when control leaves here
+    sound.free()
+}
+fn broken(n: i32) {
+    while true {
+        let sound = Sound { id: 1 }
+        if n > 0 { break }              // error: `sound` still holds its value when control leaves here
+        sound.free()
+    }
+}
+fn unfinished(n: i32) -> Result<(), string> {
+    let (a, b) = (Sound.load(1)?, Sound.load(n)?)  // error: leaving the expression here would lose a value (Sound)
+    play_both(a, b)
+    let jump = Sound.load(2)?
+    play_both(jump, Sound.load(n)?)     // error: leaving the expression here would lose a value (Sound)
+}
+fn ends(sound: Sound) -> bool {
+    sound.free()
+    true
+}
+fn guard(sound: ?Sound) {
+    match sound {
+        case .Some(s) if ends(s) => {}  // error: a guard cannot move a value
+        case .Some(s) => s.free()
+        case .None => {}
+    }
+}
+fn stops(sound: Sound, n: i32) {
+    if n > 0 { panic("stop") }
+    sound.free()
+}
+fn main() {}

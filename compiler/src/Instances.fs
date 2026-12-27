@@ -160,6 +160,7 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
                 |> List.map (fun arm ->
                     { Test = Option.map inside arm.Test
                       Bindings = arm.Bindings |> List.map (fun (v, e) -> variable v, inside e)
+                      Apart = []
                       Guard = Option.map inside arm.Guard
                       Body = inside arm.Body })
             )

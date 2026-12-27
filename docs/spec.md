@@ -1643,7 +1643,7 @@ A path that ends, for example with `return`, does not join the others.
 
 #### Owned Values and Defer
 
-A [deferred statement](#defer) that moves a variable does so when the block ends. The variable can be used until then, but it cannot be moved by anything else:
+A [deferred statement](#defer) that moves a variable does so when the block ends. The variable can be used until then, but it cannot be moved by anything else. A deferred statement cannot assign an owned value to an empty variable, because nothing could end the value after that.
 
 ```
 var sound = Sound.load(path)?
@@ -1824,9 +1824,10 @@ interface Release { fn release(self) }
 implement Release for Sound { fn release(self) { self.free() } }
 ```
 
-There are two limits:
+There are three limits:
 
-- A provided function that uses `Self` other than behind a pointer is written for values that can be copied. It is available only if the implementation contains its own version.
+- A provided function can be written for values that can be copied. If its body does not follow the rules for an owned `Self`, for example because it contains `let copy = *self`, calling it is a compile error. The implementation then needs its own version.
+- An implementation with `via` cannot forward a function that takes `self`, because it would pass on only one field and lose the others.
 - A pointer to the struct does not convert to a `dyn` type of an interface with a function that takes `self`. The call would move the value from behind the pointer, and could be repeated.
 
 #### Owning Any Value

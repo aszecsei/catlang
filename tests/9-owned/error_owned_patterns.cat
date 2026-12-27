@@ -1,0 +1,41 @@
+import std.{print}
+owned struct Sound { id: i32 }
+implement Sound {
+    fn load(id: i32) -> Result<Sound, string> { if id > 0 { Sound { id } } else { .Err("no sound") } }
+    fn play(self: *const Self) { print(f"play {self.id}") }
+    fn free(self) {
+        let Sound { id } = self
+        print(f"free {id}")
+    }
+}
+fn check(n: i32) -> Result<(), string> { if n > 0 { () } else { .Err("check failed") } }
+
+owned struct Level { music: Sound, boss: ?Sound }
+fn ignored(n: i32) {
+    match Sound.load(n) {
+        case .Ok(_) => print("loaded")  // error: the value could hold Sound here
+        case .Err(e) => print(e)
+    }
+}
+fn by_default(level: Level) {
+    match level {
+        case Level { music, boss: .None } => music.free()
+        default => {}                   // error: the value could hold Level here
+    }
+}
+fn no_match(n: i32) {
+    if let .Err(e) = Sound.load(n) { print(e) }  // error: the value could hold Sound here
+}
+fn alternatives(n: i32) {
+    match Sound.load(n) {
+        case .Ok(Sound { id: 1 }) | .Ok(_) => {}  // error: the value could hold Sound here
+        case .Err(e) => print(e)
+    }
+}
+fn through_place(level: *Level) {
+    if let boss = level.boss { boss.free() }  // error: only a local variable can be moved
+}
+fn dropped_failure(a: Result<i32, Sound>) {
+    print(a ?? 1)                       // error: this would lose the value, but Sound is owned
+}
+fn main() {}

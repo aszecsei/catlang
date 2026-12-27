@@ -1,0 +1,44 @@
+import std.{print}
+owned struct Sound { id: i32 }
+implement Sound { fn free(self) { let Sound { id: _ } = self } }
+interface Release {
+    fn release(self)
+    fn sneak(self: *const Self) {
+        let copy = *self
+        copy.release()
+    }
+    fn through(self: *const Self) { self.sneak() }
+    fn in_closure(self: *const Self) {
+        let f = () => { let copy = *self }
+        f()
+    }
+    fn generic(self) { _ = same(self) }
+    fn lost(self) {}
+    fn fine(self) { self.release() }
+    fn numbers<T>(self: *const Self, value: T) -> (T, T) { (value, value) }
+}
+fn same<T>(value: T) -> T { value }
+interface Peek {
+    fn peek(self: *const Self) -> i32
+    fn copy_it(self: *const Self) -> i32 {
+        let copy = *self
+        copy.peek()
+    }
+}
+implement Peek for Sound { fn peek(self: *const Self) -> i32 { self.id } }
+implement Release for Sound { fn release(self) { self.free() } }
+struct File { id: i32 }
+implement Release for File { fn release(self) {} }
+fn main() {
+    let sound = Sound { id: 1 }
+    sound.sneak()                       // error: the interface provides `sneak` only for types that can be copied, but Sound is owned
+    sound.through()                     // error: the interface provides `through` only for types that can be copied
+    sound.in_closure()                  // error: the interface provides `in_closure` only for types that can be copied
+    _ = sound.numbers(1)
+    let peek: dyn const Peek = &sound   // error: the interface provides `copy_it` only for types that can be copied
+    sound.fine()
+    Sound { id: 2 }.generic()           // error: `same` needs a type that can be copied
+    Sound { id: 3 }.lost()              // error: `self` still holds its value at the end of its block
+    File { id: 4 }.sneak()
+    File { id: 5 }.lost()
+}

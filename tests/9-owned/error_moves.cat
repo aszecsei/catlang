@@ -1,0 +1,76 @@
+import std.{print}
+owned struct Sound { id: i32 }
+implement Sound {
+    fn load(id: i32) -> Result<Sound, string> { if id > 0 { Sound { id } } else { .Err("no sound") } }
+    fn play(self: *const Self) { print(f"play {self.id}") }
+    fn free(self) {
+        let Sound { id } = self
+        print(f"free {id}")
+    }
+}
+fn check(n: i32) -> Result<(), string> { if n > 0 { () } else { .Err("check failed") } }
+
+owned struct Level { music: Sound, other: ?Sound }
+global var current: ?Sound = .None
+fn pair(a: Sound, b: Sound) {
+    a.free()
+    b.free()
+}
+
+fn used_after(jump: Sound) {
+    let effect = jump
+    jump.play()                         // error: `jump` is empty here, because its value was moved
+    effect.free()
+}
+fn moved_twice(jump: Sound) {
+    jump.free()
+    jump.free()                         // error: `jump` is empty here
+}
+fn twice_in_call(jump: Sound) {
+    pair(jump, jump)                    // error: `jump` is empty here
+}
+fn assigned() {
+    var music = Sound { id: 1 }
+    music = Sound { id: 2 }             // error: `music` still holds a value, which this would lose
+    music.free()
+}
+fn from_field(level: Level) {
+    let music = level.music             // error: only a whole variable can be moved
+    music.free()
+    let Level { music: rest, other } = level
+    rest.free()
+    if let o = other { o.free() }
+}
+fn from_pointer(level: *Level) {
+    level.music.free()                  // error: only a local variable can be moved
+    level.music = Sound { id: 1 }       // error: this would lose the value that is stored here
+}
+fn from_global() {
+    let old = current                   // error: only a local variable can be moved
+    if let o = old { o.free() }
+    current = .None                     // error: this would lose the value that is stored here
+}
+fn discarded(sound: Sound) {
+    _ = sound                           // error: this would lose the value, but Sound is owned
+    _ = Sound { id: 1 }                 // error: this would lose the value, but Sound is owned
+    print(Sound { id: 2 }.id)           // error: this would lose the value, but Sound is owned
+}
+fn never_ended(sound: Sound) {          // error: `sound` still holds its value at the end of its block
+    let other = Sound { id: 1 }         // error: `other` still holds its value at the end of its block
+    sound.play()
+}
+fn unnamed(_: Sound) {}                 // error: `_` still holds its value at the end of its block
+fn temporary() {
+    Sound { id: 1 }.play()              // error: nothing could end this value
+    let p = &Sound { id: 2 }            // error: nothing could end this value
+}
+fn captured(sound: Sound) {
+    let end = [&sound] () => sound.free()  // error: only a local variable can be moved
+    end()
+    sound.free()
+}
+fn part_lost(level: Level) {
+    let Level { music, other: _ } = level  // error: this would lose the value, but Sound is owned
+    music.free()
+}
+fn main() {}

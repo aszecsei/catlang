@@ -16,6 +16,10 @@ owned struct Level { music: Sound, boss: ?Sound, pair: (Sound, i32), name: strin
 owned struct Owned<T> { value: T }
 implement<T> Owned<T> {
     fn get(self: *Self) -> *T { &self.value }
+    fn take(self) -> T {
+        let Owned { value } = self
+        value
+    }
 }
 type Maybe<T> = ?T
 
@@ -23,7 +27,17 @@ type Maybe<T> = ?T
 interface Release {
     fn release(self)
     fn describe(self: *const Self) -> string { "something" }
-    fn twice(self) -> i32 { 2 }
+    fn twice(self) -> i32 {
+        let copy = self
+        copy.release()
+        self.release()
+        2
+    }
+    fn finish(self) -> i32 {
+        print(self.describe())
+        self.release()
+        1
+    }
 }
 implement Release for Sound {
     fn release(self) { self.free() }
@@ -52,6 +66,12 @@ fn main() {
     //> free 5
     //> 4
 
+    // The provided `finish` moves its `Self` only once.
+    print(Sound { id: 9 }.finish())
+    //> something
+    //> free 9
+    //> 1
+
     match both() {
         case .Ok((a, b)) => {
             a.free()                    //> free 3
@@ -74,9 +94,16 @@ fn main() {
     var numbers = Owned<List<i32>> { value: List<i32>.init() }
     numbers.get().push(8)
     print(numbers.get().len())          //> 1
-    numbers.get().free()
+    var plain = numbers.take()
+    plain.free()
 
     let level = Level { music: Sound { id: 1 }, boss: .None, pair: (Sound { id: 2 }, 3), name: "Garden" }
     print(level.name)                   //> Garden
     print(level.pair.0.number())        //> 2
+
+    // Taking a struct apart moves its owned fields into variables.
+    let Level { music, boss, pair: (first, count), name: _ } = level
+    music.free()                        //> free 1
+    first.free()                        //> free 2
+    if let b = boss { b.free() } else { print(count) }  //> 3
 }

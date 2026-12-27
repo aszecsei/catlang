@@ -424,6 +424,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let typePositions = Dictionary<string, Pos>()
     let layouts = Layouts((fun id -> this.LoadLayout id), (fun args t -> this.Substitute args t))
     let unfinishedLayouts = HashSet<int>()
+    /// The owned structs that the pattern being checked takes apart.
+    let apart = ResizeArray<TypedExpr>()
+    /// The same for a declaration, by the id of the hidden variable with the whole value.
+    let takenApart = Dictionary<int, TypedExpr list>()
 
     /// Whether values of a type are owned, so that they are moved and never copied.
     let rec isOwned t =
@@ -825,6 +829,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match e.Kind with
         | Read _ -> true
         | Part(inner, _) | Contents(inner, _, _) | Follow inner | Constant inner | FromJoin inner -> isSimplePlace inner
+        | _ -> false
+
+    /// Whether two parts of the same value are the same part.
+    let rec isSamePlace (a: TypedExpr) (b: TypedExpr) =
+        match a.Kind, b.Kind with
+        | Read v, Read w -> v.Id = w.Id
+        | Part(a, i), Part(b, j) -> i = j && isSamePlace a b
+        | Contents(a, variant, i), Contents(b, other, j) -> variant = other && i = j && isSamePlace a b
+        | Constant a, Constant b | Follow a, Follow b -> isSamePlace a b
         | _ -> false
 
     /// Whether evaluating an expression certainly changes no variable. Calls and blocks could.
@@ -2055,6 +2068,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let target, parameters, _ = this.Target implementation.Block
         let ids = parameters |> List.map idOf |> set
 
+        match implementation.Body with
+        | Via field when isOwned target && this.TakesValue target bound ->
+            fail field.Pos $"a function of `{i.Name.Text}` takes `self`, and `via` would pass only a part of the value. {typeName target} is owned, so the rest would be lost"
+        | _ -> ()
+
         for p in parameters do
             if not (this.Mentions (set [ idOf p ]) target) && not (bound.Interface.Args |> List.exists (this.Mentions(set [ idOf p ]))) then
                 let found = Dictionary()
@@ -3123,7 +3141,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                 match this.Join "branch" expected pos [ body inner; otherwise () ] with
                 | [ first; second ], t ->
-                    let last = { Test = None; Bindings = []; Guard = None; Body = second }
+                    let last = { Test = None; Bindings = []; Apart = []; Guard = None; Body = second }
                     typed (Select [ { arm with Body = first }; last ]) t pos
                 | _ -> failwith "two branches stay two branches")
 
@@ -3144,7 +3162,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     this.RequireFailing pattern subject.Type shape "while"
                     let body = this.UnitBlock inner body
                     let leave = convert (typed (BreakLoop loop.Id) NeverType pos) UnitType
-                    let last = { Test = None; Bindings = []; Guard = None; Body = leave }
+                    let last = { Test = None; Bindings = []; Apart = []; Guard = None; Body = leave }
                     typed (Select [ { arm with Body = body }; last ]) UnitType pos)
 
             typed (WhileLoop(loop.Id, typed (BoolValue true) BoolType pos, step)) UnitType pos
@@ -3197,13 +3215,18 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// The arm of a pattern, without its body, and the scope for the body.
     member private this.Arm scope (subject: TypedExpr) (pattern: Pattern) =
+        let outer = apart.ToArray()
+        apart.Clear()
         let test, bindings, shape = this.Pattern subject pattern
+        let places = List.ofSeq apart
+        apart.Clear()
+        apart.AddRange outer
 
         for name, group in bindings |> List.groupBy (fun (v: Variable, _) -> v.Name) do
             if group.Length > 1 then fail pattern.Pos $"this pattern declares `{name}` more than once"
 
         let scope = bindings |> List.fold (fun scope (v, _) -> bind scope v) scope
-        { Test = test; Bindings = bindings; Guard = None; Body = unitAt pattern.Pos }, scope, shape
+        { Test = test; Bindings = bindings; Apart = places; Guard = None; Body = unitAt pattern.Pos }, scope, shape
 
     /// A pattern that is the name of a constant in another module.
     member private this.ConstantPattern (subject: TypedExpr) t (name: Name) =
@@ -3411,6 +3434,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | PathPattern([ owner ], Some(Fields fields)), NamedStruct id when owner.Text = id.Name ->
                 let layout = (layouts.Struct id)
                 this.UseType owner.Pos owner.Text
+                if isOwned subject.Type then apart.Add subject
 
                 for name, _ in fields do
                     layout |> List.tryFindIndex (fun f -> f.Name = name.Text) |> Option.iter (fun i -> this.CheckField id i name)
@@ -3424,7 +3448,21 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let path = path |> List.map _.Text |> String.concat "."
                 fail pos $"`{path}` cannot match {typeName t}"
             | EitherPattern patterns, _ ->
-                let results = patterns |> List.map (this.Pattern subject)
+                let before = apart.Count
+
+                let results, places =
+                    patterns
+                    |> List.map (fun pattern ->
+                        let result = this.Pattern subject pattern
+                        let places = apart.GetRange(before, apart.Count - before) |> List.ofSeq
+                        apart.RemoveRange(before, apart.Count - before)
+                        result, places)
+                    |> List.unzip
+
+                // Another alternative could match the same struct as a whole.
+                places.Head
+                |> List.filter (fun place -> places.Tail |> List.forall (List.exists (isSamePlace place)))
+                |> apart.AddRange
 
                 let names (_, bindings, _) = bindings |> List.map (fun (v: Variable, _) -> v.Name) |> List.sort
                 let first = List.head results
@@ -4767,29 +4805,6 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         args
 
-    /// A function that an interface provides can copy its `Self`, if it has one that is not behind a pointer. An owned type then
-    /// needs its own version.
-    member private this.CheckProvided pos (info: FunctionInfo) (typeArgs: Type list) =
-        let i, t = interfaceOf[info.Id], typeArgs.Head
-
-        let rec holdsSelf other =
-            match other with
-            | Parameter _ -> other = i.Self
-            | Const t | ArrayOf(t, _) -> holdsSelf t
-            | TupleOf types | JoinOf types -> List.exists holdsSelf types
-            | NamedStruct id | NamedEnum id -> List.exists holdsSelf id.Args
-            | _ -> false
-
-        if isOwned t && not info.Body.IsMissing && List.exists holdsSelf (this.ResultOf pos info :: List.map snd info.Parameters) then
-            let isWritten =
-                match this.Find { i.Id with Args = typeArgs.Tail |> List.take i.Id.Args.Length } t |> this.MostSpecific with
-                | [ { Reason = Declared({ Body = Members _ } as implementation, _) } ] -> (this.FunctionsOf implementation).ContainsKey info.Id
-                | [ { Reason = Declared({ Body = Via _ }, _) } ] -> true
-                | _ -> false
-
-            if not isWritten then
-                fail pos $"`{i.Name.Text}` provides `{info.Name.Text}` only for types that can be copied, but {typeName t} is owned. Its implementation needs its own `{info.Name.Text}`"
-
     /// Selects one of several functions with the same name.
     member private this.CallOverloaded scope expected pos name (candidates: Candidate list) (typeArgs: Type list) (args: Expr list) =
         if symbols.HasCursor then this.CursorArgument scope candidates args
@@ -4861,7 +4876,6 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let given = form.Candidate.Given
             let result = this.ResultOf pos info |> substitute typeArgs
             let types = info.TypeParameters |> List.map (substitute typeArgs)
-            if interfaceOf.ContainsKey info.Id then this.CheckProvided pos info types
             typed (CallFunction(info.Id, types, given @ values)) result pos
 
         let finish form =
@@ -5139,6 +5153,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         if whole.Type <> NeverType && (Coverage.uncovered layouts whole.Type [ shape ]).IsSome then
             fail pattern.Pos "this pattern does not match every value. Use `if let` or `match`"
+
+        takenApart[whole.Id] <- arm.Apart
 
         arm.Bindings
         |> List.map (fun (v, value) ->
@@ -6195,6 +6211,42 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                                 hidden implementation.Interface.Pos false (info.Id, [ t ])
                 | Via _ -> ())
 
+    /// The function that an interface provides, if the type uses it, with the type arguments that it gets.
+    member private this.Provided id (typeArgs: Type list) : (Type list * TypedFunction) option =
+        let info, i = infos[id], interfaceOf[id]
+        let provided () = if info.Body.IsMissing then None else this.CheckedFunction id |> Option.map (fun f -> typeArgs, f)
+
+        match this.Find { i.Id with Args = typeArgs.Tail |> List.take i.Id.Args.Length } typeArgs.Head |> this.MostSpecific with
+        | [ { Reason = Declared(implementation, blockArgs) } ] ->
+            match implementation.Body with
+            | Members _ when (this.FunctionsOf implementation).ContainsKey id -> None
+            | Members _ -> provided ()
+            | Automatic -> None
+            | Via field -> this.Provided id (substitute blockArgs (snd (this.FieldOf implementation field)) :: typeArgs.Tail)
+        | [ { Reason = IsBuiltIn } ] when info.OwnTypeParameters > 0 -> provided ()
+        | _ -> None
+
+    /// Checks that every owned value ends exactly once.
+    member private this.CheckOwnership globals =
+        let rules: Ownership.Program =
+            { Layouts = layouts
+              Substitute = substitute
+              IsHidden = fun id -> not (localSymbols.ContainsKey id)
+              PositionOf = fun id -> match localSymbols.TryGetValue id with | true, symbol -> Some symbol.Pos | _ -> None
+              TakenApart = fun id -> match takenApart.TryGetValue id with | true, places -> places | _ -> []
+              IsInterfaceFunction = interfaceOf.ContainsKey
+              NameOf = fun id -> Modules.shortName infos[id].Name.Text
+              TableFunctions = fun t bound -> this.TableFunctions t bound |> List.map (fun (owner, info) -> info.Id, t :: owner.Args)
+              Provided = this.Provided
+              Closure =
+                fun id ->
+                    match callables.TryGetValue id with
+                    | true, c when not (infos.ContainsKey c.Function) -> checkedFunctions[c.Function]
+                    | _ -> None }
+
+        let functions = checkedFunctions.Values |> Seq.choose (fun f -> f) |> Seq.toList
+        Ownership.check rules functions globals (fun pos message -> report (Failed { Pos = pos; Message = message }))
+
     member this.Run() : Result<TypedProgram, Diagnostic list> =
         /// Reports the mistakes of each item, and goes on with the next one.
         let forEach (items: 'a seq) action =
@@ -6418,6 +6470,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     [ for kind, name, run in tests do
                           if kind = "test" && List.contains name wanted then
                               { Name = Modules.testName name.Text; Frames = framesOf name; Run = run } ])
+
+            if errors.Count = 0 && layouts.Owned.Count > 0 then this.CheckOwnership globals
 
             let finish start =
                 if errors.Count > 0 then

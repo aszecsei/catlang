@@ -1,0 +1,53 @@
+import std.{print}
+owned struct Sound { id: i32 }
+implement Sound {
+    fn load(id: i32) -> Result<Sound, string> { if id > 0 { Sound { id } } else { .Err("no sound") } }
+    fn play(self: *const Self) { print(f"play {self.id}") }
+    fn free(self) {
+        let Sound { id } = self
+        print(f"free {id}")
+    }
+}
+fn check(n: i32) -> Result<(), string> { if n > 0 { () } else { .Err("check failed") } }
+
+fn register(sound: Sound) -> Result<(), string> {
+    sound.free()
+    check(1)?
+}
+fn deferred_twice(sound: Sound) {
+    defer sound.free()
+    sound.play()
+    sound.free()                        // error: `sound` cannot be moved, because a `defer` moves it when the block ends
+}
+fn deferred_use(sound: Sound) {
+    defer sound.play()
+    sound.free()                        // error: the `defer` uses `sound` when control leaves here, but it is empty already
+}
+fn returned(n: i32) -> Result<(), string> {
+    let jump = Sound.load(n)?
+    errdefer jump.free()
+    return register(jump)               // error: the function can fail here, and the `errdefer` would then use `jump`
+}
+fn as_value(n: i32) -> Result<(), string> {
+    let jump = Sound.load(n)?
+    errdefer jump.free()
+    register(jump)                      // error: the function can fail here, and the `errdefer` would then use `jump`
+}
+fn later(n: i32) -> Result<(), string> {
+    let jump = Sound.load(n)?
+    errdefer jump.free()
+    jump.free()
+    check(n)?                           // error: the function can fail here, and the `errdefer` would then use `jump`
+}
+fn not_on_success(n: i32) -> Result<(), string> {
+    let jump = Sound.load(n)?           // error: `jump` still holds its value at the end of its block
+    errdefer jump.free()
+    check(n)?
+}
+fn filled(sound: Sound) {
+    var other = sound
+    other.free()
+    defer other = Sound { id: 3 }       // error: a deferred statement cannot fill `other`
+    print("filled")
+}
+fn main() {}

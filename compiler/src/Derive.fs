@@ -75,10 +75,10 @@ let private byVariant (place: TypedExpr) variants make (otherwise: TypedExpr) =
         |> List.indexed
         |> List.choose (fun (i, fields: 'a list) ->
             if fields.IsEmpty then None
-            else Some { Test = Some(at (HoldsVariant(place, i)) BoolType); Bindings = []; Guard = None; Body = make fields })
+            else Some { Test = Some(at (HoldsVariant(place, i)) BoolType); Bindings = []; Apart = []; Guard = None; Body = make fields })
 
     if arms.IsEmpty then otherwise
-    else at (Select(arms @ [ { Test = None; Bindings = []; Guard = None; Body = otherwise } ])) otherwise.Type
+    else at (Select(arms @ [ { Test = None; Bindings = []; Apart = []; Guard = None; Body = otherwise } ])) otherwise.Type
 
 let private fieldsOf variants = variants |> List.map (fun (_, _, fields) -> List.map snd fields)
 
@@ -184,9 +184,9 @@ let private display core (self: TypedExpr) (out: TypedExpr) =
         let arms =
             variants
             |> List.mapi (fun i variant ->
-                { Test = Some(at (HoldsVariant(place, i)) BoolType); Bindings = []; Guard = None; Body = arm variant })
+                { Test = Some(at (HoldsVariant(place, i)) BoolType); Bindings = []; Apart = []; Guard = None; Body = arm variant })
 
-        at (Select(arms @ [ { Test = None; Bindings = []; Guard = None; Body = unit } ])) UnitType
+        at (Select(arms @ [ { Test = None; Bindings = []; Apart = []; Guard = None; Body = unit } ])) UnitType
     | OfSimple, IntegerType t ->
         let wide = IntegerType(if isSigned t then I64 else U64)
         helper (if isSigned t then "display_signed" else "display_unsigned") [ at (Wrap place) wide ]
@@ -258,6 +258,7 @@ let write (core: Core) interfaceName (signature: TypedFunction) (typeArgs: Type 
                 let part = (match self.Type with PointerTo(_, isConst) -> at (AddressOf part) (PointerTo(t, isConst)) | _ -> part)
                 { Test = (if i = types.Length - 1 then None else Some(at (HoldsVariant(place, i)) BoolType))
                   Bindings = []
+                  Apart = []
                   Guard = None
                   Body = call t part }
 

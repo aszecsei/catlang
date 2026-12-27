@@ -1,0 +1,9 @@
+owned struct Sound { id: i32 }
+interface Release { fn release(self) }
+implement Release for Sound { fn release(self) { let Sound { id: _ } = self } }
+interface Numbered { fn number(self: *const Self) -> i32 }
+implement Numbered for Sound { fn number(self: *const Self) -> i32 { self.id } }
+owned struct Level { embed music: Sound, other: Sound }
+implement Numbered for Level via music
+implement Release for Level via music  // error: a function of `Release` takes `self`, and `via` would pass only a part of the value
+fn main() {}
