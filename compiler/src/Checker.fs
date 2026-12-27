@@ -1582,13 +1582,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                           { Args = bound.Interface.Args |> List.map (substitute args)
                             Open = parameters |> List.filter (fun p -> not (args.ContainsKey(idOf p)))
-                            Member =
-                              fun name ->
-                                  match implementation.Body with
-                                  | Via field ->
-                                      let _, inner = this.FieldOf implementation field
-                                      Some(this.MemberType (substitute args inner) (substituteBound args bound).Interface name)
-                                  | _ -> (this.MemberTypes implementation).TryFind name |> Option.map (substitute args)
+                            Member = this.DeclaredMember implementation args
                             Reason = Declared(implementation, args) }
                       | None -> () ]
             | _ -> []
@@ -1596,6 +1590,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         // A type parameter stands for some type, so a requirement says more than a block for many types. The block still
         // counts for other type arguments of the interface, as in `T * Vec2<T>` if `T` requires only `T * T`.
         known @ (written |> List.filter (fun w -> known |> List.forall (fun k -> w.Open.IsEmpty && w.Args <> k.Args)))
+
+    /// A member type of an implementation, with the given arguments for the type parameters of its block.
+    member private this.DeclaredMember (implementation: Implementation) args name =
+        match implementation.Body with
+        | Via field ->
+            let _, inner = this.FieldOf implementation field
+            Some(this.MemberType (substitute args inner) (substituteBound args (this.BoundOf implementation)).Interface name)
+        | _ -> (this.MemberTypes implementation).TryFind name |> Option.map (substitute args)
 
     /// The implementations of an interface with the given arguments that a type has.
     member private this.Find (wanted: TypeId) t : Match list =
@@ -1613,7 +1615,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     let all = Map.fold (fun all id t -> Map.add id t all) args opened
 
                     if List.map (substitute opened) m.Args = wanted.Args && this.MeetsRequirements(ids, all) then
-                        Some { m with Args = wanted.Args; Open = []; Reason = Declared(implementation, all) }
+                        Some { Args = wanted.Args; Open = []; Member = this.DeclaredMember implementation all; Reason = Declared(implementation, all) }
                     else
                         None
                 | _ -> None)
