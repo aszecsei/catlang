@@ -269,7 +269,7 @@ The compiler follows at most 64 member types to find the meaning of one, which i
 error: the member type `Itself.To<Itself>` has no end, because its meaning always leads to another member type
 ```
 
-The same limit covers types that grow with each step, such as `F.To<Wrap<F>>`. It has to be checked while types are replaced, before any code is generated. A related search has no limit yet: with `implement<F: App<F>> App<F> for W`, a use that needs `W` to implement `App<W>` makes `catc` run forever, because the answer depends on itself. Both should end with an error.
+The same limit covers types that grow with each step, such as `F.To<Wrap<F>>`. It has to be checked while types are replaced, before any code is generated. The search for an implementation has its own limit already: with `implement<F: App<F>> App<F> for W`, a use that needs `W` to implement `App<W>` is an error, because the answer depends on itself.
 
 ### Shared copies
 

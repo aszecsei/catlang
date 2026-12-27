@@ -994,6 +994,18 @@ implement<T: Copy> Copy for List<T> { ... }
 implement<T> List<T> { ... }
 ```
 
+A block with requirements applies only to types that meet them. If the answer depends on itself, or if each requirement leads to another one without end, the block does not apply:
+
+```
+interface App<F> {}
+struct W {}
+implement<F: App<F>> App<F> for W {}
+
+fn run<X: App<W>>(x: X) {}
+
+run(W {})  // error: W implements App<W> only if W implements App<W>
+```
+
 Every type parameter is declared in this way. Any other name in a type refers to an existing type, so a misspelled name is a compile error.
 
 Except for a [type alias](#type-aliases), the compiler checks a generic definition once, on its own, using only the requirements it declares. A use of the definition with a type that does not meet those requirements is an error at the point of use.

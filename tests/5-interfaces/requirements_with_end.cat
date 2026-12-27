@@ -1,0 +1,23 @@
+// The requirement of a block can use the same block again, if this ends at some point.
+import std.{print}
+
+interface App<F> { fn app(self: *const Self) -> i32 }
+
+struct W {}
+struct End {}
+struct Wrap<T> { value: T }
+
+implement App<End> for End { fn app(self: *const Self) -> i32 { 1 } }
+implement<F: App<F>> App<F> for W { fn app(self: *const Self) -> i32 { 2 } }
+implement<T: App<F>, F> App<Wrap<F>> for Wrap<T> {
+    fn app(self: *const Self) -> i32 { 10 + self.value.app() }
+}
+
+fn call<F, X: App<F>>(x: X, f: F) { print(x.app()) }
+
+fn main() {
+    call(W {}, End {})                                   //> 2
+    call(W {}, Wrap { value: End {} })                   //> 2
+    call(W {}, Wrap { value: Wrap { value: End {} } })   //> 2
+    call(Wrap { value: W {} }, Wrap { value: End {} })   //> 12
+}

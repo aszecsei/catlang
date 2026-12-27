@@ -1,0 +1,40 @@
+// The requirement of a block can lead back to the same question, or to others without end. The type has no
+// implementation then.
+interface App<F> { type Out }
+interface Ask<F> {}
+interface Answer<F> {}
+interface Grow<F> {}
+interface Next { type Out }
+interface Last {}
+interface Double { type Out }
+interface Final {}
+
+struct W {}
+struct Wrap<T> { value: ?T }
+
+implement<F: App<F>> App<F> for W { type Out = i32 }
+
+implement<F: Answer<F>> Ask<F> for W {}
+implement<F: Ask<F>> Answer<F> for W {}
+
+implement<T, F: Grow<Wrap<F>>> Grow<F> for T {}
+
+implement<T> Next for T { type Out = Wrap<T> }
+implement<T: Next<Out = U>, U: Last> Last for T {}
+
+implement<T> Double for T { type Out = (T, T) }
+implement<T: Double<Out = U>, U: Final> Final for T {}
+
+fn app<X: App<W>>(x: X) {}
+fn ask<X: Ask<W>>(x: X) {}
+fn grow<X: Grow<W>>(x: X) {}
+fn last<X: Last>(x: X) {}
+fn final<X: Final>(x: X) {}
+
+fn main() {
+    app(W {})    // error: `app` needs a type that implements `App<W>`, but W does not
+    ask(W {})    // error: `ask` needs a type that implements `Ask<W>`, but W does not
+    grow(W {})   // error: `grow` needs a type that implements `Grow<W>`, but W does not
+    last(1)      // error: `last` needs a type that implements `Last`, but i32 does not
+    final(1)     // error: `final` needs a type that implements `Final`, but i32 does not
+}

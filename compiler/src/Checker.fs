@@ -55,6 +55,24 @@ let private joinBounds (bounds: Bound list) : Bound list =
         |> List.groupBy _.Interface
         |> List.map (fun (id, group) -> { Interface = id; Members = group |> List.collect _.Members |> List.distinct |> List.sortBy fst })
 
+/// Whether a type has 10000 parts or more. The rest is not counted, because a type can double with each step.
+let private isHuge t =
+    let rec count left t =
+        if left <= 0 then 0
+        else
+            let all = List.fold count (left - 1)
+
+            match t with
+            | TupleOf types | JoinOf types -> all types
+            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> count (left - 1) t
+            | NamedStruct id | NamedEnum id -> all id.Args
+            | MemberOf(t, id, _) -> all (t :: id.Args)
+            | DynOf(bound, _) -> all (bound.Interface.Args @ List.map snd bound.Members)
+            | CFunction(parameters, result) -> all (result :: parameters)
+            | _ -> left - 1
+
+    count 10000 t = 0
+
 /// The type inside the options and results that a value can convert to. A literal takes this type.
 let rec private innermost t =
     match t with
@@ -392,8 +410,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// By the id of the interface.
     let implementations = Dictionary<int, ResizeArray<Implementation>>()
     let unfinished = HashSet<Implementation>()
-    /// The searches for an implementation that are going on. One of them can depend on itself.
-    let searches = HashSet<ImplementBlock * Type>()
+    /// The searches for an implementation that are going on: the block, the interface with its arguments if they decide
+    /// something, and the type or the type arguments of the block. One of them can depend on itself.
+    let searches = HashSet<ImplementBlock * TypeId option * Type list>()
+    /// Whether the searches that are going on have reached a limit. All of them fail then.
+    let mutable isEndless = false
     /// What each type parameter must implement.
     let requirements = Dictionary<int, Lazy<Bound list>>()
     /// What each interface requires, by its id.
@@ -1631,7 +1652,30 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let found = Dictionary()
         List.iter2 (learnExactly ids found) pattern wanted.Args
         let all = found |> Seq.fold (fun all entry -> Map.add entry.Key entry.Value all) args
-        if List.map (substitute all) pattern = wanted.Args && this.MeetsRequirements(ids, all) then Some all else None
+
+        if List.map (substitute all) pattern <> wanted.Args then None
+        else
+            this.Search (implementation.Block, Some wanted, List.ofSeq all.Values) (fun () ->
+                if this.MeetsRequirements(ids, all) then Some all else None)
+
+    /// Searches for an implementation. There is none if the search depends on itself, or if it leads to others without end.
+    member private _.Search search (find: unit -> Map<int, Type> option) =
+        let _, interfaceId, types = search
+        let args = match interfaceId with Some id -> id.Args | None -> []
+
+        // The first search has no limit, because the program itself has written its types.
+        if searches.Count >= 256 || searches.Count > 0 && List.exists isHuge (args @ types) then isEndless <- true
+
+        if isEndless || not (searches.Add search) then
+            None
+        else
+
+        try
+            let result = find ()
+            if isEndless then None else result
+        finally
+            searches.Remove search |> ignore
+            if searches.Count = 0 then isEndless <- false
 
     /// The implementations of an interface with the given arguments that a type has.
     member private this.Find (wanted: TypeId) t : Match list =
@@ -5728,11 +5772,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// The type arguments for which an `implement` block belongs to a type, or `None` if there are none. Some can be
     /// missing if they do not follow from the type.
     member private this.Applies (block: ImplementBlock) t : Map<int, Type> option =
-        if not (searches.Add((block, t))) then
-            None
-        else
-
-        try
+        this.Search (block, None, [ t ]) (fun () ->
             let target, parameters, _ = this.Target block
             let ids = parameters |> List.map idOf |> set
             let found = Dictionary()
@@ -5750,9 +5790,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             else
                 this.LearnFromRequirements Map.empty ids found
                 let args = solved ()
-                if this.MeetsRequirements(ids, args) then Some args else None
-        finally
-            searches.Remove((block, t)) |> ignore
+                if this.MeetsRequirements(ids, args) then Some args else None)
 
     /// The functions with a name that a type gets from blocks without an interface.
     member private this.BlockMethodsOf t (name: Name) : Candidate list =
