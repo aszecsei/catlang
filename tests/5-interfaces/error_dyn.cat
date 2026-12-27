@@ -21,7 +21,7 @@ fn main() {
     e.step()                                  // error: `step` can change its value, but this is behind a dyn const Counter
     _ = a.same(a)                             // error: `same` cannot be called through a `dyn` value, because it has another `Self`, no `self`, or
     let f: dyn Counter = e                    // error: expected dyn Counter, but this is dyn const Counter
-    let g: dyn Counter = &Cat { n: 1 }        // error: this value has no address. Store it in a variable first
+    let g: dyn Counter = &Cat { n: 1 }        // error: expected dyn Counter, but this is *const Cat, which does not implement `Counter`
     var cat = Cat { n: 1 }
     let h: dyn Counter = &cat                 // error: expected dyn Counter, but this is *Cat, which does not implement `Counter`
     var h2: dyn Counter = &c

@@ -91,9 +91,8 @@ fn main() {
     let nan = zero / zero
     print(nan == nan)                                           //> false
     print(nan < 1.0)                                            //> false
-    let one: f32 = 1.0
-    print(nan.compare(&one))                                    //> Greater
-    print(one.compare(&nan))                                    //> Less
+    print(nan.compare(&1.0))                                    //> Greater
+    print(f32(1.0).compare(&nan))                               //> Less
     print(nan.compare(&nan))                                    //> Equal
 
     print(hash_of(Item.Coin(5)) == hash_of(Item.Coin(5)))       //> true

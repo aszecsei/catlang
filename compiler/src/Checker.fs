@@ -801,6 +801,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Access _ | TupleAccess _ -> true
         | _ -> false
 
+    /// `x` in an argument `&x` that needs temporary storage. Its type can depend on the context like that of `x` alone.
+    let valueBehindAddress (e: Expr) =
+        match e.Kind with
+        | Unary(UnaryOp.AddressOf, operand) when not (looksLikePlace operand) -> Some operand
+        | _ -> None
+
     /// Whether finding a place twice could do something twice.
     let rec isSimplePlace (e: TypedExpr) =
         match e.Kind with
@@ -2614,7 +2620,37 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.InferStart scope expected (e: Expr) : TypedExpr =
         match e.Kind with
         | StructValue(owner, fields) -> this.StructValue scope true expected e.Pos owner fields
+        | Unary(UnaryOp.AddressOf, operand) -> this.Address scope true expected e.Pos operand
         | _ -> this.Infer scope expected e
+
+    /// `&operand`. An argument and a starting value can use temporary storage, if the operand has no address of its own.
+    member private this.Address scope isStart expected pos (operand: Expr) =
+        let wanted = expected |> Option.map innermost
+
+        let target =
+            match wanted with
+            | Some(PointerTo(t, _)) when not (looksLikePlace operand) -> Some t
+            | _ -> None
+
+        let value = this.Infer scope target operand
+
+        /// Whether the operand is an element that `lookup` gives, or a part of one.
+        let rec isLookedUp (e: Expr) =
+            match e.Kind with
+            | Index(whole, _) -> not (this.CandidatesOf interfaces["Lookup"] (this.Infer scope None whole).Type "lookup").IsEmpty
+            | Access(inner, _) | TupleAccess(inner, _) | Force inner | Propagate inner | Tuple [ inner ] -> isLookedUp inner
+            | _ -> false
+
+        if value.Type = NeverType then value
+        elif isPlace value then { addressOf value with Pos = pos }
+        elif not isStart then fail pos "this value has no address. Store it in a variable first"
+        elif isLookedUp operand then
+            fail pos "`[]` gives a copy of this element, so `&` cannot point to the element itself. Use a method such as `get_ref`, or store the copy in a variable first"
+        else
+            match wanted with
+            | Some(PointerTo(_, false)) ->
+                fail pos "a change through this pointer would be lost, because the value has no variable. Store it with `var` first"
+            | _ -> typed (AddressOf(typed (Temporary value) value.Type pos)) (PointerTo(value.Type, true)) pos
 
     member private this.ArrayValue scope expected pos (values: Expr list) becomesSlice =
         let check = if becomesSlice then this.ExpectStart else this.Expect
@@ -2757,11 +2793,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | NeverType -> pointer
             | t -> fail pos $"`*` needs a pointer, but this is {typeName t}"
         | UnaryOp.AddressOf, _ ->
-            let place = this.Infer scope None operand
-
-            if place.Type = NeverType then place
-            elif isPlace place then { addressOf place with Pos = pos }
-            else fail pos "this value has no address. Store it in a variable first"
+            this.Address scope false expected pos operand
         | _ ->
             let operandType = if op = Not then Some BoolType else expected
             let value = this.Infer scope operandType operand
@@ -3697,7 +3729,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match arg.Kind with
         | Uninit | Array [] -> true
         | Call({ Kind = Name "default" }, []) -> true
-        | _ -> isShortVariant arg || this.IsFunctionValue scope arg || this.IsOpenCall scope arg
+        | _ ->
+            match valueBehindAddress arg with
+            | Some value -> this.NeedsContext scope value && not (this.IsFunctionValue scope value)
+            | None -> isShortVariant arg || this.IsFunctionValue scope arg || this.IsOpenCall scope arg
 
     /// Whether the type of an expression can depend on its context. A range, an array, or a value of a generic type gets its
     /// type from its parts, so it depends on the context only if none of them has a type of its own.
@@ -3722,6 +3757,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Range(Some start, Some stop, _) -> isOpen start && isOpen stop
         | Array values -> List.forall isOpen values
         | _ when isShortVariant e || (literalType e).IsSome -> true
+        | _ when (valueBehindAddress e).IsSome -> this.IsFlexible scope (valueBehindAddress e).Value
         | Call({ Kind = Access(owner, name) }, values) -> variantLeavesOpen owner name (Some(Choice1Of2 values))
         | StructValue({ Kind = Access(owner, name) }, fields) when (this.VariantOwner scope owner name).IsSome ->
             variantLeavesOpen owner name (Some(Choice2Of2 fields))
@@ -4626,7 +4662,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         if found.Count < ids.Count then
             // An integer literal can stand for a floating-point number, but not the reverse.
-            let decimals, others = flexible |> List.partition (fun (_, arg) -> literalType arg = Some f32Type)
+            let decimals, others = flexible |> List.partition (fun (_, arg) -> literalType (valueBehindAddress arg |> Option.defaultValue arg) = Some f32Type)
             learnFrom (infer decimals)
             learnFrom (infer others)
 

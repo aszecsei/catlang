@@ -654,6 +654,8 @@ heal(&a)  // allowed: &a is a *Player
 heal(&b)  // error: &b is a *const Player
 ```
 
+A value that has no variable, such as the result of a call, has no address of its own. In an argument or the starting value of a variable, `&` can be used on it anyway. The result is a pointer to a constant, which refers to [temporary storage](#temporary-storage).
+
 The `*` operator before an expression follows a pointer. If `p` has type `*T`, `*p` is the `T` that it points to. It can be read, and it can be replaced unless `p` is a pointer to a constant:
 
 ```
@@ -1521,31 +1523,36 @@ Two copies of a value that contains a pointer therefore refer to the same memory
 
 ### Temporary Storage
 
-Two conversions produce a reference to a value that has no variable of its own:
+Three forms produce a reference to a value that has no variable of its own:
 
 - A value of type `T` converts to `dyn const I`, if `T` implements the interface `I`. The result refers to a copy of the value.
 - An array literal converts to a slice. The result refers to the array.
+- `&` before a value that has no address gives a `*const T`. The result refers to the value.
 
-The copy or the array is kept in temporary storage until the enclosing block ends. For a global variable, it is kept until the program ends. A method call on a value without a variable uses the same storage (see [Pointers and the Dot](#pointers-and-the-dot)). The two conversions are automatic in only two places:
+The copy, the array, or the value is kept in temporary storage until the enclosing block ends. For a global variable, it is kept until the program ends. A method call on a value without a variable uses the same storage (see [Pointers and the Dot](#pointers-and-the-dot)). The three forms are allowed in only two places:
 
 - an argument of a function call
 - the starting value of a variable, local or global
 
-They also apply inside a literal that is itself in one of these places: to the elements of an array literal that is converted, and to the fields of a struct value. Anywhere else, the conversion is a compile error, because the reference could outlive the storage:
+They also apply inside a literal that is itself in one of these places: to the elements of an array literal that is converted, and to the fields of a struct value. Anywhere else, they are a compile error, because the reference could outlive the storage:
 
 ```
 draw(button)                      // allowed
 let w: dyn const Widget = button  // allowed
 let ids: []const i32 = [1, 2, 3]  // allowed, also outside a function
 let bag = Bag { items: [] }       // allowed
+a.compare(&find_enemy())          // allowed
 
 self.current = button             // error: write &button
 return [1, 2, 3]                  // error, if the function returns a slice
+return &find_enemy()              // error: the value is gone when the function returns
 ```
+
+`&` on a value without a variable is also an error in two cases where it would hide a mistake. If a `*T` is expected, a change through the pointer would be lost. If the value is an element that [`lookup`](#indexing) gives, as in `&pool[handle]`, the pointer would refer to a copy and not to the element.
 
 Because the result refers to a copy, a later change to `button` does not affect `w`. To refer to `button` itself, write `&button`.
 
-The compiler checks only where the conversion is written. A function that stores a reference that it received as an argument can still leave it dangling.
+The compiler checks only where the reference is written. A function that stores a reference that it received as an argument can still leave it dangling.
 
 ### Concurrency
 
@@ -3067,7 +3074,7 @@ A variable number of arguments makes some calls easier to read, such as joining 
 
 ### Temporary storage in two places
 
-Writing `draw(button)` without `&` is convenient, and safe while the copy lasts as long as the reference. In an assignment to a field or in a `return`, the same conversion would leave a dangling reference with nothing in the code to suggest one. Limiting the conversion to arguments and the starting values of variables prevents this without any rules for lifetimes.
+A value often serves only as one argument, and a variable for it would add a line without adding a name that helps the reader. Writing `draw(button)` without `&` is convenient, and safe while the copy lasts as long as the reference. In an assignment to a field or in a `return`, the same conversion, or a `&` before the result of a call, would leave a dangling reference with nothing in the code to suggest one. Limiting them to arguments and the starting values of variables prevents this without any rules for lifetimes.
 
 ### One root for imports
 

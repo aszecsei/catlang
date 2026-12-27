@@ -7,7 +7,7 @@ fn main() {
     heal(a)              // error: Add `&`
     let p = &a
     let h: Player = p    // error: Add `*`
-    let x = &number()    // error: has no address
+    let x: *i32 = &number()  // error: a change through this pointer would be lost
     let y = *a           // error: needs a pointer
     let pp = &p
     pp.health = 1        // error: no field `health`

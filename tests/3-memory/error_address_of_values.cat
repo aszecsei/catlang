@@ -1,0 +1,20 @@
+import std.{HashMap, Pool}
+struct Point { x: i32 }
+struct Holder { p: *const Point }
+fn point() -> Point { Point { x: 1 } }
+fn move(p: *Point) { p.x += 1 }
+fn read(p: *const Point) {}
+fn returned() -> *const Point { return &point() }  // error: this value has no address
+fn last() -> *const Point { &point() }             // error: this value has no address
+fn main() {
+    move(&point())                    // error: a change through this pointer would be lost
+    let p: *Point = &point()          // error: a change through this pointer would be lost
+    var holder = Holder { p: &point() }
+    holder.p = &point()               // error: this value has no address
+    var pool = Pool<Point>.init()
+    let handle = pool.add(point())
+    read(&pool[handle]!)              // error: `[]` gives a copy of this element
+    let x = &pool[handle]!.x          // error: `[]` gives a copy of this element
+    var map = HashMap<i32, Point>.init()
+    let m = &map[1]                   // error: `[]` gives a copy of this element
+}

@@ -1,0 +1,56 @@
+import std.{print, List}
+
+struct Point { x: i32, y: i32 }
+implement Point {
+    fn sum(self: *const Self) -> i32 { self.x + self.y }
+}
+struct Line { from: *const Point, to: *const Point }
+let ORIGIN = &Point { x: 1, y: 2 }
+
+fn point(x: i32) -> Point { Point { x, y: 10 } }
+fn sum(p: *const Point) -> i32 { p.x + p.y }
+fn wide(n: *const i64) -> i64 { *n + 1 }
+fn same<T: Equal>(a: *const T, b: *const T) -> bool { *a == *b }
+fn maybe(p: ?*const Point) -> i32 { if let q = p { q.x } else { 0 } }
+fn show(value: dyn const Display) { print(value) }
+
+fn main() {
+    print(sum(&point(5)))                    //> 15
+    print(sum(&Point { x: 1, y: 1 }))        //> 2
+    print(sum(&point(1)) + sum(&point(2)))   //> 23
+    print(maybe(&point(7)))                  //> 7
+
+    // A literal takes the type that the pointer needs.
+    print(wide(&5))                          //> 6
+    let big: i64 = 5
+    print(big.compare(&5))                   //> Equal
+    print(big.compare(&(big + 1)))           //> Less
+    print(same(&1, &1))                      //> true
+    print(same(&"a", &"b"))                  //> false
+    print(same<?i32>(&.None, &.None))        //> true
+    let some: ?i64 = 4
+    print(same(&some, &.None))               //> false
+    print(same(&1, &2.5))                    //> false
+    print(same(&[1, 2], &[1, 2]))            //> true
+    show(&point(3).x)                        //> 3
+
+    // The value lasts until the block ends.
+    let p = &point(20)
+    let q: *const Point = &point(30)
+    let line = Line { from: &point(1), to: &point(2) }
+    print(p.sum() + q.sum())                 //> 70
+    print(line.from.x + line.to.x)           //> 3
+    print(ORIGIN.sum())                      //> 3
+
+    // Every step has a value of its own.
+    var n = 0
+    while sum(&point(n)) < 13 { n += 1 }
+    print(n)                                 //> 3
+
+    var list = List<Point>.init()
+    defer list.free()
+    list.push(point(4))
+    let first = &list[0]                     // the element itself
+    first.x = 6
+    print(list[0].x)                         //> 6
+}

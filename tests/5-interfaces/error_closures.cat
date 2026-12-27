@@ -14,7 +14,7 @@ fn main() {
     let r = [&missing] () => 1                // error: there is no local variable `missing`
     let ref = [&total] () => { total += "a" }  // error: `+` cannot combine i32 and string
     let f: fn(i32) -> i32 = double            // error: a function type is an interface, not the type of a value
-    let g: dyn fn(i32) -> i32 = &half         // error: this value has no address. Store it in a variable first
+    let g: dyn fn(i32) -> i32 = &half         // error: expected dyn fn(i32) -> i32, but this is *const the function `half`
     print(double)                             // error: expected dyn const Display, but this is the function `double`, which does not implement `Display`
     fn inner() -> i32 { total }               // error: there is no variable `total`
     let t = (x: i32) => x

@@ -79,8 +79,7 @@ fn core_compare_strings(a: string, b: string) -> Ordering {
         if order != .Equal { return order }
         i += 1
     }
-    let length = y.len()
-    x.len().compare(&length)
+    x.len().compare(&y.len())
 }
 
 fn core_hash_bytes<T>(value: *const T, hasher: dyn Hasher) {
