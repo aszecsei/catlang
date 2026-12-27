@@ -47,12 +47,10 @@ int memcmp(const void *a, const void *b, size_t size);
 #include <sys/mman.h>
 #endif
 
-/* The name that the linker uses for a C function. */
-#ifdef __APPLE__
-#define CAT_SYMBOL(name) "_" name
-#else
-#define CAT_SYMBOL(name) name
-#endif
+/* The name that the linker uses for a C function. macOS and 32-bit Windows put `_` before it. */
+#define CAT_TEXT_OF(prefix) #prefix
+#define CAT_PREFIX(prefix) CAT_TEXT_OF(prefix)
+#define CAT_SYMBOL(name) CAT_PREFIX(__USER_LABEL_PREFIX__) name
 
 typedef struct {
     const uint8_t *ptr;

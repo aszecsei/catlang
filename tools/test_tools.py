@@ -154,6 +154,14 @@ void cat_platform_free(void *memory, size_t size) { free(memory); }
     check("a range without a system", run(folder / "slice.cat"),
           (2, "", "slice.cat:4: stopped: the range from 10 to 1000 is out of bounds for the length 3\n"))
 
+    # On some platforms, the linker expects another name for a C function.
+    (folder / "names.cat").write_text('extern "C" { fn native_total() -> i32 }\nfn main() { if native_total() == 0 { panic("empty") } }\n', encoding="utf-8")
+    for target, name in (("i686-pc-windows-msvc", b"_native_total"), ("x86_64-pc-windows-msvc", b"native_total")):
+        code, _, err = catc("emit-c", "names.cat", "--platform", "toy", "--no-system", "--target", target, "-o", "names.c", folder=folder)
+        check(f"C code for {target}", (code, err), (0, ""))
+        subprocess.run(["clang", "-w", "-ffreestanding", f"--target={target}", "-c", "names.c", "-o", "names.o"], cwd=folder, check=True)
+        check(f"the name of a C function for {target}", b"\0" + name + b"\0" in (folder / "names.o").read_bytes(), True)
+
 
 def test_tests(folder):
     """What a program of tests says, and its exit codes. Tools that run tests depend on both."""
