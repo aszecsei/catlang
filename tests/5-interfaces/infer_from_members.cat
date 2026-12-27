@@ -1,0 +1,52 @@
+// A member type decides a type parameter, although the interface has type arguments.
+import std.{print}
+
+interface Apply<A> {
+    type Out
+    fn apply(self: *const Self, x: A) -> Self.Out
+}
+
+struct Marker {}
+implement<A> Apply<A> for Marker {
+    type Out = ?A
+    fn apply(self: *const Self, x: A) -> ?A { x }
+}
+
+// Each argument has its own member type.
+struct Table {}
+implement Apply<i32> for Table {
+    type Out = string
+    fn apply(self: *const Self, x: i32) -> string { "number" }
+}
+implement Apply<bool> for Table {
+    type Out = f64
+    fn apply(self: *const Self, x: bool) -> f64 { 0.5 }
+}
+
+fn stated<O, F: Apply<i32, Out = O>>(f: F) -> O { f.apply(1) }
+// The arguments of the call decide `A`, and then `O` follows.
+fn call<A, O, F: Apply<A, Out = O>>(f: F, x: A) -> O { f.apply(x) }
+// `P` follows from the first requirement, and `Q` from the second one.
+fn twice<P, Q, F: Apply<i32, Out = P>, G: Apply<P, Out = Q>>(f: F, g: G) -> Q { g.apply(f.apply(1)) }
+fn contents<O, F: Apply<i32, Out = ?O>>(f: F, otherwise: O) -> O { f.apply(2) ?? otherwise }
+fn inside<O, F: Apply<i32, Out = ?O>>(f: F) -> ?O { f.apply(3) }
+
+// The type parameters of the caller have the same names as the ones of the function.
+fn outer<A, O, F: Apply<A, Out = O>>(f: F, x: A, depth: i32) -> O {
+    if depth > 0 { return outer(f, x, depth - 1) }
+    _ = call(Marker {}, x)
+    call(f, x)
+}
+
+fn main() {
+    print(stated(Marker {}))                //> Some(1)
+    print(stated(Table {}))                 //> number
+    print(call(Marker {}, "a"))             //> Some(a)
+    print(call(Marker {}, 2))               //> Some(2)
+    print(call(Table {}, 2))                //> number
+    print(call(Table {}, true))             //> 0.5
+    print(twice(Marker {}, Marker {}))      //> Some(Some(1))
+    print(contents(Marker {}, 0))           //> 2
+    print(inside(Marker {}))                //> Some(3)
+    print(outer(Table {}, 4, 1))            //> number
+}
