@@ -42,5 +42,7 @@ export default {
       ],
     },
     {type: 'doc', id: 'math', label: 'Math Library'},
+    // The page lists the RFCs, so they have no entries of their own.
+    {type: 'doc', id: 'rfcs/index', label: 'RFCs'},
   ],
 };

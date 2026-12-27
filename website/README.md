@@ -8,7 +8,7 @@ npm start            shows the site, and updates it while you edit
 npm run build        builds it in the folder build, and reports broken links
 ```
 
-A new document also needs a line in `sidebars.js`. The documents stay plain Markdown, so that GitHub shows them too: links go to `.md` files, and a code block without a language contains CatLang. If its output follows in a `text` block, `python tools/check_docs.py` runs the program and compares them.
+A new document also needs a line in `sidebars.js`, except for an RFC, which only needs one in the table of `docs/rfcs/index.md`. The documents stay plain Markdown, so that GitHub shows them too: links go to `.md` files, and a code block without a language contains CatLang. If its output follows in a `text` block, `python tools/check_docs.py` runs the program and compares them.
 
 `src/prism/catlang.js` colors CatLang code. A new keyword has to be added there and in the extension for VS Code.
 
