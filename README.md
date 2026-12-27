@@ -93,4 +93,5 @@ The documents are also a website: <https://aszecsei.github.io/catlang/>. The fol
 | [docs/math.md](docs/math.md) | the math library `math` |
 | [docs/grammar.md](docs/grammar.md) | the exact syntax |
 | [docs/packages.md](docs/packages.md) | `purr`, the tool for projects and packages |
+| [docs/rfcs](docs/rfcs/index.md) | proposals for changes to the language |
 | [compiler/README.md](compiler/README.md) | how the compiler works, and how to change and test it |
