@@ -431,24 +431,164 @@ static cat_string cat_core_text_char(uint32_t c, uint8_t *buffer) {
     return (cat_string){buffer, n};
 }
 
-/* Lays out digits such as "-1.25e+03", which are the fewest that identify the number. */
-static cat_string cat_text_digits(const char *text, uint8_t *buffer) {
-    char digits[32];
-    int count = 0;
-    size_t n = 0;
-    const char *p = text;
+/*
+ * A floating-point number as text. The runtime does this itself, because the functions of C need several times the memory
+ * that a small computer has for a whole program, and differ between systems in the last digit.
+ */
 
-    if (*p == '-') buffer[n++] = *p++;
-    for (; *p != 'e'; p++)
-        if (*p != '.') digits[count++] = *p;
-    int exponent = atoi(p + 1);
+enum { CAT_BEFORE = 36, CAT_AFTER = 120, CAT_BELOW = 9 * CAT_AFTER };
+
+/*
+ * All the decimal digits of a number. Each group has nine of them, and the first CAT_BEFORE groups come before the point.
+ * Groups before `first` and from `end` are 0. This is enough for every f64, and for the numbers between two of them.
+ */
+typedef struct {
+    uint32_t groups[CAT_BEFORE + CAT_AFTER];
+    int first, end;
+} cat_decimal;
+
+static const uint32_t cat_powers[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
+
+/* Computes n * 2^exponent. */
+static void cat_expand(cat_decimal *d, uint64_t n, int exponent) {
+    const uint32_t size = cat_powers[9];
+    d->groups[CAT_BEFORE - 1] = n % size;
+    d->groups[CAT_BEFORE - 2] = n / size;
+    d->first = CAT_BEFORE - 2;
+    d->end = CAT_BEFORE;
+
+    while (exponent > 0) {
+        int shift = exponent < 29 ? exponent : 29;
+        uint32_t carry = 0;
+        for (int i = CAT_BEFORE - 1; i >= d->first; i--) {
+            uint64_t group = ((uint64_t)d->groups[i] << shift) + carry;
+            d->groups[i] = group % size;
+            carry = group / size;
+        }
+        if (carry) d->groups[--d->first] = carry;
+        exponent -= shift;
+    }
+    while (exponent < 0) {
+        int shift = exponent > -9 ? -exponent : 9;
+        uint32_t carry = 0;
+        for (int i = d->first; i < d->end; i++) {
+            uint32_t group = d->groups[i];
+            d->groups[i] = (group >> shift) + carry;
+            carry = (group & ((1u << shift) - 1)) * (size >> shift);
+        }
+        if (carry) d->groups[d->end++] = carry;
+        while (d->first < d->end - 1 && !d->groups[d->first]) d->first++;
+        exponent += shift;
+    }
+    while (d->first < d->end - 1 && !d->groups[d->first]) d->first++;
+}
+
+/* The group with the digit that counts 10^position, and how many digits of the group follow it. */
+static int cat_group_of(int position) { return CAT_BEFORE + CAT_AFTER - 1 - (position + CAT_BELOW) / 9; }
+static int cat_place_of(int position) { return (position + CAT_BELOW) % 9; }
+
+static int cat_digit(const cat_decimal *d, int position) {
+    int i = cat_group_of(position);
+    return i < d->first || i >= d->end ? 0 : d->groups[i] / cat_powers[cat_place_of(position)] % 10;
+}
+
+/* Whether any digit after a position is not 0. */
+static bool cat_has_more(const cat_decimal *d, int position) {
+    int i = cat_group_of(position);
+    if (i >= d->first && i < d->end && d->groups[i] % cat_powers[cat_place_of(position)]) return true;
+    for (i = i < d->first ? d->first : i + 1; i < d->end; i++)
+        if (d->groups[i]) return true;
+    return false;
+}
+
+/* The position of the first digit that is not 0. */
+static int cat_top(const cat_decimal *d) {
+    int position = (CAT_BEFORE + CAT_AFTER - d->first) * 9 - 1 - CAT_BELOW;
+    while (!cat_digit(d, position)) position--;
+    return position;
+}
+
+/* The digits down to a position as a number. There are at most 20 of them. */
+static uint64_t cat_digits_to(const cat_decimal *d, int position) {
+    uint64_t n = 0;
+    for (int i = position + 19; i >= position; i--) n = n * 10 + cat_digit(d, i);
+    return n;
+}
+
+/* A number that is `fraction * 2^exponent`. */
+typedef struct {
+    uint64_t fraction;
+    int exponent;
+    bool is_negative;
+    /* Whether the next smaller number is only half as far away as the next larger one. */
+    bool is_power;
+} cat_float;
+
+static cat_float cat_parts(uint64_t bits, int fraction_bits, int exponent_bits) {
+    uint64_t fraction = bits & (((uint64_t)1 << fraction_bits) - 1);
+    int exponent = (bits >> fraction_bits) & ((1 << exponent_bits) - 1);
+    cat_float f = {fraction, 1, bits >> (fraction_bits + exponent_bits), fraction == 0 && exponent > 1};
+    if (exponent) f.fraction |= (uint64_t)1 << fraction_bits, f.exponent = exponent;
+    f.exponent -= fraction_bits + (1 << (exponent_bits - 1)) - 1;
+    return f;
+}
+
+static cat_float cat_parts_of_f64(double n) {
+    uint64_t bits;
+    memcpy(&bits, &n, sizeof bits);
+    return cat_parts(bits, 52, 11);
+}
+
+/* Writes the number with the fewest digits that identify it, such as -1.25 or 1.25e20. */
+static cat_string cat_text_float(cat_float f, uint8_t *buffer) {
+    char digits[20] = "0";
+    int count = 1, exponent = 0;
+
+    if (f.fraction) {
+        /* Everything between these two becomes the same number when it is read again. */
+        cat_decimal d;
+        cat_expand(&d, 4 * f.fraction, f.exponent - 2);
+        exponent = cat_top(&d);
+        int last = exponent - 18;
+        uint64_t exact = cat_digits_to(&d, last);
+        bool exact_more = cat_has_more(&d, last);
+        cat_expand(&d, 4 * f.fraction - (f.is_power ? 1 : 2), f.exponent - 2);
+        uint64_t low = cat_digits_to(&d, last);
+        bool low_more = cat_has_more(&d, last);
+        cat_expand(&d, 4 * f.fraction + 2, f.exponent - 2);
+        uint64_t high = cat_digits_to(&d, last);
+        bool high_more = cat_has_more(&d, last);
+        /* A number in the middle of two others becomes the one whose fraction is even. */
+        bool is_even = f.fraction % 2 == 0;
+
+        uint64_t unit = 1000000000000000000, rounded = 0;
+        for (count = 1;; count++, unit /= 10) {
+            uint64_t rest = exact % unit;
+            rounded = exact / unit;
+            if (rest > unit / 2 || (rest == unit / 2 && (exact_more || rounded % 2))) rounded++;
+            uint64_t n = rounded * unit;
+            if (count == 17 || ((n > low || (n == low && !low_more && is_even)) &&
+                                (n < high || (n == high && (high_more || is_even))))) break;
+        }
+        /* 9.9 can become 10. */
+        if (rounded * unit >= 10000000000000000000u) rounded /= 10, exponent++;
+        for (int i = count; i-- > 0; rounded /= 10) digits[i] = '0' + rounded % 10;
+        while (count > 1 && digits[count - 1] == '0') count--;
+    }
+
+    size_t n = 0;
+    if (f.is_negative) buffer[n++] = '-';
 
     if (exponent < -5 || exponent > 15) {
         buffer[n++] = digits[0];
         buffer[n++] = '.';
         for (int i = 1; i < count; i++) buffer[n++] = digits[i];
         if (count == 1) buffer[n++] = '0';
-        n += sprintf((char *)buffer + n, "e%d", exponent);
+        buffer[n++] = 'e';
+        if (exponent < 0) buffer[n++] = '-', exponent = -exponent;
+        if (exponent >= 100) buffer[n++] = '0' + exponent / 100;
+        if (exponent >= 10) buffer[n++] = '0' + exponent / 10 % 10;
+        buffer[n++] = '0' + exponent % 10;
     } else if (exponent < 0) {
         buffer[n++] = '0';
         buffer[n++] = '.';
@@ -464,35 +604,51 @@ static cat_string cat_text_digits(const char *text, uint8_t *buffer) {
 }
 
 static bool cat_text_special(double n, cat_string *result) {
-    const char *text = isnan(n) ? "nan" : n < 0 ? "-inf" : "inf";
-    *result = (cat_string){(const uint8_t *)text, strlen(text)};
-    return isnan(n) || isinf(n);
+    if (__builtin_isnan(n)) *result = (cat_string){(const uint8_t *)"nan", 3};
+    else if (!__builtin_isinf(n)) return false;
+    else *result = n < 0 ? (cat_string){(const uint8_t *)"-inf", 4} : (cat_string){(const uint8_t *)"inf", 3};
+    return true;
 }
 
 static cat_string cat_core_text_f64(double n, uint8_t *buffer) {
-    char text[40];
     cat_string special;
-    if (cat_text_special(n, &special)) return special;
-    for (int precision = 0; precision < 17; precision++) {
-        snprintf(text, sizeof text, "%.*e", precision, n);
-        if (strtod(text, NULL) == n) break;
-    }
-    return cat_text_digits(text, buffer);
+    return cat_text_special(n, &special) ? special : cat_text_float(cat_parts_of_f64(n), buffer);
 }
 
 static cat_string cat_core_text_f32(float n, uint8_t *buffer) {
-    char text[40];
     cat_string special;
-    if (cat_text_special(n, &special)) return special;
-    for (int precision = 0; precision < 9; precision++) {
-        snprintf(text, sizeof text, "%.*e", precision, n);
-        if (strtof(text, NULL) == n) break;
-    }
-    return cat_text_digits(text, buffer);
+    uint32_t bits;
+    memcpy(&bits, &n, sizeof bits);
+    return cat_text_special(n, &special) ? special : cat_text_float(cat_parts(bits, 23, 8), buffer);
 }
 
 static cat_string cat_core_text_decimals(double n, int32_t decimals, uint8_t *buffer) {
     cat_string special;
     if (cat_text_special(n, &special)) return special;
-    return (cat_string){buffer, sprintf((char *)buffer, "%.*f", decimals, n)};
+
+    cat_float f = cat_parts_of_f64(n);
+    cat_decimal d;
+    cat_expand(&d, f.fraction, f.exponent);
+    int top = f.fraction ? cat_top(&d) : 0;
+    if (top < 0) top = 0;
+
+    /* Rounding can need one more digit in front, and the sign comes before it. */
+    uint8_t *start = buffer + 2, *end = start;
+    for (int i = top; i >= -decimals; i--) {
+        if (i == -1) *end++ = '.';
+        *end++ = '0' + cat_digit(&d, i);
+    }
+
+    int next = cat_digit(&d, -decimals - 1);
+    if (next > 5 || (next == 5 && (cat_has_more(&d, -decimals - 1) || end[-1] % 2))) {
+        uint8_t *p = end - 1;
+        while (p >= start && (*p == '9' || *p == '.')) {
+            if (*p == '9') *p = '0';
+            p--;
+        }
+        if (p >= start) ++*p;
+        else *--start = '1';
+    }
+    if (f.is_negative) *--start = '-';
+    return (cat_string){start, end - start};
 }
