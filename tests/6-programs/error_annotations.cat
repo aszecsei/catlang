@@ -30,4 +30,16 @@ extern "C" { fn m() }
 extern "C" { fn n() }
 @inline(always)                               // error: `@inline` has no arguments
 fn l() {}
+@section                                      // error: `@section(".name")` needs the name of a section
+fn o() {}
+@section("a b")                               // error: `@section(".name")` needs the name of a section
+fn p() {}
+@section(".code")                             // error: `@section` is for a function or a global variable, not for this declaration
+struct G { x: i32 }
+@inline @section(".code")                     // error: a function with `@section` cannot have `@inline`
+fn q() {}
+@section(".data")                             // error: `@section` needs a single variable, not a pattern
+let (r, s) = (1, 2)
+@noinline                                     // error: `@noinline` is for a function, not for this declaration
+let t = 1
 fn main() {}

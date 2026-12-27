@@ -1,0 +1,6 @@
+import std.hardware.{read_volatile}
+
+let NUMBER = 1
+let READ = read_volatile(&NUMBER)               // error: it uses the hardware
+
+fn main() {}

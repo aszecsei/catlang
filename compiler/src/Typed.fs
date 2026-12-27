@@ -528,10 +528,16 @@ type TypedFunction =
       IsInline: bool option
       /// `@shared`. It has type parameters then, or is a copy of a function that has.
       IsShared: bool
+      /// The part of the program's file that `@section` puts it in.
+      Section: string option
       /// `None` for a function that is written in C.
       Body: TypedExpr option }
 
-type TypedGlobal = { Variable: Variable; Start: TypedExpr }
+type TypedGlobal =
+    { Variable: Variable
+      Start: TypedExpr
+      /// The part of the program's file that `@section` puts it in.
+      Section: string option }
 
 /// The use of a shared function with particular type arguments.
 type SharedCopy =

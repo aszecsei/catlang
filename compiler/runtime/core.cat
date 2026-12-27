@@ -732,6 +732,10 @@ fn core_atomic_compare_swap<T>(ptr: *T, expected: T, value: T, order: i32) -> bo
 fn core_atomic_add<T>(ptr: *T, amount: T, order: i32) -> T
 fn core_atomic_sub<T>(ptr: *T, amount: T, order: i32) -> T
 
+// Reading and writing what the hardware can see or change. std/hardware.cat uses these.
+fn core_volatile_read<T>(ptr: *const T) -> T
+fn core_volatile_write<T>(ptr: *T, value: T)
+
 // Gives the exit code of a program whose `main` can fail.
 fn core_finish<T, E: Display>(result: Result<T, E>) -> i32 {
     match result {

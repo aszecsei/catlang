@@ -712,7 +712,7 @@ type private Server(options: Checker.Options, platform: Platform, libraries: Mod
         let keyword word = item word 14 3 word false []
 
         if characterBefore 1 = '@' then
-            array [ for name in [ "align"; "inline"; "layout"; "link"; "noinline"; "only"; "setup"; "shared"; "teardown"; "test" ] do item name 14 0 name false [] ]
+            array [ for name in [ "align"; "inline"; "layout"; "link"; "noinline"; "only"; "section"; "setup"; "shared"; "teardown"; "test" ] do item name 14 0 name false [] ]
         elif isNumber || (wasTyped && characterBefore 2 = '.') || (first < offset && Char.IsDigit src[first]) then
             array []
         else

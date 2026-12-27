@@ -4,6 +4,7 @@
 module CatLang.Checker
 
 open System.Collections.Generic
+open System.Text.RegularExpressions
 open CatLang.Syntax
 open CatLang.Symbols
 open CatLang.Typed
@@ -488,6 +489,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let mutable annotatedInline = Map.empty<Name, bool>
     /// The functions with `@shared`, and the ones inside them.
     let mutable annotatedShared = Set.empty<Name>
+    /// The names in `@section`.
+    let mutable annotatedSections = Map.empty<Name, string>
     /// Whether the body that is being checked belongs to one of them.
     let mutable isSharedBody = false
     let moduleAt = program.Scopes.ModuleAt
@@ -1961,6 +1964,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
           Parameters = info.Parameters |> List.map (fun (name, t) -> newVariable name t false)
           Result = this.ResultOf info.Name.Pos info
           Linkage = OnlyHere
+          Section = None
           IsInline = None
           IsShared = false
           Body = None }
@@ -2067,6 +2071,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     Parameters = self :: rest
                     Result = result
                     Linkage = OnlyHere
+                    Section = None
                     IsInline = None
                     IsShared = false
                     Body = Some(typed (CallValue(value, List.map read rest)) result -1) } ]
@@ -4274,6 +4279,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                   Parameters = (if captured.IsEmpty then variables else self :: variables)
                   Result = result
                   Linkage = OnlyHere
+                  Section = None
                   IsInline = None
                   IsShared = isSharedBody && not enclosing.IsEmpty
                   Body = Some(typed (Sequence(copies @ declared, markFunctionValue (convert value result))) result e.Pos) }
@@ -4342,6 +4348,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       Parameters = [ self; out ]
                       Result = UnitType
                       Linkage = OnlyHere
+                      Section = None
                       IsInline = None
                       IsShared = isSharedBody && not enclosing.IsEmpty
                       Body = Some(typed (Sequence(statements, unitAt e.Pos)) UnitType e.Pos) }
@@ -5402,7 +5409,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       Type = t
                       CanChange = g.IsVar
                       IsGlobal = true }
-                  Start = start }
+                  Start = start
+                  Section = annotatedSections.TryFind g.Name }
 
             let divide (whole: TypedGlobal) =
                 match g.Binding with
@@ -5618,6 +5626,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       Result = result
                       Linkage = linkage
                       IsInline = annotatedInline.TryFind f.Name
+                      Section = annotatedSections.TryFind f.Name
                       IsShared =
                         annotatedShared.Contains f.Name && body.IsSome && not (annotatedInline.ContainsKey f.Name) && not f.TypeParameters.IsEmpty
                       Body = body }
@@ -5882,7 +5891,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         for i, a in List.indexed annotations do
             let name = a.Name.Text
 
-            if not (List.contains name [ "inline"; "noinline"; "shared"; "layout"; "align"; "link"; "only"; "test"; "setup"; "teardown" ]) then
+            if not (List.contains name [ "inline"; "noinline"; "shared"; "layout"; "align"; "link"; "only"; "test"; "setup"; "teardown"; "section" ]) then
                 fail a.Name.Pos $"there is no annotation `@{name}`"
 
             if not (List.contains name allowed) then
@@ -5890,6 +5899,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     match name with
                     | "layout" | "align" -> "a struct"
                     | "link" -> "an `extern` block"
+                    | "section" -> "a function or a global variable"
                     // `Modules` handles the ones on declarations.
                     | "only" -> "a declaration of a module"
                     | "test" | "setup" | "teardown" -> "a function of a module"
@@ -5914,11 +5924,23 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | "align", _ -> fail a.Name.Pos "`@align(n)` needs a power of two that is at most 65536"
             | "link", [ name ] when name <> "" -> ()
             | "link", _ -> fail a.Name.Pos "`@link(\"name\")` needs the name of a library"
+            | "section", [ name ] when Regex.IsMatch(name, @"^[\w.$,]+$") -> ()
+            | "section", _ -> fail a.Name.Pos "`@section(\".name\")` needs the name of a section, made of letters, digits, `_`, `.`, `$`, and `,`"
             | _ -> ()
 
-    /// `@inline`, `@noinline`, and `@shared`
+    /// `@inline`, `@noinline`, `@shared`, and `@section`
     member private this.FunctionAnnotations (f: Function) annotations =
-        this.Annotations "this declaration" [ "inline"; "noinline"; "shared" ] annotations
+        this.Annotations "this declaration" [ "inline"; "noinline"; "shared"; "section" ] annotations
+        let sections, annotations = annotations |> List.partition (fun a -> a.Name.Text = "section")
+
+        for a in sections do
+            if f.Body.IsNone then fail a.Name.Pos "`@section` needs a function with a body"
+
+            for other in annotations do
+                if other.Name.Text <> "noinline" then
+                    fail other.Name.Pos $"a function with `@section` cannot have `@{other.Name.Text}`, because its code is in one place"
+
+            annotatedSections <- annotatedSections.Add(f.Name, a.Args.Head)
 
         match annotations |> List.map _.Name.Text with
         | [] -> ()
@@ -5961,6 +5983,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         // `extern "C" fn f() { ... }`
         | Extern(_, [ FunctionMember([], false, ({ Body = Some _ } as f)) ]) -> this.FunctionAnnotations f item.Annotations
         | Extern _ -> this.Annotations "this declaration" [ "link" ] item.Annotations
+        | Global(_, binding, _, _) ->
+            this.Annotations "this declaration" [ "section" ] item.Annotations
+
+            match item.Annotations, binding with
+            | [ a ], NameBinding name -> annotatedSections <- annotatedSections.Add(name, a.Args.Head)
+            | [ a ], _ -> fail a.Name.Pos "`@section` needs a single variable, not a pattern"
+            | _ -> ()
         | _ -> this.Annotations "this declaration" [] item.Annotations
 
         let checkTypeName (name: Name) =

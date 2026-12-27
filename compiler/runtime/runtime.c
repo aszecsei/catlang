@@ -461,6 +461,8 @@ static bool cat_report_leaks(void) {
 #define cat_core_atomic_swap(ptr, value, order) __atomic_exchange_n(ptr, value, order)
 #define cat_core_atomic_add(ptr, amount, order) __atomic_fetch_add(ptr, amount, order)
 #define cat_core_atomic_sub(ptr, amount, order) __atomic_fetch_sub(ptr, amount, order)
+#define cat_core_volatile_read(ptr) (*(const volatile __typeof__(*(ptr)) *)(ptr))
+#define cat_core_volatile_write(ptr, value) (*(volatile __typeof__(*(ptr)) *)(ptr) = (value))
 /* If the value is not the expected one, nothing is written, so there is nothing to release. */
 #define cat_core_atomic_compare_swap(ptr, expected, value, order)                                              \
     ({                                                                                                         \

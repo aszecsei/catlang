@@ -502,7 +502,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             | Some false -> "__attribute__((noinline)) "
             | None -> ""
 
-        $"{attribute}{signature f}{name};\n"
+        // Clang would otherwise copy a small function to the place of the call.
+        let section = match f.Section with Some name -> $" __attribute__((noinline, section(\"{name}\")))" | None -> ""
+        $"{attribute}{signature f}{name}{section};\n"
 
     let zero t =
         match t with
@@ -1367,13 +1369,20 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
         let variables = globals |> List.filter (fun (v, _) -> hasValue v.Type)
         // Small computers have little memory that can change, so a table does not take any of it.
+        let sections = dict [ for g in program.Globals do for name in Option.toList g.Section -> g.Variable.Id, name ]
+        // Something outside the program can need what is in a section, so it stays even if the program does not use it.
+        let placeOf (v: Variable) =
+            match sections.TryGetValue v.Id with
+            | true, name -> $" __attribute__((used, section(\"{name}\")))"
+            | _ -> ""
+
         let start canChange t = if canChange then $"static {t}" else $"static {t} const"
         // The variables can refer to each other, so all of them are declared first.
-        let announced = variables |> List.map (fun (v, _) -> $"{start v.CanChange (cType v.Type)} {variableName v};\n") |> String.concat ""
+        let announced = variables |> List.map (fun (v, _) -> $"{start v.CanChange (cType v.Type)} {variableName v}{placeOf v};\n") |> String.concat ""
 
         let started =
             variables
-            |> List.map (fun (v, cell) -> $"{start v.CanChange (cType v.Type)} {variableName v} = {initializer v.Type cell.Value};\n")
+            |> List.map (fun (v, cell) -> $"{start v.CanChange (cType v.Type)} {variableName v}{placeOf v} = {initializer v.Type cell.Value};\n")
             |> String.concat ""
 
         let constants = constants |> Seq.map (fun (name, t, rest) -> $"{start (changing.Contains name) t} {rest}") |> String.concat ""
