@@ -206,6 +206,7 @@ The first colors come from patterns in `syntaxes/catlang.tmLanguage.json`, which
 python tools/run_tests.py            all test programs
 python tools/run_tests.py loops      the test programs with "loops" in their path
 python tools/check_grammar.py        the grammar, against the documents and the examples
+python tools/check_docs.py           the complete programs in the documents, and what they print
 python tools/test_terminal.py        the tests of std.terminal
 python tools/test_lsp.py             the language server; --quick leaves out the part that takes minutes, and --all tries every name
 python tools/test_references.py      references and new names; --quick and --all are similar

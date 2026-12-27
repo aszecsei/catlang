@@ -24,6 +24,7 @@ def suites(is_all):
     """The name of each suite, with its script and its options."""
     size = "--all" if is_all else "--quick"
     found = [("test programs", ["run_tests.py", "--no-build"]), ("grammar", ["check_grammar.py"]),
+             ("documents", ["check_docs.py"]),
              ("language server", ["test_lsp.py", size]), ("references", ["test_references.py", size]),
              ("purr", ["test_purr.py"]), ("tools", ["test_tools.py", *(["--all"] if is_all else [])])]
     if sys.platform != "darwin":

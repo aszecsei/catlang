@@ -147,7 +147,7 @@ The compiler still checks all the code of a program, so unused code can cause a 
 
 ### Platform-Specific Code
 
-A program can have parts that are only for some platforms. The module [`std.platform`](std.md#platforms) tells for which platform the program is compiled. There are three ways to use it, for small, medium, and large differences.
+A program can have parts that are only for some platforms. The module [`std.platform`](std/platform.md) tells for which platform the program is compiled. There are three ways to use it, for small, medium, and large differences.
 
 #### Known Conditions
 
@@ -288,7 +288,7 @@ The modules of the library are then imported through its name, as in `import phy
 
 If a library and a module in the root folder of the program have the same name, it is a compile error, as for any other [module conflict](#module-conflicts). Inside a library, its own modules come first, so a library does not depend on the names of the others.
 
-Two libraries are provided with the compiler and need no flag: `std`, the [standard library](std.md), and `math`, the [math library](math.md). A program can replace `math`: if it has a module with this name, or gets a library with this name from `--lib`, that one is used instead. If only a library gets another `math`, the replacement applies only inside that library. The name `std` cannot be used for anything else.
+Two libraries are provided with the compiler and need no flag: `std`, the [standard library](std/index.md), and `math`, the [math library](math.md). A program can replace `math`: if it has a module with this name, or gets a library with this name from `--lib`, that one is used instead. If only a library gets another `math`, the replacement applies only inside that library. The name `std` cannot be used for anything else.
 
 Projects, dependencies, and the versions of libraries are not part of this specification. The tool `purr` manages them, and has its [own document](packages.md).
 
@@ -1843,7 +1843,7 @@ There are three limits:
 
 #### Owning Any Value
 
-Most types, such as pointers, slices, and `List`, are not owned. A generic owned struct can add an owner to a value of any of them. The standard library contains [such a struct](std.md#owned):
+Most types, such as pointers, slices, and `List`, are not owned. A generic owned struct can add an owner to a value of any of them. The standard library contains [such a struct](std/memory.md#owned):
 
 ```
 owned struct Owned<T> { private value: T }
@@ -2150,7 +2150,7 @@ module tests {
 
 A function has only one of `@test`, `@setup`, and `@teardown`.
 
-The library [`std.testing`](std.md#testing) compares values and shows both if they differ. The tool [`purr`](packages.md#tests) finds and runs the tests of a package.
+The library [`std.testing`](std/testing.md) compares values and shows both if they differ. The tool [`purr`](packages.md#tests) finds and runs the tests of a package.
 
 ### Compile-Time Evaluation
 
@@ -2997,7 +2997,7 @@ extern "C" { fn CloseWindow() }
 
 The condition is any `bool` that is [known during compilation](#compile-time-evaluation), so it can use operators, functions, and the constants of the program. An `@link` has at most one condition. The compiler computes every condition, even if the program does not use the functions of the block.
 
-The standard library has a constant for each common platform. A program can declare constants for [other platforms](std.md#platforms) in the same way.
+The standard library has a constant for each common platform. A program can declare constants for [other platforms](std/platform.md) in the same way.
 
 An `extern` declaration can end its parameter list with `...`, for a C function that takes a variable number of arguments. This is not possible in any other declaration. It differs from [`params`](#variable-numbers-of-arguments), which passes a slice, because C passes each argument separately and does not pass their number or types.
 
@@ -3018,7 +3018,7 @@ A function that C provides or calls can use only types that have an equivalent i
 
 Any other type is a compile error in the declaration, such as `string`, a slice, or `char`.
 
-The size of some C types depends on the platform. The module [`std.c`](std.md#c-types) provides a name for each, such as `c.int`, `c.long`, and `c.size_t`.
+The size of some C types depends on the platform. The module [`std.c`](std/c.md) provides a name for each, such as `c.int`, `c.long`, and `c.size_t`.
 
 An `extern union` is a C union. All of its fields share the same memory, and the program can read any of them. The compiler does not check that the field was the last one written.
 

@@ -4,3 +4,5 @@ __pycache__/
 *.exe
 *.pdb
 node_modules/
+.docusaurus/
+website/build/
