@@ -70,6 +70,9 @@ A program does not need a package. `catc run cats.cat` still runs a single file.
 | `dependencies` | the packages that the code uses | none |
 | `test_dependencies` | the packages that only the `tests` folder uses | none |
 | `c` | the [C libraries](#c-libraries) that the package provides | none |
+| `platform` | the [platform](#platforms) to build the program for | this computer |
+| `platforms` | the platforms that the package describes | none |
+| `run` | the commands that start a program for another platform | none |
 
 The name must be usable in an `import`, so `wave-survival` is not possible. The name `std` cannot be used.
 
@@ -213,11 +216,11 @@ defines = { NOISE_WINDOWS = "1" }
 | --- | --- |
 | `folder` | the folder that contains the ready-made library |
 | `copy` | files to place next to the finished program, such as a `.dll`. The last part of a path can contain `*` |
-| `sources` | the C files to compile. The last part of a path can contain `*` |
+| `sources` | the C files to compile, and assembly code in `.s` files. The last part of a path can contain `*` |
 | `include` | folders in which the C files find their headers |
 | `defines` | macros for the C files |
 
-A library has either `folder` or `sources`. The settings below the name of a [platform](std/platform.md) are added for that platform. If both places have the same setting, lists and `defines` are joined, and the `folder` of the platform is used.
+A library has either `folder` or `sources`. The settings below the name of a [platform](std/platform.md) are added for that platform. If both places have the same setting, lists and `defines` are joined, and the `folder` of the platform is used. The settings for the [base](#platforms) of a platform come before its own.
 
 The paths are relative to the manifest. Those of a package in a repository cannot lead outside of it.
 
@@ -244,8 +247,87 @@ defines = { PLATFORM_DESKTOP = "1", GRAPHICS_API_OPENGL_33 = "1" }
 Limits:
 
 - C++ code cannot be compiled. A C++ library with a C interface works as a ready-made file.
-- The name of a platform does not say which processor it has, so a package cannot have separate files for x64 and ARM.
+- The name of a platform does not say which processor it has, so a package cannot have separate ready-made files for x64 and ARM. A [platform](#platforms) with a name of its own for each processor can.
 - A library with a complicated build, such as one that uses CMake, has to be built beforehand and added as ready-made files.
+
+## Platforms
+
+Without other settings, `purr` builds programs for the computer that it runs on. A package can describe another platform, and a game that depends on the package can choose it:
+
+```toml
+name = "chase"
+platform = "gba"
+dependencies = [{ git = "https://example.com/ann/gba", tag = "v1.0" }]
+
+[run]
+gba = ["mgba-qt", "{program}"]
+```
+
+`purr build` makes `build/gba/debug/chase.gba`. The option `--platform` chooses another platform, or this computer with its own name, such as `--platform windows`.
+
+`platform` counts only in the package that is built.
+
+### Describing a platform
+
+```toml
+name = "gba"
+
+[platforms.gba]
+target = "thumbv4t-none-eabi"
+cpu = "arm7tdmi"
+system = false
+sources = ["c/start.s", "c/platform.c"]
+script = "c/gba.ld"
+output = "binary"
+extension = ".gba"
+```
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `target` | what Clang calls the processor and the system | required |
+| `cpu` | what Clang calls the exact processor | any with this `target` |
+| `base` | another platform whose code this one uses too | none |
+| `system` | whether there is an operating system, with a C library | `true` |
+| `sysroot` | the folder with the headers and libraries of the system | the one that Clang finds |
+| `sources` | C files and `.s` files that become a part of every program | none |
+| `include` | folders for headers, for these files and for all C libraries | none |
+| `defines` | macros, for these files and for all C libraries | none |
+| `script` | the script that tells the linker where each part of the program belongs in memory | the one of the linker |
+| `output` | `"program"`, or `"binary"` for a file with only the bytes that belong in memory | `"program"` |
+| `extension` | what the name of the finished file ends with | `.exe`, `.elf`, `.bin`, or nothing |
+
+The paths are relative to the manifest. Those of a package in a repository cannot lead outside of it.
+
+If two packages describe the same platform, it is an error, unless the package that is built describes it as well.
+
+Clang needs its linker `lld` for these platforms. The download from <https://llvm.org> contains it, and some systems have a separate package for it.
+
+### Platforms based on another one
+
+This describes a small computer with Linux, whose C library is in the package:
+
+```toml
+[platforms.handheld]
+base = "linux"
+target = "aarch64-linux-musl"
+sysroot = "sysroot"
+```
+
+`is_platform("linux")` is true there. Files such as `window.linux.cat` and the settings in `[c.raylib.linux]` are used too, but `window.handheld.cat` replaces `window.linux.cat`. Only the name of the base matters. If another package describes `linux`, its settings are not used.
+
+### Platforms without an operating system
+
+With `system = false`, a program has no C library, and starts with the code in `sources`. This code calls `main`, and contains [the functions that every program needs](https://github.com/aszecsei/catlang/blob/main/compiler/README.md#platforms-without-an-operating-system). Files, threads, time, the terminal, and other programs are not available, and neither are the memory checks of debug builds.
+
+With `output = "binary"`, `purr` first makes a program that ends with `.elf`, for debuggers. It then writes the bytes that belong in memory to a second file.
+
+The folder [`examples/gba`](https://github.com/aszecsei/catlang/tree/main/examples/gba) describes the Game Boy Advance, and contains a small game for it.
+
+### Running
+
+`purr run` cannot start a program for another platform by itself. The table `run` contains a command for it, as a list of a program and its arguments. `{program}` stands for the full path of the file that was built, and arguments after `--` are added at the end. The table counts only in the package that is built, so a dependency cannot start programs.
+
+`purr check` checks the code and the tests for the chosen platform. `purr test` runs the tests on this computer, unless it has the option `--platform`. A platform without an operating system cannot run tests.
 
 ## Tests
 
@@ -302,10 +384,11 @@ A command works in every folder inside a package. `purr` looks for the nearest `
 | --- | --- | --- |
 | `--release` | `run`, `build`, `test` | an optimized program, without the checks of debug builds |
 | `--check-overflow` | `run`, `build`, `test` | [checks for integer overflow](spec.md#integer-overflow) |
+| `--platform gba` | `run`, `build`, `check`, `test` | builds for another [platform](#platforms) |
 | `--locked` | `run`, `build`, `check`, `test`, `tree` | an error if `catlang.lock` would change |
 | `--jobs 4` | `test` | how many tests run at the same time |
 
-Finished programs are in `build/debug` and `build/release`. The folder `build` also contains compiled C code. It can be deleted at any time.
+Finished programs are in `build/debug` and `build/release`. For a platform that a package describes, these folders are in `build/<platform>`. The folder `build` also contains compiled C code. It can be deleted at any time.
 
 `purr run` starts the program in the folder that contains the manifest, so a path such as `levels/1.txt` means the same file in the program and in its tests.
 
@@ -350,6 +433,12 @@ The same files give the same program, today and in a year. A build still adds wh
 ### No build scripts
 
 A package cannot run code on the computer of somebody who only builds it. Builds are also easier to repeat, and their results are easier to keep. The cost is that C libraries with complicated builds need ready-made files. Scripts can be added later without changing anything that exists.
+
+For the same reason, the description of a platform cannot contain options for Clang as text. Some of them load code and run it.
+
+### Packages describe platforms
+
+A list of platforms in `purr` would be easier to use, but a port to another one would need a new version of `purr`. A package can also contain the functions for the screen and the buttons next to the settings. The cost is that nothing works for a new platform until somebody writes its description. [RFC 0002](rfcs/0002-platforms.md) explains the other decisions.
 
 ### Each test in its own process
 

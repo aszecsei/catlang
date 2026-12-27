@@ -33,6 +33,7 @@ export default {
         'std/processes',
         'std/time',
         'std/platform',
+        'std/hardware',
         'std/terminal',
         'std/math',
         'std/random',

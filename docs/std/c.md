@@ -15,7 +15,7 @@ The size of some C types depends on the platform:
 | `c.char`, `c.uchar`, `c.schar` | `u8`, `u8`, `i8` |
 | `c.short`, `c.ushort` | `i16`, `u16` |
 | `c.int`, `c.uint` | `i32`, `u32` |
-| `c.long`, `c.ulong` | `i32` and `u32` on Windows, `i64` and `u64` elsewhere |
+| `c.long`, `c.ulong` | `i32` and `u32` on Windows and on platforms with 32-bit addresses, `i64` and `u64` elsewhere |
 | `c.longlong`, `c.ulonglong` | `i64`, `u64` |
 | `c.size_t`, `c.ptrdiff_t` | `usize`, `i64` |
 | `c.float`, `c.double` | `f32`, `f64` |

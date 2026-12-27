@@ -5,6 +5,7 @@ An RFC (request for comments) proposes a change to CatLang before anybody builds
 | RFC | Status |
 | --- | --- |
 | [0001: Member Type Parameters](0001-member-type-parameters.md) | Draft |
+| [0002: Platforms](0002-platforms.md) | Implemented |
 
 ## Status
 
