@@ -1,4 +1,4 @@
-// Random numbers that nobody can predict. docs/std.md describes this module.
+// Random numbers that nobody can predict. docs/std/random.md describes this module.
 
 import random.{RandomSource}
 

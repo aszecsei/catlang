@@ -81,10 +81,15 @@ In VS Code, open the folder of your game. The extension shows mistakes while you
 
 ## Documents
 
+The documents are also a website: <https://aszecsei.github.io/catlang/>. The folder [`website`](website/README.md) builds it from `docs/`.
+
 | Document | Contents |
 | --- | --- |
+| [docs/getting-started.md](docs/getting-started.md) | installing CatLang, and a first project |
+| [docs/tour.md](docs/tour.md) | the important features, for people who know another language |
 | [docs/spec.md](docs/spec.md) | the language, for reading from start to end |
-| [docs/std.md](docs/std.md) | the standard library `std` |
+| [docs/builtins.md](docs/builtins.md) | the names that need no import |
+| [docs/std](docs/std/index.md) | the reference of the standard library `std` |
 | [docs/math.md](docs/math.md) | the math library `math` |
 | [docs/grammar.md](docs/grammar.md) | the exact syntax |
 | [docs/packages.md](docs/packages.md) | `purr`, the tool for projects and packages |

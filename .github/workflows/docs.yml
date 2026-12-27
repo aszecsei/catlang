@@ -1,0 +1,64 @@
+name: Documentation
+
+# Builds the site in website/ from docs/. A push to main also publishes it on the branch gh-pages, which GitHub Pages serves.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - docs/**
+      - website/**
+      - examples/**
+      - README.md
+      - tools/check_grammar.py
+      - .github/workflows/docs.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check the code blocks
+        run: python tools/check_grammar.py
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - name: Build the site
+        working-directory: website
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: site
+          path: website/build
+          retention-days: 7
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: gh-pages
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: site
+      - uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: site

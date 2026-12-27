@@ -346,14 +346,14 @@ def main():
             failures.append(f"{path.relative_to(ROOT).as_posix()}: {e}")
 
     snippets = 0
-    for path in sorted((ROOT / "docs").glob("*.md")):
+    for path in sorted((ROOT / "docs").rglob("*.md")):
         text = path.read_text(encoding="utf-8")
         for m in re.finditer(r"^```(\w*)\n(.*?)^```", text, re.S | re.M):
             if m[1] or m[2].split("\n")[0] in NOT_PROGRAMS:
                 continue
             snippets += 1
             line = text.count("\n", 0, m.start()) + 1
-            check(snippet_parses(m[2]), f"{path.name}:{line}: code block does not parse")
+            check(snippet_parses(m[2]), f"{path.relative_to(ROOT).as_posix()}:{line}: code block does not parse")
 
     for body in ACCEPT:
         check(parses("fn t() {\n" + body + "\n}"), f"should parse: {body!r}")

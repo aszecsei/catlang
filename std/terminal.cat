@@ -1,4 +1,4 @@
-// Keys, the mouse, and drawing in a terminal. docs/std.md describes this module.
+// Keys, the mouse, and drawing in a terminal. docs/std/terminal.md describes this module.
 //
 // runtime/system.c changes the settings of the terminal, and gives the input as bytes in the form that terminals use. This
 // file decodes them. It understands the keyboard protocol of kitty, https://sw.kovidgoyal.net/kitty/keyboard-protocol/, and

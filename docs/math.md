@@ -1,6 +1,6 @@
 # CatLang Math Library
 
-The library `math` contains the types that games use to describe space and color: vectors, matrices, quaternions, and colors. It is provided with the language, but it is separate from the [standard library](std.md). Game libraries can share these types, and programs that do not need them do not depend on them.
+The library `math` contains the types that games use to describe space and color: vectors, matrices, quaternions, and colors. It is provided with the language, but it is separate from the [standard library](std/index.md). Game libraries can share these types, and programs that do not need them do not depend on them.
 
 The compiler provides the library, so a program only has to import it:
 
@@ -48,7 +48,7 @@ Vectors implement these interfaces of the language:
 | `Equal` | two vectors are equal if all their components are equal |
 | `Default` | `default()` is the zero vector |
 | `Display` | a vector can be printed |
-| `Hash` | only for vectors of integers, so a `Vec2i` can be a key in a [`HashMap`](std.md#hashmap) |
+| `Hash` | only for vectors of integers, so a `Vec2i` can be a key in a [`HashMap`](std/hash-map.md#hashmap) |
 
 Vectors do not implement `Comparable`, because points have no obvious order.
 
@@ -147,7 +147,7 @@ A `Vec2` of `f32` or `f64` converts to and from an angle:
 | `Vec2.from_angle(angle)` | the vector of length 1 with this angle |
 | `v.rotate(angle)` | `v`, turned by an angle |
 
-Angles are in radians, as in the [math functions](std.md#math-functions) of `std`. A positive angle turns from the x axis towards the y axis. This looks counterclockwise if y points up, and clockwise if y points down, as it does on most screens.
+Angles are in radians, as in the [math functions](std/math.md#functions-of-numbers) of `std`. A positive angle turns from the x axis towards the y axis. This looks counterclockwise if y points up, and clockwise if y points down, as it does on most screens.
 
 ```
 let aim = Vec2.from_angle(90.0.to_radians())  // points along the y axis

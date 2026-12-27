@@ -217,7 +217,7 @@ defines = { NOISE_WINDOWS = "1" }
 | `include` | folders in which the C files find their headers |
 | `defines` | macros for the C files |
 
-A library has either `folder` or `sources`. The settings below the name of a [platform](std.md#platforms) are added for that platform. If both places have the same setting, lists and `defines` are joined, and the `folder` of the platform is used.
+A library has either `folder` or `sources`. The settings below the name of a [platform](std/platform.md) are added for that platform. If both places have the same setting, lists and `defines` are joined, and the `folder` of the platform is used.
 
 The paths are relative to the manifest. Those of a package in a repository cannot lead outside of it.
 

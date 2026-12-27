@@ -1,4 +1,4 @@
-// The standard library. docs/std.md describes it.
+// The standard library. docs/std describes it.
 //
 // This file contains nothing itself. It exports what the other files declare, so that a program can import everything
 // from `std`.
