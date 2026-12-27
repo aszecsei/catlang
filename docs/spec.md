@@ -28,7 +28,7 @@ The following words are reserved, and cannot be used as names:
 ```text
 as break case const continue defer dyn else embed enum errdefer export
 extern false fn for global if implement import in interface let match module
-params private return self Self struct true type unchecked uninit union
+owned params private return self Self struct true type unchecked uninit union
 var via while
 ```
 
@@ -1216,6 +1216,8 @@ implement Display for LevelError {
 
 A type that does not implement `Equal` cannot be compared with `==`, and a type that does not implement `Comparable` cannot be ordered. `a != b` always means the opposite of `a == b`.
 
+Comparing an `Option` with `.None` only checks whether there is a value. It is therefore allowed even if the type of the value does not implement `Equal`.
+
 `equal` and `compare` take pointers, so comparing two variables normally copies neither. An operator passes the addresses itself, and keeps an operand that has no variable in [temporary storage](#temporary-storage). A direct call needs a `&`, as in `a.compare(&b)`. If evaluating the right operand could change the left one, the operator compares a copy that was made before.
 
 The built-in types implement these interfaces. A type that contains others, such as `[]T` or `?T`, implements an interface only if they do.
@@ -1520,6 +1522,346 @@ Debug builds detect use-after-free and memory leaks at runtime. Release builds d
 Assigning a value, passing it as an argument, or capturing it in a closure copies it. A copy of a struct copies its fields and does nothing else. No other code runs, and memory that the fields point to is not copied.
 
 Two copies of a value that contains a pointer therefore refer to the same memory. For example, two copies of a `List` share the same elements, and freeing both is a bug.
+
+A struct that is declared with `owned` cannot be copied.
+
+### Owned Structs
+
+A value of an `owned struct` always has exactly one owner, and the program must say what happens to it in the end. Such a struct suits something that has to be given back exactly once, such as memory, a file, or a sound:
+
+```
+owned struct Sound { private id: u32 }
+
+implement Sound {
+    fn load(path: string) -> Result<Sound, IoError> { ... }
+    fn play(self: *Self, volume: f32) { ... }
+    fn free(self) {
+        let Sound { id } = self  // takes the sound apart, so there is no sound any more
+        mixer.release(id)
+    }
+}
+```
+
+`owned` is part of the declaration of the type. Where the type is used, nothing marks it. In this section, an owned value is a value of an owned struct, or an `Option`, a `Result`, or a tuple that contains one.
+
+The rules are checked during compilation and have no cost at runtime. They apply to local variables, which include parameters and `self`. Global variables and memory that is reached through a pointer are not tracked.
+
+#### Moving
+
+Where another value would be copied, an owned value is moved. The variable that held it is then empty, and using it is a compile error:
+
+```
+let jump = Sound.load("jump.wav")?
+let effect = jump    // moves the sound
+jump.free()          // error: jump was moved to effect
+effect.free()        // allowed: free takes self, so this moves the sound into free
+```
+
+Assigning a value, passing it as an argument, storing it in a field, and returning it all move it. A method that takes `self` receives the value, so calling it moves the value too. A method that takes a pointer, such as `play`, only uses it. A value can be moved out of a `let` variable, because this does not change the value.
+
+An empty `var` variable can be assigned a new value, and can then be used again. Assigning to a variable that is not empty is a compile error, because the old value would be lost:
+
+```
+var music = Sound.load("menu.wav")?
+music = Sound.load("level.wav")?  // error: music still holds a sound
+```
+
+Only a whole variable can be moved. Moving a value out of a field, out of a global variable, or from behind a pointer is a compile error, and so is assigning an owned value to one of these places. [`replace`](#replacing-a-value) does both at once.
+
+#### Unfinished Expressions
+
+While an expression holds an owned value that has not reached its destination, no later part of the expression can leave it, for example through `?` or `return`. Nothing would own the value then:
+
+```
+let pair = (Sound.load("a.wav")?, Sound.load("b.wav")?)  // error: the second ? would lose the first sound
+play_both(jump, Sound.load("b.wav")?)                    // error: jump was moved already
+```
+
+Each value needs a variable first, so that an [`errdefer`](#owned-values-and-defer) can free it:
+
+```
+let a = Sound.load("a.wav")?
+errdefer a.free()
+let b = Sound.load("b.wav")?
+let pair = (a, b)
+```
+
+#### Replacing a Value
+
+`replace(place, value)` stores a new value behind a pointer, and gives the old one. Nothing is lost or left empty, so it works where moving and assigning do not:
+
+```
+fn change_music(game: *Game, path: string) -> Result<(), IoError> {
+    let next = Sound.load(path)?
+    let old = replace(&game.music, next)
+    old.free()
+}
+```
+
+If the field is an `Option`, `.None` can take the place of the value:
+
+```
+if let music = replace(&game.boss_music, .None) { music.free() }
+```
+
+`replace` works for every type, owned or not.
+
+#### The End of an Owned Value
+
+When control leaves the block of a variable, the variable must be empty. This applies to every way of leaving it, including `return`, `break`, `continue`, and [error propagation](#error-propagation):
+
+```
+fn preview_file(path: string) -> Result<(), IoError> {
+    var sound = Sound.load(path)?
+    sound.play(1.0)
+    wait_for_key()?  // error: if this fails, sound is never moved
+    sound.free()
+}
+```
+
+It does not apply when the program stops, for example through `panic`.
+
+A value can be moved any number of times, but it ends exactly once. There are two ways to end it:
+
+- **Taking it apart.** A [pattern](#destructuring) with the fields of the struct gives a variable for each field, and the struct no longer exists. An owned field is moved into its variable, which must then be emptied as well. Only code that can see all the fields can do this. If a struct has a private field, other modules therefore have to call a function of its own module, such as `free`.
+- **Forgetting it.** `forget(sound)` ends the value without running any code. Every module can do this with every owned value. It says that nothing needs to be given back, for example because the memory belongs to an arena.
+
+`_` never ends an owned value. Wherever it would lose one, as in `_ = sound`, it is a compile error.
+
+#### Where Paths Join
+
+Wherever two paths through a function join, each variable must be empty on all of them or on none:
+
+```
+if is_muted { sound.free() }  // error: sound is empty only if is_muted is true
+sound.play(1.0)
+```
+
+Paths join after an `if` or a `match`, after the right side of `&&`, `||`, or `??`, and after a loop, where every `break` meets the normal end. They also join at the start of a loop, where every further step meets the first one. The body of a loop therefore cannot move a variable from outside the loop, unless it then assigns a new value to it or leaves the loop.
+
+A path that ends, for example with `return`, does not join the others.
+
+#### Owned Values and Defer
+
+A [deferred statement](#defer) that moves a variable does so when the block ends. The variable can be used until then, but it cannot be moved by anything else:
+
+```
+var sound = Sound.load(path)?
+defer sound.free()
+sound.play(1.0)      // allowed
+wait_for_key()?      // allowed: sound is also freed if this fails
+```
+
+An [`errdefer`](#errdefer) moves the variable only if the function returns a failure. On every other path, something else must move it:
+
+```
+fn load_sounds() -> Result<(Sound, Sound), IoError> {
+    let jump = Sound.load("jump.wav")?
+    errdefer jump.free()
+    let land = Sound.load("land.wav")?  // on failure, jump is freed
+    (jump, land)                        // on success, the caller owns both
+}
+```
+
+After that move, the function must not return a failure while the `errdefer` is active, because the `errdefer` would then use an empty variable. This includes a `Result` that comes from somewhere else, because it could be a failure:
+
+```
+errdefer jump.free()
+return register(jump)  // error: if register fails, jump is already empty
+```
+
+A function that takes an owned value is responsible for it, even if the function fails. A block limits the `errdefer` to the part before the call:
+
+```
+let jump = {
+    let sound = Sound.load("jump.wav")?
+    errdefer sound.free()
+    check(&sound)?
+    sound
+}
+return register(jump)  // allowed: no errdefer is active any more
+```
+
+#### Patterns
+
+A `match` moves the matched value if one of its patterns gives a name to an owned part without `&`. Otherwise it only looks at the value, and the variable keeps it:
+
+```
+match sound {  // sound is a ?Sound, and keeps its value
+    case .Some(&s) => s.play(1.0)
+    case .None => {}
+}
+
+match sound {  // moves the value, so sound is empty after this
+    case .Some(s) => s.free()
+    case .None => {}
+}
+```
+
+The same rule applies to `if let` and `while let`.
+
+A `match` that only looks can also be used on a field, a global variable, or a value behind a pointer. One that moves cannot, because only a whole variable can be moved:
+
+```
+match game.boss_music {
+    case .Some(&s) => s.play(1.0)  // allowed
+    case .None => {}
+}
+```
+
+A `match` that moves the value must not lose an owned part of it. The following are compile errors:
+
+- `_` in place of an owned part
+- a `default` arm, or an `if let` whose pattern does not match, if the value could then still contain an owned part
+- a name with `&` for an owned part
+- a guard that moves a name from its pattern
+
+An owned value that has no variable, such as the result of a call, has no other owner. A `match` on it therefore always counts as one that moves it:
+
+```
+match Sound.load(path) {
+    case .Ok(_) => print("loaded")  // error: this would lose the sound
+    case .Err(e) => print(e)
+}
+```
+
+The operators `?`, `!`, and `??` move the value that they are applied to. `??` is a compile error if the failure that it drops is owned. The methods of `Option` and `Result` are not available if the value is owned.
+
+#### Owned Values Without a Variable
+
+An owned value cannot be kept in [temporary storage](#temporary-storage), because nothing could move it out again before the block ends. Every use that needs this storage is a compile error:
+
+```
+play_once(&Sound.load(path)?)     // error: nothing could free this sound
+
+let sound = Sound.load(path)?
+defer sound.free()
+play_once(&sound)                 // allowed
+```
+
+This applies to `&`, to a method that takes a pointer, and to the conversion to a `dyn const` type. To convert an owned value in a variable, write the `&`, so that the result refers to the variable and not to a copy.
+
+#### Comparing Owned Values
+
+The operators `==`, `!=`, `<`, `<=`, `>`, and `>=` only look at their operands, so they do not move an owned value. For example, if `Sound` implements `Comparable` by duration:
+
+```
+if jump < land { print("jump is shorter") }
+jump.free()                       // allowed: jump still holds its sound
+```
+
+The type must implement `Equal` or `Comparable`, as any other type must. Two more rules follow from the ones above:
+
+- An operand must be a variable or a part of one. `jump == Sound.load(path)?` is a compile error. `.None` is allowed, as in `sound == .None`, because it contains nothing that could be lost.
+- If evaluating the right operand could change the left one, the operator would need a [copy](#automatic-implementations) of the left one. `jump == change(&jump)` is therefore a compile error. Store the right operand in a variable first.
+
+#### Where Owned Values Can Be Stored
+
+A struct with an owned field must be declared with `owned` too:
+
+```
+struct Level { music: Sound }        // error: Level must be declared with `owned`
+owned struct Level { music: Sound }  // allowed
+```
+
+Apart from that, `Option`, `Result`, and tuples are the only types that can contain an owned value. The following are compile errors:
+
+- a type argument that is an owned type, such as `List<Sound>`, except where [`maybe_owned`](#owned-type-arguments) allows it. This includes the type arguments and member types of interfaces
+- an array, a variant of any other enum, or a [type join](#type-joins) that contains an owned value
+- a closure that captures an owned value by copy, or that moves one that it captured by reference
+- an owned value in a formatted literal, which copies its values
+- `uninit` as an owned value
+
+A pointer to an owned value is an ordinary value, so `List<*Sound>` is allowed.
+
+A global variable can hold an owned value. Because it is not tracked, nothing has to end the value before the program ends. It usually starts as `.None`:
+
+```
+global var game: ?Game = .None
+
+fn start(next: Game) {
+    if let old = replace(&game, .Some(next)) { old.free() }
+}
+```
+
+#### Owned Values on the Heap
+
+An allocator can store an owned value and give it back:
+
+```
+let level = a.create(Level { music })  // moves the value to the heap. level is a *Level
+level.music.play(1.0)
+
+let last = a.take(level)               // moves the value out, and frees its memory
+last.free()
+```
+
+`a.free(level)` is a compile error, because it would free the memory and lose the value. `try_create` does not accept an owned value, because the value would be lost if there is no memory for it.
+
+The pointer is an ordinary value, so the compiler does not check that `take` is called, or that it is called only once. An [`Owned<*Level>`](#owning-any-value) adds both checks, as long as the program does not copy the pointer out of it.
+
+#### Owned Type Arguments
+
+A type parameter stands only for types that can be copied, unless it is declared with `maybe_owned`. It then also accepts owned types:
+
+| Function | Effect |
+| --- | --- |
+| `fn replace<T: maybe_owned>(place: *T, value: T) -> T` | stores a value, and gives the old one |
+| `fn forget<T: maybe_owned>(value: T)` | ends a value without running any code |
+| `fn create<T: maybe_owned>(self: *Self, value: T) -> *T` | of `Allocator`: moves a value to new memory |
+| `fn take<T: maybe_owned>(self: *Self, ptr: *T) -> T` | of `Allocator`: moves a value out, and frees its memory |
+
+`maybe_owned` is not an interface. Other requirements limit which types are accepted, but this one accepts more. In return, the body must follow the rules for owned values in every use of `T`. This is also correct for a type that can be copied.
+
+For now, only these functions use `maybe_owned`, and a program cannot write it. Allowing it everywhere is a possible later addition, which would make `List<Sound>` and the methods of `Option` possible. Containers would then also need two operations that are not checked: one that moves a value into memory that is `uninit`, and one that moves a value out of memory and leaves it `uninit`.
+
+#### Owned Structs and Interfaces
+
+An owned struct can implement any interface, including one whose functions take `self`:
+
+```
+interface Release { fn release(self) }
+implement Release for Sound { fn release(self) { self.free() } }
+```
+
+There are two limits:
+
+- A provided function that uses `Self` other than behind a pointer is written for values that can be copied. It is available only if the implementation contains its own version.
+- A pointer to the struct does not convert to a `dyn` type of an interface with a function that takes `self`. The call would move the value from behind the pointer, and could be repeated.
+
+#### Owning Any Value
+
+Most types, such as pointers, slices, and `List`, are not owned. A generic owned struct can add an owner to a value of any of them:
+
+```
+owned struct Owned<T> { private value: T }
+
+implement<T> Owned<T> {
+    fn init(value: T) -> Owned<T> { Owned { value } }
+    fn get(self: *Self) -> *T { &self.value }
+    fn take(self) -> T {
+        let Owned { value } = self
+        value
+    }
+}
+```
+
+A function that returns an `Owned<[]u8>` shows in its signature that the caller has to free the bytes, and the compiler checks that the caller does not forget them:
+
+```
+let bytes = read_level_file(path, a)?
+defer a.free_slice(bytes.take())
+```
+
+#### What Is Not Checked
+
+The compiler checks that an owned value in a local variable ends exactly once. It does not check the following:
+
+- After `take` of an `Owned`, the value is an ordinary one, which can be copied, forgotten, or freed twice. `*bytes.get()` makes such a copy without `take`.
+- A pointer or a slice that refers to an owned value, or to memory that it owns, can still dangle after the value is moved.
+- An owned value in a global variable or on the heap can be left there.
+
+The programmer remains responsible for these, as described in [Memory Management](#memory-management). Debug builds detect the same mistakes with heap memory as they do elsewhere.
 
 ### Temporary Storage
 
@@ -2748,9 +3090,21 @@ CatLang omits garbage collection for two reasons:
 
 ### No compile-time lifetime checking
 
-Proving at compile time that references are valid requires ownership and lifetime rules. Those rules would be the largest part of the language, and they would affect function signatures, data structures, and closures. They also make common game patterns, such as arenas and objects that refer to each other, harder to write.
+Proving at compile time that references are valid requires lifetime rules, and ownership rules for every type. Those rules would be the largest part of the language, and they would affect function signatures, data structures, and closures. They also make common game patterns, such as arenas and objects that refer to each other, harder to write.
 
 CatLang leaves reference validity to the programmer to keep the language small. The cost is that use-after-free and leaks are not compile errors. Runtime checks in debug builds reduce that cost.
+
+### Owned structs on request
+
+Forgetting to give something back, or doing it twice, can be found without lifetimes: it is enough to follow each variable through one function. An owned struct therefore needs no annotations in signatures, and says nothing about pointers.
+
+Only structs that ask for it are owned. If every type that refers to memory were owned, arenas would need exceptions, and generic code would have to work without copying its values. The cost is that the compiler does not report a `List` that is never freed, unless it is in an owned struct.
+
+`owned` is a keyword and not an annotation, because it changes what the users of the type can do. The compiler does not call `free` on its own, because that would be code that runs without being visible. `defer` does the same in one line.
+
+Ending a value without giving anything back is rare, and often a mistake. `forget` is therefore a word that a reader notices and can search for. `_` is written out of habit, so it would hide such a mistake.
+
+Generic code that accepts owned types has to work without copying, which needs a different version of every container. Owned structs are useful before that exists, so only a few functions accept them at first. The cost is that a `List` of owned values is not possible yet, and a program has to use pointers or handles instead, which are not checked.
 
 ### Allocators as parameters
 

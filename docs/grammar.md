@@ -82,7 +82,7 @@ type-params = '<' type-param (',' type-param)* ','? '>'
 type-param = NAME requirements?
 requirements = ':' type-unary ('+' type-unary)*
 
-struct = 'struct' NAME type-params? fields
+struct = 'owned'? 'struct' NAME type-params? fields
 fields = '{' NL* (field (comma-or-nl field)* comma-or-nl?)? '}'
 field = 'private'? 'embed'? NAME ':' type ('=' expr)?
 
