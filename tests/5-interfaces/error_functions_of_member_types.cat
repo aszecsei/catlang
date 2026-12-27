@@ -1,0 +1,11 @@
+interface Make { type Out: Default }
+interface Other { type Out }
+
+fn missing<M: Make>() { M.Out.missing() }        // error: M.Out has no function `missing`
+fn unknown<M: Make>() { M.In.default() }         // error: M has no function `In`
+fn plain<T: Other>() { T.Out.default() }         // error: T.Out has no function `default`
+fn value<M: Make>() { let a = M.Out }            // error: this is a type, not a value
+fn call<M: Make>() { M.Out() }                   // error: M has no function `Out`
+fn both<T: Make + Other>() { T.Out.default() }   // error: T has several member types `Out`
+
+fn main() {}

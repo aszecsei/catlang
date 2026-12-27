@@ -1143,6 +1143,16 @@ interface Iterable {
 }
 ```
 
+The functions of an interface can be called on a member type that is known to implement it, as on a type parameter:
+
+```
+interface Loader {
+    type Settings: Default
+}
+
+fn settings<L: Loader>() -> L.Settings { L.Settings.default() }
+```
+
 These rules follow for other features:
 
 - If a type parameter requires two interfaces that both have a member type `Item`, `T.Item` is a compile error.
