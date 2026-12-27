@@ -424,6 +424,16 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let typePositions = Dictionary<string, Pos>()
     let layouts = Layouts((fun id -> this.LoadLayout id), (fun args t -> this.Substitute args t))
     let unfinishedLayouts = HashSet<int>()
+
+    /// Whether values of a type are owned, so that they are moved and never copied.
+    let rec isOwned t =
+        match t with
+        | Const t -> isOwned t
+        | TupleOf types -> List.exists isOwned types
+        | NamedStruct id -> layouts.Owned.Contains id.Id
+        | NamedEnum id -> (id.Id = optionId || id.Id = resultId) && List.exists isOwned id.Args
+        | _ -> false
+
     /// The fields that are marked with `embed`, by the id of the struct.
     let embedded = Dictionary<int, int list>()
     /// The default values of fields, by the id of the struct, or of the enum and the number of the variant.
@@ -480,7 +490,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         // Giving up the right to change something is always possible.
         | PointerTo(a, _), PointerTo(b, true) -> a = b
         | SliceOf(a, _), SliceOf(b, true) -> a = b
-        | PointerTo(t, isFixed), DynOf(bound, isConst) -> (isConst || not isFixed) && this.Meets bound t
+        | PointerTo(t, isFixed), DynOf(bound, isConst) ->
+            (isConst || not isFixed) && this.Meets bound t && not (isOwned t && this.TakesValue t bound)
         | DynOf(a, _), DynOf(b, true) -> a = b
         // A C function pointer is only an address, so there is no place for captures.
         | NamedStruct id, CFunction(parameters, result) when callables.ContainsKey id.Id ->
@@ -722,6 +733,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | NamedStruct id, CFunction _ when callables.ContainsKey id.Id && not (layouts.Struct id).IsEmpty ->
                     ". It captures variables, and a C function pointer has no place for them"
                 | PointerTo(t, _), DynOf(bound, _) when not (this.Meets bound t) -> $", which does not implement `{boundName bound}`"
+                | PointerTo(t, _), DynOf(bound, _) when isOwned t && this.TakesValue t bound ->
+                    $". {typeName t} is owned, and a function of `{boundName bound}` takes `self`, which would move the value from behind the pointer"
                 | PointerTo _, DynOf _ -> ". The pointer cannot change the value, so this needs a `dyn const`"
                 | t, DynOf(bound, _) when this.Meets bound t -> ". Store the value in a variable, and add `&` before the name"
                 | t, DynOf(bound, _) -> $", which does not implement `{boundName bound}`"
@@ -931,7 +944,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | TupleType parts -> TupleOf(List.map this.Resolve parts)
         | PointerType inner -> PointerTo(target inner)
         | SliceType inner -> SliceOf(target inner)
-        | ArrayType(length, element) -> ArrayOf(this.Resolve element, this.ArrayLength length)
+        | ArrayType(length, element) ->
+            let inner = this.Resolve element
+            this.RefuseOwned element.Pos "an array" inner
+            ArrayOf(inner, this.ArrayLength length)
         | PathType({ Text = name; Pos = pos } :: (_ :: _ as members), []) when typeNames.ContainsKey name ->
             this.UseType pos name
             members |> List.fold this.MemberNamed typeNames[name]
@@ -991,7 +1007,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | FunctionType(Some abi, _, _) -> fail t.Pos $"the only language after `extern` is \"C\", but this is \"{abi}\""
         | FunctionType(None, _, _) ->
             fail t.Pos "a function type is an interface, not the type of a value. Write `dyn fn(...)`, or use a type parameter that requires it"
-        | JoinType parts -> joinOf (List.map this.Resolve parts)
+        | JoinType parts ->
+            let types = List.map this.Resolve parts
+            List.iter2 (fun (part: TypeExpr) t -> this.RefuseOwned part.Pos "a type join" t) parts types
+            joinOf types
         | PathType _ -> unsupported t.Pos "this type"
 
     member private this.NamedType pos name (args: Type list) =
@@ -1040,6 +1059,21 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             finally
                 usedAlias <- outer
                 unfinishedAliases.Remove name |> ignore
+
+    /// Only owned structs, `Option`, `Result`, and tuples can hold an owned value.
+    member private _.RefuseOwned pos holder t =
+        // The mistake is where the program uses an alias, and not in its meaning.
+        let pos = match usedAlias with Some(pos, _) -> pos | None -> pos
+        if isOwned t then fail pos $"{holder} cannot hold an owned value, but {typeName t} is owned"
+
+    /// Generic code can copy its values.
+    member private _.RefuseOwnedArgument pos what t =
+        if isOwned t then fail pos $"`{what}` needs a type that can be copied, but {typeName t} is owned"
+
+    /// Whether an interface has a function that takes `self`, and not a pointer to it.
+    member private this.TakesValue t (bound: Bound) =
+        this.TableFunctions t bound
+        |> List.exists (fun (_, info) -> match snd info.Parameters.Head with PointerTo _ -> false | _ -> true)
 
     member private _.UseType pos name =
         match typeNames.TryFind name with
@@ -1286,7 +1320,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let resolve (t: TypeExpr) =
                 match this.Resolve t with
                 | Const _ -> fail t.Pos "a type argument cannot be `const`. Put `const` where the type is used, as in `[]const T`"
-                | t -> t
+                | resolved ->
+                    this.RefuseOwnedArgument t.Pos i.Name.Text resolved
+                    resolved
 
             for arg in args do
                 match arg.Member, arg.Type.Kind with
@@ -1409,7 +1445,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let types =
                     members
                     |> List.choose (function
-                        | TypeMember(name, _, Some t) -> Some(name.Text, withTypeNames names (Some target) (fun () -> this.ResolveVariable t))
+                        | TypeMember(name, _, Some t) ->
+                            let meaning = withTypeNames names (Some target) (fun () -> this.ResolveVariable t)
+                            this.RefuseOwnedArgument t.Pos name.Text meaning
+                            Some(name.Text, meaning)
                         | _ -> None)
                     |> Map.ofList
 
@@ -1601,6 +1640,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         |> Set.forall (fun id ->
             match args.TryFind id with
             | None -> true
+            | Some t when isOwned t -> false
             | Some t ->
                 // What these interfaces require themselves was checked where the type implements them.
                 this.StatedFor(Parameter(id, ""))
@@ -2127,6 +2167,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         for p, t in List.zip typeUse.Declared typeUse.Args do
             // Whether an alias accepts a type is known only where the program uses the alias.
+            if typeUse.Name <> "Option" && typeUse.Name <> "Result" && types.ContainsKey typeUse.Name then
+                this.RefuseOwnedArgument typeUse.Pos typeUse.Name t
+
             if aliasParameters.IsEmpty || not (this.Mentions aliasParameters t) then
                 for bound in this.StatedFor p do
                     let bound = substituteBound meaning bound
@@ -2421,6 +2464,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | FString parts -> this.Formatted scope e parts
         | Uninit ->
             match expected with
+            | Some t when isOwned t -> fail e.Pos $"{typeName t} is owned, so it cannot be `uninit`"
             | Some t -> typed Uninitialized t e.Pos
             | None -> fail e.Pos "`uninit` needs a type, as in `var x: i32 = uninit`"
         | SelfValue ->
@@ -2660,11 +2704,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if values.Length <> length then
                 fail pos $"""expected {quantity length "element"}, but this array has {values.Length}"""
 
+            this.RefuseOwned pos "an array" t
             typed (BuildArray(values |> List.map (check scope t))) (ArrayOf(t, length)) pos
         | Some(SliceOf _) -> fail pos "an array literal becomes a slice only as an argument or as the starting value of a variable"
         | _ when values.IsEmpty -> fail pos "the type of an empty array is not known here"
         | _ ->
             let values, t = values |> List.map (this.Infer scope None) |> this.Join "element" None pos
+            this.RefuseOwned pos "an array" t
             typed (BuildArray values) (ArrayOf(t, values.Length)) pos
 
     member private this.Slice scope pos value start stop inclusive =
@@ -2757,6 +2803,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 this.Variable closure.Outside pos name
                 |> Option.map (fun value ->
                     let isReference = List.contains name closure.ByReference
+
+                    if isOwned value.Type && not isReference then
+                        fail pos $"the closure would copy `{name}`, but {typeName value.Type} is owned. Write `[&{name}]` before the parameters to refer to it"
+
                     let value = if isReference && value.Type <> NeverType then addressOf value else value
                     let v = newVariable { Text = name; Pos = pos } value.Type false
                     (if isReference then references else captures).Add v.Id |> ignore
@@ -3474,6 +3524,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let pairs = this.VariantPairs layout contents
                 let args = this.Solve scope pos Map.empty parameters [] pairs (Some(NamedEnum id)) expected $"{id.Name}.{name.Text}"
                 let id = { id with Args = id.Args |> List.map (substitute args) }
+                if id.Id <> optionId && id.Id <> resultId then List.iter (this.RefuseOwnedArgument pos id.Name) id.Args
                 id, List.item i (layouts.Enum id)
 
         (match contents with Some(Choice2Of2 fields) -> this.OfferFields id (Some i) layout.Fields fields | _ -> ())
@@ -3565,7 +3616,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | parameters ->
                         let pairs = this.FieldPairs (layouts.Struct id) fields
                         let args = this.Solve scope pos Map.empty parameters [] pairs (Some(NamedStruct id)) expected id.Name
-                        { id with Args = id.Args |> List.map (substitute args) }
+                        let id = { id with Args = id.Args |> List.map (substitute args) }
+                        List.iter (this.RefuseOwnedArgument pos id.Name) id.Args
+                        id
 
                 let layout = layouts.Struct id
 
@@ -4060,6 +4113,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | Hole(value, format) -> Some(this.Infer scope None value, format)
                 | Text _ -> None)
 
+        for value, _ in holes do
+            if isOwned value.Type then fail value.Pos $"a formatted literal copies its values, but {typeName value.Type} is owned"
+
         let types = holes |> List.map (fun (value, _) -> value.Type)
         let fields = types |> List.mapi (fun i t -> string i, t)
         let id, _ = this.MadeType e types [] "a formatted literal" fields
@@ -4465,6 +4521,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | DynOf(bound, _) when interfacesById.ContainsKey bound.Interface.Id
                                        && not (this.InterfaceFunctions interfacesById[bound.Interface.Id] name.Text).IsEmpty ->
                     fail name.Pos $"`{name.Text}` cannot be called through a `dyn` value, because it has another `Self`, no `self`, or type parameters"
+                | NamedEnum _ when isOwned t ->
+                    fail name.Pos $"{typeName t} has no method `{name.Text}`, because it is owned. The methods of `Option` and `Result` need a value that can be copied"
                 | _ -> fail name.Pos $"{typeName t} has no method `{name.Text}`{variantHint name}{this.ImportHint t name}"
 
             match found |> List.filter (fun (f, _) -> f.Info.IsMethod) with
@@ -4709,6 +4767,29 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         args
 
+    /// A function that an interface provides can copy its `Self`, if it has one that is not behind a pointer. An owned type then
+    /// needs its own version.
+    member private this.CheckProvided pos (info: FunctionInfo) (typeArgs: Type list) =
+        let i, t = interfaceOf[info.Id], typeArgs.Head
+
+        let rec holdsSelf other =
+            match other with
+            | Parameter _ -> other = i.Self
+            | Const t | ArrayOf(t, _) -> holdsSelf t
+            | TupleOf types | JoinOf types -> List.exists holdsSelf types
+            | NamedStruct id | NamedEnum id -> List.exists holdsSelf id.Args
+            | _ -> false
+
+        if isOwned t && not info.Body.IsMissing && List.exists holdsSelf (this.ResultOf pos info :: List.map snd info.Parameters) then
+            let isWritten =
+                match this.Find { i.Id with Args = typeArgs.Tail |> List.take i.Id.Args.Length } t |> this.MostSpecific with
+                | [ { Reason = Declared({ Body = Members _ } as implementation, _) } ] -> (this.FunctionsOf implementation).ContainsKey info.Id
+                | [ { Reason = Declared({ Body = Via _ }, _) } ] -> true
+                | _ -> false
+
+            if not isWritten then
+                fail pos $"`{i.Name.Text}` provides `{info.Name.Text}` only for types that can be copied, but {typeName t} is owned. Its implementation needs its own `{info.Name.Text}`"
+
     /// Selects one of several functions with the same name.
     member private this.CallOverloaded scope expected pos name (candidates: Candidate list) (typeArgs: Type list) (args: Expr list) =
         if symbols.HasCursor then this.CursorArgument scope candidates args
@@ -4756,6 +4837,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 // The return type can depend on the body, which is checked only if it helps.
                 let result = if expected.IsSome then info.Result |> Option.map (substitute c.Bound) else None
                 let found = this.Solve scope pos c.Bound wanted stated (List.zip form.Wanted args) result expected name
+                for p in wanted do this.RefuseOwnedArgument pos name found[idOf p]
                 Map.fold (fun all id t -> Map.add id t all) (c.Bound |> Map.map (fun _ t -> substitute found t)) found
 
         let call (form: Form) (typeArgs: Map<int, Type>) (values: TypedExpr list) =
@@ -4769,6 +4851,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                     match List.last info.Parameters |> snd |> substitute typeArgs with
                     | SliceOf(t, _) as slice ->
+                        this.RefuseOwned pos "a slice of arguments" t
                         let array = typed (BuildArray last) (ArrayOf(t, count)) pos
                         let place = typed (Temporary array) array.Type pos
                         first @ [ typed (TakeSlice(place, None, None, false, false)) slice pos ]
@@ -4778,6 +4861,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let given = form.Candidate.Given
             let result = this.ResultOf pos info |> substitute typeArgs
             let types = info.TypeParameters |> List.map (substitute typeArgs)
+            if interfaceOf.ContainsKey info.Id then this.CheckProvided pos info types
             typed (CallFunction(info.Id, types, given @ values)) result pos
 
         let finish form =
@@ -5257,7 +5341,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             returnTypes.AddRange outerReturns
 
     /// The type that a body gives, from its value and from the places where it returns.
-    member private _.InferredResult name (body: TypedExpr) (returns: Returned[]) : Type =
+    member private this.InferredResult name (body: TypedExpr) (returns: Returned[]) : Type =
         let common a (t, pos) =
             match commonType a t with
             | Some t -> t
@@ -5295,6 +5379,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ when returns |> Array.exists _.IsNoValue -> optionOf success
             | _ -> success
 
+        if failures.Length > 1 then List.iter (this.RefuseOwned body.Pos "a type join") failures
         if failures.IsEmpty then success else resultOf success (joinOf failures)
 
     /// The return type of a function, which is inferred from its body if it is not written.
@@ -5743,7 +5828,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             id
 
         match item.Declaration with
-        | Struct(name, typeParams, fields) -> declareType name typeParams (fun id -> StructDeclaration(id, typeParams, fields)) |> ignore
+        | Struct(name, typeParams, fields, isOwned) ->
+            let id = declareType name typeParams (fun id -> StructDeclaration(id, typeParams, fields))
+            if isOwned then layouts.Owned.Add id |> ignore
         | Enum(name, typeParams, variants) -> declareType name typeParams (fun id -> EnumDeclaration(id, typeParams, variants)) |> ignore
         | Global(isVar, binding, t, start) ->
             let declare (name: Name) isVar whole binding =
@@ -5914,6 +6001,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match declared with
         | StructDeclaration(id, _, list) ->
             let layout = fields id.Id 0 list
+
+            for f, field in List.zip list layout do
+                if layouts.Unions.Contains id.Id then
+                    this.RefuseOwned f.Type.Pos "a union" field.Type
+                elif isOwned field.Type && not (layouts.Owned.Contains id.Id) then
+                    fail f.Type.Pos $"{typeName (withoutConst field.Type)} is owned, so `{id.Name}` must be declared with `owned struct` to hold it"
+
             embedded[id.Id] <- list |> List.indexed |> List.filter (fun (_, f) -> f.IsEmbedded) |> List.map fst
 
             for i in embedded[id.Id] do
@@ -5948,6 +6042,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         | TuplePayload types ->
                             types |> List.mapi (fun i t -> { Name = string i; Type = this.Resolve t }: FieldLayout), false
 
+                    for f in contents do this.RefuseOwned v.Name.Pos "a variant" f.Type
                     { Name = v.Name.Text; Fields = contents; HasNames = hasNames })
             )
 
@@ -6166,7 +6261,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 items
                 |> List.choose (fun item ->
                     match item.Declaration with
-                    | Struct(name, _, _) | Enum(name, _, _) -> Some(name.Text, name.Pos)
+                    | Struct(name, _, _, _) | Enum(name, _, _) -> Some(name.Text, name.Pos)
                     | _ -> None)
 
             forEachWithoutCircle named this.CheckSize
@@ -6187,7 +6282,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | _ -> ()
 
                 match item.Declaration with
-                | Struct(name, _, fields) | ExternUnion(name, fields) -> check name.Text fields
+                | Struct(name, _, fields, _) | ExternUnion(name, fields) -> check name.Text fields
                 | _ -> ())
 
         if isClean () then

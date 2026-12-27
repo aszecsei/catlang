@@ -1,0 +1,5 @@
+owned struct Sound { id: i32 }
+struct Files { n: i32 }
+interface Takes<T> { fn give(self: *const Self, value: T) }
+implement Takes<Sound> for Files { fn give(self: *const Self, value: Sound) { value.free() } }  // error: `Takes` needs a type that can be copied
+fn main() {}

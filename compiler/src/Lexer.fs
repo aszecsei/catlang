@@ -32,7 +32,7 @@ let private words (text: string) = HashSet(text.Split(' ', StringSplitOptions.Re
 let private keywords =
     words
         "as break case const continue defer dyn else embed enum errdefer export extern false fn for global if implement \
-         import in interface let match module params private return self Self struct true type unchecked uninit \
+         import in interface let match module owned params private return self Self struct true type unchecked uninit \
          union var via while"
 
 let private assignSymbols = "= += -= *= /= %= &= |= ^= <<= +%= -%= *%="

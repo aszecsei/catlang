@@ -265,6 +265,8 @@ type Layouts(load: int -> unit, substitute: Map<int, Type> -> Type -> Type) =
     /// The types that are marked with `@align(n)`, and the ones that are declared with `extern union`.
     member val Alignments = Dictionary<int, int64>()
     member val Unions = HashSet<int>()
+    /// The structs that are declared with `owned`.
+    member val Owned = HashSet<int>()
     member _.IsKnown id = structs.ContainsKey id || enums.ContainsKey id
     /// `parameters` are the ids of the type parameters.
     member _.SetStruct(id, parameters, fields) = structs[id] <- (parameters, fields)

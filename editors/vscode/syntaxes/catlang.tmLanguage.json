@@ -126,7 +126,7 @@
         { "name": "storage.type.catlang", "match": "\\b(?:enum|fn|implement|interface|let|struct|type|union|var|via)\\b" },
         {
           "name": "storage.modifier.catlang",
-          "match": "\\b(?:const|dyn|embed|extern|global|params|private|unchecked)\\b"
+          "match": "\\b(?:const|dyn|embed|extern|global|owned|params|private|unchecked)\\b"
         },
         { "name": "constant.language.catlang", "match": "\\b(?:false|true|uninit)\\b" },
         { "name": "variable.language.catlang", "match": "\\bself\\b" },

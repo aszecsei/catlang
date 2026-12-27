@@ -195,7 +195,7 @@ and Declaration =
     | Import of path: Name list * names: Name list option * isExported: bool
     | Module of Name * Item list
     | FunctionItem of Function
-    | Struct of Name * TypeParam list * Field list
+    | Struct of Name * TypeParam list * Field list * isOwned: bool
     | Enum of Name * TypeParam list * EnumVariant list
     | TypeAlias of Name * TypeParam list * TypeExpr
     | Interface of Name * TypeParam list * requires: TypeExpr list * Member list

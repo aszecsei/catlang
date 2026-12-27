@@ -1,0 +1,82 @@
+import std.{print, List}
+
+owned struct Sound { private id: i32 }
+implement Sound {
+    fn load(id: i32) -> Result<Sound, string> { if id > 0 { Sound { id } } else { .Err("no sound") } }
+    fn number(self: *const Self) -> i32 { self.id }
+    fn change(self: *Self, id: i32) { self.id = id }
+    fn free(self) {
+        let Sound { id } = self
+        print(f"free {id}")
+    }
+}
+
+// An owned struct can contain owned values, also in an option, a result, or a tuple.
+owned struct Level { music: Sound, boss: ?Sound, pair: (Sound, i32), name: string }
+owned struct Owned<T> { value: T }
+implement<T> Owned<T> {
+    fn get(self: *Self) -> *T { &self.value }
+}
+type Maybe<T> = ?T
+
+// An interface can take `self`, and provide functions that use only pointers.
+interface Release {
+    fn release(self)
+    fn describe(self: *const Self) -> string { "something" }
+    fn twice(self) -> i32 { 2 }
+}
+implement Release for Sound {
+    fn release(self) { self.free() }
+    fn twice(self) -> i32 {
+        self.free()
+        4
+    }
+}
+interface Numbered { fn number(self: *const Self) -> i32 }
+implement Numbered for Sound { fn number(self: *const Self) -> i32 { self.id * 10 } }
+
+fn use_number(n: dyn const Numbered) -> i32 { n.number() }
+fn pass(sound: Sound) -> Sound { sound }
+fn maybe(id: i32) -> Maybe<Sound> { if id > 0 { Sound { id } } else { .None } }
+fn both() -> Result<(Sound, Sound), string> { (Sound { id: 3 }, Sound { id: 4 }) }
+
+fn main() {
+    var sound = Sound { id: 1 }
+    sound.change(2)
+    print(sound.number())               //> 2
+    print(use_number(&sound))           //> 20
+    print(sound.describe())             //> something
+    pass(sound).release()               //> free 2
+
+    if let s = maybe(5) { print(s.twice()) }
+    //> free 5
+    //> 4
+
+    match both() {
+        case .Ok((a, b)) => {
+            a.free()                    //> free 3
+            b.free()                    //> free 4
+        }
+        case .Err(e) => print(e)
+    }
+
+    // Pointers to owned values are ordinary values, and a closure can refer to one.
+    let other = Sound { id: 6 }
+    var list = List<*const Sound>.init()
+    defer list.free()
+    list.push(&other)
+    print(list[0].number())             //> 6
+    let read = [&other] () => other.number() + 1
+    print(read())                       //> 7
+    other.free()                        //> free 6
+
+    // The type argument of an owned struct can be any type that is not owned.
+    var numbers = Owned<List<i32>> { value: List<i32>.init() }
+    numbers.get().push(8)
+    print(numbers.get().len())          //> 1
+    numbers.get().free()
+
+    let level = Level { music: Sound { id: 1 }, boss: .None, pair: (Sound { id: 2 }, 3), name: "Garden" }
+    print(level.name)                   //> Garden
+    print(level.pair.0.number())        //> 2
+}

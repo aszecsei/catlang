@@ -1,0 +1,7 @@
+owned struct Sound { id: i32 }
+interface Source { type Item
+    fn first(self: *const Self) -> i32 }
+struct Files { n: i32 }
+implement Source for Files { type Item = Sound     // error: `Item` needs a type that can be copied, but Sound is owned
+    fn first(self: *const Self) -> i32 { 1 } }
+fn main() { _ = (Files { n: 1 }.first()) }

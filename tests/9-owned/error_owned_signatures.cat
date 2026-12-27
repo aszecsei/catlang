@@ -1,0 +1,9 @@
+import std.{List}
+owned struct Sound { id: i32 }
+owned struct Box<T> { value: T }
+fn list(sounds: *List<Sound>) {}               // error: `List` needs a type that can be copied, but Sound is owned
+fn boxed(sound: *Box<Sound>) {}                // error: `Box` needs a type that can be copied, but Sound is owned
+fn joined(sound: *(Sound | i32)) {}            // error: a type join cannot hold an owned value
+type Row<T> = [2]T
+fn row(sounds: *Row<Sound>) {}                 // error: an array cannot hold an owned value
+fn main() {}

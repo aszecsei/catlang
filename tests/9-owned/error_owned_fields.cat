@@ -1,0 +1,8 @@
+owned struct Sound { id: i32 }
+struct Level { music: Sound }                  // error: Sound is owned, so `Level` must be declared with `owned struct` to hold it
+struct Rare { music: (i32, ?Sound) }           // error: (i32, ?Sound) is owned, so `Rare` must be declared with `owned struct`
+enum Track { Playing(Sound), Silent }          // error: a variant cannot hold an owned value, but Sound is owned
+enum Named { Playing { sound: ?Sound }, No }   // error: a variant cannot hold an owned value, but ?Sound is owned
+extern union Raw { sound: Sound, n: i32 }      // error: a union cannot hold an owned value
+owned struct Many { all: [3]Sound }            // error: an array cannot hold an owned value
+fn main() {}

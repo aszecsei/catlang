@@ -288,7 +288,7 @@ let private outline (src: string) =
             | Import _ | ElidedItem -> []
             | Module(name, items) -> whole OutlineKind.Module name (entries items)
             | FunctionItem f -> [ functionEntry OutlineKind.Function f item.Pos ]
-            | Struct(name, _, fields) | ExternUnion(name, fields) -> whole OutlineKind.Struct name (fieldEntries fields)
+            | Struct(name, _, fields, _) | ExternUnion(name, fields) -> whole OutlineKind.Struct name (fieldEntries fields)
             | Enum(name, _, variants) ->
                 whole OutlineKind.Enum name (variants |> List.map (fun v -> part OutlineKind.EnumMember v.Name []))
             | TypeAlias(name, _, _) -> whole OutlineKind.Class name []
@@ -735,7 +735,7 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
                     @ (if isStart then [ "let"; "var"; "for"; "while"; "return"; "break"; "continue"; "defer"; "errdefer"; "fn" ] else [])
                 | NoName, _ when not isStart -> []
                 | NoName, InFile ->
-                    [ "fn"; "struct"; "enum"; "interface"; "implement"; "import"; "export"; "let"; "global"; "type"; "module"; "private"; "extern" ]
+                    [ "fn"; "struct"; "enum"; "interface"; "implement"; "import"; "export"; "let"; "global"; "type"; "module"; "private"; "extern"; "owned" ]
                 | NoName, InImplementation -> [ "fn"; "private"; "type" ]
                 | NoName, InInterface -> [ "fn"; "type" ]
                 | NoName, InFields -> [ "private"; "embed" ]

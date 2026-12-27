@@ -1242,7 +1242,11 @@ let rec private item c p : Reply<Item> =
             [ importDeclaration
               moduleDeclaration
               functionDeclaration |> map FunctionItem
-              named "struct" (fun name typeParams -> braced field |> map (fun fields -> Struct(name, typeParams, fields)))
+              named "struct" (fun name typeParams -> braced field |> map (fun fields -> Struct(name, typeParams, fields, false)))
+              parser {
+                  do! keyword "owned"
+                  return! named "struct" (fun name typeParams -> braced field |> map (fun fields -> Struct(name, typeParams, fields, true)))
+              }
               named "enum" (fun name typeParams -> braced variant |> map (fun variants -> Enum(name, typeParams, variants)))
               named "type" (fun name typeParams ->
                   parser {

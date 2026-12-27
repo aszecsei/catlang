@@ -1,0 +1,31 @@
+import std.{print}
+owned struct Sound { id: i32 }
+implement Sound { fn free(self) { let Sound { id: _ } = self } }
+implement Display for Sound { fn display(self: *const Self, out: dyn Writer) { out.write("sound") } }
+struct Plain<T> { value: T }
+enum Choice<T> { One(T), None }
+fn same<T>(value: T) -> T { value }
+fn apply<F: fn(Sound) -> i32>(f: F) {}
+interface Release {
+    fn release(self)
+    fn twice(self) -> i32 { 2 }
+}
+implement Release for Sound { fn release(self) { self.free() } }
+fn sound() -> Sound { Sound { id: 1 } }
+fn main() {
+    let a = sound()
+    _ = same(sound())                 // error: `same` needs a type that can be copied, but Sound is owned
+    _ = same<Sound>(sound())          // error: `same` needs a type that can be copied, but Sound is owned
+    let plain = Plain { value: sound() }  // error: `Plain` needs a type that can be copied, but Sound is owned
+    let choice = Choice.One(sound())  // error: `Choice` needs a type that can be copied, but Sound is owned
+    let array = [sound(), sound()]    // error: an array cannot hold an owned value
+    let slice: []const Sound = [sound()]  // error: an array cannot hold an owned value
+    let empty: Sound = uninit         // error: Sound is owned, so it cannot be `uninit`
+    let read = () => a.id             // error: the closure would copy `a`, but Sound is owned. Write `[&a]` before the parameters
+    print(f"{a}")                     // error: a formatted literal copies its values, but Sound is owned
+    let p: dyn const Release = &a     // error: Sound is owned, and a function of `Release` takes `self`
+    _ = a.twice()                     // error: `Release` provides `twice` only for types that can be copied
+    let maybe: ?Sound = sound()
+    _ = maybe.map(s => 1)             // error: ?Sound has no method `map`, because it is owned
+    apply(same)                       // error: `same`
+}
