@@ -10,6 +10,7 @@ open System.Text.RegularExpressions
 open CatLang.Purr.Toml
 open CatLang.Purr.Packages
 open CatLang.Purr.Processes
+open CatLang.Purr.Targets
 
 let suffix = if OperatingSystem.IsWindows() then ".exe" else ""
 
@@ -84,25 +85,29 @@ type Options =
     { IsRelease: bool
       CheckOverflow: bool
       /// Whether the recorded versions cannot change.
-      IsLocked: bool }
+      IsLocked: bool
+      /// The platform to build for, instead of the one in the manifest.
+      Platform: string option }
 
 let private flags (options: Options) =
     [ if options.IsRelease then "--release"
       if options.CheckOverflow then "--check-overflow" ]
 
-/// The folder for the results of a package.
-let buildFolder (build: Build) = Path.Combine(build.Main.Manifest.Folder, "build")
+/// The folder for the results of a package. A platform that a package describes has a folder of its own.
+let private buildFolder (build: Build) target =
+    let folder = Path.Combine(build.Main.Manifest.Folder, "build")
+    if target.Description.IsSome then Path.Combine(folder, target.Platform.Name) else folder
 
-let private outputFolder build options =
-    let folder = Path.Combine(buildFolder build, (if options.IsRelease then "release" else "debug"))
+let private outputFolder build target options =
+    let folder = Path.Combine(buildFolder build target, (if options.IsRelease then "release" else "debug"))
     Directory.CreateDirectory folder |> ignore
     folder
 
 /// The arguments for the program of a package.
-let private program (build: Build) =
-    let libraries = Path.Combine(buildFolder build, "libraries.json")
+let private program (build: Build) target =
+    let libraries = Path.Combine(buildFolder build target, "libraries.json")
     writeLibraries libraries build build.Main.Manifest.Source build.Main.Imports build.Others
-    [ build.Main.Manifest.Source; "--libraries"; libraries ]
+    [ build.Main.Manifest.Source; "--libraries"; libraries ] @ Targets.options target
 
 let private packagesForTests (build: Build) = build.Main :: build.Others @ build.TestOthers
 
@@ -116,6 +121,17 @@ let describe (build: Build) =
     root.Add("tests", JsonValue.Create tests)
     root.Add("forProgram", describeLibraries build manifest.Source build.Main.Imports build.Others)
     root.Add("forTests", describeLibraries build tests build.TestImports (packagesForTests build))
+    let target = forProgram build None
+
+    if target.Description.IsSome then
+        let p = target.Platform
+        let platform = JsonObject()
+        platform.Add("name", JsonValue.Create p.Name)
+        for name in Option.toList p.Base do platform.Add("base", JsonValue.Create name)
+        for name in Option.toList p.Target do platform.Add("target", JsonValue.Create name)
+        platform.Add("system", JsonValue.Create p.HasSystem)
+        root.Add("platform", platform)
+
     // The answer depends on these. Downloads never change.
     let files = JsonArray()
 
@@ -126,45 +142,55 @@ let describe (build: Build) =
     root.ToJsonString()
 
 /// The arguments for the tests of a package. For them, the package is a library.
-let private tests (build: Build) =
-    let libraries = Path.Combine(buildFolder build, "test_libraries.json")
+let private tests (build: Build) target =
+    let libraries = Path.Combine(buildFolder build target, "test_libraries.json")
 
     let folder =
         build.Main.Manifest.Tests |> Option.defaultWith (fun () ->
-            let empty = Path.Combine(buildFolder build, "no_tests")
+            let empty = Path.Combine(buildFolder build target, "no_tests")
             Directory.CreateDirectory empty |> ignore
             empty)
 
     writeLibraries libraries build folder build.TestImports (packagesForTests build)
-    [ folder; "--tests-of"; build.Main.Id; "--libraries"; libraries ]
+    [ folder; "--tests-of"; build.Main.Id; "--libraries"; libraries ] @ Targets.options target
 
 /// Builds a program, and gives its path. `catc` first writes it in C, which says what C libraries it needs. This way, only
 /// those have to be compiled.
-let private buildAs (name: string) (build: Build) options args (others: Package list) =
-    let libraries = CLibraries.find build.Main others
-    let folder = outputFolder build options
-    let code, output = Path.Combine(folder, name + ".c"), Path.Combine(folder, name + suffix)
+let private buildAs (name: string) (build: Build) target options args (others: Package list) =
+    let libraries = CLibraries.find target build.Main others
+    let folder = outputFolder build target options
+    let code, output = Path.Combine(folder, name + ".c"), Path.Combine(folder, name + programSuffix target)
 
     if not (catc [ "emit-c" :: args @ [ "-o"; code ] @ flags options ]) then None
     else
         let used = CatLang.Program.librariesOf (File.ReadLines code |> Seq.head)
-        let folders = CLibraries.prepare (buildFolder build) folder libraries used
+        let folders = CLibraries.prepare target (buildFolder build target) folder libraries used
+        let parts = CLibraries.platformCode target (buildFolder build target)
 
         let link =
-            "link" :: code :: "-o" :: output :: (if options.IsRelease then [ "--release" ] else [])
+            "link" :: code :: parts @ "-o" :: output :: (if options.IsRelease then [ "--release" ] else [])
+            @ linkOptions target
             @ (folders |> List.collect (fun folder -> [ "-L"; folder ]))
 
-        if catc [ link ] then Some output else None
+        if not (catc [ link ]) then None
+        else
+            match target.Description with
+            | Some { IsBinary = true; Extension = extension } ->
+                let binary = Path.Combine(folder, name + defaultArg extension ".bin")
+                Binary.write output binary
+                Some binary
+            | _ -> Some output
 
 /// Builds the program of a package.
-let buildProgram (build: Build) options = buildAs build.Main.Manifest.Name build options (program build) build.Others
+let buildProgram (build: Build) target options =
+    buildAs build.Main.Manifest.Name build target options (program build target) build.Others
 
 /// Builds the program that runs the tests of a package.
-let buildTests (build: Build) options =
-    buildAs $"{build.Main.Manifest.Name}.tests" build options (tests build) (build.Others @ build.TestOthers)
+let buildTests (build: Build) target options =
+    buildAs $"{build.Main.Manifest.Name}.tests" build target options (tests build target) (build.Others @ build.TestOthers)
 
 /// Checks a package and its tests. If the package is a program, its function `main` needs a check of its own.
 /// The messages of the tests come first, because they also know the packages that only the tests can import.
-let check (build: Build) isProgram =
-    catc [ "check" :: tests build
-           if isProgram then "check" :: program build ]
+let check (build: Build) target isProgram =
+    catc [ "check" :: tests build target
+           if isProgram then "check" :: program build target ]

@@ -1,4 +1,4 @@
-/// The C libraries that packages provide: ready-made files, and C code to compile.
+/// The C libraries that packages provide, and the C code of platforms: ready-made files, and C code to compile.
 module CatLang.Purr.CLibraries
 
 open System
@@ -8,23 +8,19 @@ open System.IO
 open System.Security.Cryptography
 open System.Text
 open System.Text.RegularExpressions
+open CatLang
 open CatLang.Purr.Toml
 open CatLang.Purr.Manifest
 open CatLang.Purr.Packages
+open CatLang.Purr.Targets
 
 /// The descriptions that a build uses, by the names in `@link`.
-let find (main: Package) (others: Package list) : IDictionary<string, CLibrary> =
+let find (target: Target) (main: Package) (others: Package list) : IDictionary<string, CLibrary> =
     let found = Dictionary<string, CLibrary * string>()
 
     for p in main :: others do
-        for library in p.Manifest.CLibraries do
-            match p.Origin with
-            | FromRepository _ ->
-                let root = rootOf p.Origin p.Manifest.Folder
-
-                for file in library.Files do
-                    if not (isInside file.Path root) then fail file.Place "a package in a repository cannot use a folder outside of it"
-            | LocalFolder -> ()
+        for library in p.Manifest.CLibraries |> List.choose (cLibraryFor target.Platform.Names) do
+            checkFiles p library.Files
 
             match found.TryGetValue library.Name with
             // The description of the package that is built applies everywhere.
@@ -73,23 +69,39 @@ let private dependencies (text: string) =
     [ for m in Regex.Matches(text, @"(?:\\[ #]|\S)+") do
           if m.Value <> "\\" && m.Value <> "x:" then m.Value.Replace(@"\ ", " ").Replace(@"\#", "#").Replace("$$", "$") ]
 
-/// Compiles the C code of a library, as far as something has changed, and gives the folder with the result.
-let private compile (buildFolder: string) (library: CLibrary) =
-    let folder = Path.Combine(buildFolder, "c", library.Name)
-    Directory.CreateDirectory folder |> ignore
+/// Whether a file contains assembly code. Both forms can use the preprocessor of C here.
+let private isAssembly (path: string) = (Path.GetExtension path).ToLowerInvariant() = ".s"
 
-    for i in library.Include do
+/// The files that assembly code puts into the program as they are. Clang does not list them.
+let private contained (folders: string list) (files: string list) =
+    [ for file in files do
+          if isAssembly file then
+              for m in Regex.Matches(File.ReadAllText file, "\\.incbin\\s+\"([^\"]+)\"") do
+                  yield! folders |> List.map (fun folder -> Path.GetFullPath(Path.Combine(folder, m.Groups[1].Value))) |> List.filter File.Exists |> List.truncate 1 ]
+
+/// Compiles C and assembly code, as far as something has changed. The result is the compiled files, and whether one of them
+/// is new. `what` is the name of the code for messages.
+let private compile (target: Target) (folder: string) (what: string) (library: CLibrary) =
+    Directory.CreateDirectory folder |> ignore
+    let shared = match target.Description with Some d -> d.Code | None -> { library with Include = []; Defines = [] }
+    // The code of the platform itself already has them.
+    let shared = if obj.ReferenceEquals(shared, library) then { shared with Include = []; Defines = [] } else shared
+    let including = library.Include @ shared.Include
+
+    for i in including do
         if not (Directory.Exists i.Path) then fail i.Place $"there is no folder {shownPath i.Path}"
 
     let sources = library.Sources |> List.collect (fun s -> filesOf s |> List.map (fun path -> path, s.Place)) |> List.distinctBy fst
 
     for path, place in sources do
-        if Path.GetExtension path <> ".c" then fail place $"{shownPath path} is not C code, which ends with .c. Other languages need ready-made files"
+        if Path.GetExtension path <> ".c" && not (isAssembly path) then
+            fail place $"{shownPath path} is not C code, which ends with .c, or assembly code, which ends with .s. Other languages need ready-made files"
 
     let settings =
         [ "-c"; "-O2"; "-w"
-          for name, value in library.Defines do $"-D{name}={value}"
-          for i in library.Include do $"-I{i.Path}" ]
+          yield! Platforms.compilerOptions target.Platform (tools target)
+          for name, value in shared.Defines @ library.Defines do $"-D{name}={value}"
+          for i in including do $"-I{i.Path}" ]
 
     /// Everything that a result depends on, except for the files.
     let command = String.concat "\n" (clangVersion.Value :: settings)
@@ -102,35 +114,48 @@ let private compile (buildFolder: string) (library: CLibrary) =
         let name = $"{Path.GetFileNameWithoutExtension source}-{(hashOf (Encoding.UTF8.GetBytes source)).Substring(0, 8)}"
         let result, record = Path.Combine(folder, name + ".o"), Path.Combine(folder, name + ".txt")
         let list = Path.Combine(folder, name + ".d")
+        let own = Path.GetDirectoryName source
+
+        /// All files that the result depends on, if they exist.
+        let files () =
+            let files = dependencies (File.ReadAllText list)
+            if List.forall File.Exists files then Some(files @ contained (own :: (including |> List.map _.Path)) files) else None
 
         let isCurrent =
             File.Exists result && File.Exists record && File.Exists list
-            && (let files = dependencies (File.ReadAllText list)
-                List.forall File.Exists files && File.ReadAllText record = stateOf files)
+            && (match files () with Some files -> File.ReadAllText record = stateOf files | None -> false)
 
         if isCurrent then result, false, None
         else
             // Without it, the next build does not trust a result that is not complete.
             File.Delete record
 
-            match runClang (settings @ [ source; "-o"; result; "-MMD"; "-MF"; list; "-MT"; "x" ]) with
+            // Assembly code finds the files next to it.
+            let language = if isAssembly source then [ "-x"; "assembler-with-cpp"; $"-I{own}" ] else []
+
+            match runClang (settings @ language @ [ source; "-o"; result; "-MMD"; "-MF"; list; "-MT"; "x" ]) with
             | 0, _, _ ->
-                File.WriteAllText(record, stateOf (dependencies (File.ReadAllText list)))
+                files () |> Option.iter (fun files -> File.WriteAllText(record, stateOf files))
                 result, true, None
             | _, output, messages -> result, false, Some(output + messages)
 
     let compiled = Async.Parallel(sources |> List.map (fun source -> async { return compileFile source }), Environment.ProcessorCount) |> Async.RunSynchronously
 
     match compiled |> Array.tryPick (fun (_, _, problem) -> problem) with
-    | Some messages -> problem $"could not compile the C library `{library.Name}`:\n{messages.TrimEnd()}"
+    | Some messages -> problem $"could not compile {what}:\n{messages.TrimEnd()}"
     | None -> ()
 
-    let results = [ for result, _, _ in compiled -> result ]
-    let output = Path.Combine(folder, (if OperatingSystem.IsWindows() then $"{library.Name}.lib" else $"lib{library.Name}.a"))
+    [ for result, _, _ in compiled -> result ], compiled |> Array.exists (fun (_, isNew, _) -> isNew)
+
+/// Compiles the C code of a library, and gives the folder with the result.
+let private compileLibrary (target: Target) (buildFolder: string) (library: CLibrary) =
+    let folder = Path.Combine(buildFolder, "c", library.Name)
+    let results, isNew = compile target folder $"the C library `{library.Name}`" library
+    let output = Path.Combine(folder, libraryName target library.Name)
     let list = Path.Combine(folder, "library.txt")
     let contents = String.concat "\n" results
 
-    if compiled |> Array.exists (fun (_, isNew, _) -> isNew) || not (File.Exists output && File.Exists list && File.ReadAllText list = contents) then
+    if isNew || not (File.Exists output && File.Exists list && File.ReadAllText list = contents) then
         File.Delete list
         File.Delete output
 
@@ -142,8 +167,14 @@ let private compile (buildFolder: string) (library: CLibrary) =
 
     folder
 
+/// Compiles the code that every program for a platform contains, and gives the compiled files.
+let platformCode (target: Target) (buildFolder: string) : string list =
+    match target.Description with
+    | None -> []
+    | Some d -> fst (compile target (Path.Combine(buildFolder, "platform")) $"the code of the platform `{target.Platform.Name}`" d.Code)
+
 /// Prepares the libraries that a program uses, and gives the folders for the linker. `output` is the folder of the program.
-let prepare (buildFolder: string) (output: string) (libraries: IDictionary<string, CLibrary>) (used: string list) : string list =
+let prepare (target: Target) (buildFolder: string) (output: string) (libraries: IDictionary<string, CLibrary>) (used: string list) : string list =
     [ for name in used do
           match libraries.TryGetValue name with
           | false, _ -> ()
@@ -152,7 +183,7 @@ let prepare (buildFolder: string) (output: string) (libraries: IDictionary<strin
               | Some folder ->
                   if not (Directory.Exists folder.Path) then fail folder.Place $"there is no folder {shownPath folder.Path}"
                   folder.Path
-              | None -> compile buildFolder library
+              | None -> compileLibrary target buildFolder library
 
               for path in List.collect filesOf library.Copy do
                   let target = Path.Combine(output, Path.GetFileName path)

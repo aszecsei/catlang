@@ -5,6 +5,7 @@ open System
 open System.IO
 open System.Text.RegularExpressions
 open CatLang
+open CatLang.Platforms
 open CatLang.Syntax
 open CatLang.Purr.Toml
 open CatLang.Purr.Downloads
@@ -28,7 +29,7 @@ type Dependency =
 /// A full path, and the place of its setting.
 type PathSetting = { Path: string; Place: Place }
 
-/// A C library, as this platform needs it. It has either `Folder` or `Sources`.
+/// A C library, as one platform needs it. It has either `Folder` or `Sources`.
 type CLibrary =
     { /// The name in `@link`.
       Name: string
@@ -43,6 +44,30 @@ type CLibrary =
 
     member l.Files = Option.toList l.Folder @ l.Copy @ l.Sources @ l.Include
 
+/// What a manifest says about a C library: the settings for all platforms, and the ones that each platform adds.
+type CDescription =
+    { General: CLibrary
+      ForPlatforms: (string * CLibrary) list }
+
+/// What a manifest says about a platform.
+type PlatformDescription =
+    { Platform: Platform
+      Place: Place
+      Cpu: string option
+      Sysroot: PathSetting option
+      Script: PathSetting option
+      /// The C and assembly code that every program for the platform contains. All C code uses its other settings.
+      Code: CLibrary
+      /// Whether the result is only the bytes that belong in memory, as for the cartridge of a console.
+      IsBinary: bool
+      /// What the name of a program ends with.
+      Extension: string option }
+
+    member d.Files = Option.toList d.Sysroot @ Option.toList d.Script @ d.Code.Files
+
+/// How `purr run` starts a program for a platform.
+type RunCommand = { Program: string; Arguments: string list; Place: Place }
+
 type Manifest =
     { Name: string
       /// The folder that contains the manifest. This and the other paths are full paths.
@@ -52,7 +77,11 @@ type Manifest =
       Tests: string option
       Dependencies: Dependency list
       TestDependencies: Dependency list
-      CLibraries: CLibrary list }
+      CLibraries: CDescription list
+      /// The platform to build for, if it is not this computer.
+      Platform: (string * Place) option
+      Platforms: PlatformDescription list
+      Run: (string * RunCommand) list }
 
 /// Whether an `import` can contain a name.
 let isName (name: string) =
@@ -156,34 +185,59 @@ let private dependency (folder: string) isMain (value: Value) =
 
 let private cSettings = [ "folder"; "copy"; "sources"; "include"; "defines" ]
 
-/// Reads the description of a C library. It is missing if there is none for this platform.
-let private cLibrary (folder: string) (name: string) (setting: Setting) : CLibrary option =
+/// Reads the settings of C code from a table, which can also have others.
+let private readCode (folder: string) (name: string) (place: Place) (settings: Entries) : CLibrary =
+    let find name = match settings.TryGetValue name with | true, (s: Setting) -> Some s.Value | _ -> None
+    let path what value = { Path = folderPath $"`{what}`" folder value; Place = value.Place }
+
+    let paths what =
+        match find what with
+        | None -> []
+        | Some { Kind = List all } -> all |> List.map (path what)
+        | Some value -> fail value.Place $"`{what}` is a list, as in {what} = [\"c/a.txt\"]"
+
+    { Name = name
+      Place = place
+      Folder = find "folder" |> Option.map (path "folder")
+      Copy = paths "copy"
+      Sources = paths "sources"
+      Include = paths "include"
+      Defines =
+        match find "defines" with
+        | None -> []
+        | Some { Kind = Table all } ->
+            [ for KeyValue(name, s) in all do
+                  if not (Regex.IsMatch(name, @"^[A-Za-z_]\w*$")) then fail s.Name $"`{name}` cannot be the name of a macro"
+                  name, text "the value of a macro" s.Value ]
+        | Some value -> fail value.Place "`defines` is written in braces, as in { MAX_SIZE = \"16\" }" }
+
+let private provides (l: CLibrary) = l.Folder.IsSome || not l.Sources.IsEmpty
+
+/// The description of a C library for a platform with some names. It is missing if there is none for this platform.
+let cLibraryFor (names: string list) (description: CDescription) : CLibrary option =
+    // The settings for the base of a platform come before its own.
+    let own = [ for name in List.rev names do yield! description.ForPlatforms |> List.filter (fst >> (=) name) |> List.map snd ]
+    let all = description.General :: own
+
+    let library =
+        { description.General with
+            Folder = all |> List.choose _.Folder |> List.tryLast
+            Copy = List.collect _.Copy all
+            Sources = List.collect _.Sources all
+            Include = List.collect _.Include all
+            Defines = List.collect _.Defines all }
+
+    match library.Folder, library.Sources with
+    | Some _, source :: _ -> fail source.Place $"the C library `{library.Name}` has both `folder` and `sources`. It is either ready-made or C code"
+    | _ -> if provides library then Some library else None
+
+/// Whether something can be the name of a platform.
+let private isPlatformName (name: string) = Regex.IsMatch(name, "^[A-Za-z0-9_-]+$")
+
+/// Reads the description of a C library.
+let private cLibrary (folder: string) (name: string) (setting: Setting) : CDescription =
     if not (Regex.IsMatch(name, @"^\w[\w.+-]*$")) then fail setting.Name $"`{name}` cannot be the name of a C library"
-
-    let read (settings: Entries) : CLibrary =
-        let find name = match settings.TryGetValue name with | true, (s: Setting) -> Some s.Value | _ -> None
-        let path what value = { Path = folderPath $"`{what}`" folder value; Place = value.Place }
-
-        let paths what =
-            match find what with
-            | None -> []
-            | Some { Kind = List all } -> all |> List.map (path what)
-            | Some value -> fail value.Place $"`{what}` is a list, as in {what} = [\"c/a.txt\"]"
-
-        { Name = name
-          Place = setting.Name
-          Folder = find "folder" |> Option.map (path "folder")
-          Copy = paths "copy"
-          Sources = paths "sources"
-          Include = paths "include"
-          Defines =
-            match find "defines" with
-            | None -> []
-            | Some { Kind = Table all } ->
-                [ for KeyValue(name, s) in all do
-                      if not (Regex.IsMatch(name, @"^[A-Za-z_]\w*$")) then fail s.Name $"`{name}` cannot be the name of a macro"
-                      name, text "the value of a macro" s.Value ]
-            | Some value -> fail value.Place "`defines` is written in braces, as in { MAX_SIZE = \"16\" }" }
+    let read = readCode folder name setting.Name
 
     match setting.Value.Kind with
     | Table table ->
@@ -192,7 +246,7 @@ let private cLibrary (folder: string) (name: string) (setting: Setting) : CLibra
             [ for KeyValue(name, s) in table do
                   if not (List.contains name cSettings) then
                       match s.Value.Kind with
-                      | Table inner when Regex.IsMatch(name, "^[A-Za-z0-9_-]+$") ->
+                      | Table inner when isPlatformName name ->
                           for KeyValue(other, s) in inner do
                               if not (List.contains other cSettings) then
                                   fail s.Name $"""a C library has no setting `{other}`. The settings are {cSettings |> List.map (sprintf "`%s`") |> String.concat ", "}"""
@@ -200,24 +254,95 @@ let private cLibrary (folder: string) (name: string) (setting: Setting) : CLibra
                       | _ -> fail s.Name $"""a C library has no setting `{name}`. The settings are {cSettings |> List.map (sprintf "`%s`") |> String.concat ", "}, and a table for each platform""" ]
 
         let general = read table
-        let provides (l: CLibrary) = l.Folder.IsSome || not l.Sources.IsEmpty
         if not (List.exists provides (general :: List.map snd platforms)) then
             fail setting.Name $"the C library `{name}` needs `folder` for ready-made files, or `sources` for C code"
 
-        let all = general :: (platforms |> List.filter (fun (name, _) -> name = Platforms.thisPlatform) |> List.map snd)
-
-        let library =
-            { general with
-                Folder = all |> List.choose _.Folder |> List.tryLast
-                Copy = List.collect _.Copy all
-                Sources = List.collect _.Sources all
-                Include = List.collect _.Include all
-                Defines = List.collect _.Defines all }
-
-        match library.Folder, library.Sources with
-        | Some _, source :: _ -> fail source.Place $"the C library `{name}` has both `folder` and `sources`. It is either ready-made or C code"
-        | _ -> if provides library then Some library else None
+        let description = { General = general; ForPlatforms = platforms }
+        // This reports mistakes for all platforms, and not only for the one of the next build.
+        for names in [] :: (platforms |> List.map (fun (name, _) -> [ name ])) do cLibraryFor names description |> ignore
+        description
     | _ -> fail setting.Name $"the description of a C library is a table, as in [c.{name}]"
+
+/// The names that the folder `build` already uses for something else.
+let private buildNames = [ "debug"; "release"; "c"; "no_tests" ]
+
+/// Reads the description of a platform.
+let private platform (folder: string) (name: string) (setting: Setting) : PlatformDescription =
+    if not (isPlatformName name) then fail setting.Name $"`{name}` cannot be the name of a platform. A name is made of letters, digits, `_`, and `-`"
+    if List.contains (name.ToLowerInvariant()) buildNames then fail setting.Name $"`{name}` cannot be the name of a platform, because the folder `build` uses it for something else"
+
+    match setting.Value.Kind with
+    | Table table ->
+        let find =
+            settings
+                "a platform"
+                [ "base"; "target"; "cpu"; "sysroot"; "system"; "sources"; "include"; "defines"; "script"; "output"; "extension" ]
+                setting.Value
+
+        let find name = find name |> Option.map _.Value
+        let path what = find what |> Option.map (fun value -> { Path = folderPath $"`{what}`" folder value; Place = value.Place })
+
+        /// A text that has to match a pattern.
+        let matching what (pattern: string) example =
+            find what |> Option.map (fun value ->
+                let found = text $"`{what}`" value
+                if not (Regex.IsMatch(found, pattern)) then fail value.Place $"`{found}` cannot be the `{what}` of a platform. An example is {what} = \"{example}\""
+                found)
+
+        let target =
+            match find "target" with
+            | None -> fail setting.Name $"the platform `{name}` needs a `target`, which is what Clang calls its processor and its system, as in target = \"aarch64-linux-musl\""
+            | Some value ->
+                let target = text "`target`" value
+                if not (Regex.IsMatch(target, @"^[\w.-]+$")) || (sizesOf target).IsNone then fail value.Place $"the processor of the target `{target}` is not known"
+                target
+
+        let hasSystem =
+            match find "system" with
+            | None -> true
+            | Some { Kind = Bool value } -> value
+            | Some value -> fail value.Place "`system` is `true` or `false`, without quotes"
+
+        let isBinary =
+            match find "output" with
+            | None -> false
+            | Some value ->
+                match text "`output`" value with
+                | "program" -> false
+                | "binary" when hasSystem -> fail value.Place "`output = \"binary\"` is for a platform without an operating system, so it needs `system = false`"
+                | "binary" -> true
+                | other -> fail value.Place $"`output` is \"program\" or \"binary\", and not \"{other}\""
+
+        let extension = matching "extension" @"^(\.[A-Za-z0-9_]+)+$" ".gba"
+
+        if isBinary && extension = Some ".elf" then
+            fail (find "extension").Value.Place "`.elf` is the program from which `purr` makes the binary, so the binary needs another `extension`"
+
+        { Platform = { Name = name; Base = matching "base" "^[A-Za-z0-9_-]+$" "linux"; Target = Some target; HasSystem = hasSystem }
+          Place = setting.Name
+          Cpu = matching "cpu" @"^\w[\w.+-]*$" "arm7tdmi"
+          Sysroot = path "sysroot"
+          Script = path "script"
+          Code = readCode folder name setting.Name table
+          IsBinary = isBinary
+          Extension = extension }
+    | _ -> fail setting.Name $"the description of a platform is a table, as in [platforms.{name}]"
+
+/// Reads how to start a program for a platform.
+let private runCommand (folder: string) (name: string) (setting: Setting) : RunCommand =
+    let wrong () = fail setting.Value.Place $"the command is a list of a program and its arguments, as in {name} = [\"mgba\", \"{{program}}\"]"
+
+    match setting.Value.Kind with
+    | List(program :: arguments) ->
+        let program, arguments = text "a program" program, arguments |> List.map (text "an argument")
+        if program = "" then wrong ()
+        if not (program :: arguments |> List.exists _.Contains("{program}")) then
+            fail setting.Value.Place "the command does not contain `{program}`, which stands for the path of the program that was built"
+
+        // A name without a folder is one that the system knows.
+        let isPath = program.Contains '/' && not (program.Contains "{program}")
+        { Program = (if isPath then Path.GetFullPath(Path.Combine(folder, program)) else program); Arguments = arguments; Place = setting.Name }
+    | _ -> wrong ()
 
 /// The folders in a folder that contain a manifest, without the ones in them.
 let rec private packagesIn (folder: string) : string seq =
@@ -232,7 +357,7 @@ let rec private packagesIn (folder: string) : string seq =
 let read isMain (folder: string) : Manifest =
     let path = Path.Combine(folder, fileName)
     let content = Toml.read path
-    let find = settings "a package" [ "name"; "source"; "tests"; "dependencies"; "test_dependencies"; "c" ] content
+    let find = settings "a package" [ "name"; "source"; "tests"; "platform"; "dependencies"; "test_dependencies"; "c"; "platforms"; "run" ] content
 
     let name =
         match find "name" with
@@ -280,8 +405,26 @@ let read isMain (folder: string) : Manifest =
     let cLibraries =
         match find "c" with
         | None -> []
-        | Some { Value = { Kind = Table all } } -> [ for KeyValue(name, s) in all do yield! Option.toList (cLibrary folder name s) ]
+        | Some { Value = { Kind = Table all } } -> [ for KeyValue(name, s) in all -> cLibrary folder name s ]
         | Some s -> fail s.Value.Place "`c` contains a table for each C library, as in [c.raylib]"
+
+    let platforms =
+        match find "platforms" with
+        | None -> []
+        | Some { Value = { Kind = Table all } } -> [ for KeyValue(name, s) in all -> platform folder name s ]
+        | Some s -> fail s.Value.Place "`platforms` contains a table for each platform, as in [platforms.gba]. `platform` is the name of the one to build for"
+
+    let chosen =
+        find "platform" |> Option.map (fun s ->
+            match s.Value.Kind with
+            | Table _ -> fail s.Name "`platform` is the name of the platform to build for, as in platform = \"gba\". The description of a platform is in [platforms.gba]"
+            | _ -> text "`platform`" s.Value, s.Value.Place)
+
+    let run =
+        match find "run" with
+        | None -> []
+        | Some { Value = { Kind = Table all } } -> [ for KeyValue(name, s) in all -> name, runCommand folder name s ]
+        | Some s -> fail s.Value.Place "`run` is a table with a command for each platform, as in [run]"
 
     { Name = name
       Folder = folder
@@ -289,7 +432,10 @@ let read isMain (folder: string) : Manifest =
       Tests = if hasTests then Some tests else None
       Dependencies = dependencies "dependencies"
       TestDependencies = dependencies "test_dependencies"
-      CLibraries = cLibraries }
+      CLibraries = cLibraries
+      Platform = chosen
+      Platforms = platforms
+      Run = run }
 
 /// The folder of the package around a folder.
 let rec findPackage (folder: string) =

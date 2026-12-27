@@ -132,7 +132,7 @@ let private linkedLibraries (platform: Platform) (names: string list) =
     [ yield! names |> List.filter ((<>) systemPart)
       if platform.HasSystem && platform.Is "windows" then
           // Windows keeps the functions that are inline in its headers, such as `printf`, in a library of their own.
-          "legacy_stdio_definitions"
+          if not (platform.Target |> Option.exists _.Contains("gnu")) then "legacy_stdio_definitions"
           if usesSystem then yield! [ "synchronization"; "shell32" ]
       elif platform.HasSystem then
           "m"
@@ -223,6 +223,8 @@ let private compile command (arguments: string list) (path: string) target (outp
     | Error diagnostics ->
         report files diagnostics
         1
+    // What tests use is not a part of the program for the platform, so it can be checked.
+    | Ok(program, _) when program.Tests.IsSome && command = "check" -> 0
     | Ok(program, _) when program.Tests.IsSome && not platform.HasSystem ->
         eprintfn $"the platform `{platform.Name}` has no operating system, and tests need one to start"
         1

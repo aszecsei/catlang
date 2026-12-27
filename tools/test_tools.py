@@ -117,6 +117,7 @@ fn main() { panic(if SIZES[0] == LAST { "x" } else if ANSWER == 1 { "y" } else {
           (1, "", "the platform `toy` has no operating system, and the program uses functions of `std.system` that need one\n"))
     check("tests without an operating system", catc("emit-c", "files.cat", "--platform", "toy", "--no-system", "--tests", folder=folder),
           (1, "", "the platform `toy` has no operating system, and tests need one to start\n"))
+    check("check tests without an operating system", catc("check", "files.cat", "--platform", "toy", "--no-system", "--tests", folder=folder), (0, "", ""))
 
 
 def test_without_system(folder):
