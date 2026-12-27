@@ -1,0 +1,22 @@
+import std.testing.{equal}
+
+struct Cat { lives: i32 }
+
+implement Equal for Cat {
+    fn equal(self, other: Self) -> bool {
+        let same = self.lives == other.lives
+        same
+    }
+}
+
+implement Display for Cat {
+    fn display(self: *const Self, w: dyn Writer) {
+        w.write("a cat")
+    }
+}
+
+// `equal` calls both functions before it stops, but the line is the one that called `equal`.
+fn main() {
+    equal(Cat { lives: 9 }, Cat { lives: 9 })
+    equal(Cat { lives: 9 }, Cat { lives: 7 })  // stops: expected a cat, but got a cat
+}

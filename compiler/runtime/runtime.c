@@ -39,6 +39,9 @@ enum { CAT_STOPPED = 2 };
 #ifdef CAT_DEBUG
 /* The line that is running, for a message about code that has no line of its own. The compiler keeps it up to date. */
 static _Thread_local const char *cat_where;
+/* At the start of a function, this makes the line of its caller the running one again when the function returns. */
+#define CAT_KEEP_WHERE __attribute__((cleanup(cat_return_to))) const char *cat_caller = cat_where
+__attribute__((always_inline)) static inline void cat_return_to(const char **caller) { cat_where = *caller; }
 static void cat_start_heap(void);
 #endif
 

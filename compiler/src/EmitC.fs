@@ -575,6 +575,10 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             let text = $"cat_where = {where};"
             if where <> "NULL" && text <> lastLine then line text
 
+    /// Without this, a function of the standard library that calls one of the program, such as `display`, would then stop with
+    /// a line inside it.
+    let keepLine (pos: Pos) = if not isRelease && locationOf pos <> "NULL" then line "CAT_KEEP_WHERE;"
+
     /// Writes the statements that compute an expression, and gives a C expression for its value. The C expression has no
     /// effects, and its value cannot change later.
     member private this.Expr(e: TypedExpr) : string =
@@ -1167,6 +1171,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                 if isUnknown p.Type then line $"char *{variableName p} = a{i};"
                 elif hasValue p.Type then line $"""{cType p.Type} {variableName p} = {placeAt p.Type $"a{i}"};"""
 
+            keepLine f.Pos
             let value = this.Expr f.Body.Value
             if value <> "" && hasValue f.Result then storeAt f.Result "result" value)
 
@@ -1303,6 +1308,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                 match sharedBy.TryGetValue f.Id with
                 | true, definition -> this.CallShared(f, definition)
                 | _ ->
+                    keepLine f.Pos
                     let value = this.Expr f.Body.Value
                     if value <> "" && hasValue f.Result then line $"return {value};")
 
