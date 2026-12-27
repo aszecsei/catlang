@@ -766,7 +766,15 @@ let title = f"Level {n}".to_string(a)  // a is an allocator
 
 A formatted literal is not a `string`. It is a value that holds the text and a copy of the value of each expression, in the same way that a [closure](#closures) holds its captures. Creating one does not allocate memory. It implements `Display`, the [interface for conversion to text](#automatic-implementations), and the text is produced only when the value is printed or converted.
 
-The type of each expression must implement `Display`. In a formatted literal, `{{` and `}}` stand for single braces. In an ordinary string, braces have no special meaning.
+The type of each expression must implement `Display`. If the expression starts with `&`, the literal holds only a pointer, and shows the value behind it. This avoids the copy of a large value, and is the only way to show an [owned value](#owned-structs):
+
+```
+print(f"Playing {&sound}")
+```
+
+The literal then shows the value as it is when the text is produced, and must not be used after the value is gone. The value after the `&` needs a variable. Any other pointer is an error, because a pointer does not implement `Display`.
+
+In a formatted literal, `{{` and `}}` stand for single braces. In an ordinary string, braces have no special meaning.
 
 A function that takes a `string` does not accept a formatted literal. The literal must be converted first, with a function that takes an allocator.
 
@@ -1770,7 +1778,7 @@ Apart from that, `Option`, `Result`, and tuples are the only types that can cont
 - a type argument that is an owned type, such as `List<Sound>`, except where [`maybe_owned`](#owned-type-arguments) allows it. This includes the type arguments and member types of interfaces
 - an array, a variant of any other enum, or a [type join](#type-joins) that contains an owned value
 - a closure that captures an owned value by copy, or that moves one that it captured by reference
-- an owned value in a formatted literal, which copies its values
+- an owned value in a [formatted literal](#formatted-literals), which copies its values. `{&sound}` shows the value without a copy
 - `uninit` as an owned value
 
 A pointer to an owned value is an ordinary value, so `List<*Sound>` is allowed.

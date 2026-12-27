@@ -6,6 +6,9 @@ struct Silent {}
 fn main() {
     let p = Plain { x: 1 }
     print(f"{p}")                             // error: Plain does not implement `Display`, so it cannot be converted to text
+    print(f"{&p}")                            // error: Plain does not implement `Display`, so it cannot be converted to text
+    let n = &p.x
+    print(f"{n}")                             // error: *const i32 does not implement `Display`, so it cannot be converted to text
     print(f"{1.5:x}")                         // error: `x` is for integers, but this is f32
     print(f"{1:.2}")                          // error: a number of decimal places is for floating-point numbers, but this is i32
     print(f"{true:08}")                       // error: a width filled with zeros is for numbers, but this is bool

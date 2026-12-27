@@ -4172,7 +4172,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | Text _ -> None)
 
         for value, _ in holes do
-            if isOwned value.Type then fail value.Pos $"a formatted literal copies its values, but {typeName value.Type} is owned"
+            if isOwned value.Type then fail value.Pos $"a formatted literal copies its values, but {typeName value.Type} is owned. Write `&` before it to show it without a copy"
 
         let types = holes |> List.map (fun (value, _) -> value.Type)
         let fields = types |> List.mapi (fun i t -> string i, t)
@@ -4193,8 +4193,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                           let args = [ readOut; typed (StringValue text) StringType e.Pos ]
                           Evaluate(typed (CallFunction(core.Value.Member "Writer" "write", [ out.Type ], args)) UnitType e.Pos)
                       | Hole(written, format) ->
-                          let t = types[next]
-                          let place = typed (Part(typed (Follow(typed (Read self) self.Type e.Pos)) (NamedStruct id) e.Pos, next)) t written.Pos
+                          let part = typed (Part(typed (Follow(typed (Read self) self.Type e.Pos)) (NamedStruct id) e.Pos, next)) types[next] written.Pos
+                          // `{&x}` shows `x`, and copies only the pointer.
+                          let place = (match written.Kind with Unary(UnaryOp.AddressOf, _) -> throughPointer part | _ -> part)
+                          let t = place.Type
                           next <- next + 1
 
                           match format with
@@ -4280,7 +4282,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | t when isBuiltIn "Display" t ->
             // In generic code, the type can still turn out to be a number, which is aligned right.
             let helper = (this.FunctionsNamed(if has 1 then "core_format_any" else "core_format_default")).Head
-            typed (CallFunction(helper.Id, [ t ], [ value; format; out ])) UnitType pos
+            let address = typed (AddressOf value) (PointerTo(t, true)) pos
+            typed (CallFunction(helper.Id, [ t ], [ address; format; out ])) UnitType pos
         | t -> fail pos $"{typeName t} does not implement `Display`"
 
     /// Calls a closure, or another value that implements a function type.

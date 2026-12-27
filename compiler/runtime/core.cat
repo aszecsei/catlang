@@ -521,7 +521,7 @@ implement Writer for core_Counter {
     }
 }
 
-fn core_format_any<T: Display>(value: T, format: core_Format, out: dyn Writer) {
+fn core_format_any<T: maybe_owned + Display>(value: *const T, format: core_Format, out: dyn Writer) {
     var counter = core_Counter { count: 0 }
     value.display(&counter)
     let missing: usize = if counter.count < format.width { format.width - counter.count } else { 0 }
@@ -537,7 +537,7 @@ fn core_format_any<T: Display>(value: T, format: core_Format, out: dyn Writer) {
 
 // The alignment of a type if a format does not contain one.
 interface core_Aligned { fn core_alignment() -> core_Align }
-implement<T> core_Aligned for T { fn core_alignment() -> core_Align { .Left } }
+implement<T: maybe_owned> core_Aligned for T { fn core_alignment() -> core_Align { .Left } }
 implement core_Aligned for i8 { fn core_alignment() -> core_Align { .Right } }
 implement core_Aligned for i16 { fn core_alignment() -> core_Align { .Right } }
 implement core_Aligned for i32 { fn core_alignment() -> core_Align { .Right } }
@@ -550,7 +550,7 @@ implement core_Aligned for usize { fn core_alignment() -> core_Align { .Right } 
 implement core_Aligned for f32 { fn core_alignment() -> core_Align { .Right } }
 implement core_Aligned for f64 { fn core_alignment() -> core_Align { .Right } }
 
-fn core_format_default<T: Display>(value: T, format: core_Format, out: dyn Writer) {
+fn core_format_default<T: maybe_owned + Display>(value: *const T, format: core_Format, out: dyn Writer) {
     var aligned = format
     aligned.align = T.core_alignment()
     core_format_any(value, aligned, out)

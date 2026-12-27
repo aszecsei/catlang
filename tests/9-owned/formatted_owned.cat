@@ -1,0 +1,40 @@
+import std.{print}
+
+owned struct Sound { id: i32 }
+implement Display for Sound { fn display(self: *const Self, out: dyn Writer) { f"sound {self.id}".display(out) } }
+owned struct Game { music: Sound, boss: ?Sound }
+
+struct Point { x: i32, y: i32 }
+implement Display for Point
+
+fn show(game: *Game) { print(f"{&game.music}, {&game.boss}") }
+fn cell<T: Display>(value: T) { print(f"[{&value:6}]") }
+
+fn main() {
+    let sound = Sound { id: 1 }
+    print(f"playing {&sound}")          //> playing sound 1
+    print(f"[{&sound:9}] [{&sound:>9}] [{&sound:^9}]")  //> [sound 1  ] [  sound 1] [ sound 1 ]
+    let maybe: ?Sound = sound
+    print(f"{&maybe}")                  //> Some(sound 1)
+    forget(maybe)
+
+    var game = Game { music: Sound { id: 2 }, boss: .None }
+    show(&game)                         //> sound 2, None
+    forget(game)
+
+    // It works for every type, and with every format.
+    let point = Point { x: 1, y: 2 }
+    let n = 255
+    let name = "text"
+    print(f"{&point} {&point.x} {&n:x} {&n:08} {&name:>6}")  //> Point { x: 1, y: 2 } 1 ff 00000255   text
+    let half = 0.5
+    print(f"{&half:.2}")                //> 0.50
+    cell(42)                            //> [    42]
+    cell("ab")                          //> [ab    ]
+
+    // The literal shows the value as it is when the text is produced.
+    var count = 1
+    let text = f"{&count} {count}"
+    count = 2
+    print(text)                         //> 2 1
+}
