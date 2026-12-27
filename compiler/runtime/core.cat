@@ -9,8 +9,8 @@ enum Option<T> { Some(T), None }
 enum Result<T, E> { Ok(T), Err(E) }
 enum Ordering { Less, Equal, Greater }
 
-interface Equal { fn equal(self, other: Self) -> bool }
-interface Comparable { fn compare(self, other: Self) -> Ordering }
+interface Equal { fn equal(self: *const Self, other: *const Self) -> bool }
+interface Comparable { fn compare(self: *const Self, other: *const Self) -> Ordering }
 interface Hasher { fn write_bytes(self: *Self, bytes: []const u8) }
 interface Hash { fn hash(self: *const Self, hasher: dyn Hasher) }
 interface Default { fn default() -> Self }
@@ -28,18 +28,20 @@ implement Equal for Ordering
 implement Display for Ordering
 
 implement<T: Equal> Equal for []const T {
-    fn equal(self, other: Self) -> bool {
-        if self.len() != other.len() { return false }
-        for i in 0..self.len() {
-            if unchecked { self[i] != other[i] } { return false }
+    fn equal(self: *const Self, other: *const Self) -> bool {
+        let a = *self
+        let b = *other
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() {
+            if unchecked { a[i] != b[i] } { return false }
         }
         true
     }
 }
 implement<T: Equal> Equal for []T {
-    fn equal(self, other: Self) -> bool {
-        let a: []const T = self
-        let b: []const T = other
+    fn equal(self: *const Self, other: *const Self) -> bool {
+        let a: []const T = *self
+        let b: []const T = *other
         a == b
     }
 }
@@ -73,11 +75,12 @@ fn core_compare_strings(a: string, b: string) -> Ordering {
     let y = b.bytes()
     var i: usize = 0
     while i < x.len() && i < y.len() {
-        let order = unchecked { x[i].compare(y[i]) }
+        let order = unchecked { x[i].compare(&y[i]) }
         if order != .Equal { return order }
         i += 1
     }
-    x.len().compare(y.len())
+    let length = y.len()
+    x.len().compare(&length)
 }
 
 fn core_hash_bytes<T>(value: *const T, hasher: dyn Hasher) {
@@ -336,7 +339,7 @@ struct core_Numbers<T> { next: T, end: T, includes_end: bool, is_done: bool }
 implement<T: core_Integer + Comparable> Iterator for core_Numbers<T> {
     type Item = T
     fn next(self: *Self) -> ?T {
-        let order = self.next.compare(self.end)
+        let order = self.next.compare(&self.end)
         if self.is_done || order == .Greater || order == .Equal && !self.includes_end { return .None }
         let number = self.next
         if order == .Equal { self.is_done = true } else { self.next = number.core_next() }

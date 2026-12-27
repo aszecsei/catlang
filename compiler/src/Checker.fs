@@ -808,6 +808,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Part(inner, _) | Contents(inner, _, _) | Follow inner | Constant inner | FromJoin inner -> isSimplePlace inner
         | _ -> false
 
+    /// Whether evaluating an expression certainly changes no variable. Calls and blocks could.
+    let rec changesNothing (e: TypedExpr) =
+        match e.Kind with
+        | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | UnitValue | Read _ -> true
+        | Part(inner, _) | Contents(inner, _, _) | Follow inner | Constant inner | FromJoin inner | IntoJoin inner
+        | AddressOf inner | Convert inner | Temporary inner -> changesNothing inner
+        | Element(inner, index, _) -> changesNothing inner && changesNothing index
+        | Build parts | BuildVariant(_, parts) -> parts |> List.forall (snd >> changesNothing)
+        | BuildArray parts -> List.forall changesNothing parts
+        | _ -> false
+
     /// The value behind a pointer, because a `.` works through one.
     let throughPointer (e: TypedExpr) =
         match e.Type with
@@ -1826,7 +1837,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | [ { Reason = IsBuiltIn } ] ->
                     match self with
                     | IntegerType _ | FloatingType _ | BoolType | CharType | StringType | PointerTo _ | CFunction _ when i.Name.Text = "Equal" ->
-                        Instead(typed (Compare(Equal, args[0], args[1])) BoolType pos)
+                        Instead(typed (Compare(Equal, throughPointer args[0], throughPointer args[1])) BoolType pos)
                     | _ when not own.IsEmpty -> Ordinary args
                     | _ -> Meaning.Written(fun () -> Derive.write core.Value i.Name.Text (this.Declaration info) typeArgs)
                 | [ { Reason = IsFormatted typeId } ] ->
@@ -2817,7 +2828,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             let call name (function': string) result =
                 let id = (this.InterfaceFunctions interfaces[name] function').Head.Id
-                let call = typed (CallFunction(id, [ left.Type ], [ left; right ])) result pos
+                let address e = typed (AddressOf e) (PointerTo(e.Type, true)) e.Pos
+                // The right side must not change the left one after its address was taken.
+                let left = if changesNothing right then asPlace left else typed (Temporary left) left.Type left.Pos
+                let call = typed (CallFunction(id, [ left.Type ], [ address left; address (asPlace right) ])) result pos
                 useHidden rightPos "operator" true [ call ]
                 call
 

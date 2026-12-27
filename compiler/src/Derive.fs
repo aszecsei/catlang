@@ -32,6 +32,9 @@ let private follow (pointer: TypedExpr) =
     | PointerTo(t, _) -> at (Follow pointer) t
     | _ -> pointer
 
+/// The address of a value, which gets temporary storage if it has none of its own.
+let private addressOf (e: TypedExpr) = pointerTo (if isPlace e then e else at (Temporary e) e.Type)
+
 let private sequence statements value = at (Sequence(statements, value)) value.Type
 let private choose condition a b = at (Choose(condition, a, b)) (if a.Type = NeverType then b.Type else a.Type)
 
@@ -81,7 +84,7 @@ let private fieldsOf variants = variants |> List.map (fun (_, _, fields) -> List
 
 let private equal core (a: TypedExpr) (b: TypedExpr) =
     let both a b = at (ShortCircuit(true, a, b)) BoolType
-    let same (a: TypedExpr, b: TypedExpr) = at (CallFunction(core.Member "Equal" "equal", [ a.Type ], [ a; b ])) BoolType
+    let same (a: TypedExpr, b: TypedExpr) = at (CallFunction(core.Member "Equal" "equal", [ a.Type ], [ addressOf a; addressOf b ])) BoolType
     let all pairs = if List.isEmpty pairs then at (BoolValue true) BoolType else pairs |> List.map same |> List.reduce both
 
     match contents core a, contents core b with
@@ -95,7 +98,7 @@ let private equal core (a: TypedExpr) (b: TypedExpr) =
 
 let private compare core (a: TypedExpr) (b: TypedExpr) =
     let order i = at (BuildVariant(i, [])) core.Ordering
-    let compare (a: TypedExpr, b: TypedExpr) = at (CallFunction(core.Member "Comparable" "compare", [ a.Type ], [ a; b ])) core.Ordering
+    let compare (a: TypedExpr, b: TypedExpr) = at (CallFunction(core.Member "Comparable" "compare", [ a.Type ], [ addressOf a; addressOf b ])) core.Ordering
 
     /// The first part that differs decides.
     let rec all pairs =
@@ -129,8 +132,7 @@ let private hash core (self: TypedExpr) (hasher: TypedExpr) =
     let place = follow self
 
     let hash (part: TypedExpr) =
-        let place = if isPlace part then part else at (Temporary part) part.Type
-        Evaluate(at (CallFunction(core.Member "Hash" "hash", [ part.Type ], [ pointerTo place; hasher ])) UnitType)
+        Evaluate(at (CallFunction(core.Member "Hash" "hash", [ part.Type ], [ addressOf part; hasher ])) UnitType)
 
     let all parts = sequence (List.map hash parts) unit
 
@@ -149,8 +151,7 @@ let private display core (self: TypedExpr) (out: TypedExpr) =
     let write text = Evaluate(at (CallFunction(core.Member "Writer" "write", [ core.Writer ], [ out; at (StringValue text) StringType ])) UnitType)
 
     let display (part: TypedExpr) =
-        let place = if isPlace part then part else at (Temporary part) part.Type
-        Evaluate(at (CallFunction(core.Member "Display" "display", [ part.Type ], [ pointerTo place; out ])) UnitType)
+        Evaluate(at (CallFunction(core.Member "Display" "display", [ part.Type ], [ addressOf part; out ])) UnitType)
 
     /// The parts with commas between them.
     let list first (parts: (string option * TypedExpr) list) last =
@@ -239,8 +240,8 @@ let write (core: Core) interfaceName (signature: TypedFunction) (typeArgs: Type 
 
     let body =
         match interfaceName, t with
-        | "Equal", _ -> equal core values[0] values[1]
-        | "Comparable", _ -> compare core values[0] values[1]
+        | "Equal", _ -> equal core (follow values[0]) (follow values[1])
+        | "Comparable", _ -> compare core (follow values[0]) (follow values[1])
         | "Hash", _ -> hash core values[0] values[1]
         | "Display", _ -> display core values[0] values[1]
         | "Default", _ -> defaultOf core t

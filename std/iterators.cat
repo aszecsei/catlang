@@ -114,7 +114,7 @@ private fn best_by<I: Iterator, K: Comparable, F: fn(I.Item) -> K>(items: I, key
     var best_key = key(best)
     while let item = source.next() {
         let item_key = key(item)
-        if item_key.compare(best_key) == wanted {
+        if item_key.compare(&best_key) == wanted {
             best = item
             best_key = item_key
         }

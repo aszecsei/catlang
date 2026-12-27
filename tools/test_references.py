@@ -264,7 +264,7 @@ fn main() {
 }
 ''')
     find("comparisons", '''struct Money { cents: i32 }
-implement Comparable for Money { fn «¦compare»(self, other: Money) -> Ordering { self.cents.compare(other.cents) } }
+implement Comparable for Money { fn «¦compare»(self: *const Self, other: *const Money) -> Ordering { self.cents.compare(&other.cents) } }
 fn main() {
     let a = Money { cents: 1 }
     _ = a «<» a
@@ -675,7 +675,7 @@ fn main() {
 }
 ''', f"`push` is declared in `{CATC.parent / 'std' / 'list.cat'}`, which is not in the open folder")
     change("something from the language", "same", '''struct Cat { age: i32 }
-implement Equal for Cat { fn ¦equal(self, other: Self) -> bool { self.age == other.age } }
+implement Equal for Cat { fn ¦equal(self: *const Self, other: *const Self) -> bool { self.age == other.age } }
 fn main() { _ = Cat { age: 1 } == Cat { age: 1 } }
 ''', "`equal` is declared in the language itself")
     change("a type of the language", "int", "fn main() { let x: ¦i32 = 1; _ = x }\n",

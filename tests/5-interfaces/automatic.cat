@@ -24,8 +24,8 @@ implement Display for Empty
 
 // Written by hand, and used by everything that contains a Name.
 struct Name { text: string, age: i32 }
-implement Equal for Name { fn equal(self, other: Self) -> bool { self.text == other.text } }
-implement Comparable for Name { fn compare(self, other: Name) -> Ordering { self.age.compare(other.age) } }
+implement Equal for Name { fn equal(self: *const Self, other: *const Self) -> bool { self.text == other.text } }
+implement Comparable for Name { fn compare(self: *const Self, other: *const Name) -> Ordering { self.age.compare(&other.age) } }
 
 struct Sum { total: u64 }
 implement Hasher for Sum {
@@ -85,15 +85,16 @@ fn main() {
     print(Pair { first: tom, second: 1 } == Pair { first: old, second: 1 })  //> true
     print(tom < old)                                            //> true
     print(smallest(Pair { first: old, second: 1 }, Pair { first: tom, second: 2 }).second)  //> 2
-    print(tom.equal(old))                                       //> true
+    print(tom.equal(&old))                                      //> true
 
     let zero = 0.0
     let nan = zero / zero
     print(nan == nan)                                           //> false
     print(nan < 1.0)                                            //> false
-    print(nan.compare(1.0))                                     //> Greater
-    print(f32(1.0).compare(nan))                                //> Less
-    print(nan.compare(nan))                                     //> Equal
+    let one: f32 = 1.0
+    print(nan.compare(&one))                                    //> Greater
+    print(one.compare(&nan))                                    //> Less
+    print(nan.compare(&nan))                                    //> Equal
 
     print(hash_of(Item.Coin(5)) == hash_of(Item.Coin(5)))       //> true
     print(hash_of(Item.Coin(5)) == hash_of(Item.Nothing))       //> false

@@ -42,7 +42,7 @@ implement Pet {
     fn next_age(self: *const Self) { self.age + 1 }
 }
 
-fn biggest<T: Comparable>(a: T, b: T) -> T { if a.compare(b) == .Greater { a } else { b } }
+fn biggest<T: Comparable>(a: T, b: T) -> T { if a.compare(&b) == .Greater { a } else { b } }
 
 fn pick(x: i32) -> i32 { x }
 fn pick(x: string) -> string { x }
@@ -133,7 +133,7 @@ def test_answers():
         check("an overloaded function", hover("pick(pet.name)"), code("fn pick(x: string) -> string"))
         check("the other overloaded function", hover("+ pick(3)", "pick"), code("fn pick(x: i32) -> i32"))
         check("a type parameter", hover("biggest<T: Comparable>", "T"), code("T: Comparable"))
-        check("an interface", hover("T: Comparable", "Comparable"), code("interface Comparable { fn compare(self, other: Self) -> Ordering }"))
+        check("an interface", hover("T: Comparable", "Comparable"), code("interface Comparable { fn compare(self: *const Self, other: *const Self) -> Ordering }"))
         check("a parameter", hover("self.age += years", "years"), code("years: i32"))
         check("a captured variable", hover("n + pet.age", "pet"), code("var pet: Pet"))
         check("a parameter of a closure", hover("=> n + pet", "n"), code("n: i32"))
@@ -161,7 +161,7 @@ def test_answers():
             ("import std.terminal", "terminal", "namespace"), ("struct Pet", "Pet", "struct declaration"),
             ("age: i32 = 1", None, "property declaration"), ("{ self.age += years }", "years", "parameter"),
             ("var pet", "pet", "variable declaration"), ("let square", "square", "variable declaration readonly"),
-            ("== .Greater", "Greater", "enumMember"), ("a.compare(b)", "compare", "method"), ("(a: T", "T", "typeParameter"),
+            ("== .Greater", "Greater", "enumMember"), ("a.compare(&b)", "compare", "method"), ("(a: T", "T", "typeParameter"),
             ("fn main", "main", "function declaration"), ("T: Comparable", "Comparable", "interface"), ("Shape.Square(3.0)", None, "enum"),
         ]:
             check(f"the color of {part or mark}", tokens.get(place(MAIN, mark, part), (0, "nothing"))[1], kind)

@@ -108,8 +108,12 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 { a * (1.0 - t) + b * t }
 
 struct OrderedFloat<T> { value: T }
 
-implement Comparable for OrderedFloat<f32> { fn compare(self, other: Self) -> Ordering { self.value.compare(other.value) } }
-implement Equal for OrderedFloat<f32> { fn equal(self, other: Self) -> bool { self.value.compare(other.value) == .Equal } }
+implement Comparable for OrderedFloat<f32> {
+    fn compare(self: *const Self, other: *const Self) -> Ordering { self.value.compare(&other.value) }
+}
+implement Equal for OrderedFloat<f32> {
+    fn equal(self: *const Self, other: *const Self) -> bool { self.value.compare(&other.value) == .Equal }
+}
 implement Hash for OrderedFloat<f32> {
     fn hash(self: *const Self, hasher: dyn Hasher) {
         // Values that are equal need the same hash: both zeros, and every NaN.
@@ -117,8 +121,12 @@ implement Hash for OrderedFloat<f32> {
         (*(&value as! *const u32)).hash(hasher)
     }
 }
-implement Comparable for OrderedFloat<f64> { fn compare(self, other: Self) -> Ordering { self.value.compare(other.value) } }
-implement Equal for OrderedFloat<f64> { fn equal(self, other: Self) -> bool { self.value.compare(other.value) == .Equal } }
+implement Comparable for OrderedFloat<f64> {
+    fn compare(self: *const Self, other: *const Self) -> Ordering { self.value.compare(&other.value) }
+}
+implement Equal for OrderedFloat<f64> {
+    fn equal(self: *const Self, other: *const Self) -> bool { self.value.compare(&other.value) == .Equal }
+}
 implement Hash for OrderedFloat<f64> {
     fn hash(self: *const Self, hasher: dyn Hasher) {
         // Values that are equal need the same hash: both zeros, and every NaN.

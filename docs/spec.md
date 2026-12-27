@@ -1019,11 +1019,11 @@ An interface declares a set of functions that a type can implement. A declared t
 
 ```
 interface Comparable {
-    fn compare(self, other: Self) -> Ordering
+    fn compare(self: *const Self, other: *const Self) -> Ordering
 }
 
 implement Comparable for Enemy {
-    fn compare(self, other: Enemy) -> Ordering { ... }
+    fn compare(self: *const Self, other: *const Enemy) -> Ordering { ... }
 }
 
 fn sort<T: Comparable>(items: []T) { ... }
@@ -1161,7 +1161,7 @@ For the interfaces in this table, the compiler can write the implementation. A p
 implement Equal for Vec2      // compares every field
 
 implement Equal for Entity {  // written by hand
-    fn equal(self, other: Self) -> bool { self.id == other.id }
+    fn equal(self: *const Self, other: *const Self) -> bool { self.id == other.id }
 }
 ```
 
@@ -1213,6 +1213,8 @@ implement Display for LevelError {
 `compare` returns an `Ordering`, which is declared as `enum Ordering { Less, Equal, Greater }`.
 
 A type that does not implement `Equal` cannot be compared with `==`, and a type that does not implement `Comparable` cannot be ordered. `a != b` always means the opposite of `a == b`.
+
+`equal` and `compare` take pointers, so comparing two variables normally copies neither. An operator passes the addresses itself, and keeps an operand that has no variable in [temporary storage](#temporary-storage). A direct call needs a `&`, as in `a.compare(&b)`. If evaluating the right operand could change the left one, the operator compares a copy that was made before.
 
 The built-in types implement these interfaces. A type that contains others, such as `[]T` or `?T`, implements an interface only if they do.
 

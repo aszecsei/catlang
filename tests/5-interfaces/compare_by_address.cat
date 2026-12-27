@@ -1,0 +1,58 @@
+import std.{print}
+
+struct Big { id: i32, data: [64]i32 }
+implement Equal for Big { fn equal(self: *const Self, other: *const Self) -> bool { self.id == other.id } }
+implement Comparable for Big { fn compare(self: *const Self, other: *const Self) -> Ordering { self.id.compare(&other.id) } }
+
+fn big(id: i32) -> Big { Big { id, data: uninit } }
+
+// Changes its argument, and gives the new value.
+fn raise(b: *Big) -> Big {
+    b.id += 1
+    *b
+}
+fn raise_pair(pair: *(i32, i32)) -> (i32, i32) {
+    pair.0 += 1
+    *pair
+}
+
+struct Point { x: i32, y: i32 }
+implement Equal for Point
+implement Comparable for Point
+let ORIGIN = Point { x: 0, y: 0 }
+let IS_ORIGIN = ORIGIN == Point { x: 0, y: 0 }
+let IS_BEFORE = ORIGIN < Point { x: 0, y: 1 }
+
+fn same<T: Equal>(a: T, b: T) -> bool { a.equal(&b) && a == b }
+
+fn main() {
+    var a = big(1)
+    print(a == big(1))             //> true
+    print(big(1) == a)             //> true
+    print(big(1) < big(2))         //> true
+    print(big(1) >= big(2))        //> false
+
+    // The left side is evaluated first, so the right side does not affect it.
+    print(a == raise(&a))          //> false
+    print(a < raise(&a))           //> true
+    print(raise(&a) == a)          //> true
+    print(a == { a.id = 9; a })    //> false
+    var pair = (1, 2)
+    print(pair == raise_pair(&pair))  //> false
+
+    // Every step of a loop compares new values.
+    var n = 0
+    while big(n) != big(3) { n += 1 }
+    print(n)                       //> 3
+
+    print(IS_ORIGIN)               //> true
+    print(IS_BEFORE)               //> true
+
+    let p = &a
+    print(same(1, 1))              //> true
+    print(same("a", "b"))          //> false
+    print(same(p, p))              //> true
+    print(same((), ()))            //> true
+    print(same([1, 2], [1, 2]))    //> true
+    print(same<?i32>(3, .None))    //> false
+}
