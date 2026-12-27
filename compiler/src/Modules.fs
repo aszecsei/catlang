@@ -137,7 +137,7 @@ let private moduleName platform (name: string) =
 let private builtInTypes =
     set [ "i8"; "i16"; "i32"; "i64"; "u8"; "u16"; "u32"; "u64"; "usize"; "f32"; "f64"; "bool"; "char"; "string"; "Never" ]
 
-let private builtInFunctions = set [ "size_of"; "align_of"; "slice_from"; "panic"; "assert"; "debug_assert" ]
+let private builtInFunctions = set [ "size_of"; "align_of"; "slice_from"; "panic"; "assert"; "debug_assert"; "replace"; "forget" ]
 
 /// Names of the standard library, for a hint if the program uses one without an import.
 let private stdNames =

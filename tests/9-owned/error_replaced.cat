@@ -1,0 +1,18 @@
+owned struct Sound { id: i32 }
+owned struct Game { music: Sound, boss: ?Sound }
+fn lost(game: *Game) {
+    _ = replace(&game.boss, .None)      // error: this would lose the value, but ?Sound is owned
+}
+fn moved(game: *Game, sound: Sound) {
+    let old = replace(&game.music, sound)
+    forget(old)
+    forget(sound)                       // error: `sound` is empty here
+}
+fn forgotten(sound: Sound) {
+    forget(sound)
+    forget(sound)                       // error: `sound` is empty here
+}
+fn from_place(game: *Game) {
+    forget(game.music)                  // error: only a local variable can be moved
+}
+fn main() {}

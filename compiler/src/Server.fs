@@ -747,7 +747,7 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
                 [| if place <> NoName then
                        yield! recorder.Offers() |> List.filter (fun o -> o.Symbol.Name <> cursorName && o.Symbol.Name <> "_")
                    if place = Expression then
-                       for name in [ "panic"; "assert"; "debug_assert"; "size_of"; "align_of"; "slice_from" ] do
+                       for name in [ "panic"; "assert"; "debug_assert"; "size_of"; "align_of"; "slice_from"; "replace"; "forget" ] do
                            offer (builtIn name) (Parentheses(name <> "size_of" && name <> "align_of")) |]
 
             lists <- lists + 1

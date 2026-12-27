@@ -38,4 +38,10 @@ fn through_place(level: *Level) {
 fn dropped_failure(a: Result<i32, Sound>) {
     print(a ?? 1)                       // error: this would lose the value, but Sound is owned
 }
+fn mixed(pair: (?Sound, Sound)) {
+    match pair {
+        case (.Some(&a), b) => b.free()  // error: `b` would move a part of the value, but another name has `&`
+        case (.None, b) => b.free()
+    }
+}
 fn main() {}

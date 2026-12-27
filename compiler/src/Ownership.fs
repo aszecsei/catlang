@@ -26,8 +26,8 @@ and private KnownContent =
       Moved: Set<Step list>
       /// The structs that a pattern took apart. Only their fields are left.
       Apart: Set<Step list>
-      /// The variants that a part certainly does not hold.
-      Excluded: Map<Step list, Set<int>> }
+      /// The variants that the parts certainly do not hold. Several tests can leave several cases.
+      Cases: Map<Step list, Set<int>> list }
 
 type private State = Map<int, Content>
 
@@ -63,6 +63,8 @@ type Program =
       /// The structs that the pattern of a declaration takes apart, for the hidden variable with the whole value.
       TakenApart: int -> TypedExpr list
       IsInterfaceFunction: int -> bool
+      /// Whether a type parameter of a function, by its place, is declared with `maybe_owned`.
+      AcceptsOwned: int -> int -> bool
       NameOf: int -> string
       /// The functions that a `dyn` type calls, with their type arguments.
       TableFunctions: Type -> Bound -> (int * Type list) list
@@ -76,8 +78,8 @@ let rec private positionOf statement =
     | Declare(_, e) | Store(e, _) | Evaluate e -> e.Pos
     | Deferred(inner, _) -> positionOf inner
 
-let private full = Known { Moved = Set.empty; Apart = Set.empty; Excluded = Map.empty }
-let private empty = Known { Moved = Set.singleton []; Apart = Set.empty; Excluded = Map.empty }
+let private full = Known { Moved = Set.empty; Apart = Set.empty; Cases = [ Map.empty ] }
+let private empty = Known { Moved = Set.singleton []; Apart = Set.empty; Cases = [ Map.empty ] }
 
 /// `known` are the type arguments of a function that an interface provides. Only these can be owned.
 type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string -> unit, checkProvided: Pos -> int -> Type list -> unit) =
@@ -101,6 +103,14 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
     /// The variables that the current deferred statement uses.
     let mutable uses: Set<int> option = None
     let reported = HashSet<int>()
+    /// The hidden pointers of patterns that both move a part and point to one, which is a mistake.
+    let mixed = HashSet<int>()
+
+    let rec isInMixed (e: TypedExpr) =
+        match e.Kind with
+        | Follow { Kind = Read pointer } -> mixed.Contains pointer.Id
+        | Part(inner, _) | Contents(inner, _, _) | Constant inner -> isInMixed inner
+        | _ -> false
 
     let fail pos message = if state.IsSome then report pos message
     let set id content = state <- state |> Option.map (Map.add id content)
@@ -122,18 +132,18 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
 
     /// The owned parts that are left in a variable.
     let remaining t content =
-        let rec find t path (known: KnownContent) =
+        let rec find t path (known: KnownContent) (cases: Map<Step list, Set<int>>) =
             if known.Moved.Contains path || not (isOwned t) then
                 []
             else
-                let parts step types = types |> List.indexed |> List.collect (fun (i, t) -> find t (path @ [ step i ]) known)
+                let parts step types = types |> List.indexed |> List.collect (fun (i, t) -> find t (path @ [ step i ]) known cases)
 
                 match t with
-                | Const t -> find t path known
+                | Const t -> find t path known cases
                 | TupleOf types -> parts InField types
                 | NamedStruct id when known.Apart.Contains path -> layouts.Struct id |> List.map _.Type |> parts InField
                 | NamedEnum id ->
-                    let excluded = known.Excluded.TryFind path |> Option.defaultValue Set.empty
+                    let excluded = cases.TryFind path |> Option.defaultValue Set.empty
 
                     layouts.Enum id
                     |> List.indexed
@@ -144,7 +154,7 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
 
         match content with
         | Unknown -> []
-        | Known known -> find t [] known
+        | Known known -> known.Cases |> List.collect (find t [] known) |> List.distinct |> List.sortBy fst
 
     let left t content = remaining t content |> List.tryHead |> Option.map snd
 
@@ -155,25 +165,38 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
             parts |> List.forall (fun (_, part) -> not (isOwned part.Type) || holdsNothing part)
         | _ -> false
 
-    /// What is known about a hidden variable after a test.
-    let rec refine (test: TypedExpr) isTrue =
-        match test.Kind with
-        | HoldsVariant(place, variant) ->
-            match rootOf place, place.Type with
-            | Some(v, path), NamedEnum id when program.IsHidden v.Id ->
-                match find v.Id with
-                | Some(Known known) ->
-                    let others = [ 0 .. (layouts.Enum id).Length - 1 ] |> List.filter ((<>) variant) |> Set.ofList
-                    let before = known.Excluded.TryFind path |> Option.defaultValue Set.empty
-                    let now = Set.union before (if isTrue then others else Set.singleton variant)
-                    set v.Id (Known { known with Excluded = known.Excluded.Add(path, now) })
-                | _ -> ()
-            | _ -> ()
-        | NotValue test -> refine test (not isTrue)
-        | ShortCircuit(isAnd, a, b) when isAnd = isTrue ->
-            refine a isTrue
-            refine b isTrue
-        | _ -> ()
+    /// What is known about the hidden variables after a test.
+    let refine (test: TypedExpr) isTrue =
+        let rec narrow id (test: TypedExpr) isTrue (cases: Map<Step list, Set<int>> list) =
+            match test.Kind with
+            | HoldsVariant(place, variant) ->
+                match rootOf place, place.Type with
+                | Some(v, path), NamedEnum t when v.Id = id ->
+                    let all = Set.ofList [ 0 .. (layouts.Enum t).Length - 1 ]
+                    let now = if isTrue then all.Remove variant else Set.singleton variant
+
+                    cases
+                    |> List.choose (fun excluded ->
+                        let now = Set.union now (excluded.TryFind path |> Option.defaultValue Set.empty)
+                        if now = all then None else Some(excluded.Add(path, now)))
+                | _ -> cases
+            | NotValue test -> narrow id test (not isTrue) cases
+            | ShortCircuit(isAnd, a, b) when isAnd = isTrue -> cases |> narrow id a isTrue |> narrow id b isTrue
+            | ShortCircuit(_, a, b) ->
+                // Either the first operand decides, or the second one.
+                narrow id a isTrue cases @ (cases |> narrow id a (not isTrue) |> narrow id b isTrue) |> List.distinct
+            | _ -> cases
+
+        state <-
+            state
+            |> Option.map (
+                Map.map (fun id content ->
+                    match content with
+                    | Known known when program.IsHidden id ->
+                        let cases = narrow id test isTrue known.Cases
+                        Known { known with Cases = (if cases.Length > 64 then [ Map.empty ] else cases) }
+                    | _ -> content)
+            )
 
     /// The variables that are in scope, with their types.
     let variables () = [ for frame in frames do yield! frame.Declared ]
@@ -194,12 +217,7 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
                     | [], [] -> empty
                     | mine, others when mine = others -> content
                     | _ when x.Moved = y.Moved && x.Apart = y.Apart ->
-                        let shared =
-                            x.Excluded
-                            |> Map.filter (fun path _ -> y.Excluded.ContainsKey path)
-                            |> Map.map (fun path excluded -> Set.intersect excluded y.Excluded[path])
-
-                        Known { x with Excluded = shared }
+                        Known { x with Cases = List.distinct (x.Cases @ y.Cases) }
                     | _ ->
                         explain v
                         Unknown)
@@ -226,7 +244,7 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
         | _ -> ()
 
     let lose pos t =
-        fail pos $"this would lose the value, but {typeName t} is owned. Move it to a function that ends it, such as `free`"
+        fail pos $"this would lose the value, but {typeName t} is owned. Move it to a function that ends it, such as `free` or `forget`"
 
     /// Runs the deferred statements of a frame, and checks that its variables are empty.
     let exitFrame (frame: Frame) outcome isEnd pos =
@@ -331,7 +349,7 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
 
             if isLost && isPlace value then
                 this.Look value
-                fail e.Pos $"this needs a copy of the value, but {typeName value.Type} is owned. Write `&` before the name of a variable to refer to it"
+                fail e.Pos $"this needs a copy of the value, but {typeName value.Type} is owned. Refer to a variable with `&`. In a comparison, store the other operand in a variable first"
             else
                 this.Value value
                 if isLost then
@@ -373,6 +391,7 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
                 else
                     fail e.Pos $"this is a part of `{v.Name}`, and only a whole variable can be moved. {typeName e.Type} is owned, so it cannot be copied either"
             | _ -> ()
+        | _ when isInMixed e -> ()
         | _ ->
             this.Look e
             fail e.Pos $"this would move the value out of its place, but only a local variable can be moved. {typeName e.Type} is owned, so it cannot be copied either"
@@ -517,7 +536,25 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
             | Choose(_, a, b) -> movesPart v a || movesPart v b
             | _ -> isOwned e.Type && (match rootOf e with Some(root, _) -> root.Id = v.Id | None -> false)
 
+        /// Whether a part comes from a value to which the hidden variable is a pointer.
+        let rec isBehind (v: Variable) (e: TypedExpr) =
+            match e.Kind with
+            | Follow { Kind = Read pointer } -> pointer.Id = v.Id
+            | Part(inner, _) | Contents(inner, _, _) | Constant inner -> isBehind v inner
+            | Choose(_, a, b) -> isBehind v a || isBehind v b
+            | _ -> false
+
         match statements, value.Kind with
+        | [ Declare(v, { Kind = AddressOf place }) ], Select arms when program.IsHidden v.Id && isOwned place.Type ->
+            this.Look place
+
+            match arms |> List.collect _.Bindings |> List.tryFind (fun (_, part) -> isOwned part.Type && isBehind v part) with
+            | Some(name, part) ->
+                let pos = program.PositionOf name.Id |> Option.defaultValue part.Pos
+                fail pos $"`{name.Name}` would move a part of the value, but another name has `&`, and would point to a value that was moved. Use `&` for all owned parts, or for none"
+                mixed.Add v.Id |> ignore
+                rootOf place |> Option.iter (fun (root, _) -> if (find root.Id).IsSome then set root.Id Unknown)
+            | None -> ()
         | [ Declare(v, start) ], Select arms when
             program.IsHidden v.Id && isOwned v.Type && isPlace start
             && not (arms |> List.exists (fun arm -> arm.Bindings |> List.exists (snd >> movesPart v)))
@@ -615,10 +652,10 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
                 this.All args
 
                 match typeArgs with
-                | first :: rest when program.IsInterfaceFunction id ->
+                | first :: _ when program.IsInterfaceFunction id ->
                     if isOwned first then checkProvided e.Pos id typeArgs
-                    this.RefuseOwned e.Pos id rest
-                | _ -> this.RefuseOwned e.Pos id typeArgs
+                    this.RefuseOwned e.Pos id 1 typeArgs
+                | _ -> this.RefuseOwned e.Pos id 0 typeArgs
             | CallValue(callee, args) | CallTable(callee, _, args) | CallPointer(callee, args) -> this.All(callee :: args)
             | CallSlot(_, args) -> this.All args
             | Panic message -> this.Value message
@@ -670,9 +707,9 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
 
             if e.Type = NeverType then state <- None
 
-    member private _.RefuseOwned pos id (typeArgs: Type list) =
-        match typeArgs |> List.tryFind isOwned with
-        | Some t -> fail pos $"`{program.NameOf id}` needs a type that can be copied, but {typeName t} is owned"
+    member private _.RefuseOwned pos id start (typeArgs: Type list) =
+        match typeArgs |> List.indexed |> List.tryFind (fun (i, t) -> i >= start && isOwned t && not (program.AcceptsOwned id i)) with
+        | Some(_, t) -> fail pos $"`{program.NameOf id}` needs a type that can be copied, but {typeName t} is owned"
         | None -> ()
 
     /// `step` follows one step, and gives the state in which the loop ends without a `break`.
@@ -736,7 +773,15 @@ let check (program: Program) (functions: TypedFunction list) (globals: TypedGlob
             if not (mistakes.ContainsKey key) then
                 // It can call itself.
                 mistakes[key] <- None
-                let known = List.zip f.TypeParameters typeArgs |> Map.ofList
+
+                // The functions with `maybe_owned` are part of the language, and take care of their values themselves.
+                let known =
+                    List.zip f.TypeParameters typeArgs
+                    |> List.indexed
+                    |> List.filter (fun (i, _) -> not (program.AcceptsOwned f.Id i))
+                    |> List.map snd
+                    |> Map.ofList
+
                 let remember _ message = if mistakes[key].IsNone then mistakes[key] <- Some message
                 Pass(program, known, remember, checkProvided remember known).Function f
 

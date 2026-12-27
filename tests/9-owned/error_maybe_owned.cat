@@ -1,0 +1,2 @@
+fn marked<T: maybe_owned>(value: T) {}  // error: only the functions of the language can use `maybe_owned`
+fn main() {}

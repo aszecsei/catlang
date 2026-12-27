@@ -1,0 +1,50 @@
+import std.{print}
+
+owned struct Sound { id: i32 }
+implement Sound {
+    fn free(self) {
+        let Sound { id } = self
+        print(f"free {id}")
+    }
+}
+owned struct Game { music: Sound, boss: ?Sound }
+struct Plain { n: i32 }
+global var current: ?Sound = .None
+
+fn change_music(game: *Game, id: i32) {
+    let old = replace(&game.music, Sound { id })
+    old.free()
+}
+
+fn main() {
+    var game = Game { music: Sound { id: 1 }, boss: .Some(Sound { id: 2 }) }
+    change_music(&game, 3)              //> free 1
+    if let boss = replace(&game.boss, .None) { boss.free() }  //> free 2
+    if let boss = replace(&game.boss, .None) { boss.free() } else { print("no boss") }  //> no boss
+
+    // `forget` ends a value without running any code.
+    forget(game)
+    forget((Sound { id: 4 }, 5))
+
+    // A global variable can hold an owned value.
+    if let old = replace(&current, .Some(Sound { id: 6 })) { old.free() } else { print("empty") }  //> empty
+    if let old = replace(&current, .None) { old.free() }  //> free 6
+
+    // Both work for every type.
+    var n = 7
+    print(replace(&n, 8))               //> 7
+    print(n)                            //> 8
+    var plain = Plain { n: 9 }
+    print(replace(&plain, Plain { n: 10 }).n)  //> 9
+    forget(plain)
+    forget(n)
+
+    // An allocator can hold an owned value.
+    let a: dyn Allocator = default()
+    let ptr = a.create(Game { music: Sound { id: 11 }, boss: .None })
+    change_music(ptr, 12)               //> free 11
+    let Game { music, boss } = a.take(ptr)
+    music.free()                        //> free 12
+    if let b = boss { b.free() }
+    print(a.take(a.create(13)))         //> 13
+}

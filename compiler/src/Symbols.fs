@@ -47,6 +47,8 @@ let builtIns =
           "size_of", (FunctionSymbol, "fn size_of<T>() -> usize", "The size of a `T` in bytes.")
           "align_of", (FunctionSymbol, "fn align_of<T>() -> usize", "The alignment of a `T` in bytes.")
           "slice_from", (FunctionSymbol, "fn slice_from(p: *T, count: usize) -> []T", "A slice of `count` elements that starts at `p`. This is not checked.")
+          "replace", (FunctionSymbol, "fn replace<T>(place: *T, value: T) -> T", "Stores a value behind a pointer, and gives the old one.")
+          "forget", (FunctionSymbol, "fn forget<T>(value: T)", "Ends an owned value without running any code.")
           "len", (MethodSymbol, "fn len(self) -> usize", "The number of elements.")
           "ptr", (MethodSymbol, "fn ptr(self) -> *T", "A pointer to the first element.")
           "bytes", (MethodSymbol, "fn bytes(self) -> []const u8", "The bytes of the string in UTF-8.")

@@ -1,0 +1,12 @@
+owned struct Sound { id: i32 }
+owned struct Game { music: Sound, boss: ?Sound }
+fn free_memory(a: dyn Allocator, game: *Game) {
+    a.free(game)                        // error: `free` would free the memory and lose the value, but Game is owned
+}
+fn might_fail(a: dyn Allocator) {
+    _ = a.try_create(Sound { id: 1 })   // error: `try_create` needs a type that can be copied
+}
+fn through_const(game: *const Game) {
+    replace(&game.boss, .None)          // error: expected *
+}
+fn main() {}

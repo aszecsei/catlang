@@ -1,0 +1,3 @@
+fn replace(a: i32) {}  // error: `replace` is part of the language
+fn forget(a: i32) {}   // error: `forget` is part of the language
+fn main() {}

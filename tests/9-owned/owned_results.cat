@@ -32,6 +32,14 @@ fn nested(result: Result<?Sound, string>) {
     }
 }
 
+// The other cases hold nothing that is owned.
+fn with_default(result: Result<?Sound, string>) {
+    match result {
+        case .Ok(.Some(s)) => s.free()
+        default => print("nothing")
+    }
+}
+
 fn option(n: i32) -> ?Sound {
     let sound = Sound.load(n) ?? return .None
     sound
@@ -51,6 +59,8 @@ fn main() {
     //> free 3
     nested(.Ok(.Some(Sound { id: 4 }))) //> free 4
     nested(.Ok(.None))                  //> none
+    with_default(.Ok(.Some(Sound { id: 7 })))  //> free 7
+    with_default(.Err("no"))            //> nothing
     option(5)!.free()                   //> free 5
     unchecked { option(6)! }.free()     //> free 6
     match wider_error(3) {

@@ -1,0 +1,15 @@
+import std.{print}
+owned struct Sound { id: i32 }
+implement Equal for Sound { fn equal(self: *const Self, other: *const Self) -> bool { self.id == other.id } }
+fn load(id: i32) -> ?Sound { if id > 0 { Sound { id } } else { .None } }
+fn change(sound: *Sound) -> *Sound {
+    sound.id += 1
+    sound
+}
+fn main() {
+    var jump = Sound { id: 1 }
+    print(jump == Sound { id: 1 })      // error: nothing could end this value
+    print(load(1) == .None)             // error: nothing could end this value
+    print(jump == *change(&jump))       // error: store the other operand in a variable first
+    forget(jump)
+}

@@ -1,0 +1,38 @@
+import std.{print}
+
+owned struct Sound { id: i32 }
+implement Equal for Sound { fn equal(self: *const Self, other: *const Self) -> bool { self.id == other.id } }
+implement Comparable for Sound { fn compare(self: *const Self, other: *const Self) -> Ordering { self.id.compare(&other.id) } }
+owned struct File { id: i32 }
+struct Plain { n: i32 }
+
+fn plain(is_there: bool) -> ?Plain { if is_there { Plain { n: 1 } } else { .None } }
+fn is_missing<T>(value: ?T) -> bool { value == .None }
+
+fn main() {
+    let a = Sound { id: 1 }
+    let b = Sound { id: 2 }
+    print(a == b)                       //> false
+    print(a != b)                       //> true
+    print(a < b)                        //> true
+    let c: ?Sound = a
+    let d: ?Sound = b
+    print(c == d)                       //> false
+    print(c == c)                       //> true
+    print(c == .None)                   //> false
+    print(.None != d)                   //> true
+    forget(c)
+    forget(d)
+    let pair = (Sound { id: 3 }, 4)
+    print(pair == pair)                 //> true
+    forget(pair)
+
+    // Comparing with `.None` does not need `Equal`.
+    let file: ?File = .Some(File { id: 5 })
+    print(file == .None)                //> false
+    forget(file)
+    print(plain(true) == .None)         //> false
+    print(plain(false) == .None)        //> true
+    print(plain(false) != .None)        //> false
+    print(is_missing<Plain>(.None))     //> true
+}

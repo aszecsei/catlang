@@ -429,6 +429,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// The same for a declaration, by the id of the hidden variable with the whole value.
     let takenApart = Dictionary<int, TypedExpr list>()
 
+    /// The type parameters that accept owned types.
+    let maybeOwned = HashSet<int>()
+
     /// Whether values of a type are owned, so that they are moved and never copied.
     let rec isOwned t =
         match t with
@@ -1122,7 +1125,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         // They can name each other, and interfaces that are not declared yet.
         for p, t in List.zip parameters declared do
-            requirements.Add(idOf t, lazy (withTypeNames names self (fun () -> List.map this.ResolveBound p.Requires)))
+            let isMark (required: TypeExpr) = (match required.Kind with PathType([ { Text = "maybe_owned" } ], []) -> true | _ -> false)
+
+            let requires =
+                match List.partition isMark p.Requires with
+                | [], requires -> requires
+                | mark :: _, _ when p.Name.Pos >= 0 -> fail mark.Pos "only the functions of the language can use `maybe_owned` for now"
+                | _, requires ->
+                    maybeOwned.Add(idOf t) |> ignore
+                    requires
+
+            requirements.Add(idOf t, lazy (withTypeNames names self (fun () -> List.map this.ResolveBound requires)))
 
         declared, names
 
@@ -1653,7 +1666,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         |> Set.forall (fun id ->
             match args.TryFind id with
             | None -> true
-            | Some t when isOwned t -> false
+            | Some t when isOwned t && not (maybeOwned.Contains id) -> false
             | Some t ->
                 // What these interfaces require themselves was checked where the type implements them.
                 this.StatedFor(Parameter(id, ""))
@@ -2935,8 +2948,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 useHidden rightPos "operator" true [ call ]
                 call
 
+            /// `.None`, which is equal only to itself.
+            let isNone (e: TypedExpr) = (match e.Type, e.Kind with Optional _, BuildVariant(1, _) -> true | _ -> false)
+
             match left.Type, op with
             | NeverType, _ -> left
+            | _, (Equal | NotEqual) when isNone left || isNone right ->
+                let value = if isNone right then left else right
+                let test = typed (HoldsVariant(asPlace value, 1)) BoolType pos
+                if op = Equal then test else typed (NotValue test) BoolType pos
             | (IntegerType _ | FloatingType _ | CharType), _
             | (BoolType | StringType | PointerTo _ | CFunction _), (Equal | NotEqual) -> typed (Compare(op, left, right)) BoolType pos
             | t, Equal when hasEquality t -> call "Equal" "equal" BoolType
@@ -4379,7 +4399,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         if not typeArgs.IsEmpty then
             match callee.Kind with
-            | Name name when (this.FunctionsIn scope name).IsSome || List.contains name [ "size_of"; "align_of" ] -> ()
+            | Name name when (this.FunctionsIn scope name).IsSome || List.contains name [ "size_of"; "align_of"; "replace"; "forget" ] -> ()
             | Access _ -> ()
             | _ -> fail callee.Pos "only a generic function or type takes type arguments"
 
@@ -4414,6 +4434,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match typeArgs, args with
             | [ t ], [] -> typed (if name = "size_of" then SizeOf t else AlignmentOf t) (IntegerType USize) pos
             | _ -> fail pos $"`{name}` takes one type argument and no other arguments, as in `{name}<i32>()`"
+        | Name("replace" | "forget" as name) ->
+            let candidates = this.FunctionsNamed $"core_{name}" |> List.map candidate
+            this.CallOverloaded scope expected pos name candidates typeArgs args
         | Name "slice_from" ->
             match args with
             | [ pointer; count ] ->
@@ -4852,7 +4875,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 // The return type can depend on the body, which is checked only if it helps.
                 let result = if expected.IsSome then info.Result |> Option.map (substitute c.Bound) else None
                 let found = this.Solve scope pos c.Bound wanted stated (List.zip form.Wanted args) result expected name
-                for p in wanted do this.RefuseOwnedArgument pos name found[idOf p]
+                for p in wanted do
+                    let t = found[idOf p]
+
+                    if not (maybeOwned.Contains(idOf p)) then
+                        if name = "free" && info.Name.Pos < 0 && isOwned t then
+                            fail pos $"`free` would free the memory and lose the value, but {typeName t} is owned. `take` moves the value out, and frees the memory too"
+
+                        this.RefuseOwnedArgument pos name t
+
                 Map.fold (fun all id t -> Map.add id t all) (c.Bound |> Map.map (fun _ t -> substitute found t)) found
 
         let call (form: Form) (typeArgs: Map<int, Type>) (values: TypedExpr list) =
@@ -6235,6 +6266,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
               PositionOf = fun id -> match localSymbols.TryGetValue id with | true, symbol -> Some symbol.Pos | _ -> None
               TakenApart = fun id -> match takenApart.TryGetValue id with | true, places -> places | _ -> []
               IsInterfaceFunction = interfaceOf.ContainsKey
+              AcceptsOwned = fun id i -> maybeOwned.Contains(idOf infos[id].TypeParameters[i])
               NameOf = fun id -> Modules.shortName infos[id].Name.Text
               TableFunctions = fun t bound -> this.TableFunctions t bound |> List.map (fun (owner, info) -> info.Id, t :: owner.Args)
               Provided = this.Provided

@@ -2,6 +2,9 @@
 // implementations for its own types. The compiler puts it in front of the program.
 //
 // Names that start with `core_` are not meant for programs. A function without a body is in runtime.c.
+//
+// A type parameter with `maybe_owned` accepts owned types. The compiler does not check that these functions end every value
+// once.
 
 // --- Options, results, and comparison ---
 
@@ -15,14 +18,14 @@ interface Hasher { fn write_bytes(self: *Self, bytes: []const u8) }
 interface Hash { fn hash(self: *const Self, hasher: dyn Hasher) }
 interface Default { fn default() -> Self }
 
-implement<T: Equal> Equal for Option<T>
-implement<T: Hash> Hash for Option<T>
-implement<T: Display> Display for Option<T>
+implement<T: maybe_owned + Equal> Equal for Option<T>
+implement<T: maybe_owned + Hash> Hash for Option<T>
+implement<T: maybe_owned + Display> Display for Option<T>
 implement<T> Default for Option<T> { fn default() -> Self { .None } }
 
-implement<T: Equal, E: Equal> Equal for Result<T, E>
-implement<T: Hash, E: Hash> Hash for Result<T, E>
-implement<T: Display, E: Display> Display for Result<T, E>
+implement<T: maybe_owned + Equal, E: maybe_owned + Equal> Equal for Result<T, E>
+implement<T: maybe_owned + Hash, E: maybe_owned + Hash> Hash for Result<T, E>
+implement<T: maybe_owned + Display, E: maybe_owned + Display> Display for Result<T, E>
 
 implement Equal for Ordering
 implement Display for Ordering
@@ -565,7 +568,7 @@ interface Allocator {
     fn free_bytes(self: *Self, ptr: *u8, size: usize)
 
     fn create<T: Default>(self: *Self) -> *T { self.create(T.default()) }
-    fn create<T>(self: *Self, value: T) -> *T { core_memory(self.try_create(value)) }
+    fn create<T: maybe_owned>(self: *Self, value: T) -> *T { core_memory(self.try_create(value)) }
     fn create_uninit<T>(self: *Self) -> *T { core_memory(self.try_create_uninit<T>()) }
     fn create_slice<T>(self: *Self, count: usize, value: T) -> []T { core_memory(self.try_create_slice(count, value)) }
     fn create_slice_uninit<T>(self: *Self, count: usize) -> []T { core_memory(self.try_create_slice_uninit<T>(count)) }
@@ -599,6 +602,12 @@ interface Allocator {
         }
     }
 
+    /// Moves a value out, and frees its memory.
+    fn take<T: maybe_owned>(self: *Self, ptr: *T) -> T {
+        let value = *ptr
+        self.free(ptr)
+        value
+    }
     fn free<T>(self: *Self, ptr: *const T) {
         if size_of<T>() > 0 { self.free_bytes(ptr as! *const u8 as! *u8, size_of<T>()) }
     }
@@ -614,6 +623,13 @@ fn core_memory<T>(result: Result<T, OutOfMemory>) -> T {
         case .Err(_) => panic("out of memory")
     }
 }
+
+fn core_replace<T: maybe_owned>(place: *T, value: T) -> T {
+    let old = *place
+    *place = value
+    old
+}
+fn core_forget<T: maybe_owned>(value: T) {}
 
 // An address with the given alignment, at which there is no memory.
 fn core_address(align: usize) -> *u8

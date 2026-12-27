@@ -67,7 +67,7 @@ fn is_first<A, B>(value: A | B) -> bool {
     }
 }
 @shared
-fn replace<A, B>(value: *(A | B), other: A) {
+fn swap_in<A, B>(value: *(A | B), other: A) {
     match *value {
         case _: A => { *value = other }
         case _: B => {}
@@ -208,12 +208,12 @@ fn main() {
     print(is_first<i32 | string, bool>(joined))   //> true
     print(is_first<i32 | string, bool>(true))     //> false
     var changing: i32 | string = 1
-    replace<i32, string>(&changing, 2)
+    swap_in<i32, string>(&changing, 2)
     print(changing as! i32)                       //> 2
-    replace<i32 | string, string>(&changing, 3)
+    swap_in<i32 | string, string>(&changing, 3)
     print(changing as! i32)                       //> 3
     var wide: i32 | string | bool = 1
-    replace<i32 | string, bool>(&wide, 4)
+    swap_in<i32 | string, bool>(&wide, 4)
     print(wide as! i32)                           //> 4
     add_one<string | bool>(&wide)
     print(wide as! i32)                           //> 5

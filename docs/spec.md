@@ -1504,6 +1504,7 @@ The interface provides the others:
 | `create<T>()` | allocates a `T` with its default value |
 | `create(value)` | allocates a value |
 | `create_uninit<T>()` | allocates a `T` without a defined value |
+| `take(ptr)` | gives the value, and frees its memory |
 | `create_slice(count, value)` | allocates a slice of `count` copies of a value |
 | `create_slice_uninit<T>(count)` | allocates a slice of `count` elements without defined values |
 | `free(ptr)` | frees one value |
@@ -1604,7 +1605,7 @@ If the field is an `Option`, `.None` can take the place of the value:
 if let music = replace(&game.boss_music, .None) { music.free() }
 ```
 
-`replace` works for every type, owned or not.
+`replace` works for every type, owned or not. Like [`forget`](#the-end-of-an-owned-value), it is part of the language and needs no import, so a program cannot declare another function with this name.
 
 #### The End of an Owned Value
 
@@ -1813,7 +1814,9 @@ A type parameter stands only for types that can be copied, unless it is declared
 
 `maybe_owned` is not an interface. Other requirements limit which types are accepted, but this one accepts more. In return, the body must follow the rules for owned values in every use of `T`. This is also correct for a type that can be copied.
 
-For now, only these functions use `maybe_owned`, and a program cannot write it. Allowing it everywhere is a possible later addition, which would make `List<Sound>` and the methods of `Option` possible. Containers would then also need two operations that are not checked: one that moves a value into memory that is `uninit`, and one that moves a value out of memory and leaves it `uninit`.
+The implementations of `Equal`, `Hash`, and `Display` for `Option` and `Result` use it as well, because they only look at the value.
+
+For now, only the language itself uses `maybe_owned`, and a program cannot write it. Allowing it everywhere is a possible later addition, which would make `List<Sound>` and the methods of `Option` possible. Containers would then also need two operations that are not checked: one that moves a value into memory that is `uninit`, and one that moves a value out of memory and leaves it `uninit`.
 
 #### Owned Structs and Interfaces
 
