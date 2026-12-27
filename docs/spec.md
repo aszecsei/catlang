@@ -2132,7 +2132,21 @@ match mouse.state {
 }
 ```
 
-The matched expression must then be something that has an address, such as a variable or a field. If it cannot be changed, `&left` gives a pointer to a constant. If the program stores a different variant in the matched value, the pointer must not be used any more.
+The matched expression must then be something that has an address, such as a variable or a field. If it cannot be changed, `&left` gives a pointer to a constant.
+
+If the program stores a different variant in the matched value, the pointer must not be used any more. It then points to memory that holds something else:
+
+```
+match mouse.state {
+    case .Wandering { remaining: &left } => {
+        mouse.state = .Fleeing
+        *left -= dt  // wrong: `mouse.state` has no `remaining` any more
+    }
+    default => {}
+}
+```
+
+The change can also happen inside a function that the arm calls. The compiler does not report such a use, and a debug build does not detect it, because the memory is still live. Finish using the pointer before changing the variant, or leave out the `&` to work with a copy.
 
 A range is a pattern that matches every value in the range:
 
@@ -3079,7 +3093,7 @@ A character has a number, but arithmetic on it is usually a mistake outside a fe
 
 ### Pointers in patterns
 
-Captured variables, loop variables, and names in patterns follow one rule: they are copies, and `&` gives a reference. Without it, changing one value inside an enum would require building the whole value again.
+Captured variables, loop variables, and names in patterns follow one rule: they are copies, and `&` gives a reference. Without it, changing one value inside an enum would require building the whole value again. The cost is that the pointer becomes invalid when the enum changes to another variant, which the programmer has to avoid, as with any other pointer to memory that is used for something else.
 
 ### Methods travel with their type
 
