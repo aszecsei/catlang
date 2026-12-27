@@ -49,6 +49,12 @@ let private cannotEnd =
     set.Remove ">" |> ignore
     set
 
+/// The words and symbols that an operand can follow. `!` is not here, because it can also come after an operand.
+let private beforeOperand =
+    let set = words "> ~ if else match in return"
+    set.UnionWith cannotEnd
+    set
+
 let private cannotBegin =
     let set = words (String.Join(' ', assignSymbols, binarySymbols, ". , : ) ] => -> ? as as! else via"))
     set.ExceptWith [ "+"; "-"; "*"; "&" ]
@@ -98,6 +104,19 @@ type private Reader(src: string, start: Pos, inHole: bool, errors: ResizeArray<D
             | _ -> ()
 
         tokens.Add { Kind = kind; Text = text; Pos = tokenPos }
+
+    /// Whether an operand can start here. Otherwise, a `"` in a hole ends the literal around it, whose `}` is missing.
+    let expectsOperand () =
+        let rec isAfter i =
+            if i < 0 then
+                true
+            else
+                match tokens[i].Kind with
+                | Symbol when tokens[i].Text = "!" -> isAfter (i - 1)
+                | Symbol | Keyword -> beforeOperand.Contains tokens[i].Text
+                | _ -> false
+
+        isAfter (tokens.Count - 1)
 
     let skipBlockComment () =
         let start = pos
@@ -279,7 +298,7 @@ type private Reader(src: string, start: Pos, inHole: bool, errors: ResizeArray<D
         while not finished && pos < src.Length do
             let c = src[pos]
 
-            if inHole && brackets.Count = 0 && (c = '}' || c = ':' || c = '"') && not (c = '"' && tokens.Count = 0) then
+            if inHole && brackets.Count = 0 && (c = '}' || c = ':' || c = '"' && not (expectsOperand ())) then
                 finished <- true
             elif Char.IsWhiteSpace c then
                 if c = '\n' then newLine <- true

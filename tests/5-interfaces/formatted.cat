@@ -15,6 +15,11 @@ fn pad<T: Display>(value: T) { print(f"[{value}]") }
 fn main() {
     let score = 10
     var lives = 3
+    // A string can be anywhere in the expression.
+    let missing: ?string = .None
+    print(f"{missing ?? "none"}|{missing ?? "none":>6}|{"a" == "b"}|{!"a".equal(&"b")}")  //> none|  none|false|true
+    print(f"{if "a" != "b" { "x" } else { "y" }}|{1 + "abc".bytes().len()}|{missing ?? "}"}")  //> x|4|}
+
     let text = f"Score: {score}, lives: {lives}"
     lives = 0
     print(text)                                 //> Score: 10, lives: 3
