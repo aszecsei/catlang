@@ -1,0 +1,19 @@
+// A mistake in code that runs during compilation is reported once, and stops nothing else.
+let a: [{ missing }]u8 = [0, 0]                       // error: there is no variable `missing`
+let b: [if false { 3 } else { missing }]u8 = [0, 0]   // error: there is no variable `missing`
+let c: [{
+    let n = missing                                   // error: there is no variable `missing`
+    n
+}]u8 = [0, 0]
+
+@link("a", if: { missing })                           // error: there is no variable `missing`
+extern "C" { fn d() }
+
+fn length() -> usize { missing }                      // error: there is no variable `missing`
+let e: [length()]u8 = [0, 0]
+let f = { missing }                                   // error: there is no variable `missing`
+
+fn main() {
+    let g: [{ missing }]u8 = uninit                   // error: there is no variable `missing`
+    let h: i32 = "text"                               // error: expected i32
+}

@@ -244,6 +244,8 @@ type Evaluator(source: Source, maxSteps: int64) =
         | Read v ->
             match variables.TryGetValue v.Id with
             | true, cell -> cell
+            // Its declaration has a mistake.
+            | _ when v.Type = NeverType -> impossible e.Pos ""
             | _ -> impossible e.Pos $"it uses the local variable `{v.Name}`"
         | Part({ Type = NamedStruct id }, _) when source.Layouts.Unions.Contains id.Id -> impossible e.Pos "it uses a field of an `extern union`"
         | Part(inner, index) ->
@@ -339,6 +341,8 @@ type Evaluator(source: Source, maxSteps: int64) =
         | BoolValue value -> BoolResult value
         | StringValue text -> StringResult text
         | CharValue value -> CharResult value
+        // The checker puts this in the place of code with a mistake, which it has reported.
+        | UnitValue when e.Type = NeverType -> impossible e.Pos ""
         | UnitValue -> UnitResult
         | FromJoin _ when (match e.Type with JoinOf _ -> false | _ -> true) -> this.ReadPlace e
         | Read _ | Constant _ | Follow _ | Element _ | Temporary _ | Part _ | Contents _ ->
