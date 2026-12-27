@@ -49,6 +49,17 @@ fn first<T, U, F: fn(T) -> ?U>(items: []const T, f: F) -> ?U {
     for item in items { if let found = f(item) { return found } }
     return .None
 }
+// An enum shows which function failed, even if both fail in the same way.
+enum RetryError<E> { TooManyTries(E), Cancelled }
+fn retry<R, E, F: fn() -> Result<R, E>>(body: F) -> Result<R, RetryError<E>> {
+    if let .Ok(value) = body() { return .Ok(value) }
+    match body() {
+        case .Ok(value) => .Ok(value)
+        case .Err(error) => .Err(.TooManyTries(error))
+    }
+}
+fn cancelled() -> Result<i32, RetryError<Closed>> { return .Err(.Cancelled) }
+
 fn or_text(value: i32 | Never) -> i32 { value }
 
 fn main() {
@@ -79,6 +90,17 @@ fn main() {
     print(first([1, 2], x => x * 10)!)            //> 10
     print(first(["a", "2"], s => i32.parse(s))!)   //> 2
     print(first(["a", "2"], s => i32.parse(s)? + 1)!)   //> 3
+
+    match retry(cancelled) {
+        case .Ok(_) => print("ok")
+        case .Err(.TooManyTries(.Cancelled)) => print("the closure was cancelled")   //> the closure was cancelled
+        case .Err(.TooManyTries(.TooManyTries(_))) => print("too many tries")
+        case .Err(.Cancelled) => print("cancelled")
+    }
+    match retry(() => 5) {
+        case .Ok(n) => print(n)                   //> 5
+        case .Err(.Cancelled) => print("cancelled")
+    }
 
     // `Never` has no values, so it adds nothing to a join.
     print(or_text(4))                             //> 4

@@ -69,8 +69,15 @@ fn is_first<A, B>(value: A | B) -> bool {
 @shared
 fn replace<A, B>(value: *(A | B), other: A) {
     match *value {
-        case &a: A => { *a = other }
+        case _: A => { *value = other }
         case _: B => {}
+    }
+}
+@shared
+fn add_one<A>(value: *(A | i32)) {
+    match *value {
+        case &n: i32 => { *n += 1 }
+        case _: A => {}
     }
 }
 
@@ -203,6 +210,18 @@ fn main() {
     var changing: i32 | string = 1
     replace<i32, string>(&changing, 2)
     print(changing as! i32)                       //> 2
+    replace<i32 | string, string>(&changing, 3)
+    print(changing as! i32)                       //> 3
+    var wide: i32 | string | bool = 1
+    replace<i32 | string, bool>(&wide, 4)
+    print(wide as! i32)                           //> 4
+    add_one<string | bool>(&wide)
+    print(wide as! i32)                           //> 5
+    add_one<i32 | string>(&changing)
+    print(changing as! i32)                       //> 4
+    var alone = 1
+    add_one<i32>(&alone)
+    print(alone)                                  //> 2
 
     count_down("x", 2.5, 3)
     //> 3: x 2.5

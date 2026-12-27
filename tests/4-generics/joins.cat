@@ -24,6 +24,18 @@ fn any(x: Bow | Staff | Sword | Hand) -> string {
         case .Right(_) => "right"
     }
 }
+fn pick<A, B>(x: A | B) -> i32 {
+    match x {
+        case _: A => 1
+        case _: B => 2
+    }
+}
+fn pick_last<A, B>(x: A | B) -> i32 {
+    match x {
+        case _: B => 2
+        case _: A => 1
+    }
+}
 fn hold<A, B>(a: A, b: B, first: bool) -> A | B { if first { a } else { b } }
 
 let START: Loadout = Bow { power: 3 }
@@ -58,4 +70,13 @@ fn main() {
     print(hold(1, "a", false) as! string)     //> a
     // With equal type arguments, the join is just that type.
     print(hold(1, 2, false))                  //> 2
+
+    // If type arguments have a type in common, the first arm that matches is used.
+    print(pick<i32, string>("a"))             //> 2
+    print(pick<i32, i32>(5))                  //> 1
+    print(pick_last<i32, i32>(5))             //> 2
+    print(pick<i32 | string, string | bool>("a"))        //> 1
+    print(pick_last<i32 | string, string | bool>("a"))   //> 2
+    print(pick<i32 | string, string | bool>(true))       //> 2
+    print(pick<Never, i32>(5))                //> 2
 }

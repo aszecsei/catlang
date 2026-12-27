@@ -850,7 +850,25 @@ match target {
 
 Arms that cover every variant of the enum cover the enum. `case w: Weapon` also covers it, and holds the whole enum value. If two enums in the join have a variant with the same name, the pattern must include the name of the enum, as in `Weapon.Sword(sharpness)`.
 
+A pattern can also select several of the types, as in `case x: (Sword | Bow)`. The value is then a copy, because a smaller join can be stored in a different way. `&` before the name is therefore a compile error. It is also an error before a name whose type is a type parameter or a [member type](#member-types), because that type can be a join.
+
 Two joins of the same types are the same type, wherever they are written and whatever the order of the types. `A | B` and `B | A` are one type. A type that appears more than once in a join counts once, so `A | A` is the same type as `A`. `Never` has no values and does not count, so `A | Never` is `A` too. Both can happen when the types are type parameters.
+
+In a generic definition, different type parameters count as different types when the compiler decides whether an arm of a `match` can be used. The type arguments can still be the same type, or joins that have a type in common. The first arm that matches is then used, as in every `match`, and it is not an error if this leaves an arm that can never be used:
+
+```
+fn pick<A, B>(x: A | B) -> i32 {
+    match x {
+        case _: A => 1
+        case _: B => 2
+    }
+}
+
+pick<i32, string>("a")  // 2
+pick<i32, i32>(5)       // 1
+```
+
+A join records the type of a value, but not where the value came from. If that matters, use an `enum`, whose variants stay different even if they carry the same type.
 
 A join is compared with other types by its contents. A declared `enum` is not: it is a different type from every other enum, even if the variants are the same.
 
@@ -1395,12 +1413,16 @@ A function value implements only the function type that has exactly its paramete
 A closure gets its type from the place where it is used, so its body is checked against the return type that is needed there, like the body of a named function. If that type is a `Result` or an option, the body can give just the value, even if the type arguments are not known yet. An error type that nothing decides is `Never`, because the closure cannot fail. A closure that always leaves in another way, such as with `panic`, has no result, so a result type that nothing decides is `Never` too:
 
 ```
-fn retry<R, E, F: fn() -> Result<R, E>>(body: F) -> Result<R, E | TooManyTries> { ... }
+enum RetryError<E> { TooManyTries(E), Cancelled }
+
+fn retry<R, E, F: fn() -> Result<R, E>>(body: F) -> Result<R, RetryError<E>> { ... }
 
 retry(() => load(path)?)  // E is the error type of load
-retry(() => 5)            // E is Never, so the result is a Result<i32, TooManyTries>
+retry(() => 5)            // E is Never, so the only possible error is Cancelled
 retry(() => { panic("not written yet") })  // R and E are Never
 ```
+
+`retry` adds an error of its own to the errors of the closure. With the enum, a caller can tell them apart even if the closure calls `retry` too. A [type join](#type-joins) such as `E | Cancelled` is simpler, but it cannot show whether `retry` or the closure was cancelled.
 
 The compiler provides the implementations of function types (see [Implementations Without a Declaration](#implementations-without-a-declaration)).
 
@@ -2840,6 +2862,12 @@ Angle brackets are the most familiar notation for generics, but they are also co
 ### Joins convert automatically
 
 A conversion to a larger join cannot lose information, so it is automatic, as it is for numbers. This lets a function call others that fail in different ways and combine their errors without conversion code. There are two costs. Joins are compared by their contents, while declared enums are compared by name. Converting a smaller join to a larger one can also take a small amount of work at runtime, because the stored variant can have a different number in the larger join.
+
+### Joins of equal type parameters
+
+`A | A` is `A`, so a generic function cannot always tell which of its type parameters a value belongs to. A join that kept them apart would need a name or a position for each type, and would then be an enum. The order of the types could matter, and an `A` could not convert to `A | A` automatically, because either place would fit.
+
+An arm that the type arguments make useless is not an error, because a generic definition is checked once, without knowing them. A requirement that two type parameters have no type in common would have to be repeated by every generic function that calls such a function. It would also forbid harmless uses, such as a closure that fails with the same type as the function that runs it.
 
 ### Variants written with their type
 

@@ -3245,6 +3245,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | Some missing -> fail written.Pos $"{typeName subject.Type} does not include {typeName missing}"
                 | None -> ()
 
+                match t with
+                // A smaller join has a layout of its own, so a pointer to it would point to a copy.
+                | Parameter _ | MemberOf _ when byRef && isPlace subject ->
+                    fail pos $"{typeName t} can be a join, and the value is then a copy, so `&` in the pattern has nothing to point to"
+                | _ -> ()
+
                 let holds = typed (HoldsType(subject, t)) BoolType pos
                 let _, bindings, _ = this.Pattern (typed (FromJoin subject) t pos) { pattern with Kind = NamePattern(byRef, name, None) }
 

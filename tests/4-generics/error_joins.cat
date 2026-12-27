@@ -6,6 +6,27 @@ enum Two { Same }
 
 fn take(x: A | B) {}
 
+interface Holder { type Item }
+fn change<T, U>(x: *(T | U), other: T) {
+    match *x {
+        case &t: T => { *t = other }   // error: T can be a join
+        case _: U => {}
+    }
+}
+fn change_item<H: Holder>(x: *(H.Item | A), other: H.Item) {
+    match *x {
+        case &item: H.Item => { *item = other }   // error: can be a join
+        case _: A => {}
+    }
+}
+fn twice<T, U>(x: T | U) -> i32 {
+    match x {
+        case _: T => 1
+        case _: T => 2         // error: can never be used
+        case _: U => 3
+    }
+}
+
 fn main() {
     let x: A | B | C = A { x: 1 }
     take(x)                    // error: expected A | B, but this is A | B | C
@@ -30,5 +51,10 @@ fn main() {
     let z: One | Two = .Same   // error: several types
     let w: A = x               // error: Write `as! A`
     let v = x as! i32          // error: cannot be cast to i32
+    var changing = x
+    match changing {
+        case &both: (A | B) => {}   // error: this value is a copy
+        case _: C => {}
+    }
     match 5 { case n: i32 => {} }  // error: is for a join of types
 }
