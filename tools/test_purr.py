@@ -9,7 +9,8 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from lsp_client import CATC_WITH_PURR, ROOT, Client
+
 PURR = ROOT / "purr/bin/Release/net10.0/purr.dll"
 SUFFIX = ".exe" if os.name == "nt" else ""
 MAIN = 'import std.{print}\nfn main() { print("meow") }\n'
@@ -453,6 +454,72 @@ fn adds() { assert(total() == 4321, "total") }
     check("files outside the repository", (code, "cannot use a folder outside of it" in err), (1, True))
 
 
+def test_editor(folder):
+    """`catc lsp` asks `purr` for the packages of a file."""
+    noise = Repository(folder / "noise")
+    commit = noise.commit({"catlang.toml": 'name = "noise"\ndependencies = [{ path = "waves" }]\n',
+                           "src/index.cat": "import waves\nfn hiss() -> i32 { waves.height() }\n",
+                           "waves/catlang.toml": 'name = "waves"\n', "waves/src/index.cat": "fn height() -> i32 { 3 }\n"})
+    write(folder, {
+        "work/game/catlang.toml": 'name = "game"\ndependencies = [{ path = "../physics", as = "motion" }]\ntest_dependencies = [{ path = "../helper" }]\n',
+        "work/game/src/main.cat": "import motion\nimport waves\nfn main() { let _ = motion.fall(waves.first()) }\n",
+        "work/game/src/waves.cat": "fn first() -> i32 { 1 }\n",
+        "work/game/tests/a.cat": "import game.waves.{first}\nimport helper\n@test\nfn works() { helper.same(first(), 1) }\n",
+        "work/helper/catlang.toml": 'name = "helper"\n',
+        "work/helper/src/index.cat": 'fn same(a: i32, b: i32) { assert(a == b, "same") }\n',
+        "work/physics/catlang.toml": 'name = "physics"\n',
+        # `index` is the module of the library itself, and it has no tests folder.
+        "work/physics/src/index.cat": "import inner\n/// Falls.\nfn fall(n: i32) -> i32 { inner.twice(n) }\n",
+        "work/physics/src/inner.cat": "fn twice(n: i32) -> i32 { n * 2 }\n",
+    })
+    work = folder / "work"
+    game, physics = work / "game", work / "physics"
+    main, tests, manifest = game / "src/main.cat", game / "tests/a.cat", game / "catlang.toml"
+    client = Client(work, compiler=CATC_WITH_PURR, environment={**os.environ, "PURR_DOWNLOADS": str(folder / "downloads")})
+    for path in (main, tests, physics / "src/index.cat", physics / "src/inner.cat"):
+        client.open(path)
+        check(f"no mistakes in {path.name}", client.mistakes(path), [])
+    check("hover over a dependency", "Falls." in (client.hover(main, (2, 28)) or ""), True)
+    check("completion", "motion" in client.offers(main, (2, 26)), True)
+
+    client.open(game / "src/waves.cat")
+    found = client.about("references", game / "src/waves.cat", (0, 3))
+    check("references in the tests", sorted({use["uri"].rsplit("/", 1)[1] for use in found}), ["a.cat", "main.cat", "waves.cat"])
+    check("nothing is written", (game / "catlang.lock").exists() or (game / "build").exists(), False)
+
+    def saved(path, text):
+        path.write_text(text, encoding="utf-8")
+        client.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": path.as_uri(), "type": 2}]})
+        client.about("semanticTokens/full", main)
+
+    text = manifest.read_text(encoding="utf-8")
+    messages = lambda path: [d["message"] for d in client.diagnostics.get(path.as_uri(), [])]
+    saved(manifest, text.replace("motion", "movement"))
+    check("a name that changed", (["there is no module `motion`" in m for m in messages(main)][:1], messages(manifest)), ([True], []))
+    saved(manifest, text + "nmae = 3\n")
+    check("a mistake in the manifest", ([m[:33] for m in messages(manifest)], client.diagnostics[manifest.as_uri()][0]["range"]["start"]),
+          (["a package has no setting `nmae`. "], {"line": 3, "character": 0}))
+    saved(manifest, text)
+    check("the mistake is gone", (messages(main), messages(manifest)), ([], []))
+
+    # A dependency that is not downloaded yet.
+    write(game, {"src/main.cat": "import motion\nimport noise\nimport waves\nfn main() { let _ = motion.fall(waves.first() + noise.hiss()) }\n"})
+    client.change(main, main.read_text(encoding="utf-8"))
+    saved(manifest, text.replace("dependencies = [", f'dependencies = [{{ git = "{noise.address}" }}, ', 1))
+    check("a missing download", ["`purr build` downloads it" in m for m in messages(manifest)], [True])
+    check("it is still missing", (folder / "downloads").exists(), False)
+    code, _, err = purr(game, "build", PURR_DOWNLOADS=str(folder / "downloads"))
+    check("build", (code, f"added noise {commit[:7]}" in err), (0, True))
+    saved(game / "catlang.lock", (game / "catlang.lock").read_text(encoding="utf-8"))
+    check("after the download", (messages(main), messages(manifest)), ([], []))
+    target = client.about("definition", main, (3, 55))
+    downloaded = next(p for p in (folder / "downloads").rglob("src/index.cat") if "hiss" in p.read_text(encoding="utf-8"))
+    check("definition in a download", target and target["uri"].rsplit("/", 3)[1:], [commit, "src", "index.cat"])
+    client.open(downloaded)
+    check("a file in a download", (client.mistakes(downloaded), "height" in (client.hover(downloaded, (1, 28)) or "")), ([], True))
+    client.stop()
+
+
 def test_versions(folder):
     """Packages that need different versions of the same one."""
     downloads = {"PURR_DOWNLOADS": str(folder / "downloads")}
@@ -532,7 +599,7 @@ def test_versions(folder):
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="purr-", ignore_cleanup_errors=True) as temporary:
-        parts = [test_new, test_command_line, test_program, test_tests, test_manifests, test_git, test_versions, test_c_libraries]
+        parts = [test_new, test_command_line, test_program, test_tests, test_manifests, test_git, test_versions, test_c_libraries, test_editor]
         folders = [Path(temporary).resolve() / part.__name__ for part in parts]
         for folder in folders:
             folder.mkdir()

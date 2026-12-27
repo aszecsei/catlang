@@ -1,0 +1,2 @@
+// The library `noise` is only for `physics`, so the program can have a module with this name.
+fn name() -> string { "the module of the program" }

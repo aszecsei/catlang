@@ -182,6 +182,10 @@ def test_install(folder, with_vscode):
         check("the whole path", install.read_windows_path(), (f"%USERPROFILE%\\tools;C:\\cats;{place}", 2))
     (folder / "main.cat").write_text('import std.{print}\nimport math.{Vec2f}\nfn main() { print(Vec2f { x: 1.0, y: 2.0 }.x) }\n', encoding="utf-8")
     check("the installed compiler", catc("run", "main.cat", folder=folder, program=[program]), (0, "1.0\n", ""))
+    purr = [str(place / install.PROGRAMS[1])]
+    check("the installed purr", (catc("new", "cats", folder=folder, program=purr)[0], catc("run", folder=folder / "cats", program=purr)),
+          (0, (0, "Hello from cats\n", "")))
+    contains("the message about purr", out, " and purr 0.")
     check("nothing else is left", [p.name for p in place.parent.iterdir()], ["catlang"])
 
     # Windows does not replace programs that are running.

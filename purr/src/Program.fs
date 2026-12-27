@@ -17,6 +17,7 @@ commands:
   test [part]       run the tests, or only the ones with this text in their name
   update [package]  move all dependencies from Git to their newest commits, or only one of them
   tree              show all dependencies, and which package needs them
+  describe          print what an editor needs to know about the package. It downloads and changes nothing
 
 options for run, build, and test:
   --release         optimize the program, and leave out the checks of debug builds
@@ -85,7 +86,8 @@ let private run (args: string list) =
         match read "run" building rest with
         | { Words = [] } as a -> Commands.run a.Options (defaultArg programArgs [])
         | a -> problem $"`purr run` runs the program of the package. Arguments for the program come after `--`, as in purr run -- {a.Words.Head}"
-    | (("check" | "build" | "tree") as command) :: _ -> problem $"`purr {command}` takes no names. It is for the package around the current folder"
+    | "describe" :: rest when (read "describe" [] rest).Words.IsEmpty -> Commands.describe ()
+    | (("check" | "build" | "tree" | "describe") as command) :: _ -> problem $"`purr {command}` takes no names. It is for the package around the current folder"
     | _ -> problem usage
 
 [<EntryPoint>]

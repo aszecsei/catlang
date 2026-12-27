@@ -348,18 +348,23 @@ let private resolveWith folder (update: Update) isLocked =
     let entries = entriesOf build chosen
     let changed = changes recorded entries chosen
 
-    if not (Lock.isCurrent folder entries) then
+    if mayDownload && not (Lock.isCurrent folder entries) then
         if isLocked then
             let list = changed |> List.map (fun change -> "\n" + change) |> String.concat ""
             problem $"{Lock.fileName} does not match the manifests, and `--locked` does not allow to change it{list}"
 
         Lock.write folder entries
 
-    for change in changed do eprintfn $"{change}"
+    if mayDownload then for change in changed do eprintfn $"{change}"
     build, not changed.IsEmpty
 
 /// Finds the packages for the one in a folder. New ones are recorded, unless `isLocked`.
 let resolve isLocked (folder: string) : Build = fst (resolveWith folder Nothing isLocked)
+
+/// Finds the packages without downloading or recording anything.
+let resolveOffline (folder: string) : Build =
+    mayDownload <- false
+    fst (resolveWith folder Nothing false)
 
 /// Moves all dependencies to their newest commits, or only the ones with a name. The result is whether something changed.
 let update (folder: string) (name: string option) : bool =

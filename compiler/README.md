@@ -96,6 +96,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Checker.fs` | the syntax tree to the checked program |
 | `EmitC.fs` | the checked program to C. A `@shared` function becomes one C function, which finds sizes, offsets, and functions in a table for each combination of type arguments |
 | `Analysis.fs` | checks a program without building it, for the command line and for editors |
+| `Packages.fs` | reads the libraries that `purr` describes, and asks `purr` about the package of a file, for editors |
 | `Cursor.fs` | finds out where the cursor is in a text that somebody is still writing |
 | `References.fs` | finds the uses of a name in several programs, and changes them |
 | `Server.fs` | the language server |
@@ -112,13 +113,15 @@ They are listed in the order in which they are compiled, so each one uses only t
 
 `editors/vscode` is an extension for VS Code that uses it. `tools/install.py` installs it, and `tools/dev.py code` opens VS Code with the one in this repository instead. It needs Node.js once, for the library that connects them.
 
-The extension from the repository runs a copy of the compiler that was built there, and the installed one runs a copy of the installed compiler. Windows locks the files of a running program, so without the copy an open editor would prevent a new build. The command "CatLang: Restart the Language Server" then uses the new one. The setting `catlang.compiler` selects another compiler, and `catlang.arguments` gives options such as `--lib` and `--platform` to `catc lsp`.
+The extension from the repository runs a copy of the compiler that was built there together with `purr`, in `purr/bin`, and the installed one runs a copy of the installed compiler. Windows locks the files of a running program, so without the copy an open editor would prevent a new build. The command "CatLang: Restart the Language Server" then uses the new one. The setting `catlang.compiler` selects another compiler, and `catlang.arguments` gives options such as `--lib` and `--platform` to `catc lsp`.
 
 An editor opens files, and the server finds the program that a file belongs to:
 
 - A folder with one function `main` directly in it is a program of all the modules in it.
 - If a folder has several, each file with a `main` is a program of its own.
 - Without a `main`, the modules in a folder are a library with the name of the folder.
+
+In a package, the manifest decides instead. The server runs `purr describe` from the folder of the compiler, and asks again when `catlang.toml` or `catlang.lock` changes. After a problem, such as a missing download, it also asks again when at least 5 seconds have passed. A file of a dependency belongs to the open program that uses it.
 
 A file with a mistake in the syntax or in an import still has symbols, but no other mistakes, because most of them would only be consequences.
 

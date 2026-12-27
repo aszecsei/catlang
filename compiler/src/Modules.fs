@@ -1362,13 +1362,43 @@ type Target =
     /// A program of the tests in a file or a folder, and of the ones in all modules of a library.
     | TestsAt of path: string * library: string option
 
+/// Gives a library another name if the program has a module with this name, and imports the library under another one or not
+/// at all. Otherwise their modules would have the same paths. If the program imports both under one name, that is a mistake,
+/// which `CheckLibraries` finds.
+let private separate (folder: string) (given: Libraries) : Libraries =
+    match given.OfProgram with
+    | None -> given
+    | Some ofProgram ->
+        let modules =
+            if Directory.Exists folder then
+                Directory.GetFileSystemEntries folder |> Seq.map (fun path -> (Path.GetFileName path).Split('.')[0]) |> set
+            else
+                Set.empty
+
+        let names = given.All |> List.map _.Name |> set
+
+        let renamed =
+            names
+            |> Set.filter (fun name -> modules.Contains name && ofProgram.TryFind name <> Some name)
+            |> Seq.map (fun name ->
+                name, Seq.initInfinite (fun i -> $"{name}_{i + 2}") |> Seq.find (fun other -> not (names.Contains other || modules.Contains other)))
+            |> Map.ofSeq
+
+        let rename name = renamed.TryFind name |> Option.defaultValue name
+
+        { All = given.All |> List.map (fun l -> { l with Name = rename l.Name; Imports = l.Imports |> Option.map (Map.map (fun _ -> rename)) })
+          OfProgram = Some(ofProgram |> Map.map (fun _ -> rename)) }
+
 /// Loads a program or a library, as far as that is possible, and gives its mistakes.
 let loadAll (symbols: Recorder) (coreItems: Item list) (platform: string) (target: Target) (given: Libraries) (readFile: string -> string) =
     let path = match target with ProgramAt path | LibraryAt path | TestsAt(path, _) -> path
     let isFolder = Directory.Exists path
-    let folder = if isFolder then path else Path.GetDirectoryName(Path.GetFullPath path)
+    // A package without tests of its own does not have the folder for them.
+    let isMissing = match target with TestsAt _ -> not isFolder && not (File.Exists path) | _ -> false
+    let folder = if isFolder || isMissing then path else Path.GetDirectoryName(Path.GetFullPath path)
     let own = match target with ProgramAt _ | TestsAt _ -> None | LibraryAt _ -> Some(Path.GetFileName(Path.TrimEndingDirectorySeparator folder))
     let program = { Folder = folder; Library = own }
+    let given = if own.IsNone then separate folder given else given
     let libraries = (own |> Option.map (fun name -> name, folder) |> Option.toList) @ (given.All |> List.map (fun l -> l.Name, l.Folder))
 
     for item in coreItems do
@@ -1403,7 +1433,7 @@ let loadAll (symbols: Recorder) (coreItems: Item list) (platform: string) (targe
 
     if isFolder then
         loader.LoadFolder program []
-    else
+    elif not isMissing then
         let name = Path.GetFileNameWithoutExtension path
         loader.LoadFile program [ moduleName platform name |> Option.defaultValue name ] path |> ignore
 

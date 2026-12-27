@@ -186,3 +186,7 @@ let tree isLocked =
         List.iter (show 1) ofTests
 
     0
+
+let describe () =
+    printfn $"{Compiler.describe (resolveOffline (findPackage (Directory.GetCurrentDirectory())))}"
+    0

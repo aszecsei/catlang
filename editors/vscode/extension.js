@@ -1,4 +1,5 @@
-// Starts `catc lsp`, the language server that is a part of the compiler, and connects VS Code to it.
+// Starts `catc lsp`, the language server that is a part of the compiler, and connects VS Code to it. The server asks `purr`,
+// which is next to it, for the packages.
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -22,7 +23,7 @@ function findInstalled() {
 async function findCompiler(context) {
   const chosen = vscode.workspace.getConfiguration("catlang").get("compiler");
   if (chosen) return chosen;
-  const built = context.asAbsolutePath("../../compiler/bin/Release/net10.0/catc.dll");
+  const built = context.asAbsolutePath("../../purr/bin/Release/net10.0/catc.dll");
   const found = fs.existsSync(built) ? built : findInstalled();
   // Something else called `catc` does not have these files beside it.
   if (!found || !fs.existsSync(path.join(path.dirname(found), "catc.dll"))) return "catc";
@@ -37,7 +38,7 @@ async function start(context) {
   const args = ["lsp", ...vscode.workspace.getConfiguration("catlang").get("arguments")];
   const server = compiler.endsWith(".dll") ? { command: "dotnet", args: [compiler, ...args] } : { command: compiler, args };
   const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  const watcher = vscode.workspace.createFileSystemWatcher("**/*.cat");
+  const watcher = vscode.workspace.createFileSystemWatcher("**/{*.cat,catlang.toml,catlang.lock}");
   const started = new LanguageClient("catlang", "CatLang", { ...server, options: { cwd: folder } }, {
     documentSelector: [{ scheme: "file", language: "catlang" }],
     synchronize: { fileEvents: watcher },

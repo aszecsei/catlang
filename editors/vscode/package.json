@@ -2,7 +2,7 @@
   "name": "catlang",
   "displayName": "CatLang",
   "description": "Syntax highlighting, mistakes, symbols, completion, references, and new names for CatLang",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "publisher": "catlang",
   "private": true,
   "engines": {
@@ -55,7 +55,7 @@
           },
           "default": [],
           "scope": "machine-overridable",
-          "markdownDescription": "Options for `catc lsp`, such as `[\"--lib\", \"physics=path/to/physics\"]` or `[\"--platform\", \"linux\"]`. Paths start at the first folder that is open."
+          "markdownDescription": "Options for `catc lsp`, such as `[\"--platform\", \"linux\"]`, or `[\"--lib\", \"physics=path/to/physics\"]` for a program without a `catlang.toml`. Paths start at the first folder that is open."
         }
       }
     },

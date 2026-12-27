@@ -420,6 +420,36 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
     /// The folder above, and the ones above it, from the inside out.
     let rec above (folder: string) = seq { if not (String.IsNullOrEmpty folder) then yield folder; yield! above (Path.GetDirectoryName folder) }
 
+    // --- Packages ---
+
+    let packages = Packages.Finder()
+    /// What a program of a package can import, and the folder of the package.
+    let ofPackages = Dictionary<Modules.Target, Modules.Libraries * string>()
+    /// The programs of the files that a package uses from other places, such as downloads.
+    let users = Dictionary<string, Modules.Target>(comparer)
+
+    let librariesOf target = match ofPackages.TryGetValue target with | true, (found, _) -> found | _ -> libraries
+
+    /// Whether a file is in a folder or in one below it.
+    let isInside (folder: string) (path: string) = (keyOf path).StartsWith(keyOf folder + string Path.DirectorySeparatorChar)
+
+    /// The program for a file of a package. For its tests, the package is a library, and a library is only checked with them.
+    let targetInPackage (path: string) =
+        match users.TryGetValue path with
+        | true, target when not (folders |> List.exists (fun folder -> isInside folder path)) -> Some target
+        | _ ->
+
+        match packages.Find path with
+        | Packages.Package p ->
+            let choose target found =
+                ofPackages[target] <- (found, p.Folder)
+                Some target
+
+            if isInside p.Source path && sources p.Source |> List.exists hasMain then choose (Modules.ProgramAt p.Source) p.ForProgram
+            elif isInside p.Source path || isInside p.Tests path then choose (Modules.TestsAt(p.Tests, Some p.Id)) p.ForTests
+            else None
+        | _ -> None
+
     /// The program or the library that a file belongs to. A folder with one `main` is a program of all the modules in it, and
     /// each file in a folder with several is a program of its own.
     let targetOf (path: string) =
@@ -427,6 +457,10 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
 
         // Every program contains it.
         if isCore (readFile path) then Modules.LibraryAt(Path.Combine(AppContext.BaseDirectory, "std")) else
+
+        match targetInPackage path with
+        | Some target -> target
+        | None ->
 
         match sources folder |> List.filter hasMain with
         | _ :: _ :: _ -> Modules.ProgramAt path
@@ -454,7 +488,7 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
     // --- Analysis ---
 
     let analyzeWith recorder target =
-        let analysis = analyze recorder options platform target libraries readFile
+        let analysis = analyze recorder options platform target (librariesOf target) readFile
         let core = coreFile platform
         let files = List.toArray (core :: analysis.Files)
         let firsts = files |> Array.map _.Start
@@ -484,6 +518,27 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
     let publish (path: string) (diagnostics: JsonNode seq) =
         let uri = match documents.TryGetValue path with | true, document -> document.Uri | _ -> uriOf path
         notify "textDocument/publishDiagnostics" (object [ "uri", json uri; "diagnostics", array diagnostics ])
+
+    /// The mistakes in the packages of the open files, with the files that contain them.
+    let packageMistakes () : (string * JsonNode) list =
+        [ for path in documents.Keys do match packages.Find path with Packages.Problem(folder, message) -> folder, message | _ -> () ]
+        |> List.distinct
+        |> List.map (fun (folder, message) ->
+            let m = Regex.Match(message, @"(?m)^(.+?):(\d+):(\d+): error: (.*)$")
+
+            let file, line, character, text =
+                if m.Success then m.Groups[1].Value, int m.Groups[2].Value - 1, int m.Groups[3].Value - 1, m.Groups[4].Value
+                else "catlang.toml", 0, 0, message
+
+            let position character = object [ "line", json line; "character", json (character: int) ]
+
+            Path.GetFullPath(Path.Combine(folder, file)),
+            object [
+                "range", object [ "start", position character; "end", position (character + 1) ]
+                "severity", json 1
+                "source", json "purr"
+                "message", json text
+            ])
 
     let publishAll () =
         let found = Dictionary<string, Dictionary<string, JsonNode>>(comparer)
@@ -516,6 +571,10 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
             known.Analysis.Mistakes |> List.iter (add 1)
             known.Analysis.Warnings |> List.iter (add 2)
 
+        for path, diagnostic in packageMistakes () do
+            if not (found.ContainsKey path) then found[path] <- Dictionary()
+            found[path][diagnostic.ToJsonString()] <- diagnostic
+
         for path in Seq.toList shown do
             if not (found.ContainsKey path) then
                 publish path []
@@ -530,10 +589,19 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
         if isOutdated then
             isOutdated <- false
             programs.Clear()
+            ofPackages.Clear()
 
             for target in documents.Keys |> Seq.map targetOf |> Seq.distinct |> Seq.toList do
                 try
-                    programs[target] <- analyzeWith (Recorder(true, false)) target
+                    let known = analyzeWith (Recorder(true, false)) target
+                    programs[target] <- known
+
+                    match ofPackages.TryGetValue target with
+                    | true, (_, folder) ->
+                        for file in known.Analysis.Files do
+                            let path = Path.GetFullPath file.Path
+                            if not (isInside folder path || isInside AppContext.BaseDirectory path) then users[path] <- target
+                    | _ -> ()
                 with e ->
                     eprintfn $"{e}"
 
@@ -821,15 +889,13 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
     let analyzeFor platform target =
         let recorder = Recorder(true, false)
         recorder.FindsUses <- true
-        analyze recorder options platform target libraries readFile
+        analyze recorder options platform target (librariesOf target) readFile
 
     let folderOf target =
         match target with
+        | _ when ofPackages.ContainsKey target -> snd ofPackages[target]
         | Modules.LibraryAt folder -> folder
         | Modules.ProgramAt path | Modules.TestsAt(path, _) -> if Directory.Exists path then path else Path.GetDirectoryName path
-
-    /// Whether a file is in a folder or in one below it.
-    let isInside (folder: string) (path: string) = (keyOf path).StartsWith(keyOf folder + string Path.DirectorySeparatorChar)
 
     /// Finds a name in every program where it can occur. The result is what the programs contain, the place of the name, the
     /// programs with their platforms, the files that belong to the user, and the places where the meaning is unknown.

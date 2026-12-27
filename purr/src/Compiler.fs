@@ -13,8 +13,8 @@ open CatLang.Purr.Processes
 
 let suffix = if OperatingSystem.IsWindows() then ".exe" else ""
 
-/// Writes the file for `--libraries`.
-let private writeLibraries (path: string) (imports: (string * string) list) (packages: Package list) =
+/// What the program and each package can import, in the form for `--libraries`.
+let private describeLibraries (imports: (string * string) list) (packages: Package list) =
     let names (list: (string * string) list) =
         let all = JsonObject()
         for name, id in list do all.Add(name, JsonValue.Create id)
@@ -31,6 +31,10 @@ let private writeLibraries (path: string) (imports: (string * string) list) (pac
     let root = JsonObject()
     root.Add("program", names imports)
     root.Add("libraries", libraries)
+    root
+
+let private writeLibraries (path: string) imports packages =
+    let root = describeLibraries imports packages
     Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
     File.WriteAllText(path, root.ToJsonString(JsonSerializerOptions(WriteIndented = true)))
 
@@ -87,10 +91,30 @@ let private program (build: Build) =
     writeLibraries libraries build.Main.Imports build.Others
     [ build.Main.Manifest.Source; "--libraries"; libraries ]
 
+let private packagesForTests (build: Build) = build.Main :: build.Others @ build.TestOthers
+
+/// Everything that an editor needs to know about a package, for `catc lsp`.
+let describe (build: Build) =
+    let manifest = build.Main.Manifest
+    let root = JsonObject()
+    root.Add("id", JsonValue.Create build.Main.Id)
+    root.Add("source", JsonValue.Create manifest.Source)
+    root.Add("tests", JsonValue.Create(defaultArg manifest.Tests (Path.Combine(manifest.Folder, "tests"))))
+    root.Add("forProgram", describeLibraries build.Main.Imports build.Others)
+    root.Add("forTests", describeLibraries build.TestImports (packagesForTests build))
+    // The answer depends on these. Downloads never change.
+    let files = JsonArray()
+
+    for p in packagesForTests build do
+        if p.Origin = LocalFolder then files.Add(JsonValue.Create(Path.Combine(p.Manifest.Folder, Manifest.fileName)))
+
+    root.Add("files", files)
+    root.ToJsonString()
+
 /// The arguments for the tests of a package. For them, the package is a library.
 let private tests (build: Build) =
     let libraries = Path.Combine(buildFolder build, "test_libraries.json")
-    writeLibraries libraries build.TestImports (build.Main :: build.Others @ build.TestOthers)
+    writeLibraries libraries build.TestImports (packagesForTests build)
 
     let folder =
         build.Main.Manifest.Tests |> Option.defaultWith (fun () ->

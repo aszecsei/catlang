@@ -2,7 +2,7 @@
 
 `purr` is the project and package tool of CatLang. It downloads the packages that a program depends on, compiles C libraries, runs tests, and calls the compiler `catc` with everything that it needs. The [specification](spec.md) defines the language itself.
 
-This document is a draft, and every part of it can still change. The connection to the editor and the installation with `tools/install.py` are still missing. Until then, `python tools/dev.py purr` in the repository of CatLang starts `purr`
+This document is a draft, and every part of it can still change.
 
 ## A First Package
 
@@ -292,6 +292,7 @@ Test dependencies follow the same rules for versions as other dependencies, and 
 | `purr test [name]` | runs the tests |
 | `purr update [package]` | moves dependencies to newer commits |
 | `purr tree` | shows all dependencies, and who needs them |
+| `purr describe` | prints the folders and libraries of the package as JSON, for editors. It downloads and changes nothing |
 
 A command works in every folder inside a package. `purr` looks for the nearest `catlang.toml`, from the current folder upward.
 
@@ -310,7 +311,7 @@ Finished programs are in `build/debug` and `build/release`. The folder `build` a
 
 `catc` knows nothing about manifests, Git, or `catlang.lock`. It gets folders and libraries from `purr`, and can still be used alone.
 
-The language server `catc lsp` asks `purr` which packages the open folder uses, so the editor needs no settings for libraries. It never downloads anything. If a package is missing, it suggests `purr build`.
+The language server `catc lsp` asks `purr` which packages the open folder uses, so the editor needs no settings for libraries. It never downloads anything. If a package is missing, it suggests `purr build`. Mistakes in the manifest and missing packages are shown in `catlang.toml`.
 
 `tools/install.py` installs `purr` together with `catc`.
 

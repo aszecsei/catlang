@@ -5,7 +5,6 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Reflection
-open System.Text.Json
 open System.Text.Json.Nodes
 open System.Text.RegularExpressions
 open CatLang.Syntax
@@ -254,39 +253,11 @@ let private (|LibraryFolder|_|) (text: string) =
 /// Reads the file of `--libraries`, which says what each library can import. Folders are relative to the file.
 let private readLibraries (path: string) : Result<Modules.Libraries, string> =
     try
-        let folder = Path.GetDirectoryName(Path.GetFullPath path)
-        let root = (JsonNode.Parse(File.ReadAllText path)).AsObject()
-
-        let names (node: JsonNode) =
-            if isNull node then Map.empty else node.AsObject() |> Seq.map (fun entry -> entry.Key, entry.Value.GetValue<string>()) |> Map.ofSeq
-
-        let all: Modules.Library list =
-            [ for entry in root["libraries"].AsObject() do
-                  { Name = entry.Key
-                    Folder = Path.GetFullPath(Path.Combine(folder, entry.Value["folder"].GetValue<string>()))
-                    Imports = Some(names entry.Value["imports"]) } ]
-
-        let ofProgram = names root["program"]
-        let known = all |> List.map _.Name |> set
-        let used = ofProgram :: (all |> List.map (fun l -> defaultArg l.Imports Map.empty))
-
-        let mistake =
-            [ for l in all do
-                  if l.Name = "std" || l.Name = "math" then $"`{l.Name}` is the name of a library of the compiler"
-                  if not (Directory.Exists l.Folder) then $"there is no folder {l.Folder} for the library {l.Name}"
-              for imports in used do
-                  for KeyValue(name, library) in imports do
-                      if name = "std" then "`std` cannot be another library"
-                      if not (known.Contains library) then $"there is no library {library}" ]
-            |> List.tryHead
-
-        match mistake with
-        | Some mistake -> Error $"{path}: {mistake}"
-        | None -> Ok { All = all; OfProgram = Some ofProgram }
+        Packages.librariesFrom (Path.GetDirectoryName(Path.GetFullPath path)) (JsonNode.Parse(File.ReadAllText path))
+        |> Result.mapError (fun mistake -> $"{path}: {mistake}")
     with
     | :? IOException | :? UnauthorizedAccessException as e -> Error e.Message
-    | :? JsonException | :? InvalidOperationException | :? NullReferenceException | :? FormatException ->
-        Error $"{path} does not describe libraries in the way that compiler/README.md shows"
+    | e when Packages.isWrongForm e -> Error $"{path} does not describe libraries in the way that compiler/README.md shows"
 
 /// What the command line says after the command.
 type private Arguments =

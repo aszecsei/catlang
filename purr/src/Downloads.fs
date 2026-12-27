@@ -107,6 +107,11 @@ let private exclusively (name: string) (action: unit -> 'a) : 'a =
     use _ = opened ()
     action ()
 
+/// `purr describe` changes nothing, so it cannot use the network. The text says what is missing.
+let mutable mayDownload = true
+
+let private missing (what: string) : 'a = problem $"{what}. `purr build` downloads it"
+
 /// The repositories that are already up to date.
 let private fetched = HashSet<string>()
 
@@ -150,6 +155,8 @@ let private getCommit (address: string) (id: string) =
 
 /// The newest commit of a version, or of the default branch. It is missing if the repository has no such version.
 let find (address: string) (version: Version option) : string option =
+    if not mayDownload then missing $"the version of {address} is not recorded yet"
+
     exclusively (folderName address) (fun () ->
         match version with
         | Some(Commit id) when isFullCommit id -> Some id
@@ -169,6 +176,8 @@ let checkout (address: string) (commit: string) : string =
     let folder = Path.Combine(home, "packages", name, commit)
 
     if not (Directory.Exists folder) then
+        if not mayDownload then missing $"{address} is not downloaded yet"
+
         exclusively name (fun () ->
             if not (Directory.Exists folder) then
                 let copy = getCommit address commit

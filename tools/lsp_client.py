@@ -7,6 +7,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CATC = ROOT / "compiler/bin/Release/net10.0/catc.dll"
+# The same compiler, with `purr` next to it.
+CATC_WITH_PURR = ROOT / "purr/bin/Release/net10.0/catc.dll"
 
 
 class Client:
@@ -15,11 +17,11 @@ class Client:
     # An answer that takes longer is a failure.
     SECONDS = 30
 
-    def __init__(self, folder, *options, compiler=CATC):
+    def __init__(self, folder, *options, compiler=CATC, environment=None):
         # The server would wait if nobody read its log from a pipe.
         self.log = tempfile.TemporaryFile()
         self.process = subprocess.Popen(["dotnet", str(compiler), "lsp", *options], stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=self.log)
+                                        stdout=subprocess.PIPE, stderr=self.log, env=environment)
         self.count, self.versions, self.diagnostics, self.messages, self.progress = 0, {}, {}, [], []
         self.legend = self.request("initialize", {
             "processId": None, "rootUri": folder.as_uri(),

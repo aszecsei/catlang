@@ -1,7 +1,7 @@
-"""Install `catc`, and the extension for VS Code if VS Code is there.
+"""Install `catc` and `purr`, and the extension for VS Code if VS Code is there.
 
-This builds the compiler from this repository, and copies it with `std` and `math` to a folder of its own. Run it again to
-replace the installed compiler with the current state of the repository.
+This builds both programs from this repository, and copies them with `std` and `math` to a folder of its own. Run it again to
+replace the installed programs with the current state of the repository.
 
 Usage: python tools/install.py [--yes] [--no-vscode] [--to FOLDER]
        python tools/install.py --remove [--yes] [--to FOLDER]
@@ -22,7 +22,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 IS_WINDOWS = os.name == "nt"
-PROGRAM = "catc.exe" if IS_WINDOWS else "catc"
+PROGRAMS = ["catc.exe", "purr.exe"] if IS_WINDOWS else ["catc", "purr"]
+PROGRAM = PROGRAMS[0]
 EXTENSION = "catlang.catlang"
 
 # The key of the registry that contains the path of the user, and the folder for links to programs on other systems. The
@@ -85,8 +86,12 @@ def write_windows_path(text, kind):
 def is_on_path(folder):
     if IS_WINDOWS:
         return any(part and is_same(part, folder) for part in read_windows_path()[0].split(";"))
-    link = LINKS / PROGRAM
-    return link.is_symlink() and link.resolve() == (folder / PROGRAM).resolve()
+    return all(is_link_to(folder, name) for name in PROGRAMS)
+
+
+def is_link_to(folder, name):
+    link = LINKS / name
+    return link.is_symlink() and link.resolve() == (folder / name).resolve()
 
 
 def add_to_path(folder):
@@ -94,11 +99,14 @@ def add_to_path(folder):
         text, kind = read_windows_path()
         write_windows_path(f"{text.rstrip(';')};{folder}" if text.strip(";") else str(folder), kind)
         return
-    link = LINKS / PROGRAM
-    if link.exists() or link.is_symlink():
-        raise Problem(f"{link} exists already, and is not a link to this compiler")
+    # An older installation has only the link to `catc`.
+    missing = [name for name in PROGRAMS if not is_link_to(folder, name)]
+    for name in missing:
+        if (LINKS / name).exists() or (LINKS / name).is_symlink():
+            raise Problem(f"{LINKS / name} exists already, and is not a link to this compiler")
     LINKS.mkdir(parents=True, exist_ok=True)
-    link.symlink_to(folder / PROGRAM)
+    for name in missing:
+        (LINKS / name).symlink_to(folder / name)
 
 
 def remove_from_path(folder):
@@ -106,7 +114,9 @@ def remove_from_path(folder):
         text, kind = read_windows_path()
         write_windows_path(";".join(part for part in text.split(";") if not (part and is_same(part, folder))), kind)
     else:
-        (LINKS / PROGRAM).unlink()
+        for name in PROGRAMS:
+            if is_link_to(folder, name):
+                (LINKS / name).unlink()
 
 
 # --- The compiler ---
@@ -136,9 +146,9 @@ def install_compiler(folder):
     # Beside the final folder, so that it only needs another name at the end. A build that fails changes nothing.
     with tempfile.TemporaryDirectory(prefix=folder.name + ".new-", dir=folder.parent) as temporary:
         new = Path(temporary) / "catlang"
-        run("building the compiler", "dotnet", "publish", ROOT / "compiler/catc.fsproj", "-c", "Release", "--use-current-runtime",
+        run("building the compiler", "dotnet", "publish", ROOT / "purr/purr.fsproj", "-c", "Release", "--use-current-runtime",
             "--no-self-contained", "-p:PublishReadyToRun=true", "--artifacts-path", Path(temporary) / "build", "-o", new)
-        version = run("starting the compiler", str(new / PROGRAM), "--version").strip()
+        version = " and ".join(run(f"starting `{name}`", str(new / name), "--version").strip() for name in PROGRAMS)
         old = move_away(folder) if folder.exists() else None
         try:
             new.rename(folder)
@@ -183,21 +193,22 @@ def ask(question, is_yes):
 
 def install(folder, is_yes, with_vscode):
     check_folder(folder)
-    print("Building the compiler...", flush=True)
+    print("Building `catc` and `purr`...", flush=True)
     print(f"Installed {install_compiler(folder)} in {folder}")
 
     place = "your PATH" if IS_WINDOWS else str(LINKS)
     if not is_on_path(folder):
-        if ask(f"Add `catc` to {place}?", is_yes):
+        if ask(f"Add `catc` and `purr` to {place}?", is_yes):
             add_to_path(folder)
-            print(f"Added it to {place}. Open a new terminal to use it")
+            print(f"Added them to {place}. Open a new terminal to use them")
         else:
-            print(f"Without this, start {folder / PROGRAM}, and give this path to the setting `catlang.compiler` in VS Code")
+            print(f"Without this, start the programs in {folder}, and give the path of `catc` to the setting `catlang.compiler` in VS Code")
     if not IS_WINDOWS and not any(part and is_same(part, LINKS) for part in os.environ["PATH"].split(os.pathsep)):
         print(f"{LINKS} is not on your PATH. Add it in the settings of your shell")
-    other = shutil.which("catc")
-    if other and Path(other).resolve() != (folder / PROGRAM).resolve():
-        print(f"There is another `catc` in {other}, which can come first")
+    for name in PROGRAMS:
+        other = shutil.which(name)
+        if other and Path(other).resolve() != (folder / name).resolve():
+            print(f"There is another `{Path(name).stem}` in {other}, which can come first")
 
     problem = None
     if with_vscode and shutil.which("code"):
@@ -225,9 +236,10 @@ def remove(folder, is_yes, with_vscode):
     if folder.exists():
         shutil.rmtree(move_away(folder))
         print(f"Deleted {folder}")
-    if is_on_path(folder):
+    # An older installation has only the link to `catc`.
+    if is_on_path(folder) or (not IS_WINDOWS and any(is_link_to(folder, name) for name in PROGRAMS)):
         remove_from_path(folder)
-        print("Took `catc` off the path")
+        print("Took `catc` and `purr` off the path")
     if with_vscode and shutil.which("code"):
         remove_extension()
 
