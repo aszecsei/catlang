@@ -269,8 +269,10 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
         definitions.Append($"struct {name} {{ {body} }}{alignment};\n") |> ignore
 
-    /// Memory that computed values refer to, and that belongs to no global variable.
-    let constants = StringBuilder()
+    /// Memory that computed values refer to, and that belongs to no global variable: its name, its type, and the rest of its declaration.
+    let constants = List<string * string * string>()
+    /// The ones that the program can change, because a pointer without `const` leads there.
+    let changing = HashSet<string>()
     let constantNames = Dictionary<Cell[], string>(HashIdentity.Reference)
     let singleNames = Dictionary<Cell, string>(HashIdentity.Reference)
 
@@ -334,20 +336,28 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             let contents = if List.exists hasValue types then $", .as.v{i} = {{ {parts types cells} }}" else ""
             $"{{ .tag = {i}{contents} }}"
         | PointerResult cell, _ when not (isNull cell.CText) -> cString cell.CText
-        | PointerResult cell, PointerTo(t, _) ->
+        | PointerResult cell, PointerTo(t, isConst) ->
+            let named name =
+                if not isConst then changing.Add name |> ignore
+                $"&{name}"
+
             match findInGlobals (fun _ other path -> if obj.ReferenceEquals(other, cell) then Some path else None) with
             | Some path -> $"&{path}"
             | None ->
                 match singleNames.TryGetValue cell with
-                | true, name -> $"&{name}"
+                | true, name -> named name
                 | _ ->
                     let name = $"constant{constantNames.Count + singleNames.Count + 1}"
                     singleNames.Add(cell, name)
                     let content = if hasValue t then initializer t cell.Value else "0"
                     let c = if hasValue t then cType t else "char"
-                    constants.Append($"static {c} {name} = {content};\n") |> ignore
-                    $"&{name}"
-        | SliceResult(cells, start, length), SliceOf(t, _) ->
+                    constants.Add((name, c, $"{name} = {content};\n"))
+                    named name
+        | SliceResult(cells, start, length), SliceOf(t, isConst) ->
+            let from name =
+                if not isConst then changing.Add name |> ignore
+                $"{name} + {start}"
+
             let isElements t (cell: Cell) path =
                 match cell.Value, t with
                 | Parts other, ArrayOf _ when obj.ReferenceEquals(other, cells) -> Some $"{path}.e"
@@ -360,18 +370,19 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                     | Some path -> $"{path} + {start}"
                     | None ->
                         match constantNames.TryGetValue cells with
-                        | true, name -> $"{name} + {start}"
+                        | true, name -> from name
                         | _ ->
                             let name = $"constant{constantNames.Count + singleNames.Count + 1}"
                             constantNames.Add(cells, name)
                             let content = elements t cells
-                            constants.Append($"static {cType t} {name}[{cells.Length}] = {{ {content} }};\n") |> ignore
-                            $"{name} + {start}"
+                            constants.Add((name, cType t, $"{name}[{cells.Length}] = {{ {content} }};\n"))
+                            from name
 
             $"{{ {elementsPath}, {length} }}"
         | DynResult(cell, table), _ ->
-            let t, _ = program.Tables[table]
-            $"{{ (char *){initializer (PointerTo(t, false)) (PointerResult cell)}, table{table} }}"
+            let content, _ = program.Tables[table]
+            let isConst = match withoutConst t with DynOf(_, isConst) -> isConst | _ -> false
+            $"{{ (char *){initializer (PointerTo(content, isConst)) (PointerResult cell)}, table{table} }}"
         | NotSet, OptionalPointer _ -> "0"
         | NotSet, (TupleOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ | ArrayOf _ | SliceOf _ | StringType | DynOf _) -> "{0}"
         | NotSet, _ -> "0"
