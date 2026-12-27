@@ -272,7 +272,7 @@ fn loads_the_first_level() -> Result<(), WaveError> {
 
 `purr test` runs the tests of the package, but not those of its dependencies. `purr test waves` runs only the tests that have `waves` in the name of the test or its module. The names of tests in the `tests` folder start with `tests`, as in `tests.levels.loads_the_first_level`. Those in the source folder start with the module, as in `waves.tests.later_waves_are_larger`.
 
-All tests are compiled into one program, and each test runs in its own process. A test that fails cannot stop the others, and no test sees the global variables that another one changed. A test fails if its process does not end normally. This includes a failure that it returns, a failed check, and a memory leak that a debug build finds.
+All tests are compiled into one program, and each test runs in its own process. A test that fails cannot stop the others, and no test sees the global variables that another one changed. A test fails if its process does not end normally. This includes a failure that it returns, a failed check, and a memory leak that a debug build finds. Functions with [`@setup` and `@teardown`](spec.md#tests) run in the same process, before and after the test.
 
 Tests run at the same time. If they share something, such as a file or a window, `--jobs 1` runs them one after another.
 

@@ -1254,6 +1254,36 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         line $"""{cName "shared" definition.Id definition.Name}(&dictionary{-f.Id}, {result}{values});"""
         if value <> "" then line $"return {value};"
 
+    /// Runs a test between the functions with `@setup` and `@teardown` that apply to it, and puts the exit code in `code`.
+    member private this.Test (frames: TestFrame list) (test: TypedExpr) =
+        /// Runs one of the functions. If it can fail, `failed` writes what happens then.
+        let run (e: TypedExpr) failed =
+            waiting <- []
+            let result = this.Expr e
+
+            if result <> "" then
+                line $"if ({result} != 0) {{"
+
+                nested (fun () ->
+                    line "code = 1;"
+                    failed ())
+
+                line "}"
+
+        match frames with
+        | [] -> run test ignore
+        | frame :: inner ->
+            frame.Setup |> Option.iter (fun (name, e) ->
+                run e (fun () -> line $"fputs(\"`{name}` failed, so the test did not run\\n\", stderr);"))
+
+            line "if (code == 0) {"
+
+            nested (fun () ->
+                this.Test inner test
+                frame.Teardown |> Option.iter (fun (name, e) -> run e (fun () -> line $"fputs(\"`{name}` failed\\n\", stderr);")))
+
+            line "}"
+
     member this.Run() : string =
         for f in program.Functions do
             if f.Body.IsSome || f.Linkage <> OnlyHere then prototypes.Append(prototype f) |> ignore
@@ -1297,17 +1327,16 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                 line "const char *wanted = (const char *)cat_sys_argument(1);"
                 line "if (!wanted) {"
                 nested (fun () ->
-                    for name, _ in tests do line $"puts(\"{name}\");"
+                    for { Name = name } in tests do line $"puts(\"{name}\");"
                     line "return 0;")
                 line "}"
 
-                for name, test in tests do
-                    line $"if (strcmp(wanted, \"{name}\") == 0) {{"
+                for test in tests do
+                    line $"if (strcmp(wanted, \"{test.Name}\") == 0) {{"
 
                     nested (fun () ->
-                        waiting <- []
-                        let result = this.Expr test
-                        line (if result = "" then "int32_t code = 0;" else $"int32_t code = {result};")
+                        line "int32_t code = 0;"
+                        this.Test test.Frames test.Run
                         if not isRelease then line "if (cat_report_leaks() && code == 0) code = 1;"
                         line "return code;")
 

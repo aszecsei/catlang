@@ -105,6 +105,32 @@ fn höhle() {}
     check("a test that leaks", (code, "caves.cat:5: leaked: 1 allocation" in err), (1, True))
     check("a missing test", run("caves.none"), (1, "", "there is no test caves.none\n"))
 
+    # A failure of a function around the test. The first module has a setup that fails, and the second one a teardown.
+    (folder / "around.cat").write_text("""import std.{print}
+@teardown
+fn outside() { print("outside") }
+module first {
+    @setup
+    fn prepare() -> Result<(), string> { .Err("no window") }
+    @teardown
+    fn clean_up() { print("not reached") }
+    @test
+    fn a() { print("not reached") }
+}
+module second {
+    @teardown
+    fn clean_up() -> Result<(), string> { .Err("still in use") }
+    @test
+    fn b() -> Result<(), string> { .Err("too dark") }
+    @test
+    fn c() { print("c") }
+}
+""", encoding="utf-8")
+    run = lambda name: catc("run", "around.cat", "--tests", "--", f"around.{name}", folder=folder)
+    check("a setup that fails", run("first.a"), (1, "outside\n", "no window\n`around.first.prepare` failed, so the test did not run\n"))
+    check("a teardown that fails", run("second.c"), (1, "c\noutside\n", "still in use\n`around.second.clean_up` failed\n"))
+    check("both fail", run("second.b"), (1, "outside\n", "too dark\nstill in use\n`around.second.clean_up` failed\n"))
+
 
 def test_libraries(folder):
     (folder / "main.cat").write_text("fn main() {}\n", encoding="utf-8")

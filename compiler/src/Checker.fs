@@ -442,8 +442,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let cStructs = HashSet<int>()
     /// Every `@link`, with the number of its `extern` block.
     let links = ResizeArray<int * Annotation>()
-    /// The names of the functions with `@test`.
-    let tested = ResizeArray<Name>()
+    /// The names of the functions with `@test`, `@setup`, and `@teardown`, with the annotation.
+    let tested = ResizeArray<string * Name>()
     /// The functions with `@inline` or `@noinline`.
     let mutable annotatedInline = Map.empty<Name, bool>
     /// The functions with `@shared`, and the ones inside them.
@@ -5580,7 +5580,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         for i, a in List.indexed annotations do
             let name = a.Name.Text
 
-            if not (List.contains name [ "inline"; "noinline"; "shared"; "layout"; "align"; "link"; "only"; "test" ]) then
+            if not (List.contains name [ "inline"; "noinline"; "shared"; "layout"; "align"; "link"; "only"; "test"; "setup"; "teardown" ]) then
                 fail a.Name.Pos $"there is no annotation `@{name}`"
 
             if not (List.contains name allowed) then
@@ -5590,7 +5590,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | "link" -> "an `extern` block"
                     // `Modules` handles the ones on declarations.
                     | "only" -> "a declaration of a module"
-                    | "test" -> "a function of a module"
+                    | "test" | "setup" | "teardown" -> "a function of a module"
                     | _ -> "a function"
 
                 fail a.Name.Pos $"`@{name}` is for {place}, not for {what}"
@@ -5604,8 +5604,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ -> ()
 
             match name, a.Args with
-            | ("inline" | "noinline" | "shared" | "test"), [] -> ()
-            | ("inline" | "noinline" | "shared" | "test"), _ -> fail a.Name.Pos $"`@{name}` has no arguments"
+            | ("inline" | "noinline" | "shared" | "test" | "setup" | "teardown"), [] -> ()
+            | ("inline" | "noinline" | "shared" | "test" | "setup" | "teardown"), _ -> fail a.Name.Pos $"`@{name}` has no arguments"
             | "layout", [ "c" ] -> ()
             | "layout", _ -> fail a.Name.Pos "the only layout is `@layout(c)`"
             | "align", [ n ] when (match System.Int64.TryParse n with | true, n -> n > 0L && n <= 65536L && System.Int64.IsPow2 n | _ -> false) -> ()
@@ -5639,14 +5639,22 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.DeclareName isCore (item: Item) =
         match item.Declaration with
         | FunctionItem f ->
-            let tests, others = item.Annotations |> List.partition (fun a -> a.Name.Text = "test")
-            this.Annotations "this declaration" [ "test" ] tests
+            let tests, others = item.Annotations |> List.partition (fun a -> List.contains a.Name.Text [ "test"; "setup"; "teardown" ])
+            this.Annotations "this declaration" [ "test"; "setup"; "teardown" ] tests
             this.FunctionAnnotations f others
 
-            if not tests.IsEmpty then
-                if not f.TypeParams.IsEmpty then fail f.Name.Pos "a test has no type parameters"
-                if not f.Parameters.IsEmpty then fail f.Name.Pos "a test has no parameters"
-                tested.Add f.Name
+            match tests with
+            | [] -> ()
+            | _ :: second :: _ -> fail second.Name.Pos "a function has only one of `@test`, `@setup`, and `@teardown`"
+            | [ { Name = { Text = kind } as annotation } ] ->
+                let what = if kind = "test" then "a test" else $"a function with `@{kind}`"
+                if not f.TypeParams.IsEmpty then fail f.Name.Pos $"{what} has no type parameters"
+                if not f.Parameters.IsEmpty then fail f.Name.Pos $"{what} has no parameters"
+
+                if kind <> "test" && tested |> Seq.exists (fun (other, name) -> other = kind && moduleAt name.Pos = moduleAt f.Name.Pos) then
+                    fail annotation.Pos $"this module already has a function with `@{kind}`"
+
+                tested.Add(kind, f.Name)
         | Struct _ -> this.Annotations "this declaration" [ "layout"; "align" ] item.Annotations
         // `extern "C" fn f() { ... }`
         | Extern(_, [ FunctionMember([], false, ({ Body = Some _ } as f)) ]) -> this.FunctionAnnotations f item.Annotations
@@ -6239,14 +6247,26 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             // Every program checks its tests, also if it does not run them.
             let tests =
                 [ if reported.IsNone then
-                      for name in tested do
+                      for kind, name in tested do
                           match this.FunctionsNamed name.Text |> List.tryFind (fun f -> f.Name.Pos = name.Pos) with
-                          | Some f -> name, startOf f $"the test `{f.Name.Text}`"
+                          | Some f -> kind, name, startOf f (if kind = "test" then $"the test `{f.Name.Text}`" else $"`{f.Name.Text}`")
                           | None -> () ]
+
+            let framesOf (test: Name) =
+                [ for path in List.rev (program.Scopes.Around(moduleAt test.Pos)) do
+                      let find wanted =
+                          tests |> List.tryPick (fun (kind, name, run) ->
+                              if kind = wanted && moduleAt name.Pos = path then Some(Modules.testName name.Text, run) else None)
+
+                      match find "setup", find "teardown" with
+                      | None, None -> ()
+                      | setup, teardown -> { Setup = setup; Teardown = teardown } ]
 
             let testsToRun =
                 program.Tests |> Option.map (fun wanted ->
-                    tests |> List.filter (fun (name, _) -> List.contains name wanted) |> List.map (fun (name, test) -> Modules.testName name.Text, test))
+                    [ for kind, name, run in tests do
+                          if kind = "test" && List.contains name wanted then
+                              { Name = Modules.testName name.Text; Frames = framesOf name; Run = run } ])
 
             let finish start =
                 if errors.Count > 0 then

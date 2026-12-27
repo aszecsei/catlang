@@ -377,10 +377,17 @@ type Instances(rules: Rules) =
 
     /// A program without generic functions, which contains only the functions that it uses.
     /// C can call the functions `forC`, so the program needs them even if nothing else calls them.
-    member this.Program(globals: TypedGlobal list, layouts, forC: int list, libraries: (int * string) list, main, tests: (string * TypedExpr) list option) : Result<TypedProgram, Diagnostic> =
+    member this.Program(globals: TypedGlobal list, layouts, forC: int list, libraries: (int * string) list, main, tests: TypedTest list option) : Result<TypedProgram, Diagnostic> =
         let globals = globals |> List.map (fun g -> { g with Start = this.Expr g.Start })
         let main = this.Expr main
-        let tests = tests |> Option.map (List.map (fun (name, test) -> name, this.Expr test))
+        let expr = Option.map (fun (name: string, e) -> name, this.Expr e)
+
+        let tests =
+            tests |> Option.map (List.map (fun test ->
+                { test with
+                    Frames = test.Frames |> List.map (fun frame -> { Setup = expr frame.Setup; Teardown = expr frame.Teardown })
+                    Run = this.Expr test.Run }))
+
         for id in forC do need id |> ignore
         let result = ResizeArray<TypedFunction>()
         let mutable next = 0

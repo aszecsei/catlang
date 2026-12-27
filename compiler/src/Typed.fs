@@ -536,6 +536,19 @@ type SharedCopy =
 /// A function that is compiled only once, for all its type arguments. Its types contain type parameters.
 type SharedFunction = { Definition: TypedFunction; Copies: SharedCopy list }
 
+/// The functions with `@setup` and `@teardown` of one module, with their names for messages. The value of each is the same as
+/// the one of a test.
+type TestFrame =
+    { Setup: (string * TypedExpr) option
+      Teardown: (string * TypedExpr) option }
+
+type TypedTest =
+    { Name: string
+      /// The ones that apply to the test, from the outside in.
+      Frames: TestFrame list
+      /// Its value is the exit code, or `()`.
+      Run: TypedExpr }
+
 type TypedProgram =
     { Functions: TypedFunction list
       Shared: SharedFunction list
@@ -547,8 +560,8 @@ type TypedProgram =
       Libraries: string list
       /// Runs the program. Its value is the exit code, or `()`.
       Main: TypedExpr
-      /// The tests to run instead, by their names. The value of each is the same as the one of `Main`.
-      Tests: (string * TypedExpr) list option }
+      /// The tests to run instead.
+      Tests: TypedTest list option }
 
 let typed kind t pos : TypedExpr = { Kind = kind; Type = t; Pos = pos }
 

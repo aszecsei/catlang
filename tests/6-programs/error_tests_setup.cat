@@ -1,0 +1,29 @@
+fn main() {}
+
+@setup
+fn with_parameter(x: i32) {}  // error: a function with `@setup` has no parameters
+
+@teardown
+fn generic<T>() {}  // error: a function with `@teardown` has no type parameters
+
+@setup("a")  // error: `@setup` has no arguments
+fn with_argument() {}
+
+@teardown  // error: `@teardown` is for a function of a module, not for this declaration
+struct Cat {}
+
+@setup @test  // error: a function has only one of `@test`, `@setup`, and `@teardown`
+fn both() {}
+
+module tests {
+    @setup
+    fn first() {}
+
+    @setup  // error: this module already has a function with `@setup`
+    fn second() {}
+
+    module inner {
+        @setup
+        fn allowed() {}
+    }
+}

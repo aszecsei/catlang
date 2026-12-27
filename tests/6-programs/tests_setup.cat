@@ -1,0 +1,44 @@
+// options: --tests -- tests_setup.outer.inner.runs
+import std.{print, List}
+
+global var items: List<i32> = uninit
+
+@setup
+fn first() {
+    print("first")  //> first
+    items = List.init()
+    items.push(1)
+}
+
+module outer {
+    module inner {
+        @setup
+        private fn second() -> Result<(), string> { items.push(2) }
+
+        @test
+        fn runs() -> Result<(), string> {
+            items.push(3)
+            print(items[1])  //> 2
+        }
+    }
+
+    @teardown
+    fn after() -> Result<(), string> {
+        print("after")  //> after
+        items.push(4)
+    }
+}
+
+@teardown
+fn last() {
+    print(items.len())  //> 4
+    items.free()
+}
+
+module other {
+    @setup
+    fn not_here() { panic("another module") }
+
+    @test
+    fn passes() {}
+}

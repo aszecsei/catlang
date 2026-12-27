@@ -1699,6 +1699,8 @@ struct Vertex { ... }
 | `@align(n)` | structs | the address of the struct is a multiple of `n` bytes |
 | `@only(if: condition)` | declarations in a module | the declaration exists only if the condition is true (see [Platform-Specific Code](#platform-specific-code)) |
 | `@test` | functions in a module | the function is a test (see [Tests](#tests)) |
+| `@setup` | functions in a module | the function runs before each test of the module |
+| `@teardown` | functions in a module | the function runs after each test of the module |
 | `@link("name")` | `extern` blocks | the functions are in the library with this name (see [The C Interface](#the-c-interface)) |
 | `@link("name", if: condition)` | `extern` blocks | the same, but only if the condition is true |
 
@@ -1728,6 +1730,39 @@ module tests {
 A test has no parameters and no type parameters. Like `main`, it returns either nothing or a `Result<(), E>`, where `E` implements `Display`. It fails if it returns a failure, or if it stops the program. In a debug build, a memory leak is also a failure.
 
 The compiler can make a program that runs tests instead of `main`. Such a program does not need a `main`. In any other program, a test is an ordinary function that nothing calls, so it is checked, but it is [not part of the result](#unused-code).
+
+A function with the annotation `@setup` runs before each test, and one with `@teardown` runs after it:
+
+```
+global var random: Random = uninit
+global var scores: List<i32> = uninit
+
+module tests {
+    @setup
+    fn prepare() {
+        random = Random.from_seed(1)
+        scores = List.init()
+    }
+
+    @teardown
+    fn clean_up() { scores.free() }
+
+    @test
+    fn a_score_is_kept() {
+        scores.push(random.range(1..=6))
+        assert(scores.len() == 1, "there should be one score")
+    }
+}
+```
+
+- They apply to the tests in the same module, and in the modules nested in it. They do not apply to other files.
+- A module has at most one of each. If several modules around a test have them, the outer `@setup` runs first, and the outer `@teardown` last.
+- They follow the same rules as a test for parameters and results. If one returns a failure, the test fails.
+- If a `@setup` fails, the test does not run, and neither does the `@teardown` of the same module. The ones of the modules around it still run.
+- A `@teardown` also runs if the test returns a failure. If a check stops the program, it does not run, as with [deferred statements](#stopping-the-program). It therefore suits memory, but it cannot reliably delete a file.
+- The search for memory leaks comes after the last `@teardown`.
+
+A function has only one of `@test`, `@setup`, and `@teardown`.
 
 The library [`std.testing`](std.md#testing) compares values and shows both if they differ. The tool [`purr`](packages.md#tests) finds and runs the tests of a package.
 
@@ -2651,6 +2686,8 @@ Write the return type of a function that other modules use, particularly if the 
 
 Put the tests of a file in a nested module `tests` in the same file. They can then use the private declarations of the file, while their helper functions and names stay separate from it. Put tests that use a package from outside in its [`tests` folder](packages.md#tests).
 
+Use `@setup` for global variables that every test of a module needs. If only some tests need a value, create it in a helper function that returns it.
+
 ### Loops over large structs
 
 Use `for &e in items` when the elements are large structs, even if the loop only reads them. Without the `&`, each step copies an element.
@@ -2911,6 +2948,8 @@ One question decides whether something is an annotation: does the caller need to
 ### Tests as annotated functions
 
 A test is a function that something outside the program calls, so nothing else about it needs to be new. It can be next to private code, and does not have to be listed anywhere. An annotation fits, because the callers of a function do not need to know that it is a test. The cost is that a mistake in a test stops the compilation of the program, as for any other unused code.
+
+`@setup` exists because a forgotten call of a helper function often goes unnoticed: a global variable that starts as `uninit` can contain anything. `@teardown` frees what `@setup` allocated. A single function that receives the test and calls it could use `defer` for both, but it would be longer in the common case, and could forget the call. The cost is that a test does not show everything that runs before it. This is why they do not apply to other files.
 
 ### No structure-of-arrays layout
 

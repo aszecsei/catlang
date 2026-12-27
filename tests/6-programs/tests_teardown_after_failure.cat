@@ -1,0 +1,21 @@
+// options: --tests -- tests_teardown_after_failure.fails
+import std.{print, List}
+
+global var items: List<i32> = uninit
+
+@setup
+fn prepare() {
+    items = List.init()
+    items.push(1)
+}
+
+@teardown
+fn clean_up() {
+    print("teardown")  //> teardown
+    items.free()
+}
+
+@test
+fn fails() -> Result<(), string> {
+    .Err("too dark")  // fails: too dark
+}

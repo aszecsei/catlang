@@ -1,0 +1,4 @@
+fn main() {}
+
+@setup
+fn number() -> i32 { 1 }  // error: `number` returns i32, but it must return nothing or a Result<(), E>
