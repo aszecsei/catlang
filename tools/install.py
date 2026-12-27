@@ -163,13 +163,21 @@ def install_compiler(folder):
 
 # --- VS Code ---
 
-def install_extension():
+def package_extension(package):
+    """Makes the file that VS Code installs."""
     with tempfile.TemporaryDirectory(prefix="catlang-extension-") as temporary:
-        source, package = Path(temporary) / "extension", Path(temporary) / "catlang.vsix"
+        source = Path(temporary) / "extension"
         shutil.copytree(ROOT / "editors/vscode", source, ignore=shutil.ignore_patterns("node_modules"))
+        shutil.copy(ROOT / "LICENSE", source / "LICENSE.txt")
         run("getting the parts of the extension", "npm", "ci", "--omit=dev", folder=source)
         run("packaging the extension", "npx", "--yes", "@vscode/vsce@4", "package", "--out", package,
-            "--allow-missing-repository", "--skip-license", folder=source)
+            "--allow-missing-repository", folder=source)
+
+
+def install_extension():
+    with tempfile.TemporaryDirectory(prefix="catlang-extension-") as temporary:
+        package = Path(temporary) / "catlang.vsix"
+        package_extension(package)
         run("installing the extension", "code", *VSCODE_OPTIONS, "--install-extension", package, "--force")
 
 

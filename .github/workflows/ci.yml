@@ -1,11 +1,18 @@
 name: CI
 
-# Runs every suite of tools/dev.py on each platform. The branch main can require the one job `CI`, which stands for all of them.
+# Runs every suite of tools/dev.py on each platform, and makes the files of a release. The branch main can require the one job `CI`, which stands for all of them.
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # The nightly and the versioned releases need the same tests, and publish the files that this makes.
+  workflow_call:
+    inputs:
+      version:
+        description: The version of the programs, if it is not the one in Directory.Build.props
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -43,12 +50,18 @@ jobs:
       - name: Run the tests
         run: python tools/dev.py test
 
+  package:
+    name: Package
+    uses: ./.github/workflows/package.yml
+    with:
+      version: ${{ inputs.version }}
+
   ci:
     name: CI
     # Without this, a failed test would skip the job, and GitHub counts a skipped check as passed.
     if: always()
-    needs: test
+    needs: [test, package]
     runs-on: ubuntu-latest
     steps:
-      - name: Check the result of the tests
-        run: test "${{ needs.test.result }}" = success
+      - name: Check the results
+        run: test "${{ needs.test.result }} ${{ needs.package.result }}" = "success success"

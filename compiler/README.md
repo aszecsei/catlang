@@ -215,7 +215,7 @@ python tools/test_purr.py            `purr`, with packages in a temporary folder
 python tools/test_tools.py           the command line, and install.py in a temporary folder; --all also installs the extension
 ```
 
-GitHub runs the quick versions for every pull request, on Windows, Linux, and macOS. It leaves out the colors, because its computers do not have VS Code, and on macOS also `std.terminal`.
+GitHub runs the quick versions for every pull request, on Windows, Linux, and macOS. It leaves out the colors, which need VS Code, and on macOS also `std.terminal`. The [nightly release](#every-night) runs the rest.
 
 A test is a CatLang program in `tests/`, in the folder of the stage that it belongs to. Its comments say what must happen:
 
@@ -236,3 +236,31 @@ A folder with a file `main.cat` is one program. `{dir}` in its options stands fo
 A program with mistakes or warnings must have exactly the ones in its comments. Every other program runs in a debug build and in a release build. The tests also parse `examples/` and the code blocks in `docs/`.
 
 `std.terminal` needs a terminal, which these tests do not have. `test_terminal.py` therefore starts `tools/terminal/program.cat` in a pseudo-terminal, sends keys to it, and checks what it received and whether it restored the terminal. It runs on Windows and Linux.
+
+## Releases
+
+`tools/package.py` makes the files that people download, and tries them. The archives contain .NET, so `catc` and `purr` run without it:
+
+```text
+python tools/package.py                  the archive for this computer, in dist/
+python tools/package.py --extension      catlang.vsix, the extension for VS Code
+```
+
+GitHub makes them for every pull request too, so a change that breaks them is noticed early. They are in the artifact `release` of the run.
+
+### A version
+
+1. Set the version in `Directory.Build.props`, and merge that into `main`.
+2. Push a tag with this version from `main`: `git tag v0.2.0` and `git push origin v0.2.0`.
+3. GitHub runs the tests and makes a draft of the release. Improve its notes, and publish it.
+4. Set the next version in `Directory.Build.props`. The nightly releases use it, and come before that version.
+
+The workflow stops if the tag and `Directory.Build.props` have different versions, or if `main` does not contain the commit. A version with a `-`, such as `0.2.0-beta.1`, becomes a prerelease.
+
+The extension has its own version, in `editors/vscode/package.json`. Raise it when the extension changes.
+
+### Every night
+
+If `main` has changed, GitHub runs all tests, also the long ones and the colors, and replaces the release `nightly`. Its version is the next one with the date, such as `0.2.0-nightly.20270105`. If a test fails, the last nightly release stays. The workflow `Nightly` can also be started by hand.
+
+`SHA256SUMS.txt` contains the checksums of a release. `gh attestation verify <file> --repo aszecsei/catlang` checks that GitHub made a file from this repository.

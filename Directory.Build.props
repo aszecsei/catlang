@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <!-- The version of CatLang, for `catc` and `purr`. Both show it with the commit, which the build finds out from Git. -->
+    <Version>0.1.0</Version>
+  </PropertyGroup>
+</Project>

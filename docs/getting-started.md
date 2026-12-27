@@ -4,28 +4,41 @@ This page installs CatLang, and builds a small game: first in one file, and then
 
 ## Install
 
-You need:
+You need [Clang](https://llvm.org), which `catc` uses to build your programs. On Windows, Clang needs the C++ build tools of Visual Studio.
 
-- [Python](https://www.python.org) 3.12 or newer, for the script that installs CatLang
-- the [.NET 10 SDK](https://dotnet.microsoft.com/download), which builds the compiler and the package tool
-- [Clang](https://llvm.org), which the compiler uses to build your programs. On Windows, Clang needs the C++ build tools of Visual Studio
-- [Node.js](https://nodejs.org) 22 or newer, only for the extension for VS Code
+Download the archive for your computer from the [releases](https://github.com/aszecsei/catlang/releases):
 
-Get the repository, and run the script in it:
+| Archive | Computer |
+| --- | --- |
+| `catlang-windows-x64.zip` | Windows |
+| `catlang-linux-x64.tar.gz` | Linux |
+| `catlang-macos-arm64.tar.gz` | macOS with an Apple processor |
+
+The release `nightly` is the newest state of the language, and changes almost every day.
+
+Unpack the archive, and add its folder `catlang` to your PATH. It contains the compiler `catc`, the package tool `purr`, and the libraries `std` and `math`, which have to stay together. To remove CatLang, delete the folder.
+
+The programs are not signed, so the system can refuse to start them. On macOS, this command allows it:
 
 ```text
-git clone https://github.com/aszecsei/catlang
-cd catlang
-python tools/install.py
+xattr -dr com.apple.quarantine catlang
 ```
 
-The script asks before it changes your PATH. It installs the compiler `catc`, the package tool `purr`, and the extension if you have VS Code. Open a new terminal, and check the result:
+On Windows, open the properties of the archive before you unpack it, and choose "Unblock".
+
+For VS Code, download `catlang.vsix` too, and install it:
+
+```text
+code --install-extension catlang.vsix
+```
+
+Open a new terminal, and check the result:
 
 ```text
 catc --version
 ```
 
-So far, CatLang was only installed in this way on Windows. The script supports Linux and macOS too, but nobody has tried it there. To remove everything, run it with `--remove`.
+There is no archive for other computers, such as Linux with an ARM processor. The [README](https://github.com/aszecsei/catlang#from-this-repository) describes how to install CatLang from its repository.
 
 ## The first program
 

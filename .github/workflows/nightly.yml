@@ -1,0 +1,95 @@
+name: Nightly
+
+# Replaces the prerelease `nightly` with the current state of main, if main has changed and all tests pass.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+
+jobs:
+  check:
+    name: Look for changes
+    runs-on: ubuntu-latest
+    outputs:
+      is-new: ${{ steps.check.outputs.is-new }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "version=$(python3 tools/package.py --show-version)-nightly.$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          published=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/nightly" --jq .sha 2> /dev/null || true)
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$published" = "$GITHUB_SHA" ]; then
+            echo "The nightly release already has this commit"
+            echo "is-new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "is-new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  ci:
+    needs: check
+    if: needs.check.outputs.is-new == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+
+  long:
+    name: Long tests
+    needs: check
+    if: needs.check.outputs.is-new == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Choose the .NET 10 SDK
+        run: dotnet new globaljson --sdk-version 10.0.100 --roll-forward latestFeature
+      # For the colors of the extension, and for installing it.
+      - name: Install VS Code
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/code.deb" "https://update.code.visualstudio.com/latest/linux-deb-x64/stable"
+          sudo apt-get update
+          sudo apt-get install -y "$RUNNER_TEMP/code.deb"
+      - name: Run the tests
+        run: python tools/dev.py test --all
+
+  publish:
+    name: Publish
+    needs: [check, ci, long]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+      - uses: actions/attest@v4
+        with:
+          subject-path: dist/*
+      - name: Replace the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          if gh release view nightly > /dev/null 2>&1; then gh release delete nightly --cleanup-tag --yes; fi
+          gh release create nightly dist/* --prerelease --latest=false --target "$GITHUB_SHA" --title "Nightly $VERSION" \
+            --notes "The state of \`main\` at $GITHUB_SHA. The next night with changes replaces this release and its files."
