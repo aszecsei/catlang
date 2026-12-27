@@ -13,8 +13,19 @@ open CatLang.Purr.Processes
 
 let suffix = if OperatingSystem.IsWindows() then ".exe" else ""
 
-/// What the program and each package can import, in the form for `--libraries`.
-let private describeLibraries (imports: (string * string) list) (packages: Package list) =
+/// How messages of a running program show the folder with the code of a package. They are part of the program, so they
+/// don't contain the full path, and a downloaded package starts with its name.
+let private shownFolder (build: Build) (p: Package) (folder: string) =
+    let from (start: string) = Path.GetRelativePath(start, folder).Replace('\\', '/')
+    let isFar = Path.IsPathRooted(from build.Main.Manifest.Folder) // on another drive
+
+    match p.Origin, from p.Manifest.Folder with
+    | LocalFolder, _ when not isFar -> match from build.Main.Manifest.Folder with "." -> "" | path -> path
+    | _, "." -> p.Id
+    | _, path -> $"{p.Id}/{path}"
+
+/// What the code in `folder` and each package can import, in the form for `--libraries`.
+let private describeLibraries build (folder: string) (imports: (string * string) list) (packages: Package list) =
     let names (list: (string * string) list) =
         let all = JsonObject()
         for name, id in list do all.Add(name, JsonValue.Create id)
@@ -25,16 +36,18 @@ let private describeLibraries (imports: (string * string) list) (packages: Packa
     for p in packages do
         let library = JsonObject()
         library.Add("folder", JsonValue.Create p.Manifest.Source)
+        library.Add("shown_folder", JsonValue.Create(shownFolder build p p.Manifest.Source))
         library.Add("imports", names p.Imports)
         libraries.Add(p.Id, library)
 
     let root = JsonObject()
     root.Add("program", names imports)
+    root.Add("shown_folder", JsonValue.Create(shownFolder build build.Main folder))
     root.Add("libraries", libraries)
     root
 
-let private writeLibraries (path: string) imports packages =
-    let root = describeLibraries imports packages
+let private writeLibraries (path: string) build folder imports packages =
+    let root = describeLibraries build folder imports packages
     Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
     File.WriteAllText(path, root.ToJsonString(JsonSerializerOptions(WriteIndented = true)))
 
@@ -88,7 +101,7 @@ let private outputFolder build options =
 /// The arguments for the program of a package.
 let private program (build: Build) =
     let libraries = Path.Combine(buildFolder build, "libraries.json")
-    writeLibraries libraries build.Main.Imports build.Others
+    writeLibraries libraries build build.Main.Manifest.Source build.Main.Imports build.Others
     [ build.Main.Manifest.Source; "--libraries"; libraries ]
 
 let private packagesForTests (build: Build) = build.Main :: build.Others @ build.TestOthers
@@ -99,9 +112,10 @@ let describe (build: Build) =
     let root = JsonObject()
     root.Add("id", JsonValue.Create build.Main.Id)
     root.Add("source", JsonValue.Create manifest.Source)
-    root.Add("tests", JsonValue.Create(defaultArg manifest.Tests (Path.Combine(manifest.Folder, "tests"))))
-    root.Add("forProgram", describeLibraries build.Main.Imports build.Others)
-    root.Add("forTests", describeLibraries build.TestImports (packagesForTests build))
+    let tests = defaultArg manifest.Tests (Path.Combine(manifest.Folder, "tests"))
+    root.Add("tests", JsonValue.Create tests)
+    root.Add("forProgram", describeLibraries build manifest.Source build.Main.Imports build.Others)
+    root.Add("forTests", describeLibraries build tests build.TestImports (packagesForTests build))
     // The answer depends on these. Downloads never change.
     let files = JsonArray()
 
@@ -114,7 +128,6 @@ let describe (build: Build) =
 /// The arguments for the tests of a package. For them, the package is a library.
 let private tests (build: Build) =
     let libraries = Path.Combine(buildFolder build, "test_libraries.json")
-    writeLibraries libraries build.TestImports (packagesForTests build)
 
     let folder =
         build.Main.Manifest.Tests |> Option.defaultWith (fun () ->
@@ -122,6 +135,7 @@ let private tests (build: Build) =
             Directory.CreateDirectory empty |> ignore
             empty)
 
+    writeLibraries libraries build folder build.TestImports (packagesForTests build)
     [ folder; "--tests-of"; build.Main.Id; "--libraries"; libraries ]
 
 /// Builds a program, and gives its path. `catc` first writes it in C, which says what C libraries it needs. This way, only

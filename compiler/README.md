@@ -62,6 +62,8 @@ A library from `--lib` can be imported everywhere, under one name. `--libraries 
 
 `program` and `imports` contain the name in an `import`, and the name of the library in this file. The second one is also the name in messages. It cannot be `std` or `math`, but a name in an `import` can be `math`. Folders are relative to the file. `std` and `math` can always be imported.
 
+Messages of a running program show a file with its path in the folder of the program, or with the name of its library in front. `"shown_folder": "vendor/physics/src"` in a library replaces the name, and next to `program` it goes in front of the program's own files. `purr` uses this to show paths from the folder of the package.
+
 ## Stages
 
 The compiler grows in stages. Each one ends with programs that run. The parser accepts the whole language already, and the type checker reports a feature of a later stage as "not supported yet".

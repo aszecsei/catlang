@@ -41,7 +41,7 @@ let readable (message: string) =
 type SourceFile =
     { /// The path for messages.
       Path: string
-      /// The path from the root folder, for the messages of a running program.
+      /// The path for the messages of a running program. It starts at the root folder, or at the folder of the package.
       ShortPath: string
       Text: string
       /// The position of its first character.
@@ -78,12 +78,16 @@ type Library =
       Folder: string
       /// The libraries that it can import: their names in an `import`, and their own names. Without it, it can import all of
       /// them. The libraries next to the compiler do not have to be listed.
-      Imports: Map<string, string> option }
+      Imports: Map<string, string> option
+      /// How messages of a running program show the folder. Without it, they use the name.
+      ShownFolder: string option }
 
 type Libraries =
     { All: Library list
       /// The same as `Imports`, for the program.
-      OfProgram: Map<string, string> option }
+      OfProgram: Map<string, string> option
+      /// The same as the one of a library, for the folder of the program. Without it, paths start in this folder.
+      ShownFolder: string option }
 
 /// Where the modules of a program or of a library are.
 type private Root = { Folder: string; Library: string option }
@@ -194,7 +198,7 @@ let rec namesIn (p: Pattern) =
     | ShortVariantPattern(_, p) | PathPattern(_, p) -> payload p
     | NamePattern(_, name, _) -> [ name.Text ]
 
-type private Loader(coreNames: Set<string>, platform: string, program: Root, libraries: Map<string, Root>, importable: Root -> Map<string, Root>, isBundled: Root -> bool, readFile: string -> string, symbols: Recorder) =
+type private Loader(coreNames: Set<string>, platform: string, program: Root, libraries: Map<string, Root>, importable: Root -> Map<string, Root>, shownFolder: Root -> string, isBundled: Root -> bool, readFile: string -> string, symbols: Recorder) =
     let errors = ResizeArray<Diagnostic>()
     let files = ResizeArray<SourceFile>()
     let modules = Dictionary<string, Module option>()
@@ -511,14 +515,14 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
         file, items
 
     member this.LoadFile (root: Root) (names: string list) (path: string) : Module =
-        let shortPath = Path.GetRelativePath(root.Folder, path).Replace('\\', '/')
-        let shortPath = match root.Library with Some name -> $"{name}/{shortPath}" | None -> shortPath
+        let innerPath = Path.GetRelativePath(root.Folder, path).Replace('\\', '/')
+        let shortPath = match shownFolder root with "" -> innerPath | folder -> $"{folder}/{innerPath}"
         let modulePath = pathOf root names
 
         let m = this.New(modulePath, root, None)
         let file, items = this.AddFile(path, shortPath, readFile path)
         symbols.DeclareModule modulePath (symbol ModuleSymbol { Text = modulePath.Substring(modulePath.LastIndexOf '.' + 1); Pos = file.Start })
-        if root = program && not (shortPath.Contains '/') then top.Add m |> ignore
+        if root = program && not (innerPath.Contains '/') then top.Add m |> ignore
         let stop = file.Start + file.Text.Length + 1
         spans.Add((file.Start, stop, modulePath))
         this.Declare m items stop
@@ -1386,8 +1390,9 @@ let private separate (folder: string) (given: Libraries) : Libraries =
 
         let rename name = renamed.TryFind name |> Option.defaultValue name
 
-        { All = given.All |> List.map (fun l -> { l with Name = rename l.Name; Imports = l.Imports |> Option.map (Map.map (fun _ -> rename)) })
-          OfProgram = Some(ofProgram |> Map.map (fun _ -> rename)) }
+        { given with
+            All = given.All |> List.map (fun l -> { l with Name = rename l.Name; Imports = l.Imports |> Option.map (Map.map (fun _ -> rename)) })
+            OfProgram = Some(ofProgram |> Map.map (fun _ -> rename)) }
 
 /// Loads a program or a library, as far as that is possible, and gives its mistakes.
 let loadAll (symbols: Recorder) (coreItems: Item list) (platform: string) (target: Target) (given: Libraries) (readFile: string -> string) =
@@ -1429,7 +1434,15 @@ let loadAll (symbols: Recorder) (coreItems: Item list) (platform: string) (targe
             | None -> ofProgram
             | Some name -> ofLibraries.TryFind name |> Option.defaultValue libraries
 
-    let loader = Loader(coreNames, platform, program, libraries, importable, isBundled, readFile, symbols)
+    let shownFolder =
+        let ofLibraries = given.All |> List.choose (fun l -> l.ShownFolder |> Option.map (fun shown -> l.Name, shown)) |> Map.ofList
+
+        fun (root: Root) ->
+            match root.Library with
+            | None -> given.ShownFolder |> Option.defaultValue ""
+            | Some name -> ofLibraries.TryFind name |> Option.defaultValue name
+
+    let loader = Loader(coreNames, platform, program, libraries, importable, shownFolder, isBundled, readFile, symbols)
 
     if isFolder then
         loader.LoadFolder program []

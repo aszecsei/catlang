@@ -278,6 +278,8 @@ Tests run at the same time. If they share something, such as a file or a window,
 
 A test runs in the folder that contains the manifest, wherever `purr` was started.
 
+A failure shows the file with its path from this folder, as in `src/waves.cat:12`. For a file of a downloaded package, the path starts with the name of the package. The same applies to the messages of a program that a check stops.
+
 Test dependencies follow the same rules for versions as other dependencies, and are recorded in the same file. Those of a dependency are ignored.
 
 ## Commands

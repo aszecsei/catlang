@@ -285,7 +285,7 @@ let rec private read (a: Arguments) (args: string list) : Result<Arguments, stri
     | "--lib" :: LibraryFolder(name, folder) :: rest ->
         if not (Directory.Exists folder) then Error $"there is no folder {folder} for the library {name}"
         elif name = "std" || a.Libraries.All |> List.exists (fun l -> l.Name = name) then Error $"there are two libraries {name}"
-        else read { a with Libraries.All = a.Libraries.All @ [ { Name = name; Folder = folder; Imports = None } ] } rest
+        else read { a with Libraries.All = a.Libraries.All @ [ { Name = name; Folder = folder; Imports = None; ShownFolder = None } ] } rest
     | "--lib" :: _ -> Error "--lib needs a name and a folder, as in --lib physics=path/to/physics"
     | "--libraries" :: file :: rest ->
         if not a.Libraries.All.IsEmpty then Error "--libraries describes all libraries, so it cannot be used twice or with --lib"
@@ -318,7 +318,7 @@ let private run (args: string[]) : int =
         { Files = []
           Output = None
           Platform = thisPlatform
-          Libraries = { All = []; OfProgram = None }
+          Libraries = { All = []; OfProgram = None; ShownFolder = None }
           Folders = []
           HasTests = false
           TestedLibrary = None

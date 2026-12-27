@@ -14,11 +14,14 @@ let librariesFrom (folder: string) (node: JsonNode) : Result<Modules.Libraries, 
     let names (node: JsonNode) =
         if isNull node then Map.empty else node.AsObject() |> Seq.map (fun entry -> entry.Key, entry.Value.GetValue<string>()) |> Map.ofSeq
 
+    let shownFolder (node: JsonNode) = match node["shown_folder"] with null -> None | shown -> Some(shown.GetValue<string>())
+
     let all: Modules.Library list =
         [ for entry in node["libraries"].AsObject() do
               { Modules.Library.Name = entry.Key
                 Modules.Library.Folder = Path.GetFullPath(Path.Combine(folder, entry.Value["folder"].GetValue<string>()))
-                Modules.Library.Imports = Some(names entry.Value["imports"]) } ]
+                Modules.Library.Imports = Some(names entry.Value["imports"])
+                Modules.Library.ShownFolder = shownFolder entry.Value } ]
 
     let ofProgram = names node["program"]
     let known = all |> List.map _.Name |> set
@@ -36,7 +39,7 @@ let librariesFrom (folder: string) (node: JsonNode) : Result<Modules.Libraries, 
 
     match mistake with
     | Some mistake -> Error mistake
-    | None -> Ok { All = all; OfProgram = Some ofProgram }
+    | None -> Ok { All = all; OfProgram = Some ofProgram; ShownFolder = shownFolder node }
 
 /// Whether an exception means that JSON has another form than expected.
 let isWrongForm (e: exn) =

@@ -3,6 +3,7 @@
 Usage: python tools/test_purr.py
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -186,6 +187,13 @@ fn leaks() {
     code, out, _ = purr(game, "test", "files")
     check("tests that fail", (code, [part in out for part in ("FAILED  tests.files.returns\n        one line\n        too dark\n", "stopped: a stone fell",
                                                               "leaked: 1 allocation", "\n3 of 3 tests failed\n")]), (1, [True] * 4))
+    write(folder, {"physics/src/index.cat": 'fn one() -> i32 { 1 }\nfn fall() { panic("too heavy") }\n',
+                   "game/src/falls.cat": 'import physics\nmodule tests {\n    @test\n    fn here() { panic("in the code") }\n    @test\n    fn there() { physics.fall() }\n}\n'})
+    places = lambda out: sorted(re.findall(r"^ *(\S+:\d+): stopped", out, re.M))
+    # A path is the same in every folder, because it is part of the program.
+    for at in (game, game / "src"):
+        check(f"the paths in failures, from {at.name}", places(purr(at, "test", "stops")[1]) + places(purr(at, "test", "falls")[1]),
+              ["tests/files.cat:8", "../physics/src/index.cat:2", "src/falls.cat:4"])
     write(game, {"src/main.cat": MAIN + "import helper\n"})
     code, _, err = purr(game, "check")
     check("a test dependency in the code", (code, err.count("error: "), "There is a library `helper`, but the library `game` does not list it" in err), (1, 1, True))
@@ -343,6 +351,13 @@ used_by = ["game"]
     fails_here("a folder that a repository does not have", f"error: there is no folder a/b in the repository {bare.address} at {commit}", "check")
     game(of((folder / "nowhere").as_uri()))
     fails_here("a missing repository", "could not download file://", "check")
+
+    # The path of a download would show the folder of the user to everybody who has the program.
+    stone = Repository(folder / "stone")
+    stone.commit({"catlang.toml": 'name = "stone"\n', "src/index.cat": 'fn fall() {\n    panic("a stone fell")\n}\n'})
+    game(of(stone.address), code="import stone\nfn main() { stone.fall() }\n", at="falling")
+    code, _, err = run("run", at="falling")
+    check("the path of a downloaded file", (code, "\nstone/src/index.cat:2: stopped: a stone fell" in err or err), (2, True))
 
     # Another computer has only the files of the game, and the recorded commit is on no branch any more.
     lonely = Repository(folder / "lonely")
