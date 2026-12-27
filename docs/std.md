@@ -684,8 +684,15 @@ The module `std.terminal` is for programs that react to single keys and draw on 
 ```
 struct Terminal { ... }
 
+enum TerminalError<E> {
+    NotOpened(IoError)
+    Failed(E)  // the closure failed
+}
+
+implement<E: Display> Display for TerminalError<E>
+
 implement Terminal {
-    fn with<R, E, F: fn(*Terminal) -> Result<R, E>>(body: F) -> Result<R, E | IoError>
+    fn with<R, E, F: fn(*Terminal) -> Result<R, E>>(body: F) -> Result<R, TerminalError<E>>
     fn open() -> Result<Terminal, IoError>
     fn close(self: *Self)
 }
@@ -699,7 +706,7 @@ Terminal.with(terminal => {
 })?
 ```
 
-The result is the one of the closure. Its errors are joined with `IoError`, so a single `?` handles a failure to open the terminal and a failure in the closure. If nothing in the closure can fail, `IoError` is the only error. As in every closure, `return` and `?` inside it leave only the closure.
+If the closure succeeds, `with` gives its value. A `TerminalError` shows whether the terminal could not be opened or the closure failed, even if both errors are an `IoError`. A single `?` passes on both. If nothing in the closure can fail, `NotOpened` is the only possible error. The text of a `TerminalError` is the text of the error in it. As in every closure, `return` and `?` inside it leave only the closure.
 
 `open` and `close` do the same in two steps, for a program that keeps the terminal in a variable or a struct, or that returns from the function while the terminal is open:
 

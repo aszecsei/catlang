@@ -3,7 +3,7 @@
 import std.{Duration, IoError, StringBuilder, args, print, sleep, write_file}
 import std.terminal.{KeyEvent, MouseEvent, Style, Terminal, TerminalEvent}
 
-fn main() -> Result<(), IoError> {
+fn main() {
     print("before")
     var words = args()
     let mode = words.next() ?? ""
@@ -45,12 +45,18 @@ fn main() -> Result<(), IoError> {
         case "fail" => {
             var terminal = Terminal.open()?
             show(&terminal, "ready")?
-            return .Err(.NotFound)
+            refuse()?
         }
+        case "refuse" => Terminal.with(terminal => {
+            show(terminal, "ready")?
+            refuse()?
+        })?
         default => print("there is no such test")
     }
     print("after")
 }
+
+fn refuse() -> Result<(), IoError> { return .Err(.NotFound) }
 
 fn show(terminal: *Terminal, text: string) -> Result<(), IoError> {
     terminal.write(text)

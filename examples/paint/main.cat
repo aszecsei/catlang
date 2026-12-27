@@ -2,7 +2,7 @@
 // color. The keys 1 to 8 select one too. C clears the picture, and Q or Escape ends the program.
 
 import std.{HashMap, IoError, max}
-import std.terminal.{MouseEvent, Style, Terminal, TextColor}
+import std.terminal.{MouseEvent, Style, Terminal, TerminalError, TextColor}
 
 let COLORS: [8]TextColor = [
     .Rgb(235, 235, 235), .Rgb(220, 70, 60), .Rgb(235, 150, 50), .Rgb(240, 215, 80),
@@ -19,7 +19,7 @@ struct Picture {
     last: (i32, i32) = (0, 0)
 }
 
-fn main() -> Result<(), IoError> {
+fn main() -> Result<(), TerminalError<IoError>> {
     Terminal.with(terminal => {
         var picture = Picture { cells: HashMap.init() }
         defer picture.cells.free()

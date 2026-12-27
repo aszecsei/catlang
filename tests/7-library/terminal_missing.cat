@@ -1,6 +1,6 @@
 // The tests have no terminal. tools/test_terminal.py tests the rest of std.terminal.
 import std.{IoError, print}
-import std.terminal.{Terminal}
+import std.terminal.{Terminal, TerminalError}
 
 fn main() {
     match Terminal.open() {
@@ -15,8 +15,14 @@ fn main() {
     })
     match result {
         case .Ok(_) => print("open")
-        case .Err(.NotATerminal) => print("none")
+        case .Err(.NotOpened(.NotATerminal)) => print("none")
         case .Err(problem) => print(problem)
     }
     //> none
+
+    // The text is the one of the error inside.
+    let failed: TerminalError<string> = .Failed("broken")
+    print(failed)                                 //> broken
+    let missing: TerminalError<string> = .NotOpened(.NotATerminal)
+    print(missing)                                //> the input or the output is not a terminal
 }

@@ -2,7 +2,7 @@
 // ⏎, so that only the Enter key runs a command. Escape, or the command `quit`, ends the program.
 
 import std.{IoError, List, StringBuilder, max}
-import std.terminal.{Key, KeyEvent, Style, Terminal}
+import std.terminal.{Key, KeyEvent, Style, Terminal, TerminalError}
 
 let MARK = "> "
 
@@ -13,7 +13,7 @@ struct Prompt {
     last: StringBuilder
 }
 
-fn main() -> Result<(), IoError> {
+fn main() -> Result<(), TerminalError<IoError>> {
     Terminal.with(terminal => {
         var prompt = Prompt { line: List.init(), last: StringBuilder.init() }
         defer prompt.free()

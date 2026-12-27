@@ -1,7 +1,7 @@
 // Snake, in a terminal. The arrow keys or WASD turn the snake, R starts again, and Q or Escape ends the game.
 
 import std.{Duration, IoError, List, Random, print, sleep}
-import std.terminal.{Key, Style, Terminal, TextColor}
+import std.terminal.{Key, Style, Terminal, TerminalError, TextColor}
 
 let WIDTH = 30
 let HEIGHT = 16
@@ -80,7 +80,7 @@ implement Game {
     }
 }
 
-fn main() -> Result<(), IoError> {
+fn main() -> Result<(), TerminalError<IoError>> {
     let score = Terminal.with(terminal => play(terminal))?
     print(f"Your score: {score}")
 }

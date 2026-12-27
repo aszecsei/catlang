@@ -452,6 +452,10 @@ def test_fail(program):
     ends(program, "fail", 1, b"does not exist")
 
 
+def test_refuse(program):
+    ends(program, "refuse", 1, b"does not exist")
+
+
 def test_interrupt(program):
     ends(program, "hang", 0xC000013A if IS_WINDOWS else -signal.SIGINT, b"", lambda s: s.send(b"\x03"))
 
@@ -509,15 +513,15 @@ def test_modes(program):
     """The settings of a console on Windows are the same after every kind of end."""
     script = ("import ctypes,subprocess,sys\nk=ctypes.windll.kernel32\n"
               "def m():\n r=[]\n for h in (-10,-11):\n  n=ctypes.c_ulong(); k.GetConsoleMode(k.GetStdHandle(h),ctypes.byref(n)); r.append(n.value)\n return r\n"
-              "a=m()\nfor x in ('draw','unmouse','unpaste','forget','stop','fail'):\n subprocess.run([sys.argv[1],x]); print('MODES',x,a==m(),flush=True)\n")
+              "a=m()\nfor x in ('draw','unmouse','unpaste','forget','stop','fail','refuse'):\n subprocess.run([sys.argv[1],x]); print('MODES',x,a==m(),flush=True)\n")
     session = Session([sys.executable, "-c", script, program])
     expect("exit code", session.finish(), 0)
-    for mode in ("draw", "unmouse", "unpaste", "forget", "stop", "fail"):
+    for mode in ("draw", "unmouse", "unpaste", "forget", "stop", "fail", "refuse"):
         if f"MODES {mode} True".encode() not in session.seen:
             raise AssertionError(f"the settings are different after `{mode}`: {session.seen!r}")
 
 
-BOTH = [test_keys, test_poll, test_resize, test_no_releases, test_again, test_stop, test_twice, test_forget, test_fail, test_interrupt, test_mouse, test_paste,
+BOTH = [test_keys, test_poll, test_resize, test_no_releases, test_again, test_stop, test_twice, test_forget, test_fail, test_refuse, test_interrupt, test_mouse, test_paste,
         test_long_paste, test_keys_with_pastes, test_mouse_with_pastes, test_interrupt_with_pastes]
 TESTS = BOTH + ([test_windows_releases, test_releases_with_pastes, test_draw_windows, test_modes] if IS_WINDOWS else
                 [test_kitty, test_releases, test_end, test_interrupt_kitty, test_terminate, test_draw, test_mouse_codes, test_unfinished_paste])

@@ -135,11 +135,33 @@ struct Terminal {
 // Escape is also the start of the codes for other keys. If nothing follows it for so many seconds, it is the key.
 private let ESCAPE_TIME: f32 = 0.03
 
+/// Why `Terminal.with` failed. An enum keeps the two cases apart even if the closure fails with an `IoError` too.
+enum TerminalError<E> {
+    NotOpened(IoError)
+    /// The closure failed.
+    Failed(E)
+}
+
+implement<E: Display> Display for TerminalError<E> {
+    fn display(self: *const Self, out: dyn Writer) {
+        match *self {
+            case .NotOpened(error) => error.display(out)
+            case .Failed(error) => error.display(out)
+        }
+    }
+}
+
 implement Terminal {
-    fn with<R, E, F: fn(*Terminal) -> Result<R, E>>(body: F) -> Result<R, E | IoError> {
-        var terminal = Terminal.open()?
+    fn with<R, E, F: fn(*Terminal) -> Result<R, E>>(body: F) -> Result<R, TerminalError<E>> {
+        var terminal = match Terminal.open() {
+            case .Ok(terminal) => terminal
+            case .Err(error) => { return .Err(.NotOpened(error)) }
+        }
         defer terminal.close()
-        return .Ok(body(&terminal)?)
+        match body(&terminal) {
+            case .Ok(value) => .Ok(value)
+            case .Err(error) => .Err(.Failed(error))
+        }
     }
 
     fn open() -> Result<Terminal, IoError> {
