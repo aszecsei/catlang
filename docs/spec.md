@@ -953,6 +953,16 @@ let x: f64 = max(1, 2)  // T is f64
 let y = max(1, 2)       // T is i32
 ```
 
+What a type parameter requires can decide other type parameters, through the [member types](#member-types) of the interface. If the interface has type parameters itself, its type arguments have to be known first, because each of them can lead to another member type:
+
+```
+fn largest<T: Comparable, I: Iterator<Item = T>>(it: I) -> ?T { ... }
+fn half<O, V: Mul<f32, Result = O>>(value: V) -> O { value * 0.5 }
+
+largest(names.iter())   // T is string, the `Item` of the iterator
+half(velocity)          // O is Vec2f, the `Result` of Mul<f32> for Vec2f
+```
+
 If a type parameter is the whole type of several parameters, it becomes the type that all of their arguments convert to, as for the [branches](#conversion-of-branches) of an `if`. With an `i32` in `a` and an `i64` in `b`, both `max(a, b)` and `max(b, a)` use `i64`.
 
 A type argument cannot be `const`, so `List<const i32>` is a compile error. A generic definition can write `const T` itself, as in `[]const T`.

@@ -1701,6 +1701,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let isOpen = not missing.IsEmpty && pattern.Interface.Args @ List.map snd pattern.Members |> List.exists (this.Mentions missing)
 
         if isOpen && t <> NeverType then
+            /// The implementation for the arguments of the interface, if they are known already.
+            let chosen =
+                if pattern.Interface.Args |> List.exists (this.Mentions missing) then []
+                else
+                    let known = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
+                    this.Find { pattern.Interface with Args = pattern.Interface.Args |> List.map (substitute known) } t |> this.MostSpecific
+
+            match chosen with
+            | [ m ] -> this.LearnMembers (learn wanted found) pattern m.Member
+            | _ ->
+
             match this.Matches pattern.Interface.Id t |> this.MostSpecific with
             | [ m ] when m.Open.IsEmpty ->
                 List.iter2 (learn wanted found) pattern.Interface.Args m.Args

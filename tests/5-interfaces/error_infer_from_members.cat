@@ -1,0 +1,19 @@
+interface Apply<A> { type Out }
+struct Table {}
+implement Apply<bool> for Table { type Out = f64 }
+struct Empty {}
+
+fn stated<O, F: Apply<i32, Out = O>>(f: F) -> ?O { .None }
+fn call<A, O, F: Apply<A, Out = O>>(f: F) -> ?O { .None }
+fn number<F: Apply<bool, Out = i32>>(f: F) {}
+
+fn main() {
+    _ = stated(Table {})    // error: `Apply<i32
+    _ = stated(Empty {})    // error: `O` of `stated` is not known here
+    _ = call(Marker {})     // error: Marker
+    number(Table {})        // error: `Apply<bool, Out = i32>`
+}
+
+// Nothing decides `A`.
+struct Marker {}
+implement<A> Apply<A> for Marker { type Out = ?A }
