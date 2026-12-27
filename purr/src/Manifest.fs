@@ -6,16 +6,20 @@ open System.IO
 open CatLang
 open CatLang.Syntax
 open CatLang.Purr.Toml
+open CatLang.Purr.Downloads
 
 let fileName = "catlang.toml"
 
 type Source =
     /// The full path of a folder.
     | Folder of string
-    | Git
+    /// `folder` is the one of the package in the repository, and is empty for its root.
+    | Repository of address: string * folder: string * Version option
 
 type Dependency =
     { Source: Source
+      /// The folder to use instead of the repository, in the package that is built.
+      Override: string option
       /// The name after `as`.
       Name: string option
       Place: Place }
@@ -88,15 +92,47 @@ let private dependency (folder: string) isMain (value: Value) =
             nameProblem name |> Option.iter (fail s.Value.Place)
             name)
 
-    let source =
-        match find "git", find "path" with
-        // Only the package that is built can use a local folder instead of a repository.
-        | Some _, Some _ when not isMain -> Git
-        | _, Some path -> Folder(folderPath "`path`" folder path.Value)
-        | Some _, None -> Git
-        | None, None -> fail value.Place "a dependency needs `git` or `path`"
+    let version =
+        versions |> List.tryHead |> Option.map (fun (kind, s) ->
+            let name = text $"`{kind}`" s.Value
 
-    { Source = source; Name = name; Place = value.Place }
+            match kind with
+            | _ when name = "" -> fail s.Value.Place $"`{kind}` is empty"
+            | "tag" -> Tag name
+            | "branch" -> Branch name
+            | _ ->
+                let name = name.ToLowerInvariant()
+                if not (isCommit name) then fail s.Value.Place "a commit has at least 4 characters, which are digits and the letters from a to f"
+                Commit name)
+
+    /// The folder in the repository, in only one form.
+    let inner () =
+        match find "folder" with
+        | None -> ""
+        | Some s ->
+            let root = Path.GetFullPath(Path.Combine(folder, "repository"))
+            let path = folderPath "`folder`" root s.Value
+            if not (isInside path root) then fail s.Value.Place "`folder` must be a folder in the repository"
+            match Path.GetRelativePath(root, path).Replace('\\', '/') with "." -> "" | path -> path
+
+    let path = find "path" |> Option.map (fun s -> folderPath "`path`" folder s.Value)
+
+    let source, override' =
+        match find "git" with
+        | Some s ->
+            let address = text "`git`" s.Value
+
+            if address.StartsWith '-' || address.StartsWith '.' || not (address.Contains ':' || address.StartsWith '/') then
+                fail s.Value.Place "`git` is the whole address of a repository, as in https://example.com/ann/physics. `path` is for a local folder"
+
+            // Only the package that is built can use a local folder instead of a repository.
+            Repository(address, inner (), version), (if isMain then path else None)
+        | None ->
+            match path with
+            | Some path -> Folder path, None
+            | None -> fail value.Place "a dependency needs `git` or `path`"
+
+    { Source = source; Override = override'; Name = name; Place = value.Place }
 
 /// The folders in a folder that contain a manifest, without the ones in them.
 let rec private packagesIn (folder: string) : string seq =

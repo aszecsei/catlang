@@ -11,7 +11,7 @@ open CatLang.Purr.Toml
 open CatLang.Purr.Manifest
 open CatLang.Purr.Packages
 
-let private load () = resolve (findPackage (Directory.GetCurrentDirectory()))
+let private load isLocked = resolve isLocked (findPackage (Directory.GetCurrentDirectory()))
 
 /// Whether a file directly in the source folder declares `main`. A file with a mistake is read as far as possible.
 let private isProgram (build: Build) =
@@ -56,12 +56,12 @@ fn main() {{
 
     0
 
-let check () =
-    let build = load ()
+let check (options: Compiler.Options) =
+    let build = load options.IsLocked
     if Compiler.check build (isProgram build) then 0 else 1
 
-let build options =
-    let build = load ()
+let build (options: Compiler.Options) =
+    let build = load options.IsLocked
 
     if not (isProgram build) then
         if Compiler.check build false then
@@ -75,8 +75,8 @@ let build options =
             0
         | None -> 1
 
-let run options (args: string list) =
-    let build = load ()
+let run (options: Compiler.Options) (args: string list) =
+    let build = load options.IsLocked
 
     if not (isProgram build) then
         problem $"{build.Main.Manifest.Name} is a library, so there is nothing to run. A program has a function `main` in a file directly in `{shownPath build.Main.Manifest.Source}`"
@@ -90,15 +90,15 @@ let run options (args: string list) =
         p.WaitForExit()
         p.ExitCode
 
-let test options (jobs: int) (wanted: string option) =
-    let build = load ()
+let test (options: Compiler.Options) (jobs: int) (wanted: string option) =
+    let build = load options.IsLocked
 
     match Compiler.buildTests build options with
     | None -> 1
     | Some path ->
 
     let folder = build.Main.Manifest.Folder
-    let _, list, _ = Compiler.runAndRead path [] folder
+    let _, list, _ = Processes.runAndRead path [] folder
 
     /// The tests in the source folder have the name of the package in front.
     let shown (test: string) =
@@ -123,7 +123,7 @@ let test options (jobs: int) (wanted: string option) =
                 do! slots.WaitAsync()
 
                 try
-                    let! result = Tasks.Task.Run(fun () -> Compiler.runAndRead path [ test ] folder)
+                    let! result = Tasks.Task.Run(fun () -> Processes.runAndRead path [ test ] folder)
                     return name, result
                 finally
                     slots.Release() |> ignore
@@ -149,3 +149,40 @@ let test options (jobs: int) (wanted: string option) =
     printfn ""
     if failed = 0 then printfn $"{count chosen.Length} passed" else printfn $"{failed} of {count chosen.Length} failed"
     if failed = 0 then 0 else 1
+
+let update (name: string option) =
+    if not (Packages.update (findPackage (Directory.GetCurrentDirectory())) name) then
+        printfn "nothing to update"
+
+    0
+
+let tree isLocked =
+    let build = load isLocked
+    let packages = build.Main :: build.Others @ build.TestOthers |> List.map (fun p -> p.Id, p) |> dict
+    let shown = Collections.Generic.HashSet<string>()
+
+    let rec show depth (name: string, id: string) =
+        let p = packages[id]
+        let own = p.Manifest.Name
+        let title = if name = own then own else $"{own} as {name}"
+
+        let origin =
+            match p.Origin with
+            | LocalFolder -> Path.GetRelativePath(build.Main.Manifest.Folder, p.Manifest.Folder).Replace('\\', '/')
+            | FromRepository(_, _, commit) -> Downloads.shortCommit commit
+
+        let isNew = shown.Add id
+        let note = if isNew || p.Imports.IsEmpty then "" else ", see above"
+        let space = String.replicate depth "  "
+        printfn $"{space}{title} ({origin}{note})"
+        if isNew then List.iter (show (depth + 1)) p.Imports
+
+    printfn $"{build.Main.Manifest.Name}"
+    List.iter (show 1) build.Main.Imports
+    let ofTests = build.TestImports |> List.skip (1 + build.Main.Imports.Length)
+
+    if not ofTests.IsEmpty then
+        printfn "only for tests"
+        List.iter (show 1) ofTests
+
+    0

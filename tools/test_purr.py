@@ -23,9 +23,9 @@ def check(what, found, wanted):
         failures.append(f"{what}\n    found:  {found}\n    wanted: {wanted}")
 
 
-def purr(folder, *args):
+def purr(folder, *args, **variables):
     done = subprocess.run(["dotnet", str(PURR), *args], cwd=folder, capture_output=True, text=True, encoding="utf-8", timeout=60,
-                          stdin=subprocess.DEVNULL)
+                          stdin=subprocess.DEVNULL, env={**os.environ, **variables})
     return done.returncode, done.stdout, done.stderr
 
 
@@ -223,7 +223,11 @@ def test_manifests(folder):
         "a wrong as": (name + 'dependencies = [{ path = "../other", as = "std" }]\n', "`std` is the name of the standard library"),
         "a tag without git": (name + 'dependencies = [{ path = "../other", tag = "v1" }]\n', "so it needs `git`"),
         "two versions": (name + 'dependencies = [{ git = "https://example.com/a", tag = "v1", branch = "main" }]\n', "at most one of"),
-        "git": (name + 'dependencies = [{ git = "https://example.com/a" }]\n', "cannot download dependencies yet"),
+        "a relative address": (name + 'dependencies = [{ git = "../other" }]\n', "`git` is the whole address of a repository"),
+        "an address that is an option": (name + 'dependencies = [{ git = "--upload-pack=x:" }]\n', "`git` is the whole address of a repository"),
+        "a wrong commit": (name + 'dependencies = [{ git = "https://example.com/a", commit = "main" }]\n', "a commit has at least 4 characters"),
+        "a folder outside the repository": (name + 'dependencies = [{ git = "https://example.com/a", folder = "../b" }]\n', "must be a folder in the repository"),
+        "a table that is no list": (name + "[[name]]\n", "catlang.toml:2:1: error: The key `name` is already defined"),
     }
 
     def run_case(number, what, text, message):
@@ -239,10 +243,205 @@ def test_manifests(folder):
     check("a local folder instead of a repository", purr(folder / "local", "run"), (0, "meow\n", ""))
 
 
+class Repository:
+    """A repository in a folder. `purr` gets its address with file://, so the tests need no network."""
+
+    def __init__(self, folder):
+        self.folder, self.address = folder, folder.as_uri()
+        folder.mkdir(parents=True)
+        self.git("init", "--quiet", "--initial-branch=main")
+
+    def git(self, *args):
+        settings = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
+                    "-c", "core.autocrlf=false", "-c", "protocol.file.allow=always"]
+        return subprocess.run(["git", *settings, *args], cwd=self.folder, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, files, tag=None):
+        """Commits the files, and gives the commit."""
+        write(self.folder, files)
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "--allow-empty", "-m", "a change")
+        if tag:
+            self.git("tag", "--force", tag)
+        return self.git("rev-parse", "HEAD")
+
+
+def package(name, text, dependencies=()):
+    """The files of a library with one function `text`."""
+    return {"catlang.toml": f'name = "{name}"\ndependencies = [{", ".join(dependencies)}]\n',
+            "src/index.cat": f'fn text() -> string {{ "{text}" }}\n'}
+
+
+def test_git(folder):
+    """Versions, `catlang.lock`, `update`, and `tree`."""
+    downloads = {"PURR_DOWNLOADS": str(folder / "downloads")}
+    run = lambda *args, at="game": purr(folder / at, *args, **downloads)
+    noise = Repository(folder / "noise")
+    first = noise.commit(package("noise", "one"), "v1")
+    second = noise.commit(package("noise", "two"), "v2")
+    a, b = first[:7], second[:7]
+    lock = folder / "game/catlang.lock"
+    main = 'import std.{print}\nimport noise\nfn main() { print(noise.text()) }\n'
+
+    def game(*dependencies, code=main, at="game"):
+        write(folder / at, {"catlang.toml": f'name = "game"\ndependencies = [{", ".join(dependencies)}]\n', "src/main.cat": code})
+
+    of = lambda address, more="": f'{{ git = "{address}"{more} }}'
+    game(of(noise.address, ', tag = "v1"'))
+    code, out, err = run("run")
+    check("a tag", (code, out, err), (0, "one\n", f"downloading {noise.address}\nadded noise {a} (v1)\n"))
+    check("catlang.lock", lock.read_text(encoding="utf-8"), f"""# Generated from catlang.toml. Commit this file, but don't edit it.
+
+[[package]]
+name = "noise"
+git = "{noise.address}"
+commit = "{first}"
+versions = ["tag v1"]
+used_by = ["game"]
+""")
+    noise.git("tag", "--force", "v1", second)
+    check("a tag that moved", run("run"), (0, "one\n", ""))
+    text = lock.read_bytes()
+    lock.write_bytes(text.replace(b"\n", b"\r\n"))
+    check("line ends of Windows", run("build", "--locked")[0], 0)
+    code, out, err = run("update")
+    check("update to a tag that moved", (code, out, err.splitlines()[1:]), (0, "", [f"changed noise {a} -> {b} (v1). Somebody moved this tag"]))
+    check("update again", run("update")[:2], (0, "nothing to update\n"))
+    noise.git("tag", "--force", "v1", first)
+
+    game(of(noise.address, ', branch = "main"'))
+    code, _, err = run("build", "--locked")
+    check("--locked with a new version", (code, "catlang.lock has no commit for branch main, and `--locked`" in err), (1, True))
+    check("a branch", run("run")[:2], (0, "two\n"))
+    third = noise.commit(package("noise", "three"))
+    check("a newer commit on the branch", run("run"), (0, "two\n", ""))
+    game(of(noise.address))
+    check("no version any more", run("run"), (0, "two\n", ""))
+    check("update to the default branch", run("update", "noise")[2].splitlines()[1:], [f"changed noise {b} -> {third[:7]} (default branch)"])
+    game(of(noise.address + "/"))
+    check("another form of the address", (run("update")[:2], run("run")[1]), ((0, "nothing to update\n"), "three\n"))
+    game(of(noise.address, f', commit = "{first[:10]}"'))
+    check("the start of a commit", run("run")[1], "one\n")
+    game(of(noise.address, ', tag = "v9"'))
+    fails_here = lambda what, message, *args: check(what, (lambda r: r[0] == 1 and message in r[2] and "   at " not in r[2] or r)(run(*args)), True)
+    fails_here("a missing tag", "error: the repository has no tag `v9`", "check")
+    game(of(noise.address, ', branch = "wild"'))
+    fails_here("a missing branch", "error: the repository has no branch `wild`", "check")
+    bare = Repository(folder / "bare")
+    commit = bare.commit({"a.txt": ""})[:7]
+    game(of(bare.address))
+    fails_here("a repository without a package", f"error: the repository {bare.address} at {commit} has no catlang.toml", "check")
+    game(of(bare.address, ', folder = "a/b"'))
+    fails_here("a folder that a repository does not have", f"error: there is no folder a/b in the repository {bare.address} at {commit}", "check")
+    game(of((folder / "nowhere").as_uri()))
+    fails_here("a missing repository", "could not download file://", "check")
+
+    # Another computer has only the files of the game, and the recorded commit is on no branch any more.
+    lonely = Repository(folder / "lonely")
+    lost = lonely.commit(package("lonely", "lost"))
+    alone = 'import std.{print}\nimport lonely\nfn main() { print(lonely.text()) }\n'
+    game(of(lonely.address), code=alone, at="shared")
+    check("a repository", run("run", at="shared")[1], "lost\n")
+    lonely.git("commit", "--quiet", "--amend", "--allow-empty", "-m", "another")
+    lonely.git("config", "uploadpack.allowAnySHA1InWant", "true")
+    code, out, err = purr(folder / "shared", "run", "--locked", PURR_DOWNLOADS=str(folder / "other computer"))
+    check("another computer", (code, out, lost != lonely.git("rev-parse", "HEAD")), (0, "lost\n", True))
+
+    # A local folder instead of the repository, for every package.
+    physics = Repository(folder / "physics")
+    physics.commit({**package("physics", "", [of(noise.address, ', tag = "v1"')]), "src/index.cat": "import noise\nfn text() -> string { noise.text() }\n"})
+    write(folder / "mine", package("noise", "my copy"))
+    both = 'import std.{print}\nimport physics\nfn main() { print(physics.text()) }\n'
+    game(of(physics.address), of(noise.address, ', path = "../mine"'), code=both)
+    code, out, err = run("run")
+    check("a local folder for every package", (code, out, f"removed noise {first[:7]}" in err), (0, "my copy\n", True))
+    check("its record", 'path = "../mine"\nused_by = ["game", "physics"]' in lock.read_text(encoding="utf-8"), True)
+    fails_here("update a local folder", "noise is a local folder", "update", "noise")
+    fails_here("update something unknown", "no dependency has the name wind", "update", "wind")
+    lock.write_text("[[package]]\nname = 3\n", encoding="utf-8")
+    fails_here("a broken catlang.lock", "this is not what `purr` writes", "check")
+
+
+def test_versions(folder):
+    """Packages that need different versions of the same one."""
+    downloads = {"PURR_DOWNLOADS": str(folder / "downloads")}
+    run = lambda *args: purr(folder / "game", *args, **downloads)
+    of = lambda repository, more="": f'{{ git = "{repository.address}"{more} }}'
+    noise, terrain, physics = (Repository(folder / name) for name in ("noise", "terrain", "physics"))
+    first = noise.commit(package("noise", "one"), "v1")[:7]
+    second = noise.commit(package("noise", "two"), "v2")[:7]
+    use = lambda name, version: {**package(name, "", [of(noise, version)]), "src/index.cat": "import noise\nfn text() -> string { noise.text() }\n"}
+    terrain_first = terrain.commit(use("terrain", ', tag = "v2"'), "v1")[:7]
+    physics_first = physics.commit(use("physics", ""), "v1")[:7]
+    main = 'import std.{print_part}\nimport physics\nimport terrain\nfn main() { print_part(physics.text()) print_part(terrain.text()) }\n'
+    main = main.replace(") print_part", ")\n    print_part")
+
+    def game(*dependencies, code=main, more=""):
+        write(folder / "game", {"catlang.toml": f'name = "game"\ndependencies = [{", ".join(dependencies)}]\n{more}', "src/main.cat": code})
+
+    game(of(physics), code="import physics\nfn main() { let _ = physics.text() }\n")
+    code, _, err = run("build")
+    check("no version, for another package", (code, f"added noise {second} (default branch, for physics)" in err), (0, True))
+    noise.commit(package("noise", "three"))
+    check("a newer one is recorded", run("update")[0], 0)
+    game(of(physics), of(terrain))
+    code, out, err = run("run")
+    check("a new package asks for a version", (code, out, f"-> {second} (v2, for terrain)" in err, f"added terrain {terrain_first} (default branch)" in err),
+          (0, "twotwo", True, True))
+
+    physics_second = physics.commit(use("physics", ', tag = "v1"'), "v2")
+    game(of(physics, ', tag = "v2"'), of(terrain))
+    code, _, err = run("run")
+    check("a conflict", (code, "physics needs noise v1, and terrain needs noise v2\nadd noise to the dependencies of game to choose the version for all packages\n" in err), (1, True))
+    game(of(physics, ', tag = "v2"'), of(terrain), of(noise))
+    check("a conflict that a version solves", "give noise a version in the manifest of game" in run("run")[2], True)
+    game(of(physics, ', tag = "v2"'), of(terrain), of(noise, ', tag = "v1"'))
+    code, out, err = run("run")
+    check("the game decides", (code, out, f"changed noise {second} -> {first} (v1)" in err), (0, "oneone", True))
+    code, out, _ = run("tree")
+    check("tree", (code, out), (0, f"game\n  physics ({physics_second[:7]})\n    noise ({first})\n  terrain ({terrain_first})\n    noise ({first})\n  noise ({first})\n"))
+    game(of(noise, ', tag = "v1", as = "a"'), of(noise, ', tag = "v2", as = "b"'))
+    check("the game asks for two versions", "game asks for different versions of noise: v1 and v2" in run("check")[2], True)
+    terrain.commit(use("terrain", f', commit = "{first}"'), "v2")
+    game(of(physics, ', tag = "v2"'), of(terrain, ', tag = "v2"'))
+    check("a tag and a commit that are the same", run("run")[:2], (0, "oneone"))
+
+    # A package that only the tests need, and the packages of a repository that use each other.
+    tools = Repository(folder / "tools")
+    version = tools.commit({**{f"packages/paths/{name}": text for name, text in package("paths", "", ['{ path = "../base" }']).items()},
+                            "packages/paths/src/index.cat": "import base\nfn text() -> string { base.text() }\n",
+                            **{f"packages/base/{name}": text for name, text in package("base", "base").items()}})[:7]
+    game(code=MAIN, more=f'test_dependencies = [{of(tools, ", folder = " + chr(34) + "packages/paths" + chr(34))}]\n')
+    write(folder / "game", {"tests/a.cat": 'import paths\nimport std.testing.{equal}\n@test\nfn works() { equal(paths.text(), "base") }\n'})
+    code, out, err = run("test")
+    check("a folder in a repository", (code, out, f"added base {version}" in err), (0, "ok      tests.a.works\n\n1 test passed\n", True))
+    check("tree with tests", run("tree")[1], f"game\nonly for tests\n  paths ({version})\n    base ({version})\n")
+    tools.commit({"packages/paths/catlang.toml": 'name = "paths"\ndependencies = [{ path = "../../../../outside" }]\n'})
+    check("a folder outside the repository", "a package in a repository cannot use a folder outside of it" in run("update")[2], True)
+
+    # A repository with a submodule.
+    outer = Repository(folder / "outer")
+    outer.git("submodule", "--quiet", "add", noise.address, "inner")
+    outer.commit({"catlang.toml": 'name = "outer"\nsource = "inner/src"\n'})
+    game(of(outer), code='import std.{print}\nimport outer\nfn main() { print(outer.text()) }\n')
+    # Git does not allow a submodule in a local folder without this.
+    allow = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "always"}
+    check("a submodule", purr(folder / "game", "run", **downloads, **allow)[:2], (0, "three\n"))
+    left = [p.relative_to(folder).as_posix() for p in (folder / "downloads/packages").rglob(".git")]
+    check("no repositories in the downloads", left, [])
+
+    # Several builds at once download the same repository.
+    with ThreadPoolExecutor(4) as pool:
+        again = {"PURR_DOWNLOADS": str(folder / "again"), **allow}
+        for i in range(4):
+            write(folder / f"game{i}", {"catlang.toml": f'name = "game"\ndependencies = [{of(noise)}]\n', "src/main.cat": MAIN})
+        check("four at once", list(pool.map(lambda i: purr(folder / f"game{i}", "check", **again)[0], range(4))), [0] * 4)
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="purr-", ignore_cleanup_errors=True) as temporary:
-        parts = [test_new, test_command_line, test_program, test_tests, test_manifests]
+        parts = [test_new, test_command_line, test_program, test_tests, test_manifests, test_git, test_versions]
         folders = [Path(temporary).resolve() / part.__name__ for part in parts]
         for folder in folders:
             folder.mkdir()

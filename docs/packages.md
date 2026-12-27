@@ -2,9 +2,8 @@
 
 `purr` is the project and package tool of CatLang. It downloads the packages that a program depends on, compiles C libraries, runs tests, and calls the compiler `catc` with everything that it needs. The [specification](spec.md) defines the language itself.
 
-This document is a draft, and every part of it can still change. So far, `purr` has the commands `new`, `run`, `build`, `check`, and `test`, for packages whose dependencies are all local folders. These parts are missing:
+This document is a draft, and every part of it can still change. These parts of `purr` are missing:
 
-- dependencies from Git, `catlang.lock`, `--locked`, `purr update`, and `purr tree`
 - C libraries
 - the connection to the editor, and the installation with `tools/install.py`. Until then, `python tools/dev.py purr` in the repository of CatLang starts `purr`
 
@@ -129,7 +128,7 @@ add noise to the dependencies of wave_survival to choose the version for all pac
 
 The manifest of the package that is built decides. If it asks for a version, that version is used everywhere. In all other packages, the version is only a request.
 
-A dependency without a version accepts whichever version another package asks for. If none does, it uses the default branch of the repository. A tag, a branch, and a commit do not conflict if they lead to the same commit.
+A dependency without a version accepts whichever version another package asks for. If none does, it keeps the commit that is already [recorded](#recorded-versions), and a new one uses the default branch of the repository. A tag, a branch, and a commit do not conflict if they lead to the same commit.
 
 A library should give a version only if it needs that version. This avoids conflicts in the programs that use it.
 
@@ -153,8 +152,11 @@ This works only in the manifest of the package that is built. In other packages,
 name = "noise"
 git = "https://example.com/bob/noise"
 commit = "9d02e7c41b..."
+versions = ["tag v1.4"]
 used_by = ["physics", "terrain"]
 ```
+
+`versions` contains what the packages asked for, so that `purr` notices when a manifest changes. It is empty if none of them asked for a version.
 
 Later builds use these commits, even if a branch has newer ones or somebody moved a tag. Only `purr update` looks for newer commits. It moves all dependencies, or only the one that it is given, and reports each change and each tag that moved.
 
@@ -165,7 +167,7 @@ added terrain 77c1e02 (v0.3)
 changed noise 9d02e7c -> 51ab03f (v1.2, for terrain)
 ```
 
-The second line shows that a new dependency can also change an older one. Here, `noise` had no version, and `terrain` asks for one.
+The name after `for` is the package that asks for this version, if it is not the one that is built. The second line shows that a new dependency can also change an older one. Here, `noise` had no version, and `terrain` asks for one.
 
 With `--locked`, a command stops with an error if `catlang.lock` would have to change. This is useful for automated builds.
 
@@ -175,7 +177,7 @@ A library can have a `catlang.lock` for its own development. Programs that use t
 
 ### Downloads
 
-All packages of a user share one folder for downloads, which is sorted by repository and commit. `purr` never changes a download after it is complete.
+All packages of a user share one folder for downloads, which is sorted by repository and commit. It is `%LOCALAPPDATA%\purr` on Windows and `~/.cache/purr` elsewhere, or the folder in the environment variable `PURR_DOWNLOADS`. It can be deleted at any time. `purr` never changes a download after it is complete.
 
 `purr` runs the installed `git`, so private repositories work with the usual login. It also downloads the submodules of a repository.
 
@@ -284,7 +286,7 @@ A command works in every folder inside a package. `purr` looks for the nearest `
 | --- | --- | --- |
 | `--release` | `run`, `build`, `test` | an optimized program, without the checks of debug builds |
 | `--check-overflow` | `run`, `build`, `test` | [checks for integer overflow](spec.md#integer-overflow) |
-| `--locked` | all that build | an error if `catlang.lock` would change |
+| `--locked` | `run`, `build`, `check`, `test`, `tree` | an error if `catlang.lock` would change |
 | `--jobs 4` | `test` | how many tests run at the same time |
 
 Finished programs are in `build/debug` and `build/release`. The folder `build` also contains compiled C code. It can be deleted at any time.

@@ -63,10 +63,16 @@ let read (path: string) : Value =
     /// The tables that `[...]` wrote, which cannot be written again.
     let written = HashSet<Entries>(HashIdentity.Reference)
 
+    /// The names of lists that `[[...]]` wrote, by the tables that contain them.
+    let lists = HashSet<struct (Entries * string)>(HashIdentity.Structural)
+
     /// The table with a name in another one, which is new if it is not there yet.
     let inner (table: Entries) (name, at) =
         match table.TryGetValue name with
         | true, { Value = { Kind = Table found } } -> found
+        // A name after `[[...]]` refers to its last table.
+        | true, { Value = { Kind = List all } } when lists.Contains(struct (table, name)) ->
+            (match (List.last all).Kind with Table last -> last | _ -> fail at $"`{name}` is already written")
         | true, _ -> fail at $"`{name}` is already written"
         | _ ->
             let made = Entries()
@@ -98,11 +104,24 @@ let read (path: string) : Value =
     for section in document.Tables do
         let names = parts section.Name
 
-        match section with
-        | :? TableArraySyntax -> fail (snd names.Head) $"`[[{fst names.Head}]]` is not possible here"
-        | _ -> ()
+        let table =
+            match section with
+            | :? TableArraySyntax ->
+                let owner = List.truncate (names.Length - 1) names |> List.fold inner root
+                let name, at = List.last names
+                let table = Entries()
 
-        let table = names |> List.fold inner root
+                let before =
+                    match owner.TryGetValue name with
+                    | true, { Value = { Kind = List all } } when lists.Contains(struct (owner, name)) -> all
+                    | true, _ -> fail at $"`{name}` is already written"
+                    | _ -> []
+
+                lists.Add(struct (owner, name)) |> ignore
+                owner[name] <- { Name = at; Value = { Kind = List(before @ [ { Kind = Table table; Place = at } ]); Place = at } }
+                table
+            | _ -> names |> List.fold inner root
+
         if not (written.Add table) then fail (snd (List.last names)) $"the table `{names |> List.map fst |> String.concat (string '.')}` is already written"
         for entry in section.Items do add table entry
 

@@ -3,14 +3,13 @@ module CatLang.Purr.Compiler
 
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.IO
-open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Text.RegularExpressions
 open CatLang.Purr.Toml
 open CatLang.Purr.Packages
+open CatLang.Purr.Processes
 
 let suffix = if OperatingSystem.IsWindows() then ".exe" else ""
 
@@ -34,22 +33,6 @@ let private writeLibraries (path: string) (imports: (string * string) list) (pac
     root.Add("libraries", libraries)
     Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
     File.WriteAllText(path, root.ToJsonString(JsonSerializerOptions(WriteIndented = true)))
-
-/// Runs a program and gives its exit code, its output, and its messages. It gets no input.
-let runAndRead (file: string) (args: string list) (folder: string) =
-    let start =
-        ProcessStartInfo(
-            file, args, WorkingDirectory = folder, UseShellExecute = false, RedirectStandardInput = true,
-            RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = UTF8Encoding false,
-            StandardErrorEncoding = UTF8Encoding false)
-
-    use p = Process.Start start
-    p.StandardInput.Close()
-    // Both are read at the same time, because the program would wait if one of them was full.
-    let messages = p.StandardError.ReadToEndAsync()
-    let output = p.StandardOutput.ReadToEnd()
-    p.WaitForExit()
-    p.ExitCode, output, messages.Result
 
 /// `purr` gives full paths to `catc`, and the user wants to read the ones from the current folder.
 let private shorten (text: string) =
@@ -78,7 +61,11 @@ let private catc (runs: string list list) =
 
     results |> Array.forall (fun (code, _, _) -> code = 0)
 
-type Options = { IsRelease: bool; CheckOverflow: bool }
+type Options =
+    { IsRelease: bool
+      CheckOverflow: bool
+      /// Whether the recorded versions cannot change.
+      IsLocked: bool }
 
 let private flags (options: Options) =
     [ if options.IsRelease then "--release"

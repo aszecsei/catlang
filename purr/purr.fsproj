@@ -14,7 +14,10 @@
 
   <ItemGroup>
     <Compile Include="src/Toml.fs" />
+    <Compile Include="src/Processes.fs" />
+    <Compile Include="src/Downloads.fs" />
     <Compile Include="src/Manifest.fs" />
+    <Compile Include="src/Lock.fs" />
     <Compile Include="src/Packages.fs" />
     <Compile Include="src/Compiler.fs" />
     <Compile Include="src/Commands.fs" />
