@@ -9,6 +9,7 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Text.RegularExpressions
+open CatLang.Platforms
 open CatLang.Syntax
 open CatLang.Symbols
 
@@ -128,10 +129,10 @@ let private isTest (a: Annotation) = a.Name.Text = "test"
 
 /// The name of a module, from the name of its file without `.cat`, or of its folder. It is missing if the file is for another
 /// platform, as in `window.linux`.
-let private moduleName platform (name: string) =
+let private moduleName (platform: Platform) (name: string) =
     match name.LastIndexOf '.' with
     | -1 -> Some name
-    | i when i > 0 && name.Substring(i + 1) = platform -> Some(name.Substring(0, i))
+    | i when i > 0 && platform.Is(name.Substring(i + 1)) -> Some(name.Substring(0, i))
     | _ -> None
 
 let private builtInTypes =
@@ -146,12 +147,12 @@ let private stdNames =
       "Random"; "OrderedFloat"; "Instant"; "Duration"; "Mutex"; "Thread"; "Condition"; "IoError" ]
 
 /// The module `std.c`. The sizes of some C types depend on the platform.
-let private cTypes platform =
-    let long = if platform = "windows" then "32" else "64"
+let private cTypes () =
+    let long = string (Platforms.sizes().Long)
     // `char` is signed on some platforms and unsigned on others. C strings in CatLang always contain u8.
     [ "char", "u8"; "schar", "i8"; "uchar", "u8"; "short", "i16"; "ushort", "u16"; "int", "i32"; "uint", "u32"
       "long", $"i{long}"; "ulong", $"u{long}"; "longlong", "i64"; "ulonglong", "u64"; "size_t", "usize"
-      "ptrdiff_t", "i64"; "float", "f32"; "double", "f64" ]
+      "ptrdiff_t", $"i{Platforms.sizes().Address}"; "float", "f32"; "double", "f64" ]
     |> List.map (fun (name, t) -> $"type {name} = {t}\n")
     |> String.concat ""
 
@@ -198,7 +199,7 @@ let rec namesIn (p: Pattern) =
     | ShortVariantPattern(_, p) | PathPattern(_, p) -> payload p
     | NamePattern(_, name, _) -> [ name.Text ]
 
-type private Loader(coreNames: Set<string>, platform: string, program: Root, libraries: Map<string, Root>, importable: Root -> Map<string, Root>, shownFolder: Root -> string, isBundled: Root -> bool, readFile: string -> string, symbols: Recorder) =
+type private Loader(coreNames: Set<string>, platform: Platform, program: Root, libraries: Map<string, Root>, importable: Root -> Map<string, Root>, shownFolder: Root -> string, isBundled: Root -> bool, readFile: string -> string, symbols: Recorder) =
     let errors = ResizeArray<Diagnostic>()
     let files = ResizeArray<SourceFile>()
     let modules = Dictionary<string, Module option>()
@@ -239,15 +240,16 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
         names
         |> List.fold
             (fun folder name ->
-                let special = $"{name}.{platform}"
-                Path.Combine(folder, (if hasFolder folder special then special else name)))
+                let special = platform.Names |> List.map (fun p -> $"{name}.{p}") |> List.tryFind (hasFolder folder)
+                Path.Combine(folder, defaultArg special name))
             root.Folder
 
     /// The names of the files in a folder that contain a module.
     let filesOf folder name =
         let index inner =
             if hasFolder folder inner then
-                [ $"index.{platform}.cat"; "index.cat" ]
+                [ for p in platform.Names do $"index.{p}.cat"
+                  "index.cat" ]
                 |> List.filter (hasFile (Path.Combine(folder, inner)))
                 |> List.truncate 1
                 |> List.map (fun file -> $"{inner}/{file}")
@@ -257,9 +259,10 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
         let files name = List.filter (hasFile folder) [ $"{name}.cat" ] @ index name
 
         // What is written for this platform replaces the general files.
-        match files $"{name}.{platform}" with
-        | [] -> files name
-        | special -> special
+        platform.Names
+        |> List.map (fun p -> files $"{name}.{p}")
+        |> List.tryFind (List.isEmpty >> not)
+        |> Option.defaultWith (fun () -> files name)
 
     /// Whether a folder has a module with this name. A library can be in a folder of a program, but it is not a part of it.
     let hasModule (root: Root) name =
@@ -422,7 +425,7 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
              | _ -> false)
             ->
             match this.Compute m argument with
-            | Text name -> Truth(name = platform)
+            | Text name -> Truth(platform.Is name)
             | Truth _ -> fail argument.Pos "the name of a platform is a string"
         | _ -> fail e.Pos "the condition of `@only` can use only constants, `is_platform`, and the operators `!`, `&&`, `||`, `==`, and `!=`"
 
@@ -564,7 +567,7 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
     /// The module `std.c`, which the compiler writes because it depends on the platform.
     member this.LoadCTypes() =
         let c = this.New("std.c", libraries["std"], None)
-        let file, items = this.AddFile("std/c.cat", "std/c.cat", cTypes platform)
+        let file, items = this.AddFile("std/c.cat", "std/c.cat", cTypes ())
         symbols.DeclareModule "std.c" (symbol ModuleSymbol { Text = "c"; Pos = file.Start })
         spans.Add((file.Start, file.Start + file.Text.Length + 1, "std.c"))
         // `char` is a built-in type, but `c.char` cannot be mistaken for it.
@@ -579,7 +582,7 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
 
     member private _.CanUsePrivate (user: string) (owner: string) = user = owner || user.StartsWith(owner + ".")
 
-    member private _.LeftOut = $". `@only` leaves it out for the platform `{platform}`"
+    member private _.LeftOut = $". `@only` leaves it out for the platform `{platform.Name}`"
 
     /// Reports a name that is missing because of `@only`.
     member private this.CheckLeftOut (m: Module) (name: string) pos =
@@ -700,7 +703,7 @@ type private Loader(coreNames: Set<string>, platform: string, program: Root, lib
 
             let hint =
                 match List.rev path with
-                | _ when other.IsSome && not isFolder -> $" for the platform `{platform}`, only `{other.Value}`"
+                | _ when other.IsSome && not isFolder -> $" for the platform `{platform.Name}`, only `{other.Value}`"
                 | _ when isFolder -> $". The folder `{name}` has no file `index.cat`, so only the modules in it can be imported"
                 | item :: (_ :: _ as before) when names.IsNone ->
                     let before = List.rev before
@@ -1395,7 +1398,7 @@ let private separate (folder: string) (given: Libraries) : Libraries =
             OfProgram = Some(ofProgram |> Map.map (fun _ -> rename)) }
 
 /// Loads a program or a library, as far as that is possible, and gives its mistakes.
-let loadAll (symbols: Recorder) (coreItems: Item list) (platform: string) (target: Target) (given: Libraries) (readFile: string -> string) =
+let loadAll (symbols: Recorder) (coreItems: Item list) (platform: Platform) (target: Target) (given: Libraries) (readFile: string -> string) =
     let path = match target with ProgramAt path | LibraryAt path | TestsAt(path, _) -> path
     let isFolder = Directory.Exists path
     // A package without tests of its own does not have the folder for them.

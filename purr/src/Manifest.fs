@@ -204,7 +204,7 @@ let private cLibrary (folder: string) (name: string) (setting: Setting) : CLibra
         if not (List.exists provides (general :: List.map snd platforms)) then
             fail setting.Name $"the C library `{name}` needs `folder` for ready-made files, or `sources` for C code"
 
-        let all = general :: (platforms |> List.filter (fun (name, _) -> name = Analysis.thisPlatform) |> List.map snd)
+        let all = general :: (platforms |> List.filter (fun (name, _) -> name = Platforms.thisPlatform) |> List.map snd)
 
         let library =
             { general with

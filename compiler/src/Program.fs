@@ -7,6 +7,7 @@ open System.IO
 open System.Reflection
 open System.Text.Json.Nodes
 open System.Text.RegularExpressions
+open CatLang.Platforms
 open CatLang.Syntax
 open CatLang.Analysis
 
@@ -21,7 +22,7 @@ commands:
   build    compile a program
   check    report the mistakes in a program
   emit-c   print the C code that a program becomes. It begins with the libraries that it needs
-  link     make a program from the C code of `emit-c`, for this computer
+  link     make a program from the C code of `emit-c`. Files after it are compiled parts to add
   parse    check only the syntax of .cat files, and of the code blocks in .md files
   lsp      answer the questions of an editor through standard input and output (Language Server Protocol). It takes
            options, but no file
@@ -36,7 +37,14 @@ options:
   --tests-of <library>
                      the same, also with the tests of a library
   -L <folder>        look for the C libraries of `@link` in a folder
-  --platform <name>  the platform that `is_platform` compares with, for `check` and `emit-c` (default: this computer)
+  --platform <name>  the platform that `is_platform` compares with (default: this computer)
+  --base-platform <name>
+                     another platform whose code is used too, unless there is code for this one
+  --target <target>  what Clang calls the processor and the system of the platform, as in aarch64-linux-musl
+  --cpu <name>       what Clang calls the exact processor
+  --sysroot <folder> the headers and the libraries of the platform
+  --script <file>    tells the linker where each part of the program belongs in memory
+  --no-system        the platform has no operating system. compiler/README.md lists the C functions that it has to provide
   --release          optimize the program, and leave out debug_assert
   --check-overflow   stop the program if an integer operation overflows
   --evaluation-steps <n>
@@ -118,14 +126,17 @@ let private missingLibraries (names: string list) (messages: string) =
 let private systemPart = "cat_system"
 
 /// The libraries that the C code of a program needs. `names` are the ones of `@link`.
-let private linkedLibraries platform (names: string list) =
+let private linkedLibraries (platform: Platform) (names: string list) =
     let usesSystem = List.contains systemPart names
 
-    (names |> List.filter ((<>) systemPart))
-    @ (match platform with
-       // Windows keeps the functions that are inline in its headers, such as `printf`, in a library of their own.
-       | "windows" -> "legacy_stdio_definitions" :: (if usesSystem then [ "synchronization"; "shell32" ] else [])
-       | _ -> "m" :: (if usesSystem then [ "pthread" ] else []))
+    [ yield! names |> List.filter ((<>) systemPart)
+      if platform.HasSystem && platform.Is "windows" then
+          // Windows keeps the functions that are inline in its headers, such as `printf`, in a library of their own.
+          "legacy_stdio_definitions"
+          if usesSystem then yield! [ "synchronization"; "shell32" ]
+      elif platform.HasSystem then
+          "m"
+          if usesSystem then "pthread" ]
 
 /// The first line of the C code, which names its libraries.
 let private librariesLine names = $"""/* Libraries to link: {String.concat ", " names} */"""
@@ -135,23 +146,28 @@ let librariesOf (line: string) : string list =
     let m = Regex.Match(line, @"^/\* Libraries to link: (.*) \*/$")
     if m.Success then m.Groups[1].Value.Split(", ", StringSplitOptions.RemoveEmptyEntries) |> List.ofArray else []
 
+/// How to make a program from its C code.
+type private Linking =
+    { Platform: Platform
+      Tools: Tools
+      IsRelease: bool
+      /// Where to look for C libraries.
+      Folders: string list
+      /// Files that are compiled already.
+      Parts: string list }
+
 /// Compiles a file with C code. `names` are the ones of its first line.
-let private linkC (isRelease: bool) (names: string list) (folders: string list) (source: string) (output: string) =
+let private linkC (linking: Linking) (names: string list) (source: string) (output: string) =
     let clang = Environment.GetEnvironmentVariable "CATC_CLANG" |> Option.ofObj |> Option.defaultValue "clang"
     let libraries =
-        (folders |> List.map (fun folder -> $"-L{folder}"))
+        (linking.Folders |> List.map (fun folder -> $"-L{folder}"))
         @ (names |> List.map (function "pthread" -> "-pthread" | name -> $"-l{name}"))
     // -ffp-contract=off: a result must not depend on whether Clang joins two operations into one.
-    let options = [ "-std=c17"; "-w"; "-ffp-contract=off"; "-fno-strict-aliasing"; (if isRelease then "-O2" else "-O0") ]
-    // Windows looks for shared libraries in the folder of the program by itself.
-    let options =
-        match thisPlatform with
-        | "linux" -> options @ [ "-Wl,-rpath,$ORIGIN" ]
-        | "macos" -> options @ [ "-Wl,-rpath,@executable_path" ]
-        | _ -> options
+    let options = [ "-std=c17"; "-w"; "-ffp-contract=off"; "-fno-strict-aliasing"; (if linking.IsRelease then "-O2" else "-O0") ]
+    let options = options @ compilerOptions linking.Platform linking.Tools @ linkerOptions linking.Platform linking.Tools
 
     try
-        let code, messages = startAndRead clang (options @ [ source; "-o"; output ] @ libraries)
+        let code, messages = startAndRead clang (options @ source :: linking.Parts @ [ "-o"; output ] @ libraries)
 
         if code <> 0 then
             for name in missingLibraries names messages do
@@ -163,18 +179,20 @@ let private linkC (isRelease: bool) (names: string list) (folders: string list) 
         eprintfn $"catc needs Clang to build a program, and could not start `{clang}`"
         1
 
-let private compileC isRelease names folders (code: string) output =
+let private compileC (linking: Linking) names (code: string) output =
     let source = Path.Combine(Path.GetTempPath(), $"catc-{Guid.NewGuid():N}.c")
     File.WriteAllText(source, code)
 
     try
-        linkC isRelease (linkedLibraries thisPlatform names) folders source output
+        linkC linking (linkedLibraries linking.Platform names) source output
     finally
         File.Delete source
 
-let private extension = if OperatingSystem.IsWindows() then ".exe" else ""
+let private extension (platform: Platform) = if platform.HasSystem && platform.Is "windows" then ".exe" else ""
 
-let private compile command (arguments: string list) (path: string) target (output: string option) platform libraries folders (options: Checker.Options) =
+let private compile command (arguments: string list) (path: string) target (output: string option) (linking: Linking) libraries (options: Checker.Options) =
+    let platform = linking.Platform
+    choose platform
     let coreItems = coreItems platform
 
     match Modules.load coreItems platform target libraries readSource with
@@ -205,6 +223,19 @@ let private compile command (arguments: string list) (path: string) target (outp
     | Error diagnostics ->
         report files diagnostics
         1
+    | Ok(program, _) when program.Tests.IsSome && not platform.HasSystem ->
+        eprintfn $"the platform `{platform.Name}` has no operating system, and tests need one to start"
+        1
+    | Ok(program, _) when List.contains systemPart program.Libraries && not platform.HasSystem ->
+        let modules =
+            [ for f in program.Functions do
+                  if (Modules.shortName f.Name).StartsWith "cat_sys" then
+                      Path.ChangeExtension((fileOf files f.Pos).ShortPath, null).Replace("\\", "/").Replace('/', '.') ]
+            |> List.distinct
+            |> List.map (fun name -> $"`{name}`")
+
+        eprintfn $"""the platform `{platform.Name}` has no operating system, and the program uses functions of {String.concat " and " modules} that need one"""
+        1
     | Ok(program, globals) ->
         // A program of tests reads the name of a test with a function of system.c.
         let program = if program.Tests.IsSome then { program with Libraries = List.distinct (systemPart :: program.Libraries) } else program
@@ -213,7 +244,7 @@ let private compile command (arguments: string list) (path: string) target (outp
             if List.contains systemPart program.Libraries then resource "runtime.c" + "\n" + resource "system.c"
             else resource "runtime.c"
 
-        let code () = EmitC.emit location runtime options.IsRelease program globals
+        let code () = EmitC.emit location platform runtime options.IsRelease program globals
         match command with
         | "check" -> 0
         | "emit-c" ->
@@ -230,14 +261,14 @@ let private compile command (arguments: string list) (path: string) target (outp
                     // The full path has a name for `.` as well.
                     let full = Path.TrimEndingDirectorySeparator(Path.GetFullPath path)
                     let name = if Directory.Exists full then Path.GetFileName full else Path.GetFileNameWithoutExtension full
-                    (if name = "" then "program" else name) + extension)
+                    (if name = "" then "program" else name) + extension platform)
 
-            compileC options.IsRelease program.Libraries folders (code ()) output
+            compileC linking program.Libraries (code ()) output
         | _ ->
-            let file = Path.Combine(Path.GetTempPath(), $"catc-{Guid.NewGuid():N}{extension}")
+            let file = Path.Combine(Path.GetTempPath(), $"catc-{Guid.NewGuid():N}{extension platform}")
 
             try
-                match compileC options.IsRelease program.Libraries folders (code ()) file with
+                match compileC linking program.Libraries (code ()) file with
                 | 0 -> startProcess file arguments
                 | failure -> failure
             finally
@@ -268,7 +299,8 @@ let private readLibraries (path: string) : Result<Modules.Libraries, string> =
 type private Arguments =
     { Files: string list
       Output: string option
-      Platform: string
+      Platform: Platform
+      Tools: Tools
       Libraries: Modules.Libraries
       /// Where to look for C libraries.
       Folders: string list
@@ -296,8 +328,15 @@ let rec private read (a: Arguments) (args: string list) : Result<Arguments, stri
         if not a.Libraries.All.IsEmpty then Error "--libraries describes all libraries, so it cannot be used twice or with --lib"
         else readLibraries file |> Result.bind (fun libraries -> read { a with Libraries = libraries } rest)
     | "-L" :: folder :: rest -> read { a with Folders = folder :: a.Folders } rest
-    | "--platform" :: PlatformName name :: rest -> read { a with Platform = name } rest
+    | "--platform" :: PlatformName name :: rest -> read { a with Platform = { a.Platform with Name = name } } rest
     | "--platform" :: _ -> Error "--platform needs a name made of letters, digits, `_`, and `-`, as in --platform linux"
+    | "--base-platform" :: PlatformName name :: rest -> read { a with Platform = { a.Platform with Base = Some name } } rest
+    | "--target" :: target :: rest when (sizesOf target).IsSome -> read { a with Platform = { a.Platform with Target = Some target } } rest
+    | "--target" :: target :: _ -> Error $"the processor of the target `{target}` is not known"
+    | "--cpu" :: name :: rest -> read { a with Tools = { a.Tools with Cpu = Some name } } rest
+    | "--sysroot" :: folder :: rest -> read { a with Tools = { a.Tools with Sysroot = Some folder } } rest
+    | "--script" :: file :: rest -> read { a with Tools = { a.Tools with Script = Some file } } rest
+    | "--no-system" :: rest -> read { a with Platform = { a.Platform with HasSystem = false } } rest
     | "--release" :: rest -> read { a with Options.IsRelease = true } rest
     | "--check-overflow" :: rest -> read { a with Options.CheckOverflow = true } rest
     | "--evaluation-steps" :: Number steps :: rest -> read { a with Options.EvaluationSteps = steps } rest
@@ -305,6 +344,9 @@ let rec private read (a: Arguments) (args: string list) : Result<Arguments, stri
     | "--tests-of" :: library :: rest when not (library.StartsWith '-') -> read { a with HasTests = true; TestedLibrary = Some library } rest
     | option :: _ when option.StartsWith '-' -> Error $"unknown option {option}"
     | file :: rest -> read { a with Files = file :: a.Files } rest
+
+let private linking (a: Arguments) parts =
+    { Platform = a.Platform; Tools = a.Tools; IsRelease = a.Options.IsRelease; Folders = a.Folders; Parts = parts }
 
 let private run (args: string[]) : int =
     let exists path = File.Exists path || Directory.Exists path
@@ -322,7 +364,8 @@ let private run (args: string[]) : int =
     let start =
         { Files = []
           Output = None
-          Platform = thisPlatform
+          Platform = thisComputer
+          Tools = noTools
           Libraries = { All = []; OfProgram = None; ShownFolder = None }
           Folders = []
           HasTests = false
@@ -344,16 +387,17 @@ let private run (args: string[]) : int =
 
         match command, a.Files with
         | "parse", files when not files.IsEmpty && List.forall File.Exists files -> parseOnly files
-        | ("run" | "build"), _ when a.Platform <> thisPlatform ->
-            fail $"`{command}` makes a program for this computer, whose platform is `{thisPlatform}`. For `{a.Platform}`, use `emit-c`, and the C compiler of that platform"
+        | "run", _ when a.Platform <> thisComputer -> fail $"`run` starts a program on this computer, whose platform is `{thisPlatform}`"
+        | "build", _ when a.Platform.Target.IsNone && a.Platform <> thisComputer ->
+            fail $"`build` makes a program for this computer, whose platform is `{thisPlatform}`. For `{a.Platform.Name}`, it also needs `--target`. `emit-c` writes the C code for another compiler"
         | ("run" | "build" | "check" | "emit-c"), [ file ] ->
             let target = if a.HasTests then Modules.TestsAt(file, a.TestedLibrary) else Modules.ProgramAt file
-            compile command programArgs file target a.Output a.Platform a.Libraries a.Folders a.Options
-        | "link", [ file ] when File.Exists file ->
+            compile command programArgs file target a.Output (linking a []) a.Libraries a.Options
+        | "link", file :: parts when File.Exists file ->
             match Seq.tryHead (File.ReadLines file) with
             | Some line when line.StartsWith "/* Libraries to link: " ->
-                let output = a.Output |> Option.defaultWith (fun () -> Path.GetFileNameWithoutExtension file + extension)
-                linkC a.Options.IsRelease (librariesOf line) a.Folders file output
+                let output = a.Output |> Option.defaultWith (fun () -> Path.GetFileNameWithoutExtension file + extension a.Platform)
+                linkC (linking a parts) (librariesOf line) file output
             | _ -> fail $"{file} does not begin like the C code of `emit-c`"
         | "lsp", [] when a.Output.IsNone && not a.HasTests -> Server.run a.Options a.Platform a.Libraries
         | _ -> fail usage

@@ -20,7 +20,7 @@ let private isProgram (build: Build) =
         // A name such as `window.linux` is for one platform.
         match Path.GetExtension(Path.GetFileNameWithoutExtension path) with
         | "" -> true
-        | platform -> platform = "." + Analysis.thisPlatform)
+        | platform -> platform = "." + Platforms.thisPlatform)
     |> Seq.exists (fun path ->
         fst (Parser.parseFile 0 (Analysis.readSource path))
         |> List.exists (fun item -> match item.Declaration with FunctionItem f -> f.Name.Text = "main" | _ -> false))

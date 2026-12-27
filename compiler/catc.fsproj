@@ -13,6 +13,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="src/Platforms.fs" />
     <Compile Include="src/Syntax.fs" />
     <Compile Include="src/Symbols.fs" />
     <Compile Include="src/Lexer.fs" />

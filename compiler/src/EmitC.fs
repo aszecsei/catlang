@@ -1354,13 +1354,17 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         line "}"
 
         let variables = globals |> List.filter (fun (v, _) -> hasValue v.Type)
+        // Small computers have little memory that can change, so a table does not take any of it.
+        let start canChange t = if canChange then $"static {t}" else $"static {t} const"
         // The variables can refer to each other, so all of them are declared first.
-        let announced = variables |> List.map (fun (v, _) -> $"static {cType v.Type} {variableName v};\n") |> String.concat ""
+        let announced = variables |> List.map (fun (v, _) -> $"{start v.CanChange (cType v.Type)} {variableName v};\n") |> String.concat ""
 
         let started =
             variables
-            |> List.map (fun (v, cell) -> $"static {cType v.Type} {variableName v} = {initializer v.Type cell.Value};\n")
+            |> List.map (fun (v, cell) -> $"{start v.CanChange (cType v.Type)} {variableName v} = {initializer v.Type cell.Value};\n")
             |> String.concat ""
+
+        let constants = constants |> Seq.map (fun (name, t, rest) -> $"{start (changing.Contains name) t} {rest}") |> String.concat ""
 
         while undefined.Count > 0 do
             cType (undefined.Dequeue()) |> ignore
@@ -1368,6 +1372,14 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         $"{declarations}{definitions}{prototypes}{announced}{constants}{started}{out}"
 
 /// `locationOf` gives the file and the line of a position as a C expression, for the messages of runtime checks.
-let emit (locationOf: Pos -> string) (runtime: string) (isRelease: bool) (program: TypedProgram) globals : string =
-    let settings = if isRelease then "" else "#define CAT_DEBUG 1\n"
-    $"{settings}{runtime}\n{Emitter(program, globals, locationOf, isRelease).Run()}"
+let emit (locationOf: Pos -> string) (platform: Platforms.Platform) (runtime: string) (isRelease: bool) (program: TypedProgram) globals : string =
+    let settings = (if isRelease then "" else "#define CAT_DEBUG 1\n") + (if platform.HasSystem then "" else "#define CAT_NO_SYSTEM 1\n")
+
+    // The compiler used these sizes, also in values that it has computed.
+    let sizes = Platforms.sizes()
+
+    let check =
+        "struct cat_wide { char c; uint64_t n; };\n"
+        + $"_Static_assert(sizeof(void *) == {sizes.Address / 8} && sizeof(size_t) == {sizes.Address / 8} && sizeof(long) == {sizes.Long / 8}"
+        + $" && offsetof(struct cat_wide, n) == {sizes.Wide / 8}, \"catc has other sizes for this platform\");\n"
+    $"{settings}{runtime}\n{check}{Emitter(program, globals, locationOf, isRelease).Run()}"

@@ -73,7 +73,8 @@ let bits t =
     | I8 | U8 -> 8
     | I16 | U16 -> 16
     | I32 | U32 -> 32
-    | I64 | U64 | USize -> 64
+    | I64 | U64 -> 64
+    | USize -> Platforms.sizes().Address
 
 let isSigned t =
     match t with
@@ -301,12 +302,16 @@ let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
             let whole = max tag alignment
             roundUp (roundUp tag alignment + size) whole, whole
 
+    let address = int64 (Platforms.sizes().Address / 8)
+    let wide = int64 (Platforms.sizes().Wide / 8)
+
     match t with
+    | IntegerType(I64 | U64) | FloatingType F64 -> 8L, wide
     | IntegerType t -> int64 (bits t / 8), int64 (bits t / 8)
     | FloatingType F32 | CharType -> 4L, 4L
-    | FloatingType F64 | PointerTo _ | CFunction _ | Optional(PointerTo _ | CFunction _) -> 8L, 8L
+    | PointerTo _ | CFunction _ | Optional(PointerTo _ | CFunction _) -> address, address
     | BoolType -> 1L, 1L
-    | StringType | SliceOf _ | DynOf _ -> 16L, 8L
+    | StringType | SliceOf _ | DynOf _ -> 2L * address, address
     // A value of these types takes no memory.
     | UnitType | NeverType -> 0L, 0L
     | Const t -> sizeAndAlignment layouts t

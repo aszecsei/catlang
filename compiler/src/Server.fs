@@ -11,6 +11,7 @@ open System.Text
 open System.Text.Json.Nodes
 open System.Text.RegularExpressions
 open System.Threading
+open CatLang.Platforms
 open CatLang.Syntax
 open CatLang.Symbols
 open CatLang.Lexer
@@ -368,10 +369,10 @@ exception private Cancelled
 let private mainFunction = Regex(@"^[ \t]*fn\s+main\s*\(", RegexOptions.Multiline)
 
 /// The platforms that a search checks if code for them is left out on this one.
-let private platforms = [ "windows"; "linux"; "macos" ]
+let private platforms = [ "windows"; "linux"; "macos" ] |> List.map named
 
 /// `isCancelled` tells whether the editor cancelled something, by the number of a request or the name of a progress.
-type private Server(options: Checker.Options, platform: string, libraries: Modules.Libraries, output: Stream, isCancelled: string -> bool) =
+type private Server(options: Checker.Options, platform: Platform, libraries: Modules.Libraries, output: Stream, isCancelled: string -> bool) =
     let documents = Dictionary<string, Document>(comparer)
     let programs = Dictionary<Modules.Target, Known>()
     /// The files for which the editor shows mistakes.
@@ -903,7 +904,7 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
         let name = document.Text.Substring(offset, endOfName document.Text offset - offset)
         let own = targetOf document.Path
         let world = World()
-        let programs = ResizeArray<Modules.Target * string>()
+        let programs = ResizeArray<Modules.Target * Platform>()
         let isCoreText = isCore document.Text
         let spot = { File = keyOf (if isCoreText then (coreFile platform).Path else document.Path); Offset = offset }
 
@@ -912,7 +913,7 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
             programs.Add((target, platform))
 
         let known () = world.Imports.ContainsKey spot || not (world.UsesAt spot).IsEmpty
-        let others = platforms |> List.filter ((<>) platform)
+        let others = platforms |> List.filter (fun other -> not (platform.Is other.Name))
         add own platform
 
         // The name can be in code for another platform.
