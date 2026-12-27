@@ -122,3 +122,12 @@ The documents are also a website: <https://aszecsei.github.io/catlang/>. The fol
 | [docs/packages.md](docs/packages.md) | `purr`, the tool for projects and packages |
 | [docs/rfcs](docs/rfcs/index.md) | proposals for changes to the language |
 | [compiler/README.md](compiler/README.md) | how the compiler works, and how to change and test it |
+
+## License
+
+You can distribute the programs that you build with CatLang under any terms, and do not have to mention CatLang:
+
+- The code that becomes a part of them has the [MIT-0 license](std/LICENSE), which has no conditions. This is everything in `std`, `math`, and `compiler/runtime`. You can also copy it into your own projects.
+- The authors of CatLang claim no rights to the C code that `catc` generates from your program.
+
+Everything else, such as the compiler, `purr`, and the extension for VS Code, has the [MIT license](LICENSE).

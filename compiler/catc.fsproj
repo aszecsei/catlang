@@ -40,6 +40,10 @@
     <Content Include="runtime/core.cat" Link="core/core.cat" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../std/**/*.cat" LinkBase="std" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../math/**/*.cat" LinkBase="math" CopyToOutputDirectory="PreserveNewest" />
+    <!-- These parts have another license than the compiler. -->
+    <Content Include="runtime/LICENSE" Link="core/LICENSE" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../std/LICENSE" Link="std/LICENSE" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../math/LICENSE" Link="math/LICENSE" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>
