@@ -4,15 +4,41 @@
 #define _DEFAULT_SOURCE
 #define _DARWIN_C_SOURCE
 
-#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#ifdef CAT_NO_SYSTEM
+
+/* What a platform without an operating system has to provide. Clang also calls `memcpy`, `memmove`, `memset`, and `memcmp`. */
+
+/* Shows text to the programmer, for example in an emulator. `is_error` is for messages about a mistake. */
+void cat_platform_write(const uint8_t *text, size_t size, bool is_error);
+/* Called after a failed check, whose message was written before. */
+_Noreturn void cat_platform_stop(void);
+/* Gives memory for `size` bytes, at a multiple of `align`, or NULL if there is not enough. */
+void *cat_platform_allocate(size_t size, size_t align);
+/* `size` is the one that the memory was allocated with. */
+void cat_platform_free(void *memory, size_t size);
+
+void *memcpy(void *restrict to, const void *restrict from, size_t size);
+void *memset(void *to, int byte, size_t size);
+int memcmp(const void *a, const void *b, size_t size);
+/* There is only one thread. */
+#define CAT_EACH_THREAD
+
+#else
+
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define CAT_EACH_THREAD _Thread_local
 
-#ifdef _WIN32
+#endif
+
+#ifdef CAT_NO_SYSTEM
+#elif defined _WIN32
 #include <fcntl.h>
 #include <io.h>
 #include <malloc.h>
@@ -38,7 +64,7 @@ enum { CAT_STOPPED = 2 };
 
 #ifdef CAT_DEBUG
 /* The line that is running, for a message about code that has no line of its own. The compiler keeps it up to date. */
-static _Thread_local const char *cat_where;
+static CAT_EACH_THREAD const char *cat_where;
 /* At the start of a function, this makes the line of its caller the running one again when the function returns. */
 #define CAT_KEEP_WHERE __attribute__((cleanup(cat_return_to))) const char *cat_caller = cat_where
 __attribute__((always_inline)) static inline void cat_return_to(const char **caller) { cat_where = *caller; }
@@ -57,7 +83,7 @@ static char **cat_arguments;
 static void cat_start(int argument_count, char **arguments) {
     cat_argument_count = argument_count;
     cat_arguments = arguments;
-#ifdef _WIN32
+#if defined _WIN32 && !defined CAT_NO_SYSTEM
     /* Without this, Windows writes \r\n for every \n. */
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
@@ -67,36 +93,67 @@ static void cat_start(int argument_count, char **arguments) {
 #endif
 }
 
+static void cat_core_write(cat_string s, bool is_error) {
+#ifdef CAT_NO_SYSTEM
+    if (s.len) cat_platform_write(s.ptr, s.len, is_error);
+#else
+    fwrite(s.ptr, 1, s.len, is_error ? stderr : stdout);
+#endif
+}
+
+static cat_string cat_text(const char *text) {
+    size_t length = 0;
+    while (text[length]) length++;
+    return (cat_string){(const uint8_t *)text, length};
+}
+
 /* `where` is a file and a line, or NULL for code of core.cat. */
 _Noreturn static void cat_panic(const char *where, cat_string message) {
     cat_core_before_stop();
+#ifndef CAT_NO_SYSTEM
     fflush(stdout);
+#endif
 #ifdef CAT_DEBUG
     if (!where) where = cat_where;
 #endif
-    if (where) fprintf(stderr, "%s: ", where);
-    fputs("stopped: ", stderr);
-    fwrite(message.ptr, 1, message.len, stderr);
-    fputc('\n', stderr);
+    if (where) {
+        cat_core_write(cat_text(where), true);
+        cat_core_write(cat_text(": "), true);
+    }
+    cat_core_write(cat_text("stopped: "), true);
+    cat_core_write(message, true);
+    cat_core_write(cat_text("\n"), true);
+#ifdef CAT_NO_SYSTEM
+    cat_platform_stop();
+#else
     exit(CAT_STOPPED);
+#endif
 }
 
-_Noreturn static void cat_fail(const char *where, const char *message) {
-    cat_panic(where, (cat_string){(const uint8_t *)message, strlen(message)});
+_Noreturn static void cat_fail(const char *where, const char *message) { cat_panic(where, cat_text(message)); }
+
+/* Fails with a message in which each `#` stands for one of the numbers. */
+_Noreturn static void cat_fail_numbers(const char *where, const char *message, const size_t *numbers) {
+    uint8_t text[140];
+    size_t n = 0;
+    for (const char *p = message; *p; p++) {
+        if (*p != '#') {
+            text[n++] = *p;
+            continue;
+        }
+        size_t number = *numbers++, unit = 1;
+        while (number / unit >= 10) unit *= 10;
+        for (; unit; unit /= 10) text[n++] = '0' + number / unit % 10;
+    }
+    cat_panic(where, (cat_string){text, n});
 }
 
 _Noreturn static void cat_fail_index(const char *where, size_t index, size_t length) {
-    char text[100];
-    snprintf(text, sizeof text, "index %llu is out of bounds for the length %llu", (unsigned long long)index,
-             (unsigned long long)length);
-    cat_fail(where, text);
+    cat_fail_numbers(where, "index # is out of bounds for the length #", (size_t[]){index, length});
 }
 
 _Noreturn static void cat_fail_range(const char *where, size_t start, size_t stop, size_t length) {
-    char text[140];
-    snprintf(text, sizeof text, "the range from %llu to %llu is out of bounds for the length %llu",
-             (unsigned long long)start, (unsigned long long)stop, (unsigned long long)length);
-    cat_fail(where, text);
+    cat_fail_numbers(where, "the range from # to # is out of bounds for the length #", (size_t[]){start, stop, length});
 }
 
 /* The address of every value of type (), which has no memory of its own. */
@@ -133,6 +190,26 @@ typedef struct cat_slot {
 /* --- The heap --- */
 
 static uint8_t *cat_core_address(size_t align) { return (uint8_t *)align; }
+
+#ifdef CAT_NO_SYSTEM
+
+static uint8_t *cat_core_heap_alloc(size_t size, size_t align) {
+    uint8_t *ptr = cat_platform_allocate(size, align);
+#ifdef CAT_DEBUG
+    /* A recognizable pattern makes it easier to notice memory without a defined value. */
+    if (ptr) memset(ptr, 0xAA, size);
+#endif
+    return ptr;
+}
+static void cat_core_heap_free(uint8_t *ptr, size_t size) { cat_platform_free(ptr, size); }
+
+#ifdef CAT_DEBUG
+/* Watching over the memory takes more of it than such a platform has. */
+static void cat_start_heap(void) {}
+static bool cat_report_leaks(void) { return false; }
+#endif
+
+#else
 
 static uint8_t *cat_plain_alloc(size_t size, size_t align) {
 #ifdef _WIN32
@@ -374,6 +451,7 @@ static bool cat_report_leaks(void) {
 }
 
 #endif
+#endif
 
 /* The functions of core.cat that have no body there. */
 
@@ -393,7 +471,6 @@ static bool cat_report_leaks(void) {
                                                                   : (order));                                  \
     })
 
-static void cat_core_write(cat_string s, bool is_error) { fwrite(s.ptr, 1, s.len, is_error ? stderr : stdout); }
 static uint32_t cat_core_char(uint32_t code) { return code; }
 
 static cat_string cat_core_text_unsigned(uint64_t n, int32_t base, uint8_t *buffer) {

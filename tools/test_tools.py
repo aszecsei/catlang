@@ -119,6 +119,41 @@ fn main() { panic(if SIZES[0] == LAST { "x" } else if ANSWER == 1 { "y" } else {
           (1, "", "the platform `toy` has no operating system, and tests need one to start\n"))
 
 
+def test_without_system(folder):
+    """Runs programs with the runtime for platforms without an operating system. C code provides what such a platform has to."""
+    (folder / "platform.c").write_text("""#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+void cat_platform_write(const uint8_t *text, size_t size, bool is_error) { fwrite(text, 1, size, is_error ? stderr : stdout); }
+_Noreturn void cat_platform_stop(void) { exit(2); }
+void *cat_platform_allocate(size_t size, size_t align) { return align <= 16 ? malloc(size) : NULL; }
+void cat_platform_free(void *memory, size_t size) { free(memory); }
+""", encoding="utf-8")
+    system = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+    programs = ["1-basics/floats.cat", "1-basics/floats_as_text.cat", "5-interfaces/formatted.cat", "7-library/iterators.cat", "7-library/maps.cat"]
+
+    def run(program, *options):
+        name = Path(program).stem + "".join(options)
+        code, _, err = catc("emit-c", str(ROOT / "tests" / program), "--platform", "toy", "--base-platform", system, "--no-system", "-o", f"{name}.c", *options,
+                            folder=folder)
+        check(f"C code of {name}", (code, err), (0, ""))
+        subprocess.run(["clang", "-w", f"{name}.c", "platform.c", "-o", name + SUFFIX], cwd=folder, check=True)
+        return catc(folder=folder, program=(str(folder / (name + SUFFIX)),))
+
+    for program in programs:
+        wanted = re.findall(r"//> ?(.*)$", (ROOT / "tests" / program).read_text(encoding="utf-8"), re.M)
+        for options in ([], ["--release"]):
+            code, out, err = run(program, *options)
+            check(f"{program} without a system {options}", (code, out.splitlines(), err), (0, [line.rstrip() for line in wanted], ""))
+
+    (folder / "stop.cat").write_text("fn main() {\n    let items = [1, 2, 3]\n    var i: usize = 12\n    let x = items[i]\n}\n", encoding="utf-8")
+    check("a check without a system", run(folder / "stop.cat"), (2, "", "stop.cat:4: stopped: index 12 is out of bounds for the length 3\n"))
+    (folder / "slice.cat").write_text("fn main() {\n    let items = [1, 2, 3]\n    var i: usize = 10\n    let x = items[i..1000]\n}\n", encoding="utf-8")
+    check("a range without a system", run(folder / "slice.cat"),
+          (2, "", "slice.cat:4: stopped: the range from 10 to 1000 is out of bounds for the length 3\n"))
+
+
 def test_tests(folder):
     """What a program of tests says, and its exit codes. Tools that run tests depend on both."""
     (folder / "caves.cat").write_text("""
@@ -307,12 +342,12 @@ def stand_ins(folder):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="catlang-tools-", ignore_cleanup_errors=True) as temporary:
-        first, second, third, fourth, fifth, sixth = (Path(temporary).resolve() / name for name in "abcdef")
-        for folder in (first, second, third, fourth, fifth, sixth):
+        first, second, third, fourth, fifth, sixth, seventh = (Path(temporary).resolve() / name for name in "abcdefg")
+        for folder in (first, second, third, fourth, fifth, sixth, seventh):
             folder.mkdir()
         with stand_ins(second), ThreadPoolExecutor() as pool:
             jobs = [pool.submit(test_command_line, first), pool.submit(test_readme, third), pool.submit(test_tests, fourth), pool.submit(test_libraries, fifth),
-                    pool.submit(test_platforms, sixth),
+                    pool.submit(test_platforms, sixth), pool.submit(test_without_system, seventh),
                     pool.submit(test_install, second, "--all" in sys.argv)]
             for job in jobs:
                 if problem := job.exception():

@@ -78,8 +78,8 @@ let private floatConstant t (digits: string) =
 
     let text =
         match t with
-        | _ when System.Double.IsInfinity value -> if value > 0.0 then "HUGE_VAL" else "-HUGE_VAL"
-        | _ when System.Double.IsNaN value -> "NAN"
+        | _ when System.Double.IsInfinity value -> if value > 0.0 then "__builtin_huge_val()" else "-__builtin_huge_val()"
+        | _ when System.Double.IsNaN value -> "__builtin_nan(\"\")"
         | F32 -> System.Single.Parse(digits, CultureInfo.InvariantCulture).ToString("E8", CultureInfo.InvariantCulture) + "f"
         | F64 -> System.Double.Parse(digits, CultureInfo.InvariantCulture).ToString("E16", CultureInfo.InvariantCulture)
 
@@ -133,7 +133,7 @@ let private operatorText op =
     | And -> "&&"
     | Or -> "||"
 
-type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, locationOf: Pos -> string, isRelease: bool) =
+type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, locationOf: Pos -> string, isRelease: bool, hasSystem: bool) =
     let out = StringBuilder()
     let mutable depth = 0
     let mutable temporaries = 0
@@ -315,8 +315,8 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
         match value, withoutConst t with
         | IntegerResult n, IntegerType t -> integerConstant t n
-        | FloatResult n, _ when System.Double.IsNaN n -> "NAN"
-        | FloatResult n, _ when System.Double.IsInfinity n -> if n > 0.0 then "INFINITY" else "-INFINITY"
+        | FloatResult n, _ when System.Double.IsNaN n -> "__builtin_nan(\"\")"
+        | FloatResult n, _ when System.Double.IsInfinity n -> if n > 0.0 then "__builtin_inff()" else "-__builtin_inff()"
         | FloatResult n, FloatingType t -> floatConstant t (n.ToString("E16", CultureInfo.InvariantCulture))
         | BoolResult b, _ -> if b then "true" else "false"
         | CharResult c, _ -> string c
@@ -783,8 +783,8 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             match e.Type, op with
             | IntegerType t, (ShiftLeft | ShiftRight) -> shift op t a b
             | IntegerType t, _ -> integerArithmetic e.Pos op t a b overflow checkZero
-            | FloatingType F32, Rem -> hold e.Type $"fmodf({a}, {b})"
-            | _, Rem -> hold e.Type $"fmod({a}, {b})"
+            | FloatingType F32, Rem -> hold e.Type $"__builtin_fmodf({a}, {b})"
+            | _, Rem -> hold e.Type $"__builtin_fmod({a}, {b})"
             | _ -> hold e.Type $"{a} {operatorText op} {b}"
         | Compare(op, left, right) ->
             let a = this.Expr left
@@ -1328,10 +1328,11 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         for s in program.Shared do this.Shared s
 
         line ""
-        line "int main(int argument_count, char **arguments) {"
+        // The code that starts a computer without an operating system has no arguments to pass on.
+        line (if hasSystem then "int main(int argument_count, char **arguments) {" else "int main(void) {")
 
         nested (fun () ->
-            line "cat_start(argument_count, arguments);"
+            line (if hasSystem then "cat_start(argument_count, arguments);" else "cat_start(0, NULL);")
 
             match program.Tests with
             | None ->
@@ -1393,4 +1394,4 @@ let emit (locationOf: Pos -> string) (platform: Platforms.Platform) (runtime: st
         "struct cat_wide { char c; uint64_t n; };\n"
         + $"_Static_assert(sizeof(void *) == {sizes.Address / 8} && sizeof(size_t) == {sizes.Address / 8} && sizeof(long) == {sizes.Long / 8}"
         + $" && offsetof(struct cat_wide, n) == {sizes.Wide / 8}, \"catc has other sizes for this platform\");\n"
-    $"{settings}{runtime}\n{check}{Emitter(program, globals, locationOf, isRelease).Run()}"
+    $"{settings}{runtime}\n{check}{Emitter(program, globals, locationOf, isRelease, platform.HasSystem).Run()}"
