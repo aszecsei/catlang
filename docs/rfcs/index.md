@@ -22,7 +22,7 @@ Write an RFC for a change that programs can see, and that is hard to take back: 
 ## How to write one
 
 1. Copy the outline below to `docs/rfcs/<number>-<name>.md`, with the next free number.
-2. Add the RFC to the table above and to `website/sidebars.js`, with the status Draft.
+2. Add the RFC to the table above, with the status Draft.
 3. Open a pull request. Merging it adds the draft to this section, and does not accept the proposal.
 4. Decide the open questions, and set the status to Accepted or Rejected, with the reason.
 5. The pull request that implements the change also describes it in the specification, and sets the status to Implemented. From then on, the specification counts, and the RFC only explains the decision.

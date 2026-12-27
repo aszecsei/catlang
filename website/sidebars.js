@@ -42,11 +42,7 @@ export default {
       ],
     },
     {type: 'doc', id: 'math', label: 'Math Library'},
-    {
-      type: 'category',
-      label: 'RFCs',
-      link: {type: 'doc', id: 'rfcs/index'},
-      items: [{type: 'doc', id: 'rfcs/member-type-parameters', label: '0001: Member Type Parameters'}],
-    },
+    // The page lists the RFCs, so they have no entries of their own.
+    {type: 'doc', id: 'rfcs/index', label: 'RFCs'},
   ],
 };

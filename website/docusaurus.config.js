@@ -21,6 +21,12 @@ export default {
     // The documents are plain Markdown, which GitHub shows too. `detect` keeps `{` and `<` in them from being read as JSX.
     format: 'detect',
     hooks: {onBrokenMarkdownLinks: 'throw', onBrokenMarkdownImages: 'throw'},
+    // The sidebar does not list each RFC, so without this, their pages would have none.
+    parseFrontMatter: async (params) => {
+      const result = await params.defaultParseFrontMatter(params);
+      if (/[\\/]docs[\\/]rfcs[\\/]/.test(params.filePath)) result.frontMatter.displayed_sidebar = 'docs';
+      return result;
+    },
   },
 
   presets: [
