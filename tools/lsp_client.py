@@ -14,8 +14,8 @@ CATC_WITH_PURR = ROOT / "purr/bin/Release/net10.0/catc.dll"
 class Client:
     """Starts the server. Positions are pairs of a line and a character, which start at 0."""
 
-    # An answer that takes longer is a failure.
-    SECONDS = 30
+    # An answer that takes longer is a failure. A long search takes under 10 seconds, but much longer on a small, busy computer.
+    SECONDS = 120
 
     def __init__(self, folder, *options, compiler=CATC, environment=None):
         # The server would wait if nobody read its log from a pipe.

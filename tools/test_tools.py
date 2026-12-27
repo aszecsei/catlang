@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -54,7 +55,7 @@ def test_command_line(folder):
     check("catc --version", (code, out.startswith("catc 0.")), (0, True))
     check("run .", catc("run", ".", folder=game), (0, "meow\n", ""))
 
-    names = lambda place: {p.name for p in place.iterdir()} - {"main.cat", "my.game"}
+    names = lambda place: {p.name for p in place.iterdir() if p.is_file()} - {"main.cat"}
     check("build .", (catc("build", ".", folder=game)[0], names(game)), (0, {"my.game" + SUFFIX}))
     check("build main.cat", (catc("build", "main.cat", folder=game)[0], names(game)), (0, {"my.game" + SUFFIX, "main" + SUFFIX}))
     if IS_WINDOWS:
@@ -270,7 +271,8 @@ def main():
             jobs = [pool.submit(test_command_line, first), pool.submit(test_readme, third), pool.submit(test_tests, fourth), pool.submit(test_libraries, fifth),
                     pool.submit(test_install, second, "--all" in sys.argv)]
             for job in jobs:
-                job.result()
+                if problem := job.exception():
+                    failures.append("".join(traceback.format_exception(problem)))
     print("\n".join(failures))
     print(f"{count} checks of the tools, {len(failures)} failures")
     return 1 if failures else 0
