@@ -38,7 +38,7 @@ fn main() -> Result<(), TerminalError<IoError>> {
 }
 
 implement Prompt {
-    fn free(self: *Self) {
+    fn free(self) {
         self.line.free()
         self.last.free()
     }

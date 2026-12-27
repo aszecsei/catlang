@@ -10,7 +10,7 @@ implement<T> List<T> {
     fn init(a: dyn Allocator = default()) -> List<T> {
         List { storage: a.create_slice_uninit<T>(0), count: 0, allocator: a }
     }
-    fn free(self: *Self) { self.allocator.free_slice(self.storage) }
+    fn free(self) { self.allocator.free_slice(self.storage) }
 
     fn len(self: *const Self) -> usize { self.count }
     fn items(self: *Self) -> []T { self.storage[..self.count] }

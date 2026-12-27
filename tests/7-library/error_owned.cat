@@ -1,0 +1,14 @@
+import std.{List, Owned}
+fn numbers() -> Owned<List<i32>> { Owned<List<i32>>.init(List<i32>.init()) }
+fn leaked() {
+    let list = numbers()                // error: `list` still holds its value at the end of its block
+}
+fn twice() {
+    let list = numbers()
+    list.take().free()
+    list.take().free()                  // error: `list` is empty here
+}
+fn ignored() {
+    _ = numbers()                       // error: this would lose the value, but Owned<List<i32>> is owned
+}
+fn main() {}

@@ -28,7 +28,7 @@ implement<K: Hash + Equal, V> HashMap<K, V> {
     fn init(a: dyn Allocator = default()) -> HashMap<K, V> {
         HashMap { slots: a.create_slice_uninit<MapSlot<K, V>>(0), count: 0, allocator: a }
     }
-    fn free(self: *Self) { self.allocator.free_slice(self.slots) }
+    fn free(self) { self.allocator.free_slice(self.slots) }
 
     fn len(self: *const Self) -> usize { self.count }
     fn contains(self: *const Self, key: K) -> bool { self.position(key) != .None }
@@ -158,7 +158,7 @@ struct SetIter<T> { private source: MapIter<T, ()> }
 
 implement<T: Hash + Equal> HashSet<T> {
     fn init(a: dyn Allocator = default()) -> HashSet<T> { HashSet { map: HashMap<T, ()>.init(a) } }
-    fn free(self: *Self) { self.map.free() }
+    fn free(self) { self.map.free() }
     fn len(self: *const Self) -> usize { self.map.len() }
     fn contains(self: *const Self, value: T) -> bool { self.map.contains(value) }
     fn add(self: *Self, value: T) { _ = self.map.get_or_add(value, ()) }

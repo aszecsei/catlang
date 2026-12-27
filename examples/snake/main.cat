@@ -39,7 +39,7 @@ implement Game {
         game
     }
 
-    fn free(self: *Self) { self.snake.free() }
+    fn free(self) { self.snake.free() }
 
     fn steer(self: *Self, x: i32, y: i32) {
         // The snake cannot turn back into itself.

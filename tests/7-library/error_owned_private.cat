@@ -1,0 +1,5 @@
+import std.{Owned}
+fn main() {
+    let number = Owned<i32>.init(1)
+    let Owned { value } = number        // error: `value` is private
+}

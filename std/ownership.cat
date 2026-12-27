@@ -1,0 +1,12 @@
+// The compiler checks that `take` is called exactly once. The value itself is an ordinary one.
+owned struct Owned<T> { private value: T }
+
+implement<T> Owned<T> {
+    fn init(value: T) -> Owned<T> { Owned { value } }
+    fn get(self: *Self) -> *T { &self.value }
+    fn get(self: *const Self) -> *const T { &self.value }
+    fn take(self) -> T {
+        let Owned { value } = self
+        value
+    }
+}

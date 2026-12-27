@@ -12,7 +12,7 @@ The library covers what programs of any kind need:
 | --- | --- |
 | Iterators | functions for every iterator |
 | Collections | `List`, a hash map, a hash set |
-| Memory | `Arena`, `GrowingArena`, `Pool` |
+| Memory | `Arena`, `GrowingArena`, `Pool`, `Owned` |
 | Text | parsing, splitting, and `StringBuilder` |
 | System | files, folders, paths, other programs, printing, reading input, command-line arguments, environment variables, time, the platform |
 | Terminal | reading single keys without waiting for Enter, and drawing on the whole screen |
@@ -28,6 +28,7 @@ Windows, graphics, sound, and input are left to other libraries, because they ch
 ## Conventions
 
 - A type that allocates takes an allocator when it is created, stores it, and has a function `free`. The allocator parameter defaults to `default()`.
+- `free` takes `self` and not a pointer, because the value cannot be used afterwards. These types are not [owned](spec.md#owned-structs), so the compiler does not check this. [`Owned`](#owned) adds that check.
 - A function that returns allocated memory takes an allocator, and its caller frees the memory.
 - A failure that a caller can handle is a `Result`. A bug, such as an index out of bounds, stops the program.
 - A type that gives access to its contents has two versions of the function, one for a value that can be changed and one for a constant.
@@ -117,7 +118,7 @@ struct List<T> {
 
 implement<T> List<T> {
     fn init(a: dyn Allocator = default()) -> List<T>
-    fn free(self: *Self)
+    fn free(self)
 
     fn len(self: *const Self) -> usize
     fn items(self: *Self) -> []T
@@ -170,7 +171,7 @@ struct HashMap<K: Hash + Equal, V> { ... }
 
 implement<K: Hash + Equal, V> HashMap<K, V> {
     fn init(a: dyn Allocator = default()) -> HashMap<K, V>
-    fn free(self: *Self)
+    fn free(self)
 
     fn len(self: *const Self) -> usize
     fn contains(self: *const Self, key: K) -> bool
@@ -223,7 +224,7 @@ struct HashSet<T: Hash + Equal> { ... }
 
 implement<T: Hash + Equal> HashSet<T> {
     fn init(a: dyn Allocator = default()) -> HashSet<T>
-    fn free(self: *Self)
+    fn free(self)
 
     fn len(self: *const Self) -> usize
     fn contains(self: *const Self, value: T) -> bool
@@ -295,7 +296,7 @@ struct Handle<T> { ... }
 
 implement<T> Pool<T> {
     fn init(a: dyn Allocator = default()) -> Pool<T>
-    fn free(self: *Self)
+    fn free(self)
 
     fn len(self: *const Self) -> usize
     fn contains(self: *const Self, handle: Handle<T>) -> bool
@@ -342,6 +343,32 @@ for (h, enemy) in enemies.entries() {
 
 A pool does not detect a handle that belongs to another pool of the same type.
 
+### Owned
+
+An `Owned<T>` holds a value that somebody has to give back, such as a list or a slice. It is an [owned struct](spec.md#owned-structs), so the compiler checks that the program calls `take` exactly once:
+
+```
+owned struct Owned<T> { ... }
+
+implement<T> Owned<T> {
+    fn init(value: T) -> Owned<T>
+    fn get(self: *Self) -> *T
+    fn get(self: *const Self) -> *const T
+    fn take(self) -> T
+}
+```
+
+A function that returns an `Owned` shows in its signature that the caller is responsible for the value:
+
+```
+fn read_level(path: string, a: dyn Allocator) -> Result<Owned<[]u8>, IoError> { ... }
+
+let bytes = read_level("cave.lvl", a)?
+defer a.free_slice(bytes.take())
+```
+
+`get` gives a pointer for using the value. After `take`, the value is an ordinary one, and nothing checks what happens to it. `T` cannot be an owned type, because that needs no second owner. It can be a pointer to one.
+
 ## Text
 
 These functions belong to built-in types, and are in scope when `std` is imported.
@@ -382,7 +409,7 @@ struct StringBuilder { ... }
 
 implement StringBuilder {
     fn init(a: dyn Allocator = default()) -> StringBuilder
-    fn free(self: *Self)
+    fn free(self)
 
     fn len(self: *const Self) -> usize
     fn text(self: *const Self) -> string
@@ -452,7 +479,7 @@ struct FolderEntry {
 struct FolderEntries { ... }
 
 implement FolderEntries {
-    fn free(self: *Self)
+    fn free(self)
     fn items(self: *const Self) -> []const FolderEntry
 }
 
@@ -574,7 +601,7 @@ struct ProcessOutput {
     errors: []u8
     ...
 }
-implement ProcessOutput { fn free(self: *Self) }
+implement ProcessOutput { fn free(self) }
 
 fn run_process(program: string, arguments: []const string, folder: string = "") -> Result<i32, IoError>
 fn read_process(

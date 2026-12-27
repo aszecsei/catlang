@@ -24,7 +24,7 @@ struct ProcessOutput {
 }
 
 implement ProcessOutput {
-    fn free(self: *Self) {
+    fn free(self) {
         self.allocator.free_slice(self.output)
         self.allocator.free_slice(self.errors)
     }

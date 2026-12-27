@@ -107,7 +107,7 @@ struct FolderEntry {
 struct FolderEntries { private entries: List<FolderEntry>, private allocator: dyn Allocator }
 
 implement FolderEntries {
-    fn free(self: *Self) {
+    fn free(self) {
         for entry in self.entries { self.allocator.free_slice(entry.name.bytes()) }
         self.entries.free()
     }

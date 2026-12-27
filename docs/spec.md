@@ -1835,7 +1835,7 @@ There are three limits:
 
 #### Owning Any Value
 
-Most types, such as pointers, slices, and `List`, are not owned. A generic owned struct can add an owner to a value of any of them:
+Most types, such as pointers, slices, and `List`, are not owned. A generic owned struct can add an owner to a value of any of them. The standard library contains [such a struct](std.md#owned):
 
 ```
 owned struct Owned<T> { private value: T }
@@ -1843,6 +1843,7 @@ owned struct Owned<T> { private value: T }
 implement<T> Owned<T> {
     fn init(value: T) -> Owned<T> { Owned { value } }
     fn get(self: *Self) -> *T { &self.value }
+    fn get(self: *const Self) -> *const T { &self.value }
     fn take(self) -> T {
         let Owned { value } = self
         value
@@ -3064,6 +3065,10 @@ In a library, implement an interface only for types that the library defines, or
 ### Method calls
 
 Use the dot form, as in `player.heal(10)`, unless the qualified form reads better. An operation that treats its arguments equally can read better in the qualified form, as in `Vector3.dot(a, b)`.
+
+### Functions that free
+
+A function that ends a value, such as `free`, takes `self` and not a pointer. This shows that the value cannot be used afterwards, and lets an owned struct have the same function. Take a pointer only if the value must stay where it is, as a lock does, or if it can be used again.
 
 ### Operators
 

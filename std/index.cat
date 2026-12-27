@@ -15,6 +15,7 @@ export import list.{List}
 export import hash_map.{HashMap, MapIter, MapEntries, MapConstEntries, HashSet, SetIter}
 export import arena.{Arena, GrowingArena}
 export import pool.{Pool, Handle, PoolIter, PoolRefIter, PoolConstRefIter, PoolEntries, PoolConstEntries}
+export import ownership.{Owned}
 export import text.{Lines, Split, StringBuilder}
 export import math.{min, max, clamp, lerp, OrderedFloat}
 export import random.{Random, RandomNumber, RandomSource}

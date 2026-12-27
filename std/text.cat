@@ -127,7 +127,7 @@ struct StringBuilder { private bytes: List<u8> }
 
 implement StringBuilder {
     fn init(a: dyn Allocator = default()) -> StringBuilder { StringBuilder { bytes: List<u8>.init(a) } }
-    fn free(self: *Self) { self.bytes.free() }
+    fn free(self) { self.bytes.free() }
     fn len(self: *const Self) -> usize { if self.bytes.len() == 0 { 0 } else { self.bytes.len() - 1 } }
     fn text(self: *const Self) -> string { text_from(self.bytes.items()[..self.len()]) }
     fn c_text(self: *const Self) -> *const u8 { if self.len() == 0 { c"" } else { self.bytes.items().ptr() } }

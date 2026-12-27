@@ -32,7 +32,7 @@ implement World {
         }
     }
 
-    fn free(self: *Self) {
+    fn free(self) {
         self.enemies.free()
         self.missiles.free()
         self.kills.free()

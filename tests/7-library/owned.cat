@@ -1,0 +1,47 @@
+import std.{print, IoError, List, Owned}
+
+owned struct Sound { id: i32 }
+
+fn numbers(count: i32) -> Owned<List<i32>> {
+    var list = List<i32>.init()
+    for i in 0..count { list.push(i) }
+    Owned<List<i32>>.init(list)
+}
+
+fn bytes(size: usize, a: dyn Allocator) -> Result<Owned<[]u8>, string> {
+    if size == 0 { return .Err("no bytes") }
+    Owned<[]u8>.init(a.create_slice(size, 7))
+}
+
+fn sum(list: *const Owned<List<i32>>) -> i32 {
+    var total = 0
+    for n in list.get().items() { total += n }
+    total
+}
+
+fn use_bytes(size: usize) -> Result<(), string> {
+    let a: dyn Allocator = default()
+    let memory = bytes(size, a)?
+    defer a.free_slice(memory.take())
+    print(memory.get().len())
+}
+
+fn main() {
+    var list = numbers(4)
+    list.get().push(10)
+    print(sum(&list))                   //> 16
+    list.take().free()
+
+    if let .Err(e) = use_bytes(3) { print(e) }  //> 3
+    if let .Err(e) = use_bytes(0) { print(e) }  //> no bytes
+
+    // An owned value on the heap has an owner again.
+    let a: dyn Allocator = default()
+    let sound = Owned<*Sound>.init(a.create(Sound { id: 5 }))
+    print((*sound.get()).id)            //> 5
+    forget(a.take(sound.take()))
+
+    // A container is freed through its value, so a `let` variable is enough.
+    let fixed = List<i32>.init()
+    fixed.free()
+}
