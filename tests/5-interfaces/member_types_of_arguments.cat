@@ -1,0 +1,52 @@
+// The member types depend on a type parameter that only the arguments of the interface decide.
+import std.{print}
+
+interface Apply<A> {
+    type Out
+    fn apply(self: *const Self, x: A) -> Self.Out
+}
+
+struct Marker {}
+implement<A> Apply<A> for Marker {
+    type Out = ?A
+    fn apply(self: *const Self, x: A) -> ?A { x }
+}
+
+// The type decides one of the parameters, and the interface the other one.
+struct Box<T> { value: T }
+implement<T, A> Apply<A> for Box<T> {
+    type Out = (T, A)
+    fn apply(self: *const Self, x: A) -> (T, A) { (self.value, x) }
+}
+
+// The member type of a field.
+struct Outer { embed inner: Box<bool> }
+implement<A> Apply<A> for Outer via inner
+
+fn same<F: Apply<i32>>(x: F.Out) -> F.Out { x }
+fn call<A, F: Apply<A>>(f: F, x: A) -> F.Out { f.apply(x) }
+fn stated<O, F: Apply<i32, Out = O>>(f: F, x: O) -> O { x }
+
+// The parameter of a block also stands for something else in a call inside of the block.
+struct Swap<T> { value: T }
+implement<T, A> Apply<A> for Swap<T> {
+    type Out = (T, A)
+    fn apply(self: *const Self, x: A) -> (T, A) {
+        let swapped: (A, i32) = call(Box { value: x }, 7)
+        let nothing: ?(A, i32) = never(Swap { value: x })
+        (self.value, (nothing ?? swapped).0)
+    }
+}
+fn never<F: Apply<i32>>(f: F) -> ?F.Out { .None }
+
+fn main() {
+    let o: ?i32 = .Some(1)
+    print(same<Marker>(o))                          //> Some(1)
+    print(call(Marker {}, 2))                       //> Some(2)
+    print(call(Marker {}, "a"))                     //> Some(a)
+    print(same<Box<bool>>((true, 3)).1)             //> 3
+    print(call(Box { value: "b" }, 4).0)            //> b
+    print(call(Outer { inner: Box { value: true } }, 5).1)      //> 5
+    print(call(Swap { value: 6 }, "c").1)            //> c
+    print(stated(Marker {}, o))                     //> Some(1)
+}

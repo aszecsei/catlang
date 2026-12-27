@@ -276,7 +276,7 @@ type private Reason =
 type private Match =
     { /// The type arguments of the interface.
       Args: Type list
-      /// The type parameters of the `implement` block that `Args` still contains.
+      /// Stand-ins for the type parameters of the `implement` block that the type does not decide. `Args` contains them.
       Open: Type list
       Member: string -> Type option
       Reason: Reason }
@@ -431,6 +431,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// The type parameters that accept owned types.
     let maybeOwned = HashSet<int>()
+    /// What `StandIn` made, by the type parameter.
+    let standIns = Dictionary<int, Type>()
 
     /// Whether values of a type are owned, so that they are moved and never copied.
     let rec isOwned t =
@@ -1498,6 +1500,27 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | None -> fail field.Pos $"`{id.Name}` has no field `{field.Text}`"
         | t, _, _ -> fail field.Pos $"{typeName t} has no fields"
 
+    /// Another type parameter with the same requirements, for a parameter of an `implement` block that is not decided yet.
+    /// Code inside of the block can use the block for a type that contains the parameter itself, which means something else.
+    member private this.StandIn (block: ImplementBlock) p : Type =
+        match standIns.TryGetValue(idOf p) with
+        | true, standIn -> standIn
+        | _ ->
+            let id, name = newId (), (match p with Parameter(_, name) -> name | _ -> "")
+            let standIn = Parameter(id, name)
+            standIns[idOf p] <- standIn
+            if maybeOwned.Contains(idOf p) then maybeOwned.Add id |> ignore
+
+            requirements.Add(
+                id,
+                lazy
+                    (let _, parameters, _ = this.Target block
+                     let others = parameters |> List.map (fun p -> idOf p, this.StandIn block p) |> Map.ofList
+                     this.StatedFor p |> List.map (substituteBound others))
+            )
+
+            standIn
+
     /// Every way in which a type implements an interface, with any type arguments of the interface.
     member private this.Matches (interfaceId: int) (t: Type) : Match list =
         let nothing (_: string) : Type option = None
@@ -1578,17 +1601,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       match this.Applies implementation.Block t with
                       | Some args ->
                           let _, parameters, _ = this.Target implementation.Block
-                          let bound = this.BoundOf implementation
+                          let isOpen p = not (args.ContainsKey(idOf p))
+                          let all = parameters |> List.filter isOpen |> List.fold (fun all p -> Map.add (idOf p) (this.StandIn implementation.Block p) all) args
 
-                          { Args = bound.Interface.Args |> List.map (substitute args)
-                            Open = parameters |> List.filter (fun p -> not (args.ContainsKey(idOf p)))
-                            Member =
-                              fun name ->
-                                  match implementation.Body with
-                                  | Via field ->
-                                      let _, inner = this.FieldOf implementation field
-                                      Some(this.MemberType (substitute args inner) (substituteBound args bound).Interface name)
-                                  | _ -> (this.MemberTypes implementation).TryFind name |> Option.map (substitute args)
+                          { Args = (this.BoundOf implementation).Interface.Args |> List.map (substitute all)
+                            Open = parameters |> List.filter isOpen |> List.map (fun p -> all[idOf p])
+                            Member = this.DeclaredMember implementation all
                             Reason = Declared(implementation, args) }
                       | None -> () ]
             | _ -> []
@@ -1596,6 +1614,24 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         // A type parameter stands for some type, so a requirement says more than a block for many types. The block still
         // counts for other type arguments of the interface, as in `T * Vec2<T>` if `T` requires only `T * T`.
         known @ (written |> List.filter (fun w -> known |> List.forall (fun k -> w.Open.IsEmpty && w.Args <> k.Args)))
+
+    /// A member type of an implementation, with the given arguments for the type parameters of its block.
+    member private this.DeclaredMember (implementation: Implementation) args name =
+        match implementation.Body with
+        | Via field ->
+            let _, inner = this.FieldOf implementation field
+            Some(this.MemberType (substitute args inner) (substituteBound args (this.BoundOf implementation)).Interface name)
+        | _ -> (this.MemberTypes implementation).TryFind name |> Option.map (substitute args)
+
+    /// All type arguments of a block, if `wanted` is what it implements. `args` are the ones that the type decides.
+    member private this.ArgumentsFor (implementation: Implementation) (args: Map<int, Type>) (wanted: TypeId) : Map<int, Type> option =
+        let _, parameters, _ = this.Target implementation.Block
+        let ids = parameters |> List.map idOf |> List.filter (args.ContainsKey >> not) |> set
+        let pattern = (this.BoundOf implementation).Interface.Args
+        let found = Dictionary()
+        List.iter2 (learnExactly ids found) pattern wanted.Args
+        let all = found |> Seq.fold (fun all entry -> Map.add entry.Key entry.Value all) args
+        if List.map (substitute all) pattern = wanted.Args && this.MeetsRequirements(ids, all) then Some all else None
 
     /// The implementations of an interface with the given arguments that a type has.
     member private this.Find (wanted: TypeId) t : Match list =
@@ -1606,16 +1642,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             else
                 match m.Reason with
                 | Declared(implementation, args) ->
-                    let ids = m.Open |> List.map idOf |> set
-                    let found = Dictionary()
-                    List.iter2 (learnExactly ids found) m.Args wanted.Args
-                    let opened = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
-                    let all = Map.fold (fun all id t -> Map.add id t all) args opened
-
-                    if List.map (substitute opened) m.Args = wanted.Args && this.MeetsRequirements(ids, all) then
-                        Some { m with Args = wanted.Args; Open = []; Reason = Declared(implementation, all) }
-                    else
-                        None
+                    this.ArgumentsFor implementation args wanted
+                    |> Option.map (fun all ->
+                        { Args = wanted.Args; Open = []; Member = this.DeclaredMember implementation all; Reason = Declared(implementation, all) })
                 | _ -> None)
 
     /// The most specific ones. There are several if none of them is more specific than the others.
@@ -1640,16 +1669,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         match this.Applies general.Block target with
         | None -> false
-        | Some args ->
-            let bound = (this.BoundOf general).Interface
-            let _, parameters, _ = this.Target general.Block
-            let ids = parameters |> List.map idOf |> List.filter (fun id -> not (args.ContainsKey id)) |> set
-            let found = Dictionary()
-            let actual = bound.Args |> List.map (substitute args)
-            List.iter2 (learnExactly ids found) actual wanted.Args
-            let opened = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
-            let all = Map.fold (fun all id t -> Map.add id t all) args opened
-            List.map (substitute opened) actual = wanted.Args && this.MeetsRequirements(ids, all)
+        | Some args -> (this.ArgumentsFor general args wanted).IsSome
 
     member private this.Meets (bound: Bound) t =
         let t = withoutConst t
@@ -1796,10 +1816,21 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ -> []
 
         let found =
-            [ for args, group in this.Matches i.Id.Id t |> List.groupBy (fun m -> m.Args, m.Open) do
+            [ for m in this.Matches i.Id.Id t |> List.distinctBy (fun m -> m.Args, m.Open) do
+                  /// What the requirements of the open type parameters can mention.
+                  let known =
+                      match m.Reason with
+                      | Declared(implementation, args) when not m.Open.IsEmpty ->
+                          let _, parameters, _ = this.Target implementation.Block
+                          [ for p in parameters do
+                                match args.TryFind(idOf p) with
+                                | Some t -> idOf (this.StandIn implementation.Block p), t
+                                | None -> () ]
+                      | _ -> []
+
                   for info in this.InterfaceFunctions i name do
                       if not (throughDyn |> List.exists (fun c -> c.Info.Id = info.Id)) then
-                          { Info = info; Given = []; Bound = bind (fst args); Open = snd args } ]
+                          { Info = info; Given = []; Bound = known |> List.fold (fun all (id, t) -> Map.add id t all) (bind m.Args); Open = m.Open } ]
 
         throughDyn @ found
 
