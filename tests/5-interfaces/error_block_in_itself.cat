@@ -1,0 +1,14 @@
+interface Named { fn name(self: *const Self) -> string }
+interface Convert<A> { fn convert(self: *const Self, x: A) }
+implement Named for i32 { fn name(self: *const Self) -> string { "number" } }
+
+struct Pair<T> { value: T }
+implement<T, A: Named> Convert<(T, A)> for Pair<T> {
+    fn convert(self: *const Self, x: (T, A)) {
+        let inner = Pair { value: x.1 }
+        inner.convert((x.1, 5))
+        inner.convert((x.1, x.0))  // error: Named
+    }
+}
+
+fn main() {}
