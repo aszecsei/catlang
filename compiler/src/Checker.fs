@@ -1295,7 +1295,32 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | TypeArgs({ Kind = Name name }, args) when types.ContainsKey name || aliases.ContainsKey name ->
             Some(this.Resolve { Kind = PathType([ { Text = name; Pos = e.Pos } ], args); Pos = e.Pos })
         | SelfTypeValue -> selfType
+        | Access(owner, name) ->
+            match this.TypeNamed scope owner, this.TypePath scope e with
+            | Some(NamedEnum id), _ when layouts.Enum id |> List.exists (fun v -> v.Name = name.Text) -> None
+            | Some t, Some path when this.HasMemberType t name || path = SelfType [ name ] && typeNames.ContainsKey $"Self.{name.Text}" ->
+                Some(this.Resolve { Kind = path; Pos = e.Pos })
+            | _ -> None
         | _ -> None
+
+    /// `T.Item` or `Self.Item` as a type, if an expression has this form. The member type might not exist.
+    member private this.TypePath (scope: Scope) (e: Expr) : TypeKind option =
+        match e.Kind with
+        | Name name when typeNames.ContainsKey name && not (hasVariable scope name) -> Some(PathType([ { Text = name; Pos = e.Pos } ], []))
+        | SelfTypeValue -> Some(SelfType [])
+        | Access(owner, name) ->
+            match this.TypePath scope owner with
+            | Some(PathType(names, [])) -> Some(PathType(names @ [ name ], []))
+            | Some(SelfType names) -> Some(SelfType(names @ [ name ]))
+            | _ -> None
+        | _ -> None
+
+    member private this.HasMemberType t (name: Name) =
+        match interfacesWith.TryGetValue name.Text with
+        | true, list ->
+            list |> Seq.exists (fun i ->
+                i.Members |> List.exists (fun (other, _) -> other.Text = name.Text) && not (this.Matches i.Id.Id t).IsEmpty)
+        | _ -> false
 
     /// The enum whose variant `owner.name` names.
     member private this.VariantOwner scope owner (name: Name) =
@@ -1788,14 +1813,16 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         |> List.tryPick (fun m -> m.Member name)
         |> Option.defaultValue (MemberOf(t, id, name))
 
+    member private this.OfferMemberTypes t : Offer list =
+        [ for i in interfaces.Values do
+              if not i.Members.IsEmpty && not (this.Matches i.Id.Id t).IsEmpty then yield! this.OffersOf i ]
+
     /// `T.Item`
     member private this.MemberNamed t (name: Name) : Type =
         if symbols.IsCursor name.Text then
             symbols.Place <- MemberName
 
-            symbols.Offer(fun () ->
-                [ for i in interfaces.Values do
-                      if not i.Members.IsEmpty && not (this.Matches i.Id.Id t).IsEmpty then yield! this.OffersOf i ])
+            symbols.Offer(fun () -> this.OfferMemberTypes t)
 
         let candidates =
             [ if interfacesWith.ContainsKey name.Text then
@@ -2398,9 +2425,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                   if (match numberType name with Some(IntegerType _) -> true | _ -> false) then offer (builtIn "wrap") (Parentheses true) ]
             | _ -> []
 
+        let memberTypes t = if (this.TypePath scope owner).IsSome then attempt (fun () -> this.OfferMemberTypes t) else []
+
         match this.TypeNamed scope owner, owner.Kind with
-        | Some(NamedEnum id as t), _ -> this.OfferVariants id @ functions t
-        | Some t, _ -> numbers @ functions t
+        | Some(NamedEnum id as t), _ -> this.OfferVariants id @ memberTypes t @ functions t
+        | Some t, _ -> numbers @ memberTypes t @ functions t
         | None, Name name when interfaces.ContainsKey name ->
             interfaces[name].Functions
             |> List.map _.Name.Text
@@ -2649,6 +2678,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             typed (numberConstant owner name.Text).Value (numberType owner).Value e.Pos
         | Access(owner, name) when (this.VariantOwner scope owner name).IsSome ->
             this.BuildVariant scope e.Pos (this.VariantOwner scope owner name).Value expected name None
+        | Access _ when (this.TypeNamed scope e).IsSome -> fail e.Pos "this is a type, not a value"
         | Access(owner, _) when (this.TypeNamed scope owner).IsSome || this.IsInterface scope owner ->
             match expected with
             | Some(FunctionTarget(types, _)) -> this.FunctionValue scope e (Some(List.map Some types))
@@ -3918,7 +3948,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Name name -> not (hasVariable scope name) && not (globals.ContainsKey name) && (this.FunctionsIn scope name).IsSome
         | Access({ Kind = Name owner }, _) when (numberType owner).IsSome -> false
         | Access(owner, name) when (this.VariantOwner scope owner name).IsSome -> false
-        | Access(owner, _) -> (this.TypeNamed scope owner).IsSome || this.IsInterface scope owner
+        | Access(owner, _) ->
+            (this.TypeNamed scope e).IsNone && ((this.TypeNamed scope owner).IsSome || this.IsInterface scope owner)
         | _ -> false
 
     /// Whether the type of an argument can only be found with the help of its parameter.

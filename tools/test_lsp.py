@@ -328,6 +328,9 @@ def test_offers():
         check("names to import", names("import shapes.{|}", True), ["Shape", "area_of"])
         check("a member type", names("fn f<A: Add<i32, | = i32>>(a: A) { }", True), ["Result"])
         check("member types", names("import std.{Iterator}\nfn f<I: Iterator>(item: I.|) { }", True), ["Item", "Iter"])
+        make = "interface Make { type Out: Default }\nfn f<M: Make>() { "
+        check("member types in an expression", "Out" in names(make + "let a = M.| }", True), True)
+        check("the functions of a member type", names(make + "let a = M.Out.| }", True), ["default"])
         check("declarations", {"fn", "struct", "import"} <= set(names("|", True)), True)
         types = names("let a: |")
         check("types", ("Pet" in types, "i32" in types, "pet" in types, "pick" in types), (True, True, False, False))

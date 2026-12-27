@@ -27,11 +27,13 @@ The closest solution today gives the type parameter to the interface. Then each 
 import std.{print, List}
 
 interface Bag<T> {
+    fn empty() -> Self
     fn add(self: *Self, value: T)
     fn size(self: *const Self) -> usize
     fn release(self: *Self)
 }
 implement<T> Bag<T> for List<T> {
+    fn empty() -> List<T> { List.init() }
     fn add(self: *Self, value: T) { self.push(value) }
     fn size(self: *const Self) -> usize { self.len() }
     fn release(self: *Self) { self.free() }
@@ -39,17 +41,15 @@ implement<T> Bag<T> for List<T> {
 
 interface Storage<T> {
     type Of: Bag<T>
-    fn make() -> Self.Of
 }
 struct Lists {}
 implement<T> Storage<T> for Lists {
     type Of = List<T>
-    fn make() -> List<T> { List.init() }
 }
 
 struct World<N: Storage<string>, H: Storage<i32>> { names: N.Of, health: H.Of }
 implement<N: Storage<string>, H: Storage<i32>> World<N, H> {
-    fn init() -> World<N, H> { World { names: N.make(), health: H.make() } }
+    fn init() -> World<N, H> { World { names: N.Of.empty(), health: H.Of.empty() } }
     fn spawn(self: *Self, name: string, health: i32) {
         self.names.add(name)
         self.health.add(health)
@@ -72,12 +72,11 @@ fn main() {
 1
 ```
 
-This has four problems:
+This has three problems:
 
 - **It grows with every use.** A field with a third element type changes `World`, its `implement` block, and every function that names `World`.
 - **It says less than it should.** Nothing requires `N` and `H` to be the same storage.
 - **One parameter for both does not work.** With `S: Storage<string> + Storage<i32>`, `S.Of` is a compile error, because `S` then has two member types `Of`.
-- **A function cannot be called on a member type.** `N.Of.empty()` is a compile error even if `Bag` declares `empty`, so `Storage` needs the function `make`.
 
 A generic function also cannot use the storage for a type parameter of its own unless its signature lists that use as a requirement. What a function does inside becomes a part of its signature.
 
@@ -180,11 +179,9 @@ fn move_all<S: Storage, T>(from: *S.Of<T>, to: *S.Of<T>) { ... }
 
 ### Calling functions on a member type
 
-`S.Of<i32>.empty()` calls a function of an interface that the member type is known to implement, as `T.empty()` does for a type parameter `T: Bag<i32>`. This has to work for member types without parameters too, where it is a compile error today: `M.Out.default()` fails with ``M has no function `Out` ``.
+`S.Of<i32>.empty()` calls a function of an interface that the member type is known to implement, as `T.empty()` does for a type parameter `T: Bag<i32>`. For member types without parameters, this works already, as in `M.Out.default()`.
 
 The syntax needs no new rule. A `<` in an expression starts a list of type arguments if a `.` follows the `>` (see [Generics](../spec.md#generics)), so the parser already reads `S.Of<i32>.empty()` in this way.
-
-This part is useful without the rest of the RFC, and can be implemented first.
 
 ### When two types are the same
 

@@ -1,0 +1,73 @@
+// A function of an interface can be called on a member type, as on a type parameter.
+import std.{print}
+
+interface Named {
+    fn name() -> string
+    fn doubled(self: *const Self) -> Self
+}
+implement Named for i32 {
+    fn name() -> string { "i32" }
+    fn doubled(self: *const Self) -> i32 { *self * 2 }
+}
+implement Named for bool {
+    fn name() -> string { "bool" }
+    fn doubled(self: *const Self) -> bool { *self }
+}
+
+interface Make {
+    type Out: Default + Named
+    fn title() -> string { Self.Out.name() }
+}
+interface Outer { type Inner: Make }
+interface Convert<A> {
+    type To: Named
+    fn to_name(self: *const Self, x: A) -> string
+}
+
+struct Numbers {}
+struct Flags {}
+enum Color { Red, Green }
+implement Equal for Color
+struct Paint {}
+
+implement Make for Numbers { type Out = i32 }
+implement Make for Flags { type Out = bool }
+implement Outer for Paint { type Inner = Flags }
+implement<A: Named> Convert<A> for Paint {
+    type To = A
+    fn to_name(self: *const Self, x: A) -> string { Self.To.name() }
+}
+
+interface Palette {
+    type Shade
+    fn first() -> Self.Shade
+}
+// The member type is known here, so it can also name a variant.
+implement Palette for Paint {
+    type Shade = Color
+    fn first() -> Color { Self.Shade.Green }
+}
+
+fn create<M: Make>() -> M.Out { M.Out.default() }
+fn name_of<M: Make>() -> string { M.Out.name() }
+fn inner_name<O: Outer>() -> string { O.Inner.Out.name() }
+fn target<A, C: Convert<A>>(c: C, x: A) -> string { C.To.name() }
+fn call<F: fn() -> string>(f: F) -> string { f() }
+fn as_value<M: Make>() -> string { call(M.Out.name) }
+fn twice<M: Make>(x: M.Out) -> M.Out { M.Out.doubled(&x) }
+@shared
+fn shared_name<M: Make>() -> string { M.Out.name() }
+
+fn main() {
+    print(create<Numbers>())            //> 0
+    print(create<Flags>())              //> false
+    print(name_of<Numbers>())           //> i32
+    print(Flags.title())                //> bool
+    print(inner_name<Paint>())          //> bool
+    print(target(Paint {}, 1))          //> i32
+    print(Paint {}.to_name(true))       //> bool
+    print(Paint.first() == .Green)      //> true
+    print(as_value<Numbers>())          //> i32
+    print(twice<Numbers>(4))            //> 8
+    print(shared_name<Flags>())         //> bool
+}
