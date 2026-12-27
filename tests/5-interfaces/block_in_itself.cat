@@ -1,0 +1,59 @@
+// Code in a generic block uses the block again, for a type that contains the type parameters of the block.
+import std.{print}
+
+interface Apply<A> {
+    type Out
+    fn apply(self: *const Self, x: A, depth: i32) -> string
+}
+
+struct Box<T> { value: T }
+
+fn call<A, F: Apply<A>>(f: F, x: A, depth: i32) -> string { f.apply(x, depth) }
+fn none<X, F: Apply<(X, i32)>>(x: X, f: F) -> ?F.Out { .None }
+
+// `(T, A)` is `(A, i32)` for the inner box, so `A` has two meanings at once.
+implement<T, A> Apply<(T, A)> for Box<T> {
+    type Out = A
+    fn apply(self: *const Self, x: (T, A), depth: i32) -> string {
+        let inner = Box { value: x.1 }
+        let number: ?i32 = none(x.1, inner)
+        if number != .None { return "wrong" }
+        // The type of the last call has to stop growing, so these use the block for types that are known.
+        if depth == 0 { return "end" }
+        let first = Box { value: true }.apply((false, 1), depth - 1)
+        let second = call(Box { value: 1 }, (2, "b"), depth - 1)
+        if first == second { "same" } else { "different" }
+    }
+}
+
+interface Convert<A> { fn convert(self: *const Self, x: A) -> A }
+interface Named { fn name(self: *const Self) -> string }
+interface Fits<T> { fn fits(self: *const Self, other: T) -> string }
+implement Named for i32 { fn name(self: *const Self) -> string { "number" } }
+implement Named for bool { fn name(self: *const Self) -> string { "truth" } }
+implement Fits<bool> for i32 { fn fits(self: *const Self, other: bool) -> string { "fits" } }
+
+// The requirements still count, also for the parameter that the type does not decide.
+struct Pair<T> { value: T }
+implement<T: Named, A: Named> Convert<(A, T)> for Pair<T> {
+    fn convert(self: *const Self, x: (A, T)) -> (A, T) {
+        print(f"{x.0.name()} {x.1.name()}")
+        x
+    }
+}
+
+// A requirement that mentions the parameter that the type decides.
+struct Slot<T> { value: T }
+implement<T, A: Fits<T>> Convert<A> for Slot<T> {
+    fn convert(self: *const Self, x: A) -> A {
+        print(x.fits(self.value))
+        x
+    }
+}
+
+fn main() {
+    print(Box { value: true }.apply((false, "a"), 1))       //> same
+    print(call(Box { value: "a" }, ("b", 2.5), 0))          //> end
+    _ = Pair { value: 1 }.convert((true, 2))                //> truth number
+    _ = Slot { value: true }.convert(3)                     //> fits
+}
