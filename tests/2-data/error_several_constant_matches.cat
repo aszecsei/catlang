@@ -1,0 +1,50 @@
+enum Shape { Box(i32, i32), Sized { width: i32, height: i32 }, Empty }
+struct Size { width: i32, height: i32 }
+let width = 640
+let height = 480
+let depth = 32
+
+fn main() {
+    let size = (1, 2)
+    let volume = (1, 2, 3)
+    let shape = Shape.Empty
+    match size {                          // error: for example `(-2147483648..=639, _)`. `width` and `height` are constants, so they match only one value each
+        case (width, height) => {}
+    }
+    match volume {                        // error: `width`, `height`, and `depth` are constants, so they match only one value each
+        case (width, height, depth) => {}
+    }
+    match volume {                        // error: `width` and `depth` are constants, so they match only one value each
+        case (width, _, depth) => {}
+    }
+    match size {                          // error: `width` is a constant, so it matches only one value
+        case (width, width) => {}
+    }
+    match shape {                         // error: `width` and `height` are constants, so they match only one value each
+        case .Box(width, height) => {}
+        case .Sized { width: _, height: _ } | .Empty => {}
+    }
+    match shape {                         // error: `height` and `depth` are constants, so they match only one value each
+        case .Empty | .Sized { width: height, height: depth } => {}
+        case .Box(_, _) => {}
+    }
+    match (Size { width: 1, height: 2 }) {  // error: `width` and `height` are constants, so they match only one value each
+        case Size { width: width, height: height } => {}
+    }
+    // Only the constants of one alternative count.
+    match size {                          // error: `width` and `height` are constants, so they match only one value each
+        case (1, depth) | (width, height) => {}
+    }
+    // Variables would not make this pattern match every value either.
+    match size {                          // error: for example `(-2147483648..=639, _)`
+        case (width, 1) => {}
+    }
+    match volume {                        // error: for example `(-2147483648..=639, _, _)`
+        case (width, height, 1) => {}
+    }
+    // One constant is enough to explain the example.
+    match size {                          // error: `depth` is a constant, so it matches only one value
+        case (width, height) => {}
+        case (_, depth) => {}
+    }
+}

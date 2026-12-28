@@ -210,6 +210,12 @@ A programmer who wanted a variable has to learn from the message that the name i
   error: this `match` does not handle every value, for example `.Bow(0)`. `power` is a constant, so `.Bow(power)` matches only one value
   ```
 
+  If no single constant explains the example, the message names the constants of one pattern that do so together:
+
+  ```text
+  error: this `match` does not handle every value, for example `(-2147483648..=639, _)`. `width` and `height` are constants, so they match only one value each
+  ```
+
 - **The name cannot be a pattern.** The constant has a type that does not fit, or the name is a `global var`. The message says what the name refers to, and what to do if a variable was wanted:
 
   ```text
