@@ -573,6 +573,11 @@ type TypedProgram =
       Tables: (Type * int list) list
       /// The names in `@link` that the program needs.
       Libraries: string list
+      /// The C functions that the program uses from each of these libraries, by their ids.
+      LibraryFunctions: (string * int) list
+      /// Every use of a function: the id of the function that contains it, its place, and the id of the used function. The
+      /// first id is 0 outside of functions.
+      Uses: (int * Pos * int) list
       /// Runs the program. Its value is the exit code, or `()`.
       Main: TypedExpr
       /// The tests to run instead.

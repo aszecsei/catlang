@@ -37,7 +37,7 @@ type private Replacer =
     { Type: Type -> Type
       Call: Pos -> int -> Type list -> TypedExpr list -> Choice<int * TypedExpr list, TypedExpr>
       CallValue: TypedExpr -> TypedExpr list -> Type -> TypedKind
-      Table: Bound -> Type -> int
+      Table: Pos -> Bound -> Type -> int
       Known: TypedExpr -> bool option
       /// What a shared function does instead of an operation that depends on its type arguments. Its operands are not
       /// replaced yet.
@@ -135,11 +135,11 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
         | CallValue(callee, args) -> (inside { e with Kind = r.CallValue (inside callee) (List.map inside args) (t e.Type) }).Kind
         | IntoDyn e' ->
             match t e.Type, inside e' with
-            | DynOf(bound, _), ({ Type = PointerTo(target, _) } as pointer) -> BuildDyn(pointer, r.Table bound target)
+            | DynOf(bound, _), ({ Type = PointerTo(target, _) } as pointer) -> BuildDyn(pointer, r.Table e.Pos bound target)
             | _ -> failwith "only a pointer becomes a `dyn` value"
         | RefersTo(e, target) ->
             match inside e with
-            | { Type = DynOf(bound, _) } as value -> HasTable(value, r.Table bound (t target))
+            | { Type = DynOf(bound, _) } as value -> HasTable(value, r.Table e.Pos bound (t target))
             | _ -> failwith "only a `dyn` value has a table"
         | FromDyn e -> FromDyn(inside e)
         | BuildDyn(e, table) -> BuildDyn(inside e, table)
@@ -216,6 +216,8 @@ type Instances(rules: Rules) =
     let tableContents = ResizeArray<Type * int list>()
     /// The functions that each function calls, by their ids.
     let calls = Dictionary<int, HashSet<int>>()
+    /// The same with places, and with the functions in the tables that each function uses.
+    let uses = HashSet<struct (int * Pos * int)>()
     let mutable caller = 0
     /// The functions that the program needs, in the order in which they are found.
     let needed = ResizeArray<int>()
@@ -254,6 +256,7 @@ type Instances(rules: Rules) =
         | Choice1Of2(id, _) ->
             if not (calls.ContainsKey caller) then calls[caller] <- HashSet()
             calls[caller].Add id |> ignore
+            uses.Add(struct (caller, pos, id)) |> ignore
         | Choice2Of2 _ -> ()
 
         result
@@ -270,15 +273,19 @@ type Instances(rules: Rules) =
         | Instead e -> Choice2Of2 e
         | Written make -> Choice1Of2(copyOf id typeArgs (fun () -> Some(copy 0 Map.empty (make ()))), args)
 
-    and table bound target =
-        match tables.TryGetValue((bound, target)) with
-        | true, number -> number
-        | _ ->
-            let number = tables.Count
-            tables.Add((bound, target), number)
-            let slots = rules.Table bound target
-            tableContents.Add((target, slots |> List.map (fun make -> add [ target ] (fun () -> Some(copy 0 Map.empty (make ()))))))
-            number
+    and table pos bound target =
+        let number =
+            match tables.TryGetValue((bound, target)) with
+            | true, number -> number
+            | _ ->
+                let number = tables.Count
+                tables.Add((bound, target), number)
+                let slots = rules.Table bound target
+                tableContents.Add((target, slots |> List.map (fun make -> add [ target ] (fun () -> Some(copy 0 Map.empty (make ()))))))
+                number
+
+        for id in snd tableContents[number] do uses.Add(struct (caller, pos, id)) |> ignore
+        number
 
     and replacer args =
         { Type = rules.Substitute args
@@ -426,16 +433,22 @@ type Instances(rules: Rules) =
         match endless with
         | Some d -> Error d
         | None ->
+            // A library is needed only if the program uses one of its functions. The order can matter to the linker.
+            let libraryFunctions =
+                [ for block, name in libraries do
+                      for f in result do
+                          match f.Linkage with
+                          | FromC(_, other) when other = block -> name, f.Id
+                          | _ -> () ]
+
             Ok
                 { Functions = List.ofSeq result
                   Shared = [ for definition, _, copies in shared.Values -> { Definition = definition; Copies = List.ofSeq copies } ]
                   Globals = globals
                   Layouts = layouts
                   Tables = List.ofSeq tableContents
-                  // A library is needed only if the program uses one of its functions. The order can matter to the linker.
-                  Libraries =
-                    let used =
-                        result |> Seq.choose (fun f -> match f.Linkage with FromC(_, block) -> Some block | _ -> None) |> set
-                    libraries |> List.filter (fst >> used.Contains) |> List.map snd |> List.distinct
+                  Libraries = libraryFunctions |> List.map fst |> List.distinct
+                  LibraryFunctions = libraryFunctions
+                  Uses = [ for struct (user, pos, used) in uses -> user, pos, used ]
                   Main = main
                   Tests = tests }
