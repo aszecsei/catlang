@@ -1,0 +1,25 @@
+extern "C" { fn getchar() -> i32 }
+
+global var score = 0
+fn divide(a: i32, b: i32) -> i32 { a / b }
+fn endless() -> i32 { const endless() }              // error: it depends on itself
+fn read() { _ = const getchar() }                    // error: it calls
+fn current() -> i32 { const score }                  // error: it uses `score`, which can change
+fn address() -> *i32 { const &score }
+fn on_the_heap() -> *i32 {
+    const { let a: dyn Allocator = default(); a.create(1) }  // error: it uses the heap
+}
+
+// The value is computed even if nothing uses the code around it.
+fn unused() -> i32 { const divide(1, 0) }            // error: it divides an integer by zero (line 4)
+fn unused_too<T>(a: T) -> i32 { const divide(2, 0) } // error: it divides an integer by zero (line 4)
+fn left_out() {
+    if const false { _ = const divide(3, 0) }        // error: it divides an integer by zero (line 4)
+}
+struct Unused { a: i32 = const divide(4, 0) }        // error: it divides an integer by zero (line 4)
+fn unused_closure() { _ = () => const divide(5, 0) } // error: it divides an integer by zero (line 4)
+let NESTED = 1 + const divide(6, 0)                  // error: it divides an integer by zero (line 4)
+// The same mistake is reported only once.
+fn inferred() { const { const divide(7, 0) } + 1 }   // error: it divides an integer by zero (line 4)
+
+fn main() { }

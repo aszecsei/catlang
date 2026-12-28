@@ -745,7 +745,7 @@ type private Server(options: Checker.Options, platform: Platform, libraries: Mod
                 | TypeName, _ ->
                     [ "i8"; "i16"; "i32"; "i64"; "isize"; "u8"; "u16"; "u32"; "u64"; "usize"; "f32"; "f64"; "bool"; "char"; "string"; "Never"; "Self"; "const"; "dyn"; "fn" ]
                 | Expression, _ ->
-                    [ "if"; "match"; "true"; "false"; "self"; "Self"; "uninit"; "unchecked"
+                    [ "if"; "match"; "true"; "false"; "self"; "Self"; "uninit"; "unchecked"; "const"
                       "i8"; "i16"; "i32"; "i64"; "isize"; "u8"; "u16"; "u32"; "u64"; "usize"; "f32"; "f64"; "bool"; "char"; "string" ]
                     @ (if isStart then [ "let"; "var"; "for"; "while"; "return"; "break"; "continue"; "defer"; "errdefer"; "fn" ] else [])
                 | NoName, _ when not isStart -> []

@@ -1,10 +1,10 @@
 # RFC 0003: Const Expressions
 
-**Status:** Accepted
+**Status:** Implemented
 
 `const` before an expression computes its value during compilation. The value can decide which code belongs to the program:
 
-```catlang
+```
 fn load_levels() {
     if const !is_platform("gba") { load_from("levels.txt") } else { load_built_in() }
 }
@@ -43,7 +43,7 @@ It works, but a programmer has to know the rule to find it. It also needs a name
 
 `const e` means the same as the name of a fixed global variable whose starting value is `e`. These two functions are equal:
 
-```catlang
+```
 let TABLE = build_table()
 fn first(i: usize) -> f32 { TABLE[i] }
 
@@ -60,7 +60,7 @@ The rules for [global variables](../spec.md#global-variables) and for [evaluatio
 - The result is a fixed place that exists as long as the program runs. `&const e` is a `*const T` to it, and reading an element does not copy the whole value. An owned value cannot be moved out of it.
 - The type that the code around it expects also applies to `e`, so `let x: u8 = const 3` works.
 
-```catlang
+```
 fn area(size: i32) -> i32 {
     let a = const size * 2          // error: `size` is a parameter
     let b = const read_file("a")    // error: this calls a C function
@@ -73,7 +73,7 @@ fn area(size: i32) -> i32 {
 
 A condition is known if it consists only of literals, fixed global variables, `const` expressions, and operators. Nothing else changes, so a call without `const` is still not known:
 
-```catlang
+```
 if const has_feature("sound") && is_ready { start_sound() }
 ```
 
@@ -108,7 +108,7 @@ Where a value is computed during compilation anyway, such as the length of an ar
 
 A later version allows type parameters in `e`, so that a generic function can choose another algorithm for large values:
 
-```catlang
+```
 fn sort<T: Comparable>(items: []T) {
     if const size_of<T>() > 16 { sort_by_moving_pointers(items) } else { sort_in_place(items) }
 }

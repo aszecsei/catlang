@@ -555,20 +555,21 @@ and private cast c p : Reply<Expr> =
         p
 
 and private unary c p : Reply<Expr> =
-    let prefix text op =
+    let prefix start op =
         parser {
             let! pos = position
-            do! symbol text
+            do! start
             let! operand = unary
             return ({ Kind = Unary(op, operand); Pos = pos }: Expr)
         }
 
     choice
-        [ prefix "-" Negate
-          prefix "!" Not
-          prefix "~" BitNot
-          prefix "*" Deref
-          prefix "&" AddressOf
+        [ prefix (symbol "-") Negate
+          prefix (symbol "!") Not
+          prefix (symbol "~") BitNot
+          prefix (symbol "*") Deref
+          prefix (symbol "&") AddressOf
+          prefix (keyword "const") Const
           postfix ]
         c
         p

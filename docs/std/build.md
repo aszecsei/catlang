@@ -29,6 +29,14 @@ extern "C" { fn present_frame() }
 
 A platform can be [based on another one](../packages.md#platforms). For a platform `steam_deck` with the base `linux`, both `is_platform("steam_deck")` and `LINUX` are true.
 
+For a single condition, `const` is shorter than a constant. The program then does not contain the call on other platforms:
+
+```
+if const is_platform("switch") { present_frame() }
+```
+
+It is a [`const` expression](../spec.md#const-expressions). Without the `const`, the condition is an ordinary call, and the program contains both branches.
+
 ## Debug Builds
 
 `DEBUG` is true in a debug build, and false with `--release`. Like the other constants, it is known during compilation, so a release build does not contain the code that only debug builds use:

@@ -126,7 +126,7 @@ let rec private literalType (e: Expr) : Type option =
     match e.Kind with
     | Int _ -> Some i32Type
     | Float _ -> Some f32Type
-    | Unary((Negate | BitNot), inner) -> literalType inner
+    | Unary((Negate | BitNot | UnaryOp.Const), inner) -> literalType inner
     | Binary((ShiftLeft | ShiftRight), a, _) -> literalType a
     | Binary((Add | Sub | Mul | Div | Rem | WrapAdd | WrapSub | WrapMul | BitAnd | BitOr | BitXor), a, b) ->
         match literalType a, literalType b with
@@ -162,7 +162,7 @@ let private operatorText op =
 let rec private isShortVariant (e: Expr) =
     match e.Kind with
     | Variant _ -> true
-    | Call(inner, _) | StructValue(inner, _) -> isShortVariant inner
+    | Call(inner, _) | StructValue(inner, _) | Unary(UnaryOp.Const, inner) -> isShortVariant inner
     | _ -> false
 
 let private quantity count what = if count = 1 then $"1 {what}" else $"{count} {what}s"
@@ -361,8 +361,8 @@ type private Scope =
       Functions: Map<string, LocalFunctions>
       Loops: Loop list
       Unchecked: bool
-      /// A deferred statement cannot leave itself.
-      IsDeferred: bool }
+      /// What the code is in, if `return`, `break`, `continue`, and `?` cannot leave it.
+      Closed: string option }
 
 /// The variables that a closure captures, which are found while its body is checked.
 and private Captures =
@@ -403,6 +403,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let infos = Dictionary<int, FunctionInfo>()
     let checkedFunctions = Dictionary<int, TypedFunction option>()
     let globals = Dictionary<string, GlobalInfo>()
+    /// The hidden global variables for a `const` expression, by its operand. The code around it can be checked several times,
+    /// and can expect different types.
+    let constants = Dictionary<Expr, ResizeArray<(Type option * bool) * TypedGlobal>>(HashIdentity.Reference)
+    /// The same variables by their ids.
+    let constantsById = Dictionary<int, TypedGlobal>()
+    /// The default values of fields.
+    let checkedDefaults = ResizeArray<TypedExpr>()
     let types = Dictionary<string, DeclaredType>()
     /// The type parameters of an alias, and its meaning.
     let aliases = Dictionary<string, TypeParam list * Type list * TypeExpr>()
@@ -508,8 +515,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     // The function whose body is being checked.
     let mutable expectedResult: Type option = None
     let mutable selfType: Type option = None
-    /// The local variables around a type. The length of an array cannot use them.
+    /// The local variables around a type or a `const` expression. The length of an array cannot use them.
     let mutable surrounding: Map<string, Variable> = Map.empty
+    /// The names around a `const` expression that depend on a type parameter, so that it cannot use them.
+    let mutable dependent: Set<string> = Set.empty
     /// The type parameters that are in scope.
     let mutable typeNames: Map<string, Type> = Map.empty
     /// The type parameters of the function whose body is being checked.
@@ -815,7 +824,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
           Functions = Map.empty
           Loops = []
           Unchecked = false
-          IsDeferred = false }
+          Closed = None }
 
     let idOf t = (match t with Parameter(id, _) -> id | _ -> failwith "this is not a type parameter")
 
@@ -834,6 +843,20 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Some v, _ -> Some v
         | None, Some closure -> findLocal closure.Outside name
         | None, None -> None
+
+    /// Explains why a `const` expression cannot use a type or a function of the code around it.
+    let refuseDependent pos name =
+        if dependent.Contains name then
+            fail pos $"a `const` expression cannot use `{name}`, because it depends on a type parameter of the code around it"
+
+    /// Explains why something that is computed during compilation cannot use a name of the code around it.
+    let refuseOuter pos name =
+        match surrounding.TryFind name with
+        | Some v ->
+            let isParameter = (match localSymbols.TryGetValue v.Id with | true, symbol -> symbol.Kind = ParameterSymbol | _ -> false)
+            let what = if isParameter then "parameter" else "local variable"
+            fail pos $"`{name}` is a {what}, so it cannot be used to compute something during compilation"
+        | None -> refuseDependent pos name
 
     /// The enum and its variant that `Direction.North` or `.North` names.
     let findVariant pos (id: TypeId) (name: Name) =
@@ -856,9 +879,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Access _ | TupleAccess _ -> true
         | _ -> false
 
-    /// `x` in an argument `&x` that needs temporary storage. Its type can depend on the context like that of `x` alone.
+    /// `x` in an argument `&x` that needs temporary storage, or in `const x`. Its type can depend on the context like that of
+    /// `x` alone.
     let valueBehindAddress (e: Expr) =
         match e.Kind with
+        | Unary(UnaryOp.Const, operand) -> Some operand
         | Unary(UnaryOp.AddressOf, operand) when not (looksLikePlace operand) -> Some operand
         | _ -> None
 
@@ -901,6 +926,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | CanBeChanged -> None
         | FixedVariable v when captures.Contains v.Id ->
             Some $"`{v.Name}` is a copy inside the closure. Write `[&{v.Name}]` before the parameters to use the original"
+        | FixedVariable v when isConstExpression v -> Some "this is the value of a `const` expression, so it cannot be changed"
         | FixedVariable v when v.IsGlobal -> Some $"`{v.Name}` is fixed. Declare it with `global var` to change it"
         | FixedVariable v -> Some $"`{v.Name}` is fixed. Declare it with `var` to change it"
         | BehindConst t -> Some $"this is behind a {typeName t}, so it cannot be changed"
@@ -970,7 +996,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let findLoop (scope: Scope) pos what (label: Name option) =
         match label, scope.Loops with
         | None, loop :: _ -> loop.Id
-        | _, [] when scope.IsDeferred -> fail pos $"a deferred statement cannot leave itself with `{what}`"
+        | _, [] when scope.Closed.IsSome -> fail pos $"{scope.Closed.Value} cannot leave itself with `{what}`"
         | None, [] -> fail pos $"`{what}` is only allowed inside a loop"
         | Some label, loops ->
             match loops |> List.tryFind (fun l -> l.Label = Some label.Text) with
@@ -1014,7 +1040,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             members |> List.fold this.MemberNamed typeNames[name]
         | SelfType members ->
             match selfType, members with
-            | None, _ -> fail t.Pos "`Self` is only allowed inside an `implement` block or an interface"
+            | None, _ ->
+                refuseDependent t.Pos "Self"
+                fail t.Pos "`Self` is only allowed inside an `implement` block or an interface"
             | Some _, first :: rest when typeNames.ContainsKey $"Self.{first.Text}" ->
                 // The block around this has such a member, so it is the last one with it that starts before.
                 statedMembers
@@ -1072,7 +1100,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let types = List.map this.Resolve parts
             List.iter2 (fun (part: TypeExpr) t -> this.RefuseOwned part.Pos "a type join" t) parts types
             joinOf types
-        | PathType _ -> unsupported t.Pos "this type"
+        | PathType(names, _) ->
+            refuseDependent t.Pos names.Head.Text
+            unsupported t.Pos "this type"
 
     member private this.NamedType pos name (args: Type list) =
         this.UseType pos name
@@ -1092,7 +1122,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | _, (true, (parameters, _, _)) -> None, parameters.Length
                 | _ when interfaces.ContainsKey name ->
                     fail pos $"`{name}` is an interface, not the type of a value. Write `dyn {name}`, or use a type parameter that requires it"
-                | _ -> fail pos $"there is no type `{name}`"
+                | _ ->
+                    refuseDependent pos name
+                    fail pos $"there is no type `{name}`"
 
         if args.Length <> count then
             if count = 0 then fail pos $"`{name}` has no type parameters"
@@ -2654,6 +2686,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         // These cannot be an option or a result themselves, only the value in it.
         let expected =
             match e.Kind with
+            | Unary(UnaryOp.Const, _) -> expected
             | Int _ | Float _ | Unary _ | Binary _ | Tuple _ | Array _ | StructValue({ Kind = Name _ }, _) -> Option.map innermost expected
             | _ -> expected
 
@@ -2687,7 +2720,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | While(label, condition, body) -> this.While scope e.Pos label condition body
         | For(label, byRef, binding, ({ Kind = Range _ } as sequence), body) -> this.For scope e.Pos label byRef binding sequence body
         | For(label, byRef, binding, sequence, body) -> this.ForEach scope e.Pos label byRef binding sequence body
-        | Return _ when scope.IsDeferred -> fail e.Pos "a deferred statement cannot leave itself with `return`"
+        | Return _ when scope.Closed.IsSome -> fail e.Pos $"{scope.Closed.Value} cannot leave itself with `return`"
         | Return value ->
             let value =
                 match value with
@@ -2716,8 +2749,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | SelfValue ->
             match this.Variable scope e.Pos "self" with
             | Some value -> value
-            | None -> fail e.Pos "`self` is only allowed in a function that has it as a parameter"
-        | SelfTypeValue -> fail e.Pos "`Self` is a type, not a value"
+            | None ->
+                refuseOuter e.Pos "self"
+                fail e.Pos "`self` is only allowed in a function that has it as a parameter"
+        | SelfTypeValue ->
+            refuseDependent e.Pos "Self"
+            fail e.Pos "`Self` is a type, not a value"
         | Variant name -> this.ShortVariant scope expected e.Pos name None
         | Match(value, arms) -> this.Match scope expected e.Pos value arms
         | Tuple parts ->
@@ -2768,7 +2805,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let message = (match whole.Type with Optional _ -> "the value is missing" | _ -> "the result is a failure")
                 this.Check scope e.Pos has message contents)
         | Propagate value ->
-            if scope.IsDeferred then fail e.Pos "a deferred statement cannot leave itself with `?`"
+            if scope.Closed.IsSome then fail e.Pos $"{scope.Closed.Value} cannot leave itself with `?`"
 
             this.WithValue scope value "?" (fun whole error has contents ->
                 let leave = this.Leave e.Pos whole error
@@ -2892,6 +2929,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match e.Kind, innermost target with
         | _ when (match this.Known scope e with Some value -> value.Type = withoutConst target | None -> false) ->
             (this.Known scope e).Value
+        | Unary(UnaryOp.Const, operand), _ -> convert (this.Constant scope (Some target) true e.Pos operand) target
         | _, (DynOf(bound, true) as inner) when not (isShortVariant e) ->
             // Only a closure or a function gets its type from a `dyn` type.
             let isFunction = this.IsFunctionValue scope e || isCursor e && (match bound with FunctionBound _ -> true | _ -> false)
@@ -2989,7 +3027,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// Whether an index is the value of a range, such as a variable that holds one.
     member private this.IsRange scope (index: Expr) =
         match index.Kind with
-        | Name _ | Access _ | Call _ ->
+        | Name _ | Access _ | Call _ | Unary(UnaryOp.Const, _) ->
             succeeds (fun () ->
                 match (this.Infer scope None index).Type with
                 | NamedStruct { Name = "Range" } -> true
@@ -3072,9 +3110,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             placeOf (Read g.Variable) g.Variable.Type pos
         elif (numberType name).IsSome || types.ContainsKey name then
             fail pos $"`{name}` is a type, not a value"
-        elif surrounding.ContainsKey name then
-            fail pos $"`{name}` is a local variable, so it cannot be used to compute something during compilation"
         else
+            refuseOuter pos name
             fail pos $"there is no variable `{name}`"
 
     member private this.Unary scope expected pos op operand =
@@ -3093,6 +3130,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | t -> fail pos $"`*` needs a pointer, but this is {typeName t}"
         | UnaryOp.AddressOf, _ ->
             this.Address scope false expected pos operand
+        | UnaryOp.Const, _ -> this.Constant scope expected false pos operand
         | _ ->
             let operandType = if op = Not then Some BoolType else expected
             let value = this.Infer scope operandType operand
@@ -3107,7 +3145,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | BitNot, NamedStruct id when layouts.IsBits id.Id ->
                 let number = this.FlagsOf pos "~" value
                 typed (SameBits(typed (BitNotValue number) number.Type pos)) value.Type pos
-            | (Deref | UnaryOp.AddressOf), _ -> failwith "handled above"
+            | (Deref | UnaryOp.AddressOf | UnaryOp.Const), _ -> failwith "handled above"
             | Not, _ -> fail pos $"`!` needs a bool, but this is {typeName value.Type}"
             | BitNot, _ -> fail pos $"`~` needs an integer, but this is {typeName value.Type}"
             | Negate, t ->
@@ -4815,7 +4853,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let candidates = this.QualifiedCandidates scope owner name |> useCandidates name.Pos
             this.CallOverloaded scope expected pos name.Text candidates typeArgs args |> useCalled name.Pos
         | Access(value, name) -> this.CallMethod scope expected pos (this.Infer scope None value) name typeArgs args
-        | Name name -> fail callee.Pos $"there is no function `{name}`"
+        | Name name ->
+            refuseOuter callee.Pos name
+            fail callee.Pos $"there is no function `{name}`"
         | _ -> this.CallValue scope pos (this.Infer scope None callee) args
 
     /// The functions that `owner.name` can mean, where the owner is a type or an interface.
@@ -5445,7 +5485,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | Assign(target, op, value) -> result.Add(this.Assign scope target op value)
                 | LocalFunction(annotations, f) -> this.FunctionAnnotations f annotations
                 | Defer(onlyOnError, inner) ->
-                    let scope = { scope with Loops = []; IsDeferred = true }
+                    let scope = { scope with Loops = []; Closed = Some "a deferred statement" }
 
                     let inner =
                         match inner.Kind with
@@ -5594,6 +5634,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let declared, inner, target = this.FindOnce scope target
                 let store = this.StoreIn inner (this.Infer inner None target) { Kind = Binary(op, target, value); Pos = target.Pos }
                 Evaluate(typed (Sequence(declared @ [ store ], unitAt target.Pos)) UnitType target.Pos)
+        | Unary(UnaryOp.Const, { Kind = Name name }), None ->
+            fail target.Pos $"`const` before an expression computes its value during compilation, and declares nothing. Write `let {Modules.shortName name} = ...`"
         | _ -> fail target.Pos "this cannot be assigned to"
 
     /// The assignment of a value to a place, which can be a field of a `bits` type.
@@ -5645,6 +5687,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             fail pos $"the type of `{g.Name.Text}` depends on itself. Write it after the name, as in `{g.Name.Text}: i32`"
         | None ->
             g.IsBeingInferred <- true
+            let outer = surrounding, dependent
+            surrounding <- Map.empty
+            dependent <- Set.empty
 
             let make t start =
                 { Variable =
@@ -5688,14 +5733,136 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             g.Result <- Some result
             g.IsBeingInferred <- false
+            surrounding <- fst outer
+            dependent <- snd outer
 
             symbols.Global g.Name.Text
             |> Option.iter (fun symbol -> symbols.Declare g.Name.Text { symbol with Type = describe result.Variable.Type })
             result
 
     member private this.TypedGlobalOf(v: Variable) : TypedGlobal option =
-        let g = this.Global 0 globals[v.Name]
-        if g.Start.Type = NeverType then None else Some g
+        if isConstExpression v then
+            Some constantsById[v.Id]
+        else
+            let g = this.Global 0 globals[v.Name]
+            if g.Start.Type = NeverType then None else Some g
+
+    /// `const operand`: a hidden global variable with the operand as its starting value. `isStart` tells whether the context
+    /// needs exactly the expected type, as for the starting value of a variable.
+    member private this.Constant (scope: Scope) expected isStart pos (operand: Expr) : TypedExpr =
+        // A type that depends on a type parameter is not the one of a global variable.
+        let expected = expected |> Option.filter (dependsOnParameter >> not)
+        let key = expected, isStart
+
+        if not (constants.ContainsKey operand) then constants.Add(operand, ResizeArray())
+
+        let g =
+            match constants[operand] |> Seq.tryFind (fst >> (=) key) with
+            | Some(_, g) -> g
+            | None ->
+                let rec around (scope: Scope) =
+                    let outside = scope.Closure |> Option.map (fun c -> around c.Outside) |> Option.defaultValue Map.empty
+                    Map.fold (fun all name v -> Map.add name v all) outside scope.Variables
+
+                let outerSurrounding, outerDependent, outerShared = surrounding, dependent, isSharedBody
+                let hidden, names = typeNames |> Map.partition (fun _ t -> dependsOnParameter t)
+                let self = selfType |> Option.filter (dependsOnParameter >> not)
+                let functions, generic = scope.Functions |> Map.partition (fun _ f -> f.TypeParameters.IsEmpty)
+                surrounding <- Map.fold (fun all name v -> Map.add name v all) surrounding (around scope)
+
+                dependent <-
+                    dependent
+                    + Set.ofSeq hidden.Keys
+                    + Set.ofSeq generic.Keys
+                    + (if self.IsNone && selfType.IsSome then Set.singleton "Self" else Set.empty)
+
+                isSharedBody <- false
+
+                try
+                    let inside = { emptyScope () with Functions = functions; Closed = Some "a `const` expression" }
+
+                    let start =
+                        this.Outside(fun () ->
+                            withTypeNames names self (fun () ->
+                                match expected with
+                                | Some t when isStart -> this.ExpectStart inside t operand
+                                | _ -> this.InferStart inside expected operand))
+
+                    let v = { Id = newId (); Name = constExpression; Type = start.Type; CanChange = false; IsGlobal = true }
+                    // A mistake in the value is reported at the `const`.
+                    let g = { Variable = v; Start = { start with Pos = pos }; Section = None }
+                    constants[operand].Add((key, g))
+                    constantsById.Add(v.Id, g)
+                    g
+                finally
+                    surrounding <- outerSurrounding
+                    dependent <- outerDependent
+                    isSharedBody <- outerShared
+
+        typed (Read g.Variable) g.Variable.Type pos
+
+    /// The hidden global variables that the program contains, each one after the ones that it needs. Others were only made
+    /// while the checker tried something.
+    member private _.UsedConstants(globals: TypedGlobal list) : TypedGlobal list =
+        let found = HashSet<int>()
+        let result = ResizeArray<TypedGlobal>()
+
+        let rec search e =
+            e |> visit (fun e ->
+                match e.Kind with
+                | Read v when isConstExpression v && found.Add v.Id ->
+                    let g = constantsById[v.Id]
+                    search g.Start
+                    result.Add g
+                | _ -> ())
+
+        for g in globals do search g.Start
+        Seq.iter search checkedDefaults
+        for f in checkedFunctions.Values do f |> Option.bind _.Body |> Option.iter search
+        List.ofSeq result
+
+    /// Finds an `if` around a place whose condition `const` could compute, so that the code at the place would be left out.
+    member private _.Avoidable(place: Pos) : Pos option =
+        /// Whether `const` accepts a condition.
+        let isIndependent condition =
+            let declared = HashSet<int>()
+            let mutable result = true
+
+            condition |> visit (fun e ->
+                match e.Kind with
+                | Sequence(statements, _) -> for s in statements do (match s with Declare(v, _) -> declared.Add v.Id |> ignore | _ -> ())
+                | RangeLoop(_, v, _, _, _, _) -> declared.Add v.Id |> ignore
+                | Select arms -> for arm in arms do for v, _ in arm.Bindings do declared.Add v.Id |> ignore
+                | _ -> ()
+
+                match e.Kind with
+                | Read v when (if v.IsGlobal then v.CanChange else not (declared.Contains v.Id)) -> result <- false
+                | ReturnValue _ | BreakLoop _ | ContinueLoop _ -> result <- false
+                | SizeOf t | AlignmentOf t when dependsOnParameter t -> result <- false
+                | CallFunction(_, typeArgs, _) | FunctionPointer(_, typeArgs) when List.exists dependsOnParameter typeArgs -> result <- false
+                | _ when dependsOnParameter e.Type -> result <- false
+                | _ -> ())
+
+            result
+
+        let contains e =
+            let mutable found = false
+            e |> visit (fun e -> if e.Pos = place then found <- true)
+            found
+
+        let mutable result = None
+
+        let search body =
+            body |> visit (fun e ->
+                match e.Kind with
+                | Choose(condition, a, b) when result.IsNone && e.Pos >= 0 && (contains a || contains b) && isIndependent condition ->
+                    match evaluator.Value.Condition(instances.Expr condition) with
+                    | Ok isTrue when not (contains (if isTrue then a else b)) -> result <- Some e.Pos
+                    | _ -> ()
+                | _ -> ())
+
+        for f in Seq.toList checkedFunctions.Values do f |> Option.bind _.Body |> Option.iter search
+        result
 
     /// Checks something that is not part of the current function, so `return` in it does not belong to the function.
     member private _.Outside(check: unit -> TypedExpr) : TypedExpr =
@@ -5732,6 +5899,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         // Another function can be inferred while the body of this one is being checked.
         let outerResult, outerSelf, outerReturns = expectedResult, selfType, returnTypes.ToArray()
         let outerNames, outerEnclosing, outerShared = typeNames, enclosing, isSharedBody
+        let outerSurrounding, outerDependent = surrounding, dependent
+        surrounding <- Map.empty
+        dependent <- Set.empty
         isSharedBody <- annotatedShared.Contains f.Name
         enclosing <- f.TypeParameters
         expectedResult <- result
@@ -5756,6 +5926,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             typeNames <- outerNames
             enclosing <- outerEnclosing
             isSharedBody <- outerShared
+            surrounding <- outerSurrounding
+            dependent <- outerDependent
             returnTypes.Clear()
             returnTypes.AddRange outerReturns
 
@@ -6675,7 +6847,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let check names owner index (layout: FieldLayout list) =
             for f, value in List.zip layout fieldDefaults[(owner, index)] do
                 match value with
-                | Some value -> withTypeNames names None (fun () -> this.Expect (emptyScope ()) f.Type value |> ignore)
+                | Some value -> withTypeNames names None (fun () -> this.Expect (emptyScope ()) f.Type value |> checkedDefaults.Add)
                 | None -> ()
 
         match declared with
@@ -7045,6 +7217,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                           if kind = "test" && List.contains name wanted then
                               { Name = Modules.testName name.Text; Frames = framesOf name; Run = run } ])
 
+            // The others can need them, so their mistakes are found first.
+            let globals = this.UsedConstants globals @ globals
             if errors.Count = 0 && layouts.Owned.Count > 0 then this.CheckOwnership globals
 
             let finish start =
@@ -7052,7 +7226,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     failed ()
                 else
                     try
-                        instances.Program(globals, layouts, forC (), List.ofSeq libraries, start, testsToRun) |> Result.mapError List.singleton
+                        instances.Program(globals, layouts, forC (), List.ofSeq libraries, this.Avoidable, start, testsToRun) |> Result.mapError List.singleton
                     with Failed d ->
                         Error [ d ]
 

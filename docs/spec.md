@@ -151,7 +151,7 @@ A program can have parts that are only for some platforms. The module [`std.buil
 
 #### Known Conditions
 
-If the condition of an `if` consists only of literals, fixed global variables, and operators, its value is known during compilation. The branch that never runs is then not part of the program:
+If the condition of an `if` consists only of literals, fixed global variables, [`const` expressions](#const-expressions), and operators, its value is known during compilation. The branch that never runs is then not part of the program:
 
 ```
 import std.build
@@ -164,6 +164,16 @@ fn ticks() -> u32 {
 The program does not need what only that branch uses, such as `clock_ticks` and its library on Windows. The compiler still checks both branches on every platform, as it does for [unused code](#unused-code).
 
 The same applies to the right side of `&&` and `||`, if the left side is known and decides the result.
+
+A condition that calls a function is not known, even if the compiler could compute it. `const` before the call makes it known:
+
+```
+import std.build.{is_platform}
+
+fn load_levels() {
+    if const !is_platform("gba") { load_from("levels.txt") } else { load_built_in() }
+}
+```
 
 #### Declarations for Some Platforms
 
@@ -2330,6 +2340,35 @@ If an evaluation reaches one of these, it is a compile error. The error is repor
 
 The compiler limits how long an evaluation can run, so that a loop that never ends does not stop compilation from finishing. The limit is a number of steps, and a compiler flag can raise it.
 
+#### Const Expressions
+
+`const` before an expression computes its value during compilation. It means the same as the name of a fixed [global variable](#global-variables) with the expression as its starting value, so these two functions are equal:
+
+```
+let TABLE = build_table()
+fn first(i: usize) -> f32 { TABLE[i] }
+
+fn second(i: usize) -> f32 { (const build_table())[i] }
+```
+
+The value is a fixed place that exists as long as the program runs. `&const x` is therefore a `*const T`, reading an element does not copy the whole value, and an [owned value](#owned-structs) cannot be moved out of it. The type that the context expects also applies to the expression, as in `let x: u8 = const 3`.
+
+The expression cannot use parameters, `self`, or local variables of the function around it. A block can declare its own:
+
+```
+fn area(size: i32) -> i32 {
+    let a = const size * 2      // error: size is a parameter
+    let b = const { let n = 3; n * n }
+    b
+}
+```
+
+`return`, `break`, `continue`, and `?` cannot leave the expression. It also cannot use a type parameter of the code around it, or `Self` if that depends on one.
+
+A value that cannot be computed is a compile error at the `const`, and is never computed at runtime instead. The compiler computes the value even if the program does not use the code around it, and also in a branch that is left out because of a [known condition](#known-conditions).
+
+`const` has the same precedence as the other [unary operators](#precedence): `const a() + b` means `(const a()) + b`, and `const a().b[0]` means `const (a().b[0])`. It is not possible in a pattern, or in the condition of [`@only`](#declarations-for-some-platforms). Where a value is computed during compilation anyway, such as the length of an array, it is allowed and changes nothing.
+
 ### Function Overloading
 
 Several functions in the same scope can have the same name if their parameter lists differ in the number or types of parameters. Defining two functions with the same name and the same parameter types is a redefinition, which is a compile error. Return types and parameter names do not distinguish functions.
@@ -3007,7 +3046,7 @@ Operators in a higher row of this table apply before operators in a lower row:
 | Operators | Meaning |
 | --- | --- |
 | `x.f` `x()` `x[]` `x?` `x!` | access, call, index, unwrapping |
-| `-x` `!x` `~x` `*x` `&x` | unary operators |
+| `-x` `!x` `~x` `*x` `&x` `const x` | unary operators |
 | `as` `as!` | casts |
 | `*` `/` `%` `*%` | multiplication and division |
 | `+` `-` `+%` `-%` | addition and subtraction |
@@ -3557,7 +3596,7 @@ Vector math is a large part of game code, and it is hard to read as method calls
 
 A known condition keeps both branches checked, so a change that breaks the code for another platform is an error at once. It is the best choice where it is possible, but it cannot give a type different fields, or leave out an import. `@only` can, and files suit a part of a program that has little in common between platforms. The cost of the last two is that mistakes in the code for another platform are found only when the program is compiled for it.
 
-Which conditions count as known is a fixed rule, and not whatever the compiler can work out. Otherwise a small change to a function could decide whether a program needs a library.
+Which conditions count as known is a fixed rule, and not whatever the compiler can work out. Otherwise a small change to a function could decide whether a program needs a library, and nothing at the `if` would show it. With `const`, the condition itself shows that its value is computed during compilation.
 
 The ending of a file name is the name of a platform, and there is no list of these names. The cost is that a misspelled ending is not an error. The file is then treated as one for another platform.
 
@@ -3582,6 +3621,10 @@ The automatic `Comparable` and `Default` of an enum depend on the order of its v
 ### Compile-time evaluation without a marker
 
 A marker for functions that can run during compilation would spread to every function that they call. Without one, there is a single rule: a function can run during compilation if everything that it does is possible then. The cost is that a change to the body of a function can cause an error at a global variable that depends on it. CatLang does not use compile-time evaluation to work with types, because generics and interfaces already do that.
+
+### `const` before an expression
+
+A global variable can hold every value that is computed during compilation, but it needs a name in the whole module, even if only one line uses the value. `const` is shorter, and shows at the place of use when the value is computed. A global variable is still better for a value that has a meaning of its own, or that is used more than once. The cost is that `const` has two meanings: in a type, it says that something cannot be changed there.
 
 ### Running out of memory
 

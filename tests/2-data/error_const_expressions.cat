@@ -1,0 +1,56 @@
+struct Point { x: i32 }
+fn table() -> [3]i32 { [1, 2, 3] }
+fn divide(a: i32, b: i32) -> i32 { a / b }
+fn maybe() -> ?i32 { .Some(1) }
+
+fn area(size: i32) -> i32 {
+    let a = const size * 2                           // error: `size` is a parameter, so it cannot be used to compute something during compilation
+    let n = 3
+    let c = const n + 1                              // error: `n` is a local variable
+    let f = () => 1
+    let d = const f()                                // error: `f` is a local variable
+    let e = () => const n                            // error: `n` is a local variable
+    let g = const { let m = 1; m + size }            // error: `size` is a parameter
+    a + c + d
+}
+
+implement Point {
+    fn get(self) -> i32 { const self.x }             // error: `self` is a parameter
+}
+
+fn leave() -> ?i32 {
+    let a = const { return .None }                   // error: a `const` expression cannot leave itself with `return`
+    let b = const maybe()?                           // error: a `const` expression cannot leave itself with `?`
+    while true { const { break } }                   // error: a `const` expression cannot leave itself with `break`
+    while true { const { continue } }                // error: a `const` expression cannot leave itself with `continue`
+    return .None
+}
+
+fn change() {
+    (const table())[0] = 1                           // error: this is the value of a `const` expression, so it cannot be changed
+    let p: *i32 = &const 3                           // error: expected *i32, but this is *const i32
+    const LIMIT = 3                                  // error: Write `let LIMIT = ...`
+    const divide(4, 2)                               // error: the value of this statement (i32) is not used
+    let small: u8 = const 300                        // error: 300 does not fit in u8
+}
+
+fn generic<T: Default>(a: T) -> usize {
+    fn local() -> i32 { 1 }
+    let b = const T.default()                        // error: a `const` expression cannot use `T`, because it depends on a type parameter
+    let c: T = const default()                       // error: the type of this default value is not known here
+    let d = const local()                            // error: a `const` expression cannot use `local`
+    const size_of<T>()                               // error: a `const` expression cannot use `T`
+}
+
+struct Box<T> { value: T }
+implement<T> Box<T> {
+    fn size() -> usize { const size_of<Self>() }     // error: a `const` expression cannot use `Self`
+}
+interface Sized {
+    type Part
+    fn size() -> usize { const size_of<Self>() }     // error: a `const` expression cannot use `Self`
+    fn part() -> usize { const size_of<Self.Part>() } // error: a `const` expression cannot use `Self`
+    fn both<U: Sized>() -> usize { const size_of<U.Part>() } // error: a `const` expression cannot use `U`
+}
+
+fn main() { }

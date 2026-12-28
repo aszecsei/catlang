@@ -307,6 +307,11 @@ ACCEPT = [
     "let s = items[..8]; let t = items[8..]; let u = items[..=n]",
     "fn inner() { }",
     "let a = xs.min_by(((_, e)) => e.health)?",
+    "if const !is_platform(\"gba\") && ready { go() }",
+    "if const { let n = 3; n > 2 } { go() }",
+    "let p: *const u8 = &const first()[0]",
+    "let a = -const f() + const -g() as u8",
+    "f(a < const b, c > (d))",
 ]
 REJECT = [
     "match x { case .A => y = 1 }",
@@ -315,6 +320,8 @@ REJECT = [
     "var a: i32",
     "if (a) go()",
     "let fn = 1",
+    "let const = 1",
+    "let a = b const c",
 ]
 ACCEPT_FILES = [
     "interface I {\n fn a() -> List<i32>\n fn b()\n}",

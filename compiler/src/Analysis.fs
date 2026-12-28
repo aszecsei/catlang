@@ -53,6 +53,31 @@ let isBundled (file: Modules.SourceFile) = file.ShortPath.StartsWith "std/" || f
 /// The name in `@link` that stands for system.c, which the standard library uses.
 let systemPart = "cat_system"
 
+/// The condition of the `if` at an offset, with `const` before it.
+let private withConst (text: string) (start: int) : string option =
+    let parse text =
+        match Parser.parseFile 0 $"let x = {text}" with
+        | [ { Declaration = Global(_, _, _, value) } ], [] -> Some value.Kind
+        | _ -> None
+
+    let rest = text.Substring start
+
+    // The condition ends at the first brace after a complete expression.
+    if not (rest.StartsWith "if ") then None else
+
+    Seq.initInfinite id
+    |> Seq.scan (fun at _ -> if at < 0 then -1 else rest.IndexOf('{', at + 1)) 0
+    |> Seq.tail
+    |> Seq.takeWhile (fun at -> at >= 0 && at < 1000)
+    |> Seq.map (fun at -> rest.Substring(3, at - 3).Trim())
+    |> Seq.tryFind (fun condition -> (parse condition).IsSome)
+    // The message has only one line.
+    |> Option.filter (fun condition -> not (condition.Contains '\n'))
+    |> Option.map (fun condition ->
+        match parse $"const {condition}" with
+        | Some(Unary(Const, _)) -> $"const {condition}"
+        | _ -> $"const ({condition})")
+
 /// The places in a program that use functions of system.c, directly or through the libraries of the compiler, although the
 /// platform has no operating system.
 let private systemMistakes (platform: Platform) files (program: Typed.TypedProgram) : Diagnostic list =
@@ -81,7 +106,15 @@ let private systemMistakes (platform: Platform) files (program: Typed.TypedProgr
     |> List.sort
     |> List.distinctBy fst
     |> List.map (fun (pos, name) ->
-        { Pos = pos; Message = $"`{name}` needs an operating system, and the platform `{platform.Name}` has none" })
+        let hint =
+            program.Avoidable pos
+            |> Option.bind (fun start ->
+                let file = fileOf files start
+                withConst file.Text (start - file.Start))
+            |> Option.map (fun condition -> $". Write `if {condition}` to leave out this call")
+            |> Option.defaultValue ""
+
+        { Pos = pos; Message = $"`{name}` needs an operating system, and the platform `{platform.Name}` has none{hint}" })
 
 /// Checks a program that was loaded without mistakes, and computes its global variables.
 let check (options: Checker.Options) platform warnings coreItems (loaded: Modules.Program) =

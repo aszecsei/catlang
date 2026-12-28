@@ -313,6 +313,43 @@ fn main() {
     check("uses of an operating system", (code, sorted((name, int(line)) for name, line in found)), (1, marked))
     check("the same with an operating system", catc("check", "uses.cat", "--platform", "toy", folder=folder), (0, "", ""))
 
+    # The message suggests `const` only where that would leave the call out.
+    has("conditions.cat", """import std.{read_file}
+import std.build.{is_platform}
+
+fn is_large(size: usize) -> bool { size > 4 }
+global var is_ready = false
+
+fn generic<T>(a: T) {
+    if !is_platform("toy") { _ = read_file("a") } // const !is_platform("toy")
+    if is_large(size_of<T>()) { _ = read_file("a") } // none
+}
+
+fn main() {
+    let count: usize = 2
+    if !is_platform("toy") { _ = read_file("a") } // const !is_platform("toy")
+    if is_platform("toy") { } else { _ = read_file("a") } // const is_platform("toy")
+    if is_platform("toy") { _ = read_file("a") } // none
+    if is_platform("{") && is_large(8) { _ = read_file("a") } // const (is_platform("{") && is_large(8))
+    if is_platform("gba") && is_ready { _ = read_file("a") } // none
+    if is_large(count) { _ = read_file("a") } // none
+    if { is_large(count - count) } { _ = read_file("a") } // none
+    if { is_large(2) } { _ = read_file("a") } // const { is_large(2) }
+    if is_large(9) { if is_large(3) { _ = read_file("a") } } // const is_large(3)
+    if const is_platform("gba") { _ = read_file("a") }
+    if const !is_platform("toy") { _ = read_file("a") } else if is_large(1) { _ = read_file("a") } // const is_large(1)
+    let f = () => { if is_large(1) { _ = read_file("a") } } // const is_large(1)
+    f()
+    generic(3)
+}
+""")
+    lines = (folder / "conditions.cat").read_text(encoding="utf-8").splitlines()
+    wanted = [(i, "" if hint == "none" else f". Write `if {hint}` to leave out this call")
+              for i, line in enumerate(lines, 1) if " // " in line for hint in [line.split(" // ")[1]]]
+    _, _, err = catc("check", "conditions.cat", "--platform", "toy", "--no-system", folder=folder)
+    found = re.findall(r"^conditions\.cat:(\d+):\d+: error: `read_file` needs an operating system, and the platform `toy` has none(.*)$", err, re.M)
+    check("the hint about `const`", sorted((int(line), hint) for line, hint in found), wanted)
+
 
 def test_without_system(folder):
     """Runs programs with the runtime for platforms without an operating system. C code provides what such a platform has to."""
