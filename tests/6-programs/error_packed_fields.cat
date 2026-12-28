@@ -1,0 +1,46 @@
+import std.{print}
+
+@layout(c)
+struct Vec { x: f32, y: f32 }
+implement Vec {
+    fn length(self: *const Self) -> f32 { self.x + self.y }
+    fn clear(self: *Self) { self.x = 0.0 }
+}
+implement Index<i32> for Vec {
+    type Element = f32
+    fn index(self: *Self, i: i32) -> *f32 { &self.x }
+}
+
+@layout(c, pack: 1)
+struct A { a: u8, b: u32, v: Vec, list: [2]u32, p: ?*u8 }
+@layout(c, pack: 2)
+struct B { a: u16, inner: A, b: u32 }
+
+fn takes(p: *const u32) {}
+
+fn main() {
+    var a = A { a: 1, b: 2, v: Vec { x: 1.0, y: 2.0 }, list: [1, 2], p: .None }
+    let p = &a.b                              // error: no pointer can refer to this field: its address may not be aligned for u32, because `A` is packed. Copy it to a variable first
+    takes(&a.b)                               // error: no pointer can refer to this field
+    let x = &a.v.x                            // error: because `A` is packed
+    let e = &a.list[1]                        // error: because `A` is packed
+    let s = a.list[..]                        // error: no slice can refer to this field
+    print(a.v.length())                       // error: `length` needs a pointer to this field
+    a.v.clear()                               // error: `clear` needs a pointer to this field
+    print(a.v[0])                             // error: `[]` needs a pointer to this field
+    for &n in a.list { *n += 1 }              // error: no pointer can refer to an element of this field
+    match a {
+        case A { a: _, b: &n, v: _, list: _, p: _ } => { _ = n }  // error: no pointer can refer to this field
+    }
+    if let &q = a.p { _ = q }                 // error: no pointer can refer to this field
+    let f = [&a]() => a.b
+    let c = B { a: 1, inner: a, b: 3 }
+    let good = &c.inner
+    let half = &c.a
+    let b = &c.b                              // error: because `B` is packed
+    let inner = &c.inner.b                    // error: because `A` is packed
+    let pointer = &a
+    let q = &pointer.b                        // error: because `A` is packed
+    let copy = a.b
+    takes(&copy)
+}

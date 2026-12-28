@@ -2125,6 +2125,7 @@ struct Vertex { ... }
 | `@noinline` | functions | no call is inlined |
 | `@shared` | generic functions | one copy is shared by all type arguments (see [Generics](#generics)) |
 | `@layout(c)` | structs | the struct has the memory layout that C uses |
+| `@layout(c, pack: n)` | structs | the same, but with less space between the fields (see [Packed Structs](#packed-structs)) |
 | `@align(n)` | structs | the address of the struct is a multiple of `n` bytes |
 | `@section("name")` | functions, global variables | the linker places it in the section with this name |
 | `@only(if: condition)` | declarations in a module | the declaration exists only if the condition is true (see [Platform-Specific Code](#platform-specific-code)) |
@@ -3048,7 +3049,7 @@ let status = SDL_Init(0)
 
 A function in an `extern` block has no body, so it must state its return type if it returns a value. The compiler cannot check that a declaration matches the C function. If it does not match, the behavior of a call is undefined.
 
-A struct that is shared with C is declared with the [`@layout(c)` annotation](#annotations).
+A struct that is shared with C is declared with the [`@layout(c)` annotation](#annotations). If the C struct is packed, it needs [`pack`](#packed-structs) too.
 
 A C pointer can be null, so a pointer that comes from C has the type `?*T`.
 
@@ -3098,6 +3099,42 @@ extern union Value { i: i32, f: f32 }
 A value of a union is written with exactly one field, as in `Value { f: 1.0 }`. A union has no automatic implementations, and its fields cannot be read during compilation.
 
 This is different from a discriminated union, which is declared with [`enum`](#discriminated-unions).
+
+#### Packed Structs
+
+C puts space between the fields of a struct, so that the address of each one is a multiple of its alignment. Some C libraries, file formats, and network protocols use structs with less space or none. `pack: n` limits the alignment of every field to `n` bytes, like `#pragma pack(n)` in C. The number is 1, 2, 4, 8, or 16:
+
+```
+@layout(c)
+struct Loose { kind: u8, size: u32 }  // 8 bytes
+
+@layout(c, pack: 1)
+struct Packed { kind: u8, size: u32 }  // 5 bytes
+```
+
+`pack` applies only to the fields of the struct itself. If the type of a field is another struct, the space inside that one stays the same. `@align(n)` can still give the whole struct a larger alignment.
+
+The address of a field in a packed struct may not be a multiple of the alignment of its type. No pointer can refer to such a field, because a `*T` always has an aligned address:
+
+```
+var p = Packed { kind: 1, size: 20 }
+p.size += 1             // reading and changing a field works as usual
+let kind = &p.kind      // a u8 can be at any address
+let size = &p.size      // error: the address may not be aligned for u32
+let whole = &p          // a pointer to the struct is always possible
+```
+
+The same rule applies to everything inside such a field, and to everything else that needs a pointer to it:
+
+- a slice of an array
+- `&` before a name in a pattern or in a `for` loop
+- a method whose `self` is a pointer, and `[]` of a type that implements an interface for it
+
+Copy the field to a variable first. Operators such as `==`, a `for` loop without `&`, and the [automatic implementations](#automatic-implementations) make this copy themselves.
+
+A packed struct has no type parameters. It cannot contain a struct with `@align`, because C compilers place such a field in different ways. An [embedded](#embedding) struct must have an alignment of at most `n`, because its methods need a pointer to it.
+
+There are no bit fields, because their layout depends on the C compiler. Use an integer field, with shifts and masks.
 
 #### C Strings
 

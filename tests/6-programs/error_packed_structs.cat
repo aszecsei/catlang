@@ -1,0 +1,14 @@
+@layout(c)
+struct Vec { x: f32, y: f32 }
+@layout(c) @align(16)
+struct Row { m: [4]f32 }
+@layout(c)
+struct Rows { rows: [2]Row }
+@layout(c, pack: 1)
+struct HasRow { a: u8, row: Row }             // error: a packed struct cannot contain `Row`, which has `@align`
+@layout(c, pack: 1)
+struct HasRows { a: u8, rows: Rows }          // error: a packed struct cannot contain `Row`, which has `@align`
+@layout(c, pack: 1)
+struct Embeds { a: u8, embed v: Vec }         // error: Vec cannot be embedded here
+
+fn main() {}
