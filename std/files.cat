@@ -14,6 +14,7 @@ extern "C" {
     private fn cat_sys_create_folder(path: *const u8) -> i32
     private fn cat_sys_delete_file(path: *const u8) -> i32
     private fn cat_sys_delete_folder(path: *const u8) -> i32
+    private fn cat_sys_move_file(from: *const u8, to: *const u8) -> i32
     private fn cat_sys_read_folder(path: *const u8, entries: *?*u8, length: *usize) -> i32
     private fn cat_sys_full_path(path: *const u8, result: *?*u8) -> i32
     private fn cat_sys_temp_folder(result: *?*u8) -> i32
@@ -34,13 +35,18 @@ private fn check_io(code: i32) -> Result<(), IoError> {
     }
 }
 
-/// Calls a C function with a text. C would ignore everything after a zero byte, and so use a different file.
-private fn with_c_text<F: fn(*const u8) -> i32>(text: string, action: F) -> Result<(), IoError> {
+/// Copies a text for a C function. C would ignore everything after a zero byte, and so use a different file.
+private fn copy_c_text(text: string, a: dyn Allocator) -> Result<[]u8, IoError> {
     for b in text.bytes() {
         if b == 0 { return .Err(.Other(INVALID)) }
     }
+    text.to_c_string(a)
+}
+
+/// Calls a C function with a text.
+private fn with_c_text<F: fn(*const u8) -> i32>(text: string, action: F) -> Result<(), IoError> {
     let heap: dyn Allocator = default()
-    let copy = text.to_c_string(heap)
+    let copy = copy_c_text(text, heap)?
     defer heap.free_slice(copy)
     check_io(action(copy.ptr()))
 }
@@ -88,6 +94,16 @@ fn folder_exists(path: string) -> bool { path_kind(path) == FOLDER }
 
 fn delete_file(path: string) -> Result<(), IoError> { with_c_text(path, p => cat_sys_delete_file(p)) }
 fn delete_folder(path: string) -> Result<(), IoError> { with_c_text(path, p => cat_sys_delete_folder(p)) }
+
+/// Gives a file a new name, which can be in another folder on the same disk. An existing file at `to` is replaced.
+fn move_file(from: string, to: string) -> Result<(), IoError> {
+    let heap: dyn Allocator = default()
+    let c_from = copy_c_text(from, heap)?
+    defer heap.free_slice(c_from)
+    let c_to = copy_c_text(to, heap)?
+    defer heap.free_slice(c_to)
+    check_io(cat_sys_move_file(c_from.ptr(), c_to.ptr()))
+}
 
 fn create_folder(path: string) -> Result<(), IoError> {
     if folder_exists(path) { return .Ok(()) }

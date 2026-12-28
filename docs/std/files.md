@@ -60,6 +60,25 @@ fn delete_folder(path: string) -> Result<(), IoError>
 
 `create_folder` also creates the folders around it, and does nothing if the folder exists. `delete_folder` deletes only an empty folder, so that a wrong path cannot delete much.
 
+## Moving and replacing files
+
+```
+fn move_file(from: string, to: string) -> Result<(), IoError>
+```
+
+`move_file` gives a file a new name, which can be in another folder. **It replaces an existing file at `to`.** If it fails, both files stay as they were. The folder of `to` must exist.
+
+It fails if `to` is on another disk, because it never copies the contents. It also fails if one of the two paths is a folder. On Windows, it can fail with `AccessDenied` while a program has one of the files open.
+
+`write_file` empties an existing file before it writes the new contents. If the program is stopped at that moment, or the disk is full, both the old and the new contents are lost. For a file that matters, write a second file in the same folder, and then move it to the place of the first one:
+
+```
+write_file("saved_game.new", text.bytes())?
+move_file("saved_game.new", "saved_game.txt")?
+```
+
+`saved_game.txt` then has either the old contents or the new ones, even if the program is stopped. This does not protect against a power failure, because the system can write the new contents to the disk later than the new name.
+
 ## Folders
 
 ```

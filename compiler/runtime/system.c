@@ -330,6 +330,7 @@ typedef struct {
 __declspec(dllimport) unsigned long __stdcall GetLastError(void);
 __declspec(dllimport) void __stdcall SetLastError(unsigned long);
 __declspec(dllimport) uint32_t __stdcall GetFileAttributesW(const wchar_t *);
+__declspec(dllimport) int __stdcall MoveFileExW(const wchar_t *, const wchar_t *, unsigned long);
 __declspec(dllimport) void *__stdcall FindFirstFileW(const wchar_t *, cat_find_data *);
 __declspec(dllimport) int __stdcall FindNextFileW(void *, cat_find_data *);
 __declspec(dllimport) int __stdcall FindClose(void *);
@@ -345,6 +346,7 @@ static int32_t cat_last_error(void) {
         case 2: case 3: case 123: return ENOENT;  /* no such file, no such folder, not a name */
         case 5: case 32: return EACCES;           /* denied, or in use by another program */
         case 8: case 14: return ENOMEM;
+        case 17: return EXDEV;                    /* on another disk */
         case 267: return ENOTDIR;
         default: return EIO;
     }
@@ -381,6 +383,15 @@ static int32_t cat_change(const uint8_t *path, int (*change)(const wchar_t *)) {
 int32_t cat_sys_create_folder(const uint8_t *path) { return cat_change(path, _wmkdir); }
 int32_t cat_sys_delete_file(const uint8_t *path) { return cat_change(path, _wunlink); }
 int32_t cat_sys_delete_folder(const uint8_t *path) { return cat_change(path, _wrmdir); }
+
+static int32_t cat_rename(const uint8_t *from, const uint8_t *to) {
+    wchar_t *wide_from = cat_to_wide((const char *)from), *wide_to = cat_to_wide((const char *)to);
+    int32_t error = !wide_from || !wide_to ? ENOMEM
+        : MoveFileExW(wide_from, wide_to, 1 /* MOVEFILE_REPLACE_EXISTING */) ? 0 : cat_last_error();
+    free(wide_from);
+    free(wide_to);
+    return error;
+}
 
 int32_t cat_sys_read_folder(const uint8_t *path, uint8_t **entries, size_t *length) {
     if (!*path) return ENOENT;
@@ -487,6 +498,9 @@ int32_t cat_sys_path_kind(const uint8_t *path) {
 int32_t cat_sys_create_folder(const uint8_t *path) { return mkdir((const char *)path, 0777) == 0 ? 0 : errno; }
 int32_t cat_sys_delete_file(const uint8_t *path) { return unlink((const char *)path) == 0 ? 0 : errno; }
 int32_t cat_sys_delete_folder(const uint8_t *path) { return rmdir((const char *)path) == 0 ? 0 : errno; }
+static int32_t cat_rename(const uint8_t *from, const uint8_t *to) {
+    return rename((const char *)from, (const char *)to) == 0 ? 0 : errno;
+}
 
 int32_t cat_sys_read_folder(const uint8_t *path, uint8_t **entries, size_t *length) {
     DIR *folder = opendir((const char *)path);
@@ -570,6 +584,11 @@ int32_t cat_sys_variable(const uint8_t *name, uint8_t **result) {
 }
 
 #endif
+
+/* The systems treat folders differently here, so this refuses them on every one. */
+int32_t cat_sys_move_file(const uint8_t *from, const uint8_t *to) {
+    return cat_sys_path_kind(from) == 2 || cat_sys_path_kind(to) == 2 ? EISDIR : cat_rename(from, to);
+}
 
 /* --- Processes --- */
 
