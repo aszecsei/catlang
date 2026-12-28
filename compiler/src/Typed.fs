@@ -478,6 +478,8 @@ and TypedKind =
     | BytesOf of TypedExpr
     /// `c"text"`, a pointer to the first byte of a text that ends with a zero byte.
     | CStringValue of string
+    /// `w"text"`, a pointer to the first unit of a text in UTF-16 that ends with a zero.
+    | Utf16StringValue of string
     /// The address of a function, for a C function pointer.
     | FunctionPointer of int * typeArgs: Type list
     /// A call of a C function pointer.
@@ -664,7 +666,7 @@ let private partsOf (e: TypedExpr) : TypedExpr list =
         | Deferred(s, _) -> inStatement s
 
     match e.Kind with
-    | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | CStringValue _ | UnitValue | Read _ | FunctionPointer _
+    | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | CStringValue _ | Utf16StringValue _ | UnitValue | Read _ | FunctionPointer _
     | Uninitialized | SizeOf _ | AlignmentOf _ | BreakLoop _ | ContinueLoop _ -> []
     | Part(e, _) | Contents(e, _, _) | HoldsVariant(e, _) | VariantNumber e | IntoJoin e | HoldsType(e, _) | FromJoin e | Follow e
     | Constant e | AddressOf e | Temporary e | Length e | FirstElement e | BytesOf e | NegateValue(e, _) | NotValue e | BitNotValue e

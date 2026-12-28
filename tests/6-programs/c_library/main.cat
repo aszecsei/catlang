@@ -3,6 +3,7 @@ import native
 import native.{Color, Handler, Mixed, Row, Value, Vec2}
 
 let TITLE: *const u8 = c"window"
+let WIDE_TITLE: *const u16 = w"window"
 let DEFAULT_HANDLER: Handler = (code, _) => code + 100
 let START = Value { f: 1.0 }
 
@@ -81,6 +82,10 @@ fn main() {
     print(native.length_of(TITLE))                      //> 6
     print(native.length_of(c"caf\u{E9}"))               //> 5
     print(native.length_of(.None))                      //> -1
+    print(native.length_of_utf16(w"four"))              //> 4
+    print(native.length_of_utf16(WIDE_TITLE))           //> 6
+    print(native.length_of_utf16(w"caf\u{E9}"))         //> 4
+    print(native.length_of_utf16(.None))                //> -1
     if let name = native.find_name(1) { print(native.length_of(name)) }  //> 3
     print(native.find_name(2) == .None)                 //> true
 

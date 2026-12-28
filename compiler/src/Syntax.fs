@@ -65,6 +65,7 @@ and ExprKind =
     | Float of string
     | String of string
     | CString of string
+    | Utf16String of string
     | FString of FStringPart list
     | Char of int
     | Bool of bool

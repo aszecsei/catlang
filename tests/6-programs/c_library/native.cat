@@ -27,6 +27,7 @@ extern "C" {
     fn find_function(name: *const u8) -> ?*()
     fn call_address(function: *(), code: c.int) -> c.int
     fn length_of(text: ?*const u8) -> c.int
+    fn length_of_utf16(text: ?*const u16) -> c.int
     fn find_name(id: c.int) -> ?*const u8
     fn call_back_into_catlang(n: c.int) -> c.int
 }

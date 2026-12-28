@@ -1038,7 +1038,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
 
         let kind =
             match e.Kind with
-            | Int _ | Float _ | String _ | CString _ | Char _ | Bool _ | Uninit | SelfValue | SelfTypeValue | Variant _
+            | Int _ | Float _ | String _ | CString _ | Utf16String _ | Char _ | Bool _ | Uninit | SelfValue | SelfTypeValue | Variant _
             | Break _ | Continue _ | Elided -> e.Kind
             | Name _ | Access _ ->
                 match this.ModuleOrExpr env e with

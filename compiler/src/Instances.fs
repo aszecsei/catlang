@@ -75,7 +75,7 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
 
     let kind =
         match e.Kind with
-        | CStringValue _ -> e.Kind
+        | CStringValue _ | Utf16StringValue _ -> e.Kind
         | FunctionPointer(id, _) when id < 0 -> e.Kind
         | FunctionPointer(id, typeArgs) ->
             match r.Call e.Pos id (List.map t typeArgs) [] with

@@ -86,22 +86,29 @@ let private floatConstant t (digits: string) =
 
     text
 
+/// One unit of a C string literal.
+let private stringLiteralUnit (b: byte) =
+    let c = char b
+    if b >= 32uy && b < 127uy && c <> '"' && c <> '\\' && c <> '?' then string c
+    else "\\" + System.Convert.ToString(int b, 8).PadLeft(3, '0')
+
 /// The contents of a C string literal.
 let private stringLiteral (text: string) =
-    let bytes = Encoding.UTF8.GetBytes text
-
-    let escape (b: byte) =
-        let c = char b
-        if b >= 32uy && b < 127uy && c <> '"' && c <> '\\' && c <> '?' then string c
-        else "\\" + System.Convert.ToString(int b, 8).PadLeft(3, '0')
-
-    bytes |> Array.map escape |> System.String.Concat
+    Encoding.UTF8.GetBytes text |> Array.map stringLiteralUnit |> System.String.Concat
 
 /// The text between the braces of a `cat_string`.
 let private stringConstant (text: string) =
     $"{{(const uint8_t *)\"{stringLiteral text}\", {Encoding.UTF8.GetByteCount text}}}"
 
 let private cString text = $"((uint8_t *)\"{(stringLiteral text)}\")"
+
+/// C converts the text to UTF-16. It only accepts `\u` for characters from U+00A0 on, so the ones before are octal.
+let private utf16String (text: string) =
+    let escape (c: Rune) =
+        if c.Value < 0xA0 then stringLiteralUnit (byte c.Value) else $"\\U{c.Value:X8}"
+
+    let units = text.EnumerateRunes() |> Seq.map escape |> System.String.Concat
+    $"((uint16_t *)u\"{units}\")"
 
 let private cName prefix id (name: string) =
     let readable = name |> String.filter (fun c -> System.Char.IsAsciiLetterOrDigit c || c = '_')
@@ -357,6 +364,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             let contents = if List.exists hasValue types then $", .as.v{i} = {{ {parts types cells} }}" else ""
             $"{{ .tag = {tagOf t i}{contents} }}"
         | PointerResult cell, _ when not (isNull cell.CText) -> cString cell.CText
+        | PointerResult cell, _ when not (isNull cell.Utf16Text) -> utf16String cell.Utf16Text
         | PointerResult cell, PointerTo(t, isConst) ->
             let named name =
                 if not isConst then changing.Add name |> ignore
@@ -747,6 +755,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
             hold e.Type $"({cType e.Type}){{ {moved}, {stop} - {start} }}"
         | CStringValue text -> cString text
+        | Utf16StringValue text -> utf16String text
         | FunctionPointer(id, _) -> $"(({cType e.Type}){functionName functions[id]})"
         | CallPointer(callee, args) ->
             let f = this.Expr callee

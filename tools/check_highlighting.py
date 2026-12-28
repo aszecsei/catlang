@@ -15,7 +15,7 @@ from pathlib import Path
 from check_grammar import KEYWORDS, ROOT, Lexer
 
 KINDS = {
-    "STRING": ("string.quoted.double",), "CSTRING": ("string.quoted.double",),
+    "STRING": ("string.quoted.double",), "CSTRING": ("string.quoted.double",), "WSTRING": ("string.quoted.double",),
     "FSTRING": ("string.quoted.double.format",), "CHAR": ("string.quoted.single",),
     "INT": ("constant.numeric.integer", "constant.numeric.hex", "constant.numeric.binary"),
     "FLOAT": ("constant.numeric.float",),
@@ -34,6 +34,7 @@ SAMPLES = [
     ('f"{score:08}!"', "!", "string.quoted.double.format"), ('f"{{a}}"', "a", "string.quoted.double.format"),
     ('f"{P { x: 1 }.x} b"', "b", "string.quoted.double.format"), ('f"{m["a}"]} b"', "a}", "string.quoted.double"),
     ('f"{m["a}"]} b"', " b", "string.quoted.double.format"),
+    ('w"Cat"', "w", "storage.type.string"), ('w"Cat"', "Cat", "string.quoted.double"),
     ("/* a /* b */ c */ d", "c", "comment.block"), ("/* a /* b */ c */ d", "d", "variable.other"),
     ('let a = "open\nlet b', "\nlet", "storage.type"), (r'"\u{1F431}"', r"\u{1F431}", "constant.character.escape"),
     (r'"\q"', r"\q", "invalid.illegal.escape"), ("/// about", "about", "comment.line.documentation"),

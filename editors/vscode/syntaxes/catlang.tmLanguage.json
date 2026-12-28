@@ -30,7 +30,7 @@
         { "include": "#formatted-string" },
         {
           "name": "string.quoted.double.catlang",
-          "begin": "(?:(?<!\\w)(c))?\"",
+          "begin": "(?:(?<!\\w)([cw]))?\"",
           "beginCaptures": { "1": { "name": "storage.type.string.catlang" } },
           "end": "\"|$",
           "patterns": [{ "include": "#escape" }]

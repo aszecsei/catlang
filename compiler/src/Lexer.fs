@@ -14,6 +14,7 @@ type TokenKind =
     | FloatToken
     | StringToken of string
     | CStringToken of string
+    | Utf16StringToken of string
     | FStringToken of FPart list
     | CharToken of int
     /// The end of a line, if it ends a statement.
@@ -222,6 +223,8 @@ type private Reader(src: string, start: Pos, inHole: bool, errors: ResizeArray<D
             add (FStringToken(List.ofSeq parts)) whole start
         elif prefix = 'c' then
             add (CStringToken(text.ToString())) whole start
+        elif prefix = 'w' then
+            add (Utf16StringToken(text.ToString())) whole start
         else
             add (StringToken(text.ToString())) whole start
 
@@ -308,7 +311,7 @@ type private Reader(src: string, start: Pos, inHole: bool, errors: ResizeArray<D
                     pos <- pos + 1
             elif startsWith "/*" then
                 skipBlockComment ()
-            elif c = '"' || ((c = 'c' || c = 'f') && at 1 = '"') then
+            elif c = '"' || ((c = 'c' || c = 'w' || c = 'f') && at 1 = '"') then
                 readString ()
             elif c = '\'' then
                 readChar ()

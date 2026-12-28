@@ -27,6 +27,7 @@ A source file is UTF-8 text. It is divided into tokens from left to right, and e
 | `FLOAT` | digits, `.`, digits, and an optional exponent such as `e-5` |
 | `STRING` | text in double quotes |
 | `CSTRING` | a `STRING` with the prefix `c` |
+| `WSTRING` | a `STRING` with the prefix `w` |
 | `FSTRING` | a `STRING` with the prefix `f`; the text in each pair of braces is an `expr`, optionally followed by `:` and a format |
 | `CHAR` | one character or escape sequence in single quotes |
 | `NL` | the end of a line, if it ends a statement |
@@ -190,7 +191,7 @@ struct-value = '{' NL* (value-field (comma-or-nl value-field)* comma-or-nl?)? '}
 value-field = NAME (':' expr)?
 
 primary = if / match / loop / jump / 'unchecked' block / block
-        / INT / FLOAT / STRING / CSTRING / FSTRING / CHAR
+        / INT / FLOAT / STRING / CSTRING / WSTRING / FSTRING / CHAR
         / 'true' / 'false' / 'uninit' / 'self' / 'Self' / 'default' / NAME
         / '.' NAME
         / '(' args? ')'

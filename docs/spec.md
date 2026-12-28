@@ -3301,6 +3301,18 @@ defer a.free_slice(c_path)
 load_texture(c_path.ptr())
 ```
 
+Most functions of Windows expect text in UTF-16 instead. A literal with the prefix `w` has the type `*const u16`. It is converted to UTF-16 during compilation, and ends with a zero:
+
+```
+extern "C" { fn SetWindowTextW(window: *(), text: *const u16) -> i32 }
+
+SetWindowTextW(window, w"Cat")
+```
+
+The text is UTF-16 on every platform. It is therefore not a `wchar_t` string on Linux and macOS, where a `wchar_t` has 32 bits. A character after U+FFFF takes two `u16`.
+
+Neither kind of literal can contain a zero, as in `c"a\u{0}b"`, because C would ignore the text after it.
+
 #### Callbacks
 
 A function that is declared with `extern "C"` and has a body can be called from C. It must state its return type, even if that is `()`. C functions cannot be overloaded. The type of a C function pointer is written in the same way, without a name:
@@ -3695,6 +3707,10 @@ Games mostly use `f32`, and an `f64` does not convert to an `f32` automatically.
 ### Formatted literals without allocation
 
 Producing a `string` from a formatted literal would need memory, and so an allocator. A formatted literal is instead a value that knows how to produce its text, so that printing one allocates nothing, and the allocation is visible when a program does need a `string`. The prefix shows that the literal has a different type.
+
+### A literal for UTF-16
+
+A function that is evaluated during compilation could convert a `string` to UTF-16. It would have to return an array, whose length depends on the text, and the program would then need a variable for the array and a pointer to its first element. `w"..."` is as short as `c"..."`, and a fixed text needs no memory from an allocator. The prefix is the one that Windows programmers know from `LPCWSTR` and the `W` at the end of function names. The cost is that it can be mistaken for the `wchar_t` of other platforms.
 
 ### Loops use iterators
 

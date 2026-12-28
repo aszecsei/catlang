@@ -20,4 +20,6 @@ fn main() {
     let w = Value {}                          // error: a value of a union has exactly one field
     let z = Value { g: 1 }                    // error: `Value` has no field `g`
     let s = c"a\u{0}b"                        // error: a C string ends at the first zero byte, so it cannot contain one
+    let u = w"a\u{0}b"                        // error: a UTF-16 string ends at the first zero, so it cannot contain one
+    load(w"path")                             // error: expected *const u8, but this is *const u16
 }

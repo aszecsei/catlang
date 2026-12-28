@@ -33,6 +33,11 @@ Handler get_handler(void) { return handler; }
 void *find_function(const char *name) { return strcmp(name, "fire") == 0 ? (void *)(uintptr_t)fire : 0; }
 int call_address(void *function, int code) { return ((Handler)(uintptr_t)function)(code, 0); }
 int length_of(const char *text) { return text ? (int)strlen(text) : -1; }
+int length_of_utf16(const uint16_t *text) {
+    int length = 0;
+    while (text && text[length]) length++;
+    return text ? length : -1;
+}
 const char *find_name(int id) { return id == 1 ? "Tom" : 0; }
 
 extern int32_t cat_double(int32_t);

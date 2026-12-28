@@ -676,6 +676,7 @@ and private primary c p : Reply<Expr> =
             | FloatToken, text -> Some(Float text)
             | StringToken s, _ -> Some(String s)
             | CStringToken s, _ -> Some(CString s)
+            | Utf16StringToken s, _ -> Some(Utf16String s)
             | FStringToken parts, _ -> Some(formattedLiteral c parts)
             | CharToken value, _ -> Some(Char value)
             | Keyword, "true" -> Some(Bool true)
