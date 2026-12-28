@@ -1,0 +1,96 @@
+// Numbers have the same text during compilation as in the running program.
+import std.{print}
+
+struct Line { bytes: [64]u8, length: usize }
+implement Writer for Line {
+    fn write(self: *Self, text: string) {
+        for b in text.bytes() {
+            self.bytes[self.length] = b
+            self.length += 1
+        }
+    }
+}
+
+// The text of many numbers would be too long, so this keeps only a number that depends on all of it.
+struct Sum { value: u32 }
+implement Writer for Sum {
+    fn write(self: *Self, text: string) {
+        for b in text.bytes() { self.value = (self.value ^ u32(b)) *% 16777619 }
+    }
+}
+
+fn line<T: Display>(value: T) -> Line {
+    var line = Line { bytes: uninit, length: 0 }
+    value.display(&line)
+    line
+}
+fn sum<T: Display>(value: T) -> u32 {
+    var sum = Sum { value: 2166136261 }
+    value.display(&sum)
+    sum.value
+}
+
+fn many_f64(start: f64, factor: f64) -> [40]u32 {
+    var sums: [40]u32 = uninit
+    var n = start
+    for i in 0..sums.len() {
+        sums[i] = sum(f"{n} {-n:.0} {n:.1} {n:.3} {n:.17} {1.0 / n:012.4}")
+        n *= factor
+    }
+    sums
+}
+fn many_f32(start: f32, factor: f32) -> [40]u32 {
+    var sums: [40]u32 = uninit
+    var n = start
+    for i in 0..sums.len() {
+        sums[i] = sum(f"{n} {-n:>30} {n:.2}")
+        n *= factor
+    }
+    sums
+}
+fn powers() -> [40]u32 {
+    var sums: [40]u32 = uninit
+    var large: f64 = 1.0
+    var small: f64 = 1.0
+    var small_f32: f32 = 1.0
+    for i in 0..sums.len() {
+        sums[i] = sum(f"{large} {small} {small_f32} {large + 0.5:.0} {small:.2}")
+        large *= 1024.0
+        small /= 134217728.0
+        small_f32 /= 16.0
+    }
+    sums
+}
+fn many_edges() -> [16]u32 {
+    let zero: f64 = 0.0
+    let smallest: f32 = 1.0e-45
+    let largest: f32 = 3.4028235e38
+    [sum<f64>(5.0e-324), sum<f64>(2.2250738585072014e-308), sum<f64>(1.7976931348623157e308), sum<f64>(1.0e23), sum<f64>(9.5e-6), sum<f64>(0.00001),
+     sum<f64>(9007199254740992.0), sum<f64>(1.0e16), sum<f64>(999999999999999.9), sum(smallest), sum(largest), sum(-zero), sum(f"{-zero:.1}"),
+     sum(f"{9.995:.2} {0.125:.2} {0.375:.2} {0.5:.0} {1.5:.0} {2.5:.0} {999.9999:.3}"),
+     sum(f"{i64.MIN} {u64.MAX} {i8.MIN:x} {u64.MAX:b}"), sum(f"{'a'}{'ß'}{'€'}{'🐈'}")]
+}
+
+let LINE = line(f"{true} {-1.25} {'🐈'} {42:>5}")
+let LENGTH = line(1000000).length
+global var names: [line("ab").length]i32 = uninit
+let A = many_f64(1.2345678901234567e-300, 3.7e15)
+let B = many_f64(0.1, 1.37)
+let C = many_f64(-7.0e-9, 17.3)
+let D = many_f32(1.1e-44, 193.7)
+let E = many_f32(0.3, 1.9)
+let F = powers()
+let G = many_edges()
+
+fn main() {
+    print(string.from_utf8(LINE.bytes[..LINE.length])!)  //> true -1.25 🐈    42
+    print(LENGTH)                       //> 7
+    print(names.len())                  //> 2
+    print(A == many_f64(1.2345678901234567e-300, 3.7e15))  //> true
+    print(B == many_f64(0.1, 1.37))     //> true
+    print(C == many_f64(-7.0e-9, 17.3)) //> true
+    print(D == many_f32(1.1e-44, 193.7))  //> true
+    print(E == many_f32(0.3, 1.9))      //> true
+    print(F == powers())                //> true
+    print(G == many_edges())            //> true
+}

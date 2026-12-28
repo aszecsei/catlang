@@ -653,6 +653,8 @@ static cat_string cat_core_text_char(uint32_t c, uint8_t *buffer) {
 /*
  * A floating-point number as text. The runtime does this itself, because the functions of C need several times the memory
  * that a small computer has for a whole program, and differ between systems in the last digit.
+ *
+ * Evaluate.fs has its own version for values that are computed during compilation, which must give the same text.
  */
 
 enum { CAT_BEFORE = 36, CAT_AFTER = 120, CAT_BELOW = 9 * CAT_AFTER };

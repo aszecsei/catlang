@@ -2338,7 +2338,7 @@ The following are not possible during compilation:
 - reading or changing a global variable that is declared with `global var` (its address is known, so `let p = &score` is allowed)
 - an operation that fails a [runtime check](#runtime-checks)
 
-If an evaluation reaches one of these, it is a compile error. The error is reported at the expression that needs the value, and names the line that caused it.
+If an evaluation reaches one of these, it is a compile error. The error is reported at the expression that needs the value, and names the line that caused it. If a `panic` or `assert` stops the evaluation, the error shows its message.
 
 The compiler limits how long an evaluation can run, so that a loop that never ends does not stop compilation from finishing. The limit is a number of steps, and a compiler flag can raise it.
 
