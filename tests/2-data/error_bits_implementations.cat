@@ -1,0 +1,9 @@
+enum Four: u8 { A, B, C, D }
+bits Inner: u8 { a: bool at 0, c: bool at 2 }
+
+implement Comparable for Inner           // error: `Comparable` cannot be automatic for a `bits` type
+implement Display for Shows              // error: Display
+bits Shows: u8 { a: Four at 0..2 }
+
+
+fn main() {}

@@ -1,0 +1,212 @@
+import std.{print, HashMap}
+
+enum Size: u8 { Small, Medium, Large, Huge }
+enum Turn: i8 { Back = -2, Left, None, Right }
+enum Priority: u8 { High = 1, Low = 0 }
+
+let LAST = 7
+
+bits Control: u16 {
+    mode: u8 at 0..=2
+    second_page: bool at 4
+    background_2: bool at 5 + 5
+}
+
+bits Object: u16 { size: Size at 14..=15, turn: Turn at 0..2, offset: i8 at 2..=4, x: u8 at 5..13 }
+
+bits Access: u8 { read: bool at 0, write: bool at 1, run: bool at 2 }
+bits Permissions: u16 {
+    owner: Access at 6..=8
+    group: Access at 3..=5
+    others: Access at 0..=2
+}
+
+// Every bit of the integer, and the largest numbers.
+bits Whole: u64 { low: u32 at 0..32, high: i32 at 32..=63 }
+bits One: u64 { all: u64 at 0..64 }
+bits Signed: u64 { all: i64 at 0..=63 }
+bits Top: u8 { sign: i8 at 6..=LAST, status: const bool at 0 }
+
+type Number = u32
+bits Aliased: Number { priority: Priority at 31, rest: Number at 0..31 }
+
+type Other = Control
+
+implement Equal for Control
+implement Hash for Control
+implement Default for Control
+implement Display for Control
+implement Equal for Access
+implement Display for Access
+implement Display for Permissions
+implement Display for Size
+implement Display for Turn
+implement Display for Object
+implement Default for Aliased
+implement Equal for Priority
+implement Default for Priority
+
+implement Control {
+    fn from(n: u16) -> Control { Self(n) }
+    fn is_bitmap(self: Self) -> bool { self.mode >= 3 }
+    fn next(self: *Self) { self.mode += 1 }
+}
+
+implement Comparable for Access {
+    fn compare(self: *const Self, other: *const Self) -> Ordering { u8(*self).compare(&u8(*other)) }
+}
+
+// Computed during compilation.
+let START = Control { mode: 3, background_2: true }
+let START_NUMBER = u16(START)
+let WRITABLE = Access { read: true } | Access { write: true }
+let READ_BACK = Control(0xFFFF).mode
+let NEGATIVE = Object(0b10000).offset
+let SHOWN = u8(~WRITABLE)
+global var current = Control { mode: 1 }
+
+fn changed() -> Control {
+    var c = Control(0xFFFF)
+    c.mode = 2
+    c.second_page = false
+    c
+}
+let CHANGED = u16(changed())
+
+fn next(calls: *usize) -> usize {
+    *calls += 1
+    *calls - 1
+}
+
+fn kind(c: Control) -> string {
+    match c {
+        case Control { mode: 0..=2, second_page: true } => "tiles on page 2"
+        case Control { mode: 0..=2 } => "tiles"
+        case Control { mode: 3..=7 } => "bitmap"
+    }
+}
+
+fn offset_name(o: Object) -> string {
+    match o {
+        case Object { offset: -4..0 } => "negative"
+        case Object { offset: 0 } => "zero"
+        case Object { offset: 1..=3 } => "positive"
+    }
+}
+
+fn is_large(o: Object) -> bool {
+    match o {
+        case Object { size: .Large } | Object { size: .Huge } => true
+        case Object { size: .Small } => false
+        case Object { size: .Medium } => false
+    }
+}
+
+fn main() {
+    print(START_NUMBER)                          //> 1027
+    print((u8(WRITABLE), SHOWN))                   //> (3, 252)
+    print((READ_BACK, NEGATIVE))                   //> (7, -4)
+    print(CHANGED)                               //> 65514
+    print(u16(changed()))                        //> 65514
+    current.mode = 5
+    current.next()
+    print(current)                               //> Control { mode: 6, second_page: false, background_2: false }
+
+    // Only the bits of the field change.
+    var c = Control(0xFFFF)
+    c.mode = 4
+    print(u16(c))                                //> 65532
+    c.mode += 1
+    c.second_page = !c.second_page
+    print((u16(c), c.mode, c.second_page))         //> (65517, 5, false)
+    print(c)                                     //> Control { mode: 5, second_page: false, background_2: true, _: 0xfbe8 }
+    print((c.is_bitmap(), kind(c), kind(Control { second_page: true }), kind(Control {})))  //> (true, bitmap, tiles on page 2, tiles)
+
+    // Signed fields and enums.
+    var o = Object { size: .Huge, turn: .Back, offset: -4, x: 255 }
+    print(o)                                     //> Object { size: Huge, turn: Back, offset: -4, x: 255 }
+    print(u16(o))                                //> 57330
+    o.offset = 3
+    o.turn = .Right
+    print((o.offset, o.turn, offset_name(o), is_large(o)))  //> (3, Right, positive, true)
+    o.offset -= 7
+    print((o.offset, o.x, offset_name(o)))         //> (-4, 255, negative)
+    o.size = .Medium
+    print((o.size, is_large(o)))                   //> (Medium, false)
+    print((Top { sign: -1 }.sign, u8(Top { sign: -2 })))  //> (-1, 128)
+    print(Top(1).status)                         //> true
+
+    // The largest numbers.
+    var w = Whole { low: 0xFFFF_FFFF, high: -2 }
+    print((w.low, w.high, u64(w)))                 //> (4294967295, -2, 18446744069414584319)
+    w.high = 0x7FFF_FFFF
+    w.low = 0
+    print((w.low, w.high, u64(w)))                 //> (0, 2147483647, 9223372032559808512)
+    print(One { all: 0xFFFF_FFFF_FFFF_FFFF }.all)  //> 18446744073709551615
+    print(Signed(0xFFFF_FFFF_FFFF_FFFF).all)     //> -1
+
+    // A type in another one.
+    var p = Permissions { owner: Access { read: true, write: true }, others: WRITABLE }
+    p.group.write = true
+    print(u16(p))                                //> 211
+    p.owner |= Access { run: true }
+    p.others &= ~Access { read: true } & Access { read: true, write: true, run: true }
+    p.group ^= Access { write: true, run: true }
+    print(p.owner)                               //> Access { read: true, write: true, run: true }
+    print(p.others)                              //> Access { read: false, write: true, run: false }
+    print((u8(p.group), p.group.run))              //> (4, true)
+    p.group = Access {}
+    print(u16(p))                                //> 450
+
+    // Conversions keep every bit.
+    print((u32(c), i32(c), c as u8 ?? 0, Control(200) as! u8))  //> (65517, 65517, 0, 200)
+    let n: u8 = 9
+    print((u16(Control(n)), u16(Other(n)), u16(Control.from(0x8001))))  //> (9, 9, 32769)
+    let large = 70000
+    print(((large as Control ?? Control(1)) == Control(1), (large - 60000) as! Control == Control(10000)))  //> (true, true)
+    print(u8.wrap(u16(c)))                       //> 237
+
+    // Automatic implementations use the whole integer.
+    print((Control(8) == Control {}, Control(1) == Control { mode: 1 }))  //> (false, true)
+    print((Control.default() == Control {}, u32(Aliased.default())))  //> (true, 0)
+    print((Aliased.default().priority == .Low, Priority.default() == .High))  //> (true, true)
+    print(Access { run: true } > WRITABLE)       //> true
+    var counts = HashMap<Control, i32>.init()
+    defer counts.free()
+    counts[Control(8)] = 1
+    counts[Control {}] = 2
+    print((counts[Control(8)]!, counts[Control { mode: 0 }]!))  //> (1, 2)
+
+    // Patterns.
+    let Control { mode, second_page: page } = c
+    print((mode, page))                            //> (5, false)
+    if let Control { mode: 5, background_2 } = c { print(background_2) }  //> true
+    if let Permissions { owner: Access { run: true } } = p { print("runs") }  //> runs
+
+    // A place is found once.
+    var list = [Control {}, Control {}]
+    var calls: usize = 0
+    list[next(&calls)].mode += 3
+    list[next(&calls)].background_2 = true
+    print((u16(list[0]), u16(list[1]), calls))     //> (3, 1024, 2)
+    let pointer = &list[1]
+    pointer.mode = 7
+    print(u16(list[1]))                          //> 1031
+    print((size_of<Control>(), align_of<Control>(), size_of<[3]Control>()))  //> (2, 2, 6)
+
+    // Unchecked code drops the bits that do not fit.
+    var count: u8 = 12
+    var four: i8 = 4
+    unchecked {
+        c = Control { background_2: true, mode: count }
+        o.offset = four
+        p = Permissions(0)
+        p.group = Access(0xFF)
+    }
+    print((u16(c), o.offset, u16(p)))              //> (1028, -4, 56)
+
+    // `bits` and `at` are ordinary names elsewhere.
+    let bits = 1
+    let at = bits + 1
+    print((bits, at))                              //> (1, 2)
+}

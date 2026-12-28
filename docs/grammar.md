@@ -58,7 +58,7 @@ file = seps? (item (seps item)*)? seps?
 seps = (NL / ';')+
 
 item = annotation* 'private'? declaration
-declaration = import / module / function / struct / enum / type-alias / interface
+declaration = import / module / function / struct / enum / bits / type-alias / interface
             / implement / extern / global
 
 annotation = '@' NAME ('(' annotation-arg (',' annotation-arg)* ')')? NL?
@@ -88,6 +88,9 @@ field = 'private'? 'embed'? NAME ':' type ('=' expr)?
 
 enum = 'enum' NAME type-params? (':' type)? '{' NL* (variant (comma-or-nl variant)* comma-or-nl?)? '}'
 variant = NAME (fields / '(' type (',' type)* ','? ')')? ('=' expr)?
+
+bits = 'bits' NAME ':' type '{' NL* bits-field (comma-or-nl bits-field)* comma-or-nl? '}'
+bits-field = 'private'? NAME ':' type 'at' expr
 
 type-alias = 'type' NAME type-params? '=' type
 

@@ -195,6 +195,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         match plain t with
         | UnitType | NeverType -> "char"
         | t when isUnknown t -> "char"
+        | NamedStruct id as t when program.Layouts.IsBits id.Id -> simpleType (IntegerType (program.Layouts.Bits t).Value.Integer)
         | PointerTo(t, _) -> $"{nameOf t} *"
         | OptionalPointer t -> nameOf t
         | TupleOf _ | SliceOf _ | ArrayOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ as t ->
@@ -234,6 +235,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | UnitType | NeverType -> "void"
         | t when isUnknown t -> "char *"
         | OptionalPointer t -> nameOf t
+        | NamedStruct id as t when program.Layouts.IsBits id.Id -> nameOf t
         | TupleOf _ | SliceOf _ | ArrayOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ as t ->
             let name = nameOf t
             if defined.Add t then define t name
@@ -333,6 +335,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
         match value, withoutConst t with
         | IntegerResult n, IntegerType t -> integerConstant t n
+        | IntegerResult n, (NamedStruct _ as t) -> integerConstant (program.Layouts.Bits t).Value.Integer n
         | FloatResult n, _ when System.Double.IsNaN n -> "__builtin_nan(\"\")"
         | FloatResult n, _ when System.Double.IsInfinity n -> if n > 0.0 then "__builtin_inff()" else "-__builtin_inff()"
         | FloatResult n, FloatingType t -> floatConstant t (n.ToString("E16", CultureInfo.InvariantCulture))
@@ -624,6 +627,27 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             else [ $"""!({String.concat " || " tests})""" ]
         | _ -> []
 
+    /// The C expression for a field of a `bits` type, from the one for the integer that contains it.
+    let fromBits t integer first count whole =
+        let low = $"(({simpleType (IntegerType integer)})({whole} >> {first}) & {integerConstant integer (snd (numbersIn false count))})"
+
+        let number n =
+            let c = simpleType (IntegerType n)
+            // This copies the highest bit of the field to all bits before it.
+            if isSigned n then $"(({c})((int64_t)((uint64_t){low} << {64 - count}) >> {64 - count}))" else $"(({c}){low})"
+
+        match plain t, program.Layouts.Numbers t with
+        | BoolType, _ -> $"({low} != 0)"
+        | IntegerType n, _ -> number n
+        | t, Some(n, _) -> $"(({cType t}){{ .tag = {number n} }})"
+        | t, None -> $"(({cType t}){low})"
+
+    /// A value at the place of a field in the integer. The bits that do not fit are dropped.
+    let intoBits t integer first count (value: string) =
+        let c = simpleType (IntegerType integer)
+        let number = if (program.Layouts.Numbers t).IsSome then $"{value}.tag" else value
+        $"({c})((({c}){number} & {integerConstant integer (snd (numbersIn false count))}) << {first})"
+
     /// Tells the runtime which line is running. Code of core.cat and of the standard library keeps the line of the program that called it.
     let mark (pos: Pos) =
         if not isRelease then
@@ -789,6 +813,17 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | FromJoinSlot _ ->
             let place = this.Place e
             if hasValue e.Type then hold e.Type place else ""
+        | Build parts when (program.Layouts.Bits e.Type).IsSome ->
+            let bits = (program.Layouts.Bits e.Type).Value
+
+            let values =
+                [ for i, part in parts do
+                      let value = this.Expr part
+                      let first, count = bits.Positions[i]
+                      intoBits part.Type bits.Integer first count value ]
+
+            if values.IsEmpty then integerConstant bits.Integer 0I
+            else hold e.Type $"""({cType e.Type})({String.concat " | " values})"""
         | Build parts when isUnknown e.Type ->
             let name = newStorage e.Type
             this.StoreParts name e.Type 0 parts
@@ -894,6 +929,28 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             let alignment = max 1L (snd (sizeAndAlignment program.Layouts t))
             if hasValue t then line $"_Static_assert(_Alignof({cType t}) == {alignment}, \"alignment\");"
             integerConstant USize (bigint alignment)
+        | SameBits value -> this.Expr value
+        | IntoField(value, id, i) ->
+            let v = this.Expr value
+            let bits = (program.Layouts.Bits(NamedStruct id)).Value
+            let _, count = bits.Positions[i]
+            let low, high = numbersInField program.Layouts e.Type count
+
+            let from =
+                match e.Type, program.Layouts.Bits e.Type with
+                | IntegerType t, _ -> t
+                | _, Some inner -> inner.Integer
+                | _ -> failwith "any other type fits in its field"
+
+            let conditions =
+                [ if low > minValue from then $"{v} < {integerConstant from low}"
+                  if high < maxValue from then $"{v} > {integerConstant from high}" ]
+
+            if not conditions.IsEmpty then
+                let count = if count = 1 then "bit" else $"{count} bits"
+                failIf (String.concat " || " conditions) e.Pos $"the value does not fit in the {count} of `{(List.item i (program.Layouts.Struct id)).Name}`"
+
+            v
         | Wrap value -> hold e.Type $"({cType e.Type}){this.Expr value}"
         | CheckedCast(value, isChecked) ->
             let v = this.Expr value
@@ -1116,6 +1173,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
     member private this.Place(e: TypedExpr) : string =
         match e.Kind with
         | Read v -> variableName v
+        | Part({ Type = NamedStruct id }, _) when program.Layouts.IsBits id.Id ->
+            let whole, integer, first, count = (bitsOf program.Layouts e).Value
+            fromBits e.Type integer first count (this.Place whole)
         | Part(inner, i) when isUnknown inner.Type ->
             placeAt e.Type $"({this.Place inner} + {number (OffsetNumber(plain inner.Type, 0, i))})"
         | Contents(inner, variant, i) when isUnknown inner.Type ->
@@ -1178,6 +1238,13 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             let value = this.Expr start
             if isUnknown v.Type then line $"char *{variableName v} = {hold v.Type value};"
             elif hasValue v.Type then line $"{cType v.Type} {variableName v} = {value};"
+        | Store(target, value) when (bitsOf program.Layouts target).IsSome ->
+            let whole, integer, first, count = (bitsOf program.Layouts target).Value
+            let place = this.Place whole
+            let value = this.Expr value
+            let others = maxValue integer - (snd (numbersIn false count) <<< first)
+            mark target.Pos
+            line $"{place} = ({simpleType (IntegerType integer)})(({place} & {integerConstant integer others}) | {intoBits target.Type integer first count value});"
         | Store(target, value) ->
             let place = this.Place target
             let value = this.Expr value

@@ -1117,6 +1117,17 @@ let private variant: Parser<EnumVariant> =
         return { Name = name; Payload = defaultArg payload NoPayload; Number = number }
     }
 
+let private bitsField: Parser<Field * Expr> =
+    parser {
+        let! isPrivate = isPresent (keyword "private")
+        let! name = name
+        do! symbol ":"
+        let! t = typeExpr
+        do! word "at"
+        let! position = expr
+        return { Name = name; IsPrivate = isPrivate; IsEmbedded = false; Type = t; Default = None }, position
+    }
+
 let private memberDeclaration: Parser<Member> =
     let typeMember =
         parser {
@@ -1277,6 +1288,14 @@ let rec private item c p : Reply<Item> =
                       let! variants = braced variant
                       return Enum(name, typeParams, numbers, variants)
                   })
+              parser {
+                  do! word "bits"
+                  let! name = name
+                  do! symbol ":"
+                  let! integer = typeExpr
+                  let! fields = braced bitsField
+                  return Bits(name, integer, fields)
+              }
               named "type" (fun name typeParams ->
                   parser {
                       do! symbol "="

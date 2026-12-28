@@ -1,0 +1,14 @@
+import std.{print}
+
+bits Flags: u8 { a: bool at 0, b: bool at 1 }
+bits Control: u16 { mode: u8 at 0..=2, offset: i8 at 3..=5, flags: Flags at 6..=8 }
+
+fn number() -> i32 { 8 }
+
+fn main() {
+    var c = Control { mode: 3 }
+    let next = u8.wrap(number())
+    print(c.mode)       //> 3
+    c = Control { mode: next }   // stops: the value does not fit in the 3 bits of `mode`
+    print(u16(c))
+}

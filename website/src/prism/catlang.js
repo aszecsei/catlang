@@ -39,6 +39,9 @@ export default function addCatLang(Prism) {
     keyword: [
       /\b(?:as|break|case|const|continue|defer|dyn|else|embed|enum|errdefer|export|extern|fn|for|global|if|implement|import|in|interface|let|match|module|owned|params|private|return|self|struct|type|unchecked|uninit|union|var|via|while)\b/,
       /\bdefault(?=\s*=>)/,
+      // `bits` and `at` are names everywhere else.
+      /\bbits(?=\s+[\p{L}_]\w*\s*:)/u,
+      {pattern: /([\w>)\]] )at(?=\s+(?!(?:as|if|else|in|via)\b)\w)/, lookbehind: true},
     ],
     boolean: /\b(?:true|false)\b/,
     builtin: /\b(?:[iu](?:8|16|32|64|size)|f32|f64|bool|char|string|Never|Self)\b/,

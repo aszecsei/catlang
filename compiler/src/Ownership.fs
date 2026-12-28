@@ -618,6 +618,7 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
             | HoldsVariant(place, _) | VariantNumber place | HoldsType(place, _) -> this.Look place
             | Length inner | FirstElement inner | BytesOf inner | NegateValue(inner, _) | NotValue inner | BitNotValue inner
             | Convert inner | Fits(inner, _) | CastAddress inner | PointsTo(inner, _) | Wrap inner | CheckedCast(inner, _)
+            | SameBits inner | IntoField(inner, _, _)
             | RefersTo(inner, _) | FromDyn inner | BuildDyn(inner, _) | HasTable(inner, _) | FromJoinSlot(inner, _) ->
                 this.Value inner
             | IntoJoin inner ->

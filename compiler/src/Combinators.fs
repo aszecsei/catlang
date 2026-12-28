@@ -66,6 +66,9 @@ let private isText kind (text: string) (t: Token) = t.Kind = kind && t.Text = te
 let symbol text : Parser<unit> = token text (fun t -> if isText Symbol text t then Some() else None)
 let keyword text : Parser<unit> = token text (fun t -> if isText Keyword text t then Some() else None)
 
+/// A name that has a meaning only in this place.
+let word text : Parser<unit> = token text (fun t -> if isText NameToken text t then Some() else None)
+
 /// Whether the token at `p` is this symbol, keyword, or name.
 let isAt (c: Context) p (text: string) =
     p < c.Tokens.Length

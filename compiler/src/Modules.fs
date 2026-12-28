@@ -159,7 +159,7 @@ let private cTypes () =
 let private declaredNames (item: Item) =
     match item.Declaration with
     | FunctionItem f -> [ f.Name ]
-    | Struct(name, _, _, _) | Enum(name, _, _, _) | TypeAlias(name, _, _) | Interface(name, _, _, _) | ExternUnion(name, _) -> [ name ]
+    | Struct(name, _, _, _) | Enum(name, _, _, _) | TypeAlias(name, _, _) | Interface(name, _, _, _) | ExternUnion(name, _) | Bits(name, _, _) -> [ name ]
     | Extern(_, members) -> members |> List.choose (function FunctionMember(_, _, f) -> Some f.Name | _ -> None)
     | Global(_, NameBinding name, _, _) -> [ name ]
     | Global(_, binding, _, _) -> boundNames binding
@@ -171,7 +171,7 @@ let private declaredSymbol (item: Item) (name: Name) : Symbol option =
 
     match item.Declaration with
     | FunctionItem _ | Extern _ -> make FunctionSymbol
-    | Struct _ | ExternUnion _ -> make StructSymbol
+    | Struct _ | ExternUnion _ | Bits _ -> make StructSymbol
     | Enum _ -> make EnumSymbol
     | TypeAlias _ -> make AliasSymbol
     | Interface _ -> make InterfaceSymbol
@@ -1221,6 +1221,9 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                         { v with Payload = payload; Number = Option.map (this.Expr env) v.Number })
 
                 Enum(unique name, typeParams, Option.map (this.Type env) numbers, variants)
+            | Bits(name, integer, fields) ->
+                let list, positions = List.unzip fields
+                Bits(unique name, this.Type env integer, List.zip (this.FieldList env list) (List.map (this.Expr env) positions))
             | TypeAlias(name, typeParams, t) ->
                 let env, typeParams = this.TypeParams env typeParams
                 TypeAlias(unique name, typeParams, this.Type env t)

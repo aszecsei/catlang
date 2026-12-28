@@ -327,6 +327,9 @@ def test_offers():
         check("modules in a library", "terminal" in names("import std.|", True), True)
         check("names to import", names("import shapes.{|}", True), ["Shape", "area_of"])
         check("a member type", names("fn f<A: Add<i32, | = i32>>(a: A) { }", True), ["Result"])
+        check("fields of bits", names("bits Flags: u8 {\n    |\n}", True), ["private"])
+        check("the position of a field in bits", "FIRST" in names("let FIRST = 0\nbits Flags: u8 { a: bool at | }", True), True)
+        check("members of bits", names("bits Flags: u8 { a: bool at 0 }\nfn f(flags: Flags) { flags.| }", True), ["a"])
         check("member types", names("import std.{Iterator}\nfn f<I: Iterator>(item: I.|) { }", True), ["Item", "Iter"])
         make = "interface Make { type Out: Default }\nfn f<M: Make>() { "
         check("member types in an expression", "Out" in names(make + "let a = M.| }", True), True)

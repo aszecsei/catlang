@@ -1,0 +1,40 @@
+enum Plain { A, B }
+enum Three: u8 { A, B, C }
+enum Four: u8 { A, B, C, D }
+enum Far: u8 { A, B, C, E = 9 }
+enum Negative: i8 { A = -2, B, C, D }
+struct Pair { a: i32 }
+bits Inner: u8 { a: bool at 0, c: bool at 2 }
+
+bits Text: string { a: bool at 0 }       // error: a `bits` type needs u8, u16, u32, or u64, but this is string
+bits Minus: i32 { a: bool at 0 }         // error: a `bits` type needs u8, u16, u32, or u64, but this is i32
+bits Generic: u8 {
+    outside: bool at 8                   // error: u8 has the bits 0 to 7, but not 8
+}
+bits Below: u8 { a: bool at -1 }         // error: u8 has the bits 0 to 7, but not -1
+bits Past: u16 { a: u8 at 12..=16 }      // error: u16 has the bits 0 to 15, but not 16
+bits Shared: u8 {
+    a: u8 at 0..=3
+    b: u8 at 3..=4                       // error: bit 3 already belongs to `a`
+}
+bits NoBits: u8 { a: u8 at 3..3 }        // error: this range contains no bits
+bits Text2: u8 { a: u8 at "1" }          // error: a position is an integer or a range of integers, but this is string
+bits Unknown: u8 { a: u8 at missing }    // error: missing
+bits Many: u16 { a: u8 at 0..9 }         // error: u8 has only 8 bits, but `a` has 9
+bits Bool: u16 { a: bool at 0..2 }       // error: a bool has exactly 1 bit, but `a` has 2
+bits Sign: u16 { a: i8 at 0 }            // error: a signed field needs at least 2 bits, but `a` has 1
+bits Float: u32 { a: f32 at 0..32 }      // error: a field of a `bits` type is a bool, an integer, an enum with numbers, or another `bits` type, but this is f32
+bits Struct: u32 { a: Pair at 0..32 }    // error: but this is Pair
+bits Option2: u32 { a: ?u8 at 0..8 }     // error: but this is ?u8
+bits NoNumbers: u8 { a: Plain at 0 }     // error: Plain has no numbers. Declare them with a type, as in `enum Plain: u8`
+bits Missing: u8 { a: Three at 0..2 }    // error: `a` can hold the number 3, but Three has no variant with this number. Use u8 for the field, and cast it to Three
+bits TooMany: u8 { a: Four at 0 }        // error: `a` has 1 bit, which cannot hold the number 2 of `Four.C`
+bits TooFar: u8 { a: Far at 0..2 }       // error: cannot hold the number 9 of `Far.E`
+bits Good: u8 { a: Negative at 0..2, b: Four at 2..4 }
+bits Narrow: u8 { a: Inner at 0..2 }     // error: Inner needs 3 bits, but `a` has 2
+bits Wide: u16 { a: Inner at 0..9 }      // error: Inner has only 8 bits, but `a` has 9
+bits Itself: u8 { a: Itself at 0..8 }    // error: Itself
+bits Twice: u8 { a: bool at 0, a: bool at 1 }  // error: `a`
+struct Embeds { embed inner: Inner }     // error: embed
+
+fn main() {}

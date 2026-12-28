@@ -1,0 +1,7 @@
+bits Empty: u8 {}                        // error: a `bits` type needs at least one field
+@layout(c)                               // error: layout
+bits Laid: u8 { a: bool at 0 }
+@align(4)                                // error: align
+bits Aligned: u8 { a: bool at 0 }
+
+fn main() {}

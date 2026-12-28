@@ -136,6 +136,7 @@ type Surroundings =
     | InImplementation
     | InInterface
     | InFields
+    | InBits
     | InCode
 
 /// The last token before an offset on the same line, and the declaration or the block around the offset.
@@ -160,8 +161,12 @@ let surroundings (src: string) offset =
             let isWord (t: Token) = t.Kind = Keyword && List.contains t.Text [ "implement"; "interface"; "struct"; "enum"; "module"; "fn"; "union"; "extern" ]
             let header = tokens[.. start - 1] |> Array.rev |> Array.takeWhile (fun t -> t.Kind <> NewLine && not (isSymbol "}" t) && not (isSymbol "{" t))
 
+            /// `bits` is only a name, but two names follow each other nowhere else.
+            let isBits = header |> Array.rev |> Array.pairwise |> Array.exists (fun (a, b) -> a.Kind = NameToken && a.Text = "bits" && b.Kind = NameToken)
+
             match header |> Array.rev |> Array.tryFind isWord |> Option.map _.Text with
             | _ when tokens[start].Text <> "{" -> InCode
+            | None when isBits -> InBits
             | Some "module" -> InFile
             | Some "implement" -> InImplementation
             | Some "interface" -> InInterface

@@ -1,0 +1,90 @@
+import std.{print, List}
+import std.hardware.{read_volatile, write_volatile}
+import registers
+import registers.{Control, Flags}
+
+@layout(c)
+struct Packet { kind: u8, control: Control, last: u8 }
+
+@link("native")
+extern "C" {
+    fn sizes(i: i32) -> i32
+    fn show_page(c: Control) -> Control
+    fn next_mode(p: Packet) -> Packet
+    fn clear(c: *Control)
+    fn apply(change: extern "C" fn(Flags) -> Flags, flags: Flags) -> Flags
+}
+
+extern "C" fn mute(flags: Flags) -> Flags { flags & ~Flags { audio: true } }
+
+type Short = registers.Control
+
+global var register = Control { mode: 1 }
+global var shared = Atomic<Flags>.init(Flags { audio: true })
+
+struct Screen { control: Control = Control { mode: 2 }, count: i32 = 0 }
+
+fn same<T: Equal>(a: T, b: T) -> bool { a == b }
+fn mode_of(c: *const Control) -> u8 { c.mode }
+fn with_default(c: Control = Control { mode: 6 }) -> u8 { c.mode }
+
+fn change(mode: u8) -> ?Control {
+    if mode > 7 { return .None }
+    Control { mode }
+}
+
+fn main() {
+    print(sizes(0) == size_of<Packet>() as! i32)          //> true
+    let packet = next_mode(Packet { kind: 1, control: show_page(Control { mode: 2 }), last: 0 })
+    print(packet.control)               //> Control { mode: 3, second_page: true, reserved: 0 }
+    print(packet.last)                  //> 3
+    var c = packet.control
+    clear(&c)
+    print(c)                            //> Control { mode: 0, second_page: false, reserved: 0, _: 0x8000 }
+    print(u32(apply(mute, Flags(0xF0))))  //> 224
+
+    // A register is read, changed, and written.
+    c = read_volatile(&register)
+    c.second_page = true
+    write_volatile(&register, c)
+    print(u16(register))                //> 17
+
+    let before = shared.swap(Flags { video: true })
+    print(before.audio)                 //> true
+    print(shared.compare_swap(Flags { video: true }, Flags(0)))  //> true
+    print(shared.load() == Flags {})    //> true
+
+    // Private fields can be part of a value, but have no name here.
+    print(Control { mode: 1 }.with_reserved(15))  //> Control { mode: 1, second_page: false, reserved: 15 }
+    print(u16(registers.Control { mode: 1 }))  //> 1
+    print(registers.Control(9).mode)    //> 1
+    print(Short(10).mode)               //> 2
+    print(registers.Platform(1).is_windows)  //> true
+
+    // In other types, and in generic code.
+    var screen = Screen {}
+    screen.control.mode += 1
+    print(screen.control.mode)          //> 3
+    let screens = [Screen {}, screen]
+    var total = 0
+    for s in screens { total += i32(s.control.mode) }
+    for &s in screens { total += i32(mode_of(&s.control)) }
+    print(total)                        //> 10
+    print(same(Flags(1), Flags(1)))     //> true
+    print((change(5)!).mode)            //> 5
+    if let _ = change(9) { print("changed") }
+    print(with_default())               //> 6
+    let next = [&screen]() => { screen.control.mode += 1; screen.control.mode }
+    print(next() + next())              //> 9
+    var list = List<Control>.init()
+    defer list.free()
+    list.push(Control { mode: 1 })
+    list[0].mode = 7
+    print(list[0].mode)                 //> 7
+    let made: *Control = &list[0]
+    *made = Control { second_page: true }
+    print(made.second_page && list[0].mode == 0)  //> true
+    var empty: Control = uninit
+    empty = Control(3)
+    print(empty.mode)                   //> 3
+}

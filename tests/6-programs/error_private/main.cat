@@ -1,5 +1,5 @@
 import bank
-import bank.{Account, Vault, open}
+import bank.{Account, Lock, Vault, open}
 import extras.{Describe}
 import other
 
@@ -18,6 +18,11 @@ fn main() {
     a.describe()
     _ = Account.audit                   // error: `audit` is private to the module `bank`
     let d: bank.Account = Account { owner: "Ann" }
+    var lock = Lock { is_open: true }
+    lock.code = 1                       // error: `code` is private to the module `bank`
+    _ = Lock { code: 1 }                // error: `code` is private to the module `bank`
+    let Lock { code } = lock            // error: `code` is private to the module `bank`
+    _ = Lock(3)
     let e: other.Account = d            // error: expected other.Account, but this is bank.Account
 }
 
