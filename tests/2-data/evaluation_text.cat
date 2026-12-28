@@ -81,6 +81,9 @@ let D = many_f32(1.1e-44, 193.7)
 let E = many_f32(0.3, 1.9)
 let F = powers()
 let G = many_edges()
+// Powers of two, where the nearest number with the fewest digits is too far below.
+let H = line<f64>(7.1202363472230444e-307)
+let I = line<f32>(1.26217745e-29)
 
 fn main() {
     print(string.from_utf8(LINE.bytes[..LINE.length])!)  //> true -1.25 🐈    42
@@ -93,4 +96,6 @@ fn main() {
     print(E == many_f32(0.3, 1.9))      //> true
     print(F == powers())                //> true
     print(G == many_edges())            //> true
+    print(string.from_utf8(H.bytes[..H.length])!)  //> 7.120236347223045e-307
+    print(string.from_utf8(I.bytes[..I.length])!)  //> 1.2621775e-29
 }

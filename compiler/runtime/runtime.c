@@ -788,8 +788,9 @@ static cat_string cat_text_float(cat_float f, uint8_t *buffer) {
             rounded = exact / unit;
             if (rest > unit / 2 || (rest == unit / 2 && (exact_more || rounded % 2))) rounded++;
             uint64_t n = rounded * unit;
-            if (count == 17 || ((n > low || (n == low && !low_more && is_even)) &&
-                                (n < high || (n == high && (high_more || is_even))))) break;
+            /* Below a power of two, the nearest number can be too far away while the next larger one is not. */
+            if (n < low || (n == low && (low_more || !is_even))) rounded++, n += unit;
+            if (count == 17 || n < high || (n == high && (high_more || is_even))) break;
         }
         /* 9.9 can become 10. */
         if (rounded * unit >= 10000000000000000000u) rounded /= 10, exponent++;
