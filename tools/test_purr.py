@@ -436,6 +436,7 @@ def test_platforms(folder):
     manifest(f'platform = "toy"\ndependencies = [{{ git = "{outside.address}" }}]\n')
     code, _, err = purr(game, "check", PURR_DOWNLOADS=str(folder / "downloads"))
     check("a script outside of the repository", (code, "cannot use a folder outside of it" in err), (1, True))
+    (game / "catlang.lock").unlink()  # Without this, the next command reports that `outside` is removed.
 
     # Files for the platform, and for its base.
     manifest('platform = "toy"\n' + toy + 'base = "linux"\nsystem = false\n')
