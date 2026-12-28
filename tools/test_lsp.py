@@ -303,7 +303,7 @@ def test_offers():
         check("members", names("pet.|"), ["age", "grow", "name", "next_age"])
         check("members of a constant", names("fixed.|"), ["age", "name", "next_age"])
         check("members with a part of a name", names("fixed.ne|"), ["age", "name", "next_age"])
-        check("members of an option", names("maybe.|"), ["display", "equal", "hash", "to_string"])
+        check("members of an option", names("maybe.|"), ["display", "equal", "hash", "map", "then", "to_string"])
         check("members in a formatted text", names('_ = f"a {fixed.|} b"'), ["age", "name", "next_age"])
         check("members in a call without an end", names("go(.North, fixed.|"), ["age", "name", "next_age"])
         check("members in a call of an unknown function", names("unknown(fixed.|)"), ["age", "name", "next_age"])

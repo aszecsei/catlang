@@ -27,6 +27,20 @@ implement<T: maybe_owned + Equal, E: maybe_owned + Equal> Equal for Result<T, E>
 implement<T: maybe_owned + Hash, E: maybe_owned + Hash> Hash for Result<T, E>
 implement<T: maybe_owned + Display, E: maybe_owned + Display> Display for Result<T, E>
 
+implement<T> Option<T> {
+    fn map<U, F: fn(T) -> U>(self, change: F) -> ?U { .Some(change(self?)) }
+    fn then<U, F: fn(T) -> ?U>(self, next: F) -> ?U { next(self?) }
+}
+implement<T, E> Result<T, E> {
+    fn map<U, F: fn(T) -> U>(self, change: F) -> Result<U, E> { .Ok(change(self?)) }
+    fn map_error<G, F: fn(E) -> G>(self, change: F) -> Result<T, G> {
+        match self {
+            case .Ok(value) => .Ok(value)
+            case .Err(error) => .Err(change(error))
+        }
+    }
+}
+
 implement Equal for Ordering
 implement Display for Ordering
 
