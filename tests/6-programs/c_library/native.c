@@ -30,6 +30,8 @@ static void *data;
 void set_handler(Handler h, void *d) { handler = h; data = d; }
 int fire(int code) { return handler ? handler(code, data) : -1; }
 Handler get_handler(void) { return handler; }
+void *find_function(const char *name) { return strcmp(name, "fire") == 0 ? (void *)(uintptr_t)fire : 0; }
+int call_address(void *function, int code) { return ((Handler)(uintptr_t)function)(code, 0); }
 int length_of(const char *text) { return text ? (int)strlen(text) : -1; }
 const char *find_name(int id) { return id == 1 ? "Tom" : 0; }
 

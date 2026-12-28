@@ -3265,6 +3265,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let what = if value.Type = IntegerType USize then "address is 0 or" else "address"
                 Some(PointsTo(read, t)), typed (CastAddress read) target pos, $"the {what} is not aligned for a {typeName t}"
             | from, _ when convertsTo from target -> None, convert read target, ""
+            // A program cannot write through a function pointer, so `const` makes no difference.
+            | PointerTo(UnitType, _), CFunction _
+            | CFunction _, PointerTo(UnitType, _) -> None, typed (CastAddress read) target pos, ""
             | from, _ -> fail pos $"{typeName from} cannot be cast to {typeName target}"
 
         let result =

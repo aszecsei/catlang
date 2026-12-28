@@ -437,7 +437,7 @@ and TypedKind =
     | Convert of TypedExpr
     /// Whether a number has a value in another numeric type.
     | Fits of TypedExpr * Type
-    /// A cast of an address: from a pointer or a `usize`, to a pointer or a `usize`.
+    /// A cast of an address: from a pointer or a `usize`, to a pointer or a `usize`. Either pointer can be a C function pointer.
     | CastAddress of TypedExpr
     /// Whether an address is not 0 and is aligned for a value of the type.
     | PointsTo of TypedExpr * Type

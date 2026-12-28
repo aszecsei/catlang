@@ -24,6 +24,8 @@ extern "C" {
     fn set_handler(h: ?Handler, data: ?*())
     fn fire(code: c.int) -> c.int
     fn get_handler() -> ?Handler
+    fn find_function(name: *const u8) -> ?*()
+    fn call_address(function: *(), code: c.int) -> c.int
     fn length_of(text: ?*const u8) -> c.int
     fn find_name(id: c.int) -> ?*const u8
     fn call_back_into_catlang(n: c.int) -> c.int

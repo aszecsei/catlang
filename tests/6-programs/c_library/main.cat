@@ -10,6 +10,8 @@ struct Counter { total: i32 }
 
 fn plain(code: i32, data: ?*()) -> i32 { code * 10 }
 
+fn call_with<T>(function: *(), value: T) -> T { (function as! extern "C" fn(T) -> T)(value) }
+
 fn main() {
     let v = native.add(Vec2 { x: 1.0, y: 2.0 }, Vec2 { x: 0.5, y: 0.5 })
     print(f"{v.x} {v.y}")                               //> 1.5 2.5
@@ -58,6 +60,22 @@ fn main() {
     print(counter.total)                                //> 42
     native.set_handler(.None, .None)
     print(native.get_handler() == .None)                //> true
+
+    // The address of a function has the type `*()` in C interfaces.
+    native.set_handler(DEFAULT_HANDLER, .None)
+    let address = native.find_function(c"fire")!
+    let fire = address as! extern "C" fn(i32) -> i32
+    print(fire(5))                                      //> 105
+    print((address as extern "C" fn(i32) -> i32) == fire)  //> true
+    print((fire as! *()) == address)                    //> true
+    print((fire as *()) == address)                     //> true
+    let fixed = fire as! *const ()
+    print((fixed as! extern "C" fn(i32) -> i32)(6))     //> 106
+    print(native.call_address(DEFAULT_HANDLER as! *(), 7))  //> 107
+    let double: extern "C" fn(i32) -> i32 = native.cat_double
+    print(call_with(double as! *(), 21))                //> 42
+    print(native.find_function(c"other") == .None)      //> true
+    native.set_handler(.None, .None)
 
     print(native.length_of(c"four"))                    //> 4
     print(native.length_of(TITLE))                      //> 6
