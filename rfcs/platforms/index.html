@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.10.2">
 <title data-rh="true">RFC 0002: Platforms | CatLang</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:url" content="https://aszecsei.github.io/catlang/rfcs/platforms/"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="RFC 0002: Platforms | CatLang"><meta data-rh="true" name="description" content="Status: Implemented"><meta data-rh="true" property="og:description" content="Status: Implemented"><link data-rh="true" rel="icon" href="/catlang/img/cat.svg"><link data-rh="true" rel="canonical" href="https://aszecsei.github.io/catlang/rfcs/platforms/"><link data-rh="true" rel="alternate" href="https://aszecsei.github.io/catlang/rfcs/platforms/" hreflang="en"><link data-rh="true" rel="alternate" href="https://aszecsei.github.io/catlang/rfcs/platforms/" hreflang="x-default"><script data-rh="true" type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[]}</script><link rel="stylesheet" href="/catlang/assets/css/styles.4362f2f4.css">
-<script src="/catlang/assets/js/runtime~main.127dcc48.js" defer="defer"></script>
+<script src="/catlang/assets/js/runtime~main.43f56c33.js" defer="defer"></script>
 <script src="/catlang/assets/js/main.a0411165.js" defer="defer"></script>
 </head>
 <body>
@@ -39,7 +39,7 @@
 </ul>
 <p>Only the name of the base matters, and not its description. A base has no base of its own.</p>
 <h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="programs-without-an-operating-system">Programs without an operating system<a href="#programs-without-an-operating-system" class="hash-link" aria-label="Direct link to Programs without an operating system" title="Direct link to Programs without an operating system" translate="no">​</a></h3>
-<p>With <code>system = false</code>, the runtime uses no library of C. The platform provides four functions in C: one that writes text, one that stops, and two for memory. A program that uses files, threads, or something else that needs an operating system is an error that names the module.</p>
+<p>With <code>system = false</code>, the runtime uses no library of C. The platform provides four functions in C: one that writes text, one that stops, and two for memory. A program that uses files, threads, or something else that needs an operating system is an error at the call that needs it.</p>
 <p><code>output = &quot;binary&quot;</code> writes the bytes that belong in memory to a file. <code>purr</code> does this itself, so it needs no other program such as <code>objcopy</code>.</p>
 <h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="changes-to-the-language">Changes to the language<a href="#changes-to-the-language" class="hash-link" aria-label="Direct link to Changes to the language" title="Direct link to Changes to the language" translate="no">​</a></h3>
 <ul>
