@@ -1,0 +1,10 @@
+interface Widget { fn draw(self: *const Self) -> i32 }
+struct Button { id: i32 }
+implement Widget for Button { fn draw(self: *const Self) -> i32 { self.id } }
+
+fn plain() -> dyn const Widget { return Button { id: 1 } }              // error: expected dyn const Widget, but this is Button
+fn writable() -> dyn Widget { return const Button { id: 1 } }           // error: expected dyn Widget
+fn wrong() -> dyn const Widget { return const 3 }                       // error: which does not implement `Widget`
+fn made(n: i32) -> dyn const Widget { return const Button { id: n } }   // error: `n` is a parameter
+
+fn main() { }

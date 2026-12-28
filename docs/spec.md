@@ -2077,7 +2077,7 @@ return [1, 2, 3]                  // error, if the function returns a slice
 return &find_enemy()              // error: the value is gone when the function returns
 ```
 
-`[]` needs no storage, so it converts to a slice [everywhere](#arrays-slices-and-ranges). So does an array literal after [`const`](#const-expressions), because its storage is kept until the program ends.
+`[]` needs no storage, so it converts to a slice [everywhere](#arrays-slices-and-ranges). After [`const`](#const-expressions), an array literal converts to a slice everywhere, and a value converts to `dyn const I`, because the storage is kept until the program ends.
 
 `&` on a value without a variable is also an error in two cases where it would hide a mistake. If a `*T` is expected, a change through the pointer would be lost. If the value is an element that [`lookup`](#indexing) gives, as in `&pool[handle]`, the pointer would refer to a copy and not to the element.
 
@@ -2366,7 +2366,7 @@ fn second(i: usize) -> f32 { (const build_table())[i] }
 
 The value is a fixed place that exists as long as the program runs. `&const x` is therefore a `*const T`, reading an element does not copy the whole value, and an [owned value](#owned-structs) cannot be moved out of it. The type that the context expects also applies to the expression, as in `let x: u8 = const 3`.
 
-The elements of an array literal after `const` are kept for just as long. It therefore converts to a slice wherever a slice is expected, and not only in the places described in [Temporary Storage](#temporary-storage):
+If the context expects a slice or a `dyn const` type, the global variable has this type. The expression is then a starting value, so it can use [temporary storage](#temporary-storage), which is kept until the program ends. An array literal after `const` therefore converts to a slice wherever a slice is expected, and a value after `const` converts to a `dyn const` type in the same way:
 
 ```
 struct Entry {
@@ -2375,6 +2375,7 @@ struct Entry {
 }
 
 fn small_primes() -> []const i32 { const [2, 3, 5] }
+fn default_widget() -> dyn const Widget { const Button { label: "OK" } }
 ```
 
 The expression cannot use parameters, `self`, or local variables of the function around it. A block can declare its own:

@@ -1,0 +1,71 @@
+import std.{print}
+
+interface Widget { fn draw(self: *const Self) -> i32 }
+struct Button { id: i32 }
+implement Widget for Button { fn draw(self: *const Self) -> i32 { self.id } }
+struct Label { text: string }
+implement Widget for Label { fn draw(self: *const Self) -> i32 { self.text.bytes().len() as! i32 } }
+
+struct Panel { content: dyn const Widget = const Button { id: 1 } }
+struct Box<T> { item: T, content: ?dyn const Widget = const Button { id: 2 } }
+
+fn make(id: i32) -> Button { Button { id: id } }
+fn maybe(is_there: bool) -> ?dyn const Widget { if is_there { .Some(const make(8)) } else { .None } }
+
+fn plain() -> dyn const Widget { return const Button { id: 3 } }
+fn computed() -> dyn const Widget { const make(4) }
+fn option() -> ?dyn const Widget { return const Button { id: 5 } }
+fn whole_option() -> ?dyn const Widget { return const maybe(true) }
+fn no_option() -> ?dyn const Widget { return const .None }
+fn pointer() -> dyn const Widget { return const &make(6) }
+fn checked<E>(error: E, fails: bool) -> Result<dyn const Widget, E> {
+    if fails { return .Err(error) }
+    return const Button { id: 7 }
+}
+fn both<E>(error: E) -> Result<?dyn const Widget, E> {
+    _ = error
+    return const maybe(true)
+}
+fn choose(first: bool) -> dyn const Widget { if first { const Button { id: 9 } } else { const Label { text: "four" } } }
+fn number() -> dyn const Display { const (1 + 2 * 5) }
+fn doubled() -> dyn fn(i32) -> i32 { const ((n: i32) => n * 2) }
+
+@shared
+fn shared<T>(value: T) -> dyn const Widget {
+    _ = value
+    return const Button { id: 10 }
+}
+
+fn main() {
+    // Other calls in between would overwrite a value on the stack.
+    let a = plain()
+    let b = computed()
+    let c = option()!
+    let d = whole_option()!
+    let e = pointer()
+    let f = checked("no", false)!
+    let g = both("no")!!
+    let h = shared(1.5)
+    print(a.draw())                         //> 3
+    print(b.draw())                         //> 4
+    print(c.draw())                         //> 5
+    print(d.draw())                         //> 8
+    print(e.draw())                         //> 6
+    print(f.draw())                         //> 7
+    print(g.draw())                         //> 8
+    print(h.draw())                         //> 10
+    if let widget = no_option() { print(widget.draw()) } else { print("none") }  //> none
+    print(choose(true).draw() + choose(false).draw())  //> 13
+    print(doubled()(21))                    //> 42
+    print(number())                         //> 11
+
+    print(Panel {}.content.draw())          //> 1
+    print(Box { item: "x" }.content!.draw() + Box { item: 1 }.content!.draw())  //> 4
+    var panel = Panel {}
+    panel.content = const Label { text: "abc" }
+    print(panel.content.draw())             //> 3
+    let missing: ?dyn const Widget = .None
+    print((missing ?? const Button { id: 11 }).draw())  //> 11
+    let pair: (dyn const Widget, i32) = (const Button { id: 12 }, 1)
+    print(pair.0.draw())                    //> 12
+}

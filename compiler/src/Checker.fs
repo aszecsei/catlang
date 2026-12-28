@@ -3231,10 +3231,21 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | UnaryOp.AddressOf, _ ->
             this.Address scope false expected pos operand
         | UnaryOp.Const, _ ->
-            match operand.Kind, Option.map innermost expected with
-            // The array is kept until the program ends, so a slice of it is allowed everywhere.
-            | Array _, Some(SliceOf _ as slice) -> this.Constant scope (Some slice) true pos operand
-            | _ -> this.Constant scope expected false pos operand
+            // A type parameter in the error of a result says nothing about the value.
+            let rec independent t =
+                match t with
+                | Optional inner | Outcome(inner, _) when dependsOnParameter t -> independent inner
+                | t -> t
+
+            let expected = Option.map independent expected
+
+            // The value is kept until the program ends, so a slice or a `dyn const` can refer to it everywhere.
+            let isStart =
+                match operand.Kind, Option.map innermost expected with
+                | Array _, Some(SliceOf _) | _, Some(DynOf(_, true)) -> true
+                | _ -> false
+
+            this.Constant scope expected isStart pos operand
         | _ ->
             let operandType = if op = Not then Some BoolType else expected
             let value = this.Infer scope operandType operand
