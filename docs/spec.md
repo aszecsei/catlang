@@ -742,6 +742,15 @@ fn largest(values: []const i32) -> i32 { ... }
 largest([3, 9, 4])
 ```
 
+An empty array literal converts to a slice wherever a slice is expected, for example in a `return`, in an assignment, or as the default value of a field. It refers to no elements, so it cannot dangle:
+
+```
+struct Entry {
+    name: string
+    conditions: []const Condition = []
+}
+```
+
 Growable lists and other collections that allocate memory are not part of the language. They are provided by a standard library, as ordinary types that take an allocator.
 
 ### Strings
@@ -2046,7 +2055,7 @@ The programmer remains responsible for these, as described in [Memory Management
 Three forms produce a reference to a value that has no variable of its own:
 
 - A value of type `T` converts to `dyn const I`, if `T` implements the interface `I`. The result refers to a copy of the value.
-- An array literal converts to a slice. The result refers to the array.
+- An array literal with elements converts to a slice. The result refers to the array.
 - `&` before a value that has no address gives a `*const T`. The result refers to the value.
 
 The copy, the array, or the value is kept in temporary storage until the enclosing block ends. For a global variable, it is kept until the program ends. A method call on a value without a variable uses the same storage (see [Pointers and the Dot](#pointers-and-the-dot)). The three forms are allowed in only two places:
@@ -2060,13 +2069,15 @@ They also apply inside a literal that is itself in one of these places: to the e
 draw(button)                      // allowed
 let w: dyn const Widget = button  // allowed
 let ids: []const i32 = [1, 2, 3]  // allowed, also outside a function
-let bag = Bag { items: [] }       // allowed
+let bag = Bag { items: [1, 2] }   // allowed
 a.compare(&find_enemy())          // allowed
 
 self.current = button             // error: write &button
 return [1, 2, 3]                  // error, if the function returns a slice
 return &find_enemy()              // error: the value is gone when the function returns
 ```
+
+`[]` needs no storage, so it converts to a slice [everywhere](#arrays-slices-and-ranges).
 
 `&` on a value without a variable is also an error in two cases where it would hide a mistake. If a `*T` is expected, a change through the pointer would be lost. If the value is an element that [`lookup`](#indexing) gives, as in `&pool[handle]`, the pointer would refer to a copy and not to the element.
 

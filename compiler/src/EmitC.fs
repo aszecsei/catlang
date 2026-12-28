@@ -718,6 +718,14 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                 let elements = String.concat ", " elements
                 hold e.Type $"({cType e.Type}){{ {{ {elements} }} }}"
             | _ -> hold e.Type (zero e.Type)
+        // An empty slice can outlive the block, so its address is not the one of a variable. It is aligned, and not 0.
+        | TakeSlice({ Kind = Temporary { Kind = BuildArray []; Type = ArrayOf(t, _) } }, None, None, _, _) ->
+            let address =
+                if isUnknown t then $"(char *)(uintptr_t){number (AlignmentNumber(plain t))}"
+                elif hasValue t then $"({cType t} *)(uintptr_t){max 1L (snd (sizeAndAlignment program.Layouts t))}"
+                else "(char *)&cat_nothing"
+
+            hold e.Type $"({cType e.Type}){{ {address}, 0 }}"
         | TakeSlice(whole, start, stop, inclusive, isChecked) ->
             let first, length =
                 match whole.Type with
