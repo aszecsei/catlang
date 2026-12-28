@@ -268,7 +268,12 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                 $" __attribute__((aligned({program.Layouts.Alignments[id.Id]})))"
             | _ -> ""
 
-        definitions.Append($"struct {name} {{ {body} }}{alignment};\n") |> ignore
+        let definition = $"struct {name} {{ {body} }}{alignment};\n"
+
+        match t with
+        | NamedStruct id when program.Layouts.Packs.ContainsKey id.Id ->
+            definitions.Append($"#pragma pack(push, {program.Layouts.Packs[id.Id]})\n{definition}#pragma pack(pop)\n") |> ignore
+        | _ -> definitions.Append definition |> ignore
 
     /// Memory that computed values refer to, and that belongs to no global variable: its name, its type, and the rest of its declaration.
     let constants = List<string * string * string>()

@@ -151,7 +151,8 @@ and StatementKind =
     | ExprStatement of Expr
 
 /// The conditions are the ones after `if:`. The checker allows only one.
-and Annotation = { Name: Name; Args: string list; Conditions: Expr list }
+/// `Options` are the arguments with a name, as in `pack: 1`.
+and Annotation = { Name: Name; Args: string list; Options: (Name * string) list; Conditions: Expr list }
 
 and TypeParam = { Name: Name; Requires: TypeExpr list }
 

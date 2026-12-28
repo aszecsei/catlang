@@ -902,11 +902,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | BehindConst t -> Some $"this is behind a {typeName t}, so it cannot be changed"
         | ConstantPart t -> Some $"this has the type const {typeName t}, so it cannot be changed"
 
+    /// Why no pointer can refer to a place, or `None` if one can.
+    let misalignment (place: TypedExpr) =
+        misalignedIn layouts place
+        |> Option.map (fun id -> $"its address may not be aligned for {typeName place.Type}, because `{id.Name}` is packed. Copy it to a variable first")
+
     let addressOf (place: TypedExpr) =
+        misalignment place |> Option.iter (fun reason -> fail place.Pos $"no pointer can refer to this field: {reason}")
         typed (AddressOf place) (PointerTo(place.Type, (obstacle place).IsSome)) place.Pos
 
-    /// A place for a value, so that a pointer can refer to it.
-    let asPlace (e: TypedExpr) = if isPlace e then e else typed (Temporary e) e.Type e.Pos
+    /// A place for a value, so that a pointer can refer to it. This is a copy if the value has no address, or not an aligned one.
+    let asPlace (e: TypedExpr) = if isPlace e && (misalignment e).IsNone then e else typed (Temporary e) e.Type e.Pos
 
     let core =
         lazy
@@ -1285,6 +1291,27 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 fail pos $"{typeName t} has no equivalent in C{hint}"
 
         check t
+
+    /// Reports a field that cannot be in a packed struct.
+    member private _.CheckPacked (id: TypeId) (field: Field) t =
+        // C compilers disagree about whether `pack` moves such a field.
+        let rec withAlign t =
+            match withoutConst t with
+            | ArrayOf(t, _) -> withAlign t
+            | NamedStruct id when layouts.Alignments.ContainsKey id.Id -> Some id
+            | NamedStruct id -> layouts.Struct id |> List.tryPick (fun f -> withAlign f.Type)
+            | _ -> None
+
+        match layouts.Packs.TryGetValue id.Id with
+        | true, pack ->
+            match withAlign t with
+            | Some other -> fail field.Name.Pos $"a packed struct cannot contain `{other.Name}`, which has `@align`"
+            | None -> ()
+
+            // The methods of the embedded struct need a pointer to it.
+            if field.IsEmbedded && snd (sizeAndAlignment layouts t) > pack then
+                fail field.Name.Pos $"{typeName (withoutConst t)} cannot be embedded here, because its address may not be aligned in a packed struct"
+        | _ -> ()
 
     /// The type that an expression names, unless a variable hides it.
     member private this.TypeNamed (scope: Scope) (e: Expr) : Type option =
@@ -2924,6 +2951,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         match value.Type with
         | SliceOf _ -> take value.Type
+        | ArrayOf _ when (misalignment value).IsSome ->
+            fail pos $"no slice can refer to this field: {(misalignment value).Value}"
         | ArrayOf(t, _) when isPlace value -> 
             match t with
             | Const t -> take (SliceOf(t, true))
@@ -3896,6 +3925,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// A loop over the elements of an array or a slice. It becomes a loop over their indexes.
     member private this.ForEach scope pos label byRef binding sequence body =
         let sequence = this.Infer scope None sequence
+        // Without `&`, the loop can use a copy.
+        if byRef then misalignment sequence |> Option.iter (fun reason -> fail sequence.Pos $"no pointer can refer to an element of this field: {reason}")
 
         let element, isConst, whole =
             match sequence.Type with
@@ -4493,6 +4524,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// `value[index]` for a type that implements one of the interfaces for it.
     member private this.Indexed scope expected pos (value: TypedExpr) (index: Expr) =
+        misalignment value |> Option.iter (fun reason -> fail pos $"`[]` needs a pointer to this field: {reason}")
         let canChange = isPlace value && (obstacle value).IsNone
         let candidates name function' = this.CandidatesOf interfaces[name] value.Type function'
 
@@ -4530,6 +4562,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | [] -> None
         | _ when not (isPlace target) -> fail pos "this value has no variable, so changing it would have no effect"
         | _ when (obstacle target).IsSome -> fail pos (obstacle target).Value
+        | _ when (misalignment target).IsSome -> fail pos $"`[]` needs a pointer to this field: {(misalignment target).Value}"
         | _ when (this.CandidatesOf interfaces["Index"] target.Type "index").IsEmpty -> Some(set [ index; value ])
         | _ ->
             let isStored = succeeds (fun () -> set [ index; value ] |> ignore; true)
@@ -4766,6 +4799,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 match methods |> List.collect (fun (f, receiver) -> this.TryAdapt receiver f) with
                 | [] when (match receiver.Type with DynOf(_, true) -> true | _ -> false) ->
                     fail pos $"`{name.Text}` can change its value, but this is behind a {typeName receiver.Type}"
+                | [] when methods |> List.exists (fun (_, receiver) -> (misalignment receiver).IsSome) ->
+                    let reason = methods |> List.pick (fun (_, receiver) -> misalignment receiver)
+                    fail pos $"`{name.Text}` needs a pointer to this field: {reason}"
                 | [] when not (isPlace receiver) ->
                     fail pos $"`{name.Text}` can change its value, but this one has no variable. Store it with `var` first"
                 | [] -> fail pos $"`{name.Text}` can change its value, but {(obstacle receiver).Value}"
@@ -4800,7 +4836,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | PointerTo(_, false) when isFixed -> []
             | _ -> [ { f with Given = [ receiver ] } ]
         | target, PointerTo(self, isConst) when Some self = f.Info.Owner ->
-            if isConst then [ { f with Given = [ convert (addressOf (asPlace receiver)) (PointerTo(target, true)) ] } ]
+            if (misalignment receiver).IsSome then []
+            elif isConst then [ { f with Given = [ convert (addressOf (asPlace receiver)) (PointerTo(target, true)) ] } ]
             elif isPlace receiver && (obstacle receiver).IsNone then [ { f with Given = [ addressOf receiver ] } ]
             else []
         | _ -> [ { f with Given = [ receiver ] } ]
@@ -5426,15 +5463,40 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | None, Some op when isSimplePlace place ->
                 Store(place, this.Expect scope place.Type { Kind = Binary(op, target, value); Pos = target.Pos })
             | None, Some op ->
-                // The place is found once, although it is both read and changed. The name of the pointer contains spaces, so
-                // it cannot hide a variable of the program.
-                let address = newVariable { Text = "target of the assignment"; Pos = target.Pos } (PointerTo(place.Type, false)) false
-                let inner = bind scope address
-                let target: Expr = { target with Kind = Unary(Deref, { target with Kind = Name address.Name }) }
-                let store = this.Assign inner target (Some op) value
-                let declare = Declare(address, addressOf place)
-                Evaluate(typed (Sequence([ declare; store ], unitAt target.Pos)) UnitType target.Pos)
+                let declared, inner, target = this.FindOnce scope target
+                let changed = this.Expect inner place.Type { Kind = Binary(op, target, value); Pos = target.Pos }
+                let store = Store(this.Infer inner None target, changed)
+                Evaluate(typed (Sequence(declared @ [ store ], unitAt target.Pos)) UnitType target.Pos)
         | _ -> fail target.Pos "this cannot be assigned to"
+
+    /// Computes what a place depends on, for an assignment that both reads and changes it. The result is the same place,
+    /// written with the variables that hold this.
+    member private this.FindOnce scope (target: Expr) : TypedStatement list * Scope * Expr =
+        /// The name contains spaces, so it cannot hide a variable of the program.
+        let keep scope (e: Expr) (value: TypedExpr) =
+            let v = newVariable { Text = $"part {newId ()} of the target"; Pos = e.Pos } value.Type false
+            Declare(v, value), bind scope v, { e with Kind = Name v.Name }
+
+        let place = this.Infer scope None target
+
+        if not (isPlace place) then
+            let declare, inner, name = keep scope target place
+            [ declare ], inner, name
+        elif (misalignment place).IsNone then
+            let declare, inner, name = keep scope target (addressOf place)
+            [ declare ], inner, { target with Kind = Unary(Deref, name) }
+        else
+            // No pointer can refer to a field of a packed struct, but one can refer to the struct.
+            match target.Kind with
+            | Access(whole, field) ->
+                let declared, inner, whole = this.FindOnce scope whole
+                declared, inner, { target with Kind = Access(whole, field) }
+            | Index(whole, index) ->
+                let declared, inner, whole = this.FindOnce scope whole
+                let declare, inner, name = keep inner index (this.Expect scope (IntegerType USize) index)
+                declared @ [ declare ], inner, { target with Kind = Index(whole, name) }
+            | Tuple [ whole ] -> this.FindOnce scope whole
+            | _ -> fail target.Pos "this cannot be assigned to"
 
     // --- Global variables ---
 
@@ -5966,6 +6028,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ :: second :: _ -> fail second.Pos "an annotation has only one `if:`. Join the conditions with `&&` or `||`"
             | _ -> ()
 
+            match a.Options with
+            | (option, _) :: _ when name <> "layout" || option.Text <> "pack" ->
+                fail option.Pos $"`@{name}` has no option `{option.Text}`"
+            | _ :: (second, _) :: _ -> fail second.Pos "`pack` is written twice"
+            | [ option, n ] when not (List.contains n [ "1"; "2"; "4"; "8"; "16" ]) ->
+                fail option.Pos "`pack` must be 1, 2, 4, 8, or 16"
+            | _ -> ()
+
             match name, a.Args with
             | ("inline" | "noinline" | "shared" | "test" | "setup" | "teardown"), [] -> ()
             | ("inline" | "noinline" | "shared" | "test" | "setup" | "teardown"), _ -> fail a.Name.Pos $"`@{name}` has no arguments"
@@ -6062,7 +6132,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             for a in item.Annotations do
                 match a.Name.Text, a.Args with
-                | "layout", _ -> cStructs.Add id |> ignore
+                | "layout", _ ->
+                    cStructs.Add id |> ignore
+
+                    for option, n in a.Options do
+                        if not typeParams.IsEmpty then fail option.Pos "a packed struct has no type parameters"
+                        layouts.Packs[id] <- int64 n
                 | "align", [ n ] -> layouts.Alignments[id] <- int64 n
                 | _ -> ()
 
@@ -6557,6 +6632,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         for f, layout in List.zip fields (layouts.Struct id) do
                             let rec element t = (match withoutConst t with ArrayOf(t, _) -> element t | t -> t)
                             this.CheckForC f.Name.Pos (element layout.Type)
+                            this.CheckPacked id f layout.Type
                     | _ -> ()
 
                 match item.Declaration with

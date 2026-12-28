@@ -1,0 +1,126 @@
+import std.{print}
+
+@layout(c, pack: 1)
+struct Small { a: u8, b: u32 }
+implement Equal for Small
+implement Comparable for Small
+implement Hash for Small
+implement Display for Small
+implement Default for Small
+
+implement Small {
+    fn total(self: *const Self) -> u32 { u32(self.a) + self.b }
+    fn double(self: *Self) { self.b *= 2 }
+}
+
+@layout(c)
+struct Plain { r: u8, g: u16 }
+implement Equal for Plain
+implement Display for Plain
+
+implement Plain {
+    fn sum(self) -> u32 { u32(self.r) + u32(self.g) }
+}
+
+@layout(c, pack: 1)
+struct Outer { a: u8, plain: Plain, b: u64 }
+implement Equal for Outer
+implement Display for Outer
+
+@layout(c, pack: 2)
+struct Half { a: u8, b: u32, c: u8 }
+
+@layout(c, pack: 1) @align(16)
+struct Wide { a: u8, b: u32 }
+
+@layout(c, pack: 1)
+struct Table { kind: u8, bytes: [3]u8, values: [3]u32, small: [2]Small, name: ?*const u8 }
+
+@layout(c, pack: 1)
+struct Derived { embed small: Small, c: u16 }
+
+@link("native")
+extern "C" {
+    fn sizes(i: i32) -> i32
+    fn change(o: Outer) -> Outer
+    fn read_small(s: *const Small) -> u32
+    fn fill(h: *Half)
+}
+
+let GLOBAL = Small { a: 7, b: 8 }
+
+fn next(count: *usize) -> usize {
+    *count += 1
+    *count - 1
+}
+
+fn main() {
+    print(f"{size_of<Small>()} {align_of<Small>()}")    //> 5 1
+    print(f"{size_of<Outer>()} {align_of<Outer>()}")    //> 13 1
+    print(f"{size_of<Half>()} {align_of<Half>()}")      //> 8 2
+    print(f"{size_of<Wide>()} {align_of<Wide>()}")      //> 16 16
+    for i in 0..6 { print(sizes(i)) }
+    //> 5
+    //> 13
+    //> 8
+    //> 2
+    //> 5
+    //> 2
+
+    print(change(Outer { a: 1, plain: Plain { r: 2, g: 30 }, b: 9 }))
+    //> Outer { a: 2, plain: Plain { r: 2, g: 60 }, b: 10 }
+    var half: Half = uninit
+    fill(&half)
+    print(f"{half.a} {half.b} {half.c}")                //> 1 70000 3
+
+    // A pointer to the whole struct is always possible, and so are methods.
+    var small = Small { a: 1, b: 20 }
+    small.double()
+    small.b += 1
+    print(small.total())                                //> 42
+    print(read_small(&small))                           //> 42
+    print(read_small(&GLOBAL))                          //> 15
+
+    // The automatic implementations and the operators copy a field if they have to.
+    print(small)                                        //> Small { a: 1, b: 41 }
+    print(small == Small { a: 1, b: 41 })               //> true
+    print(small < Small { a: 1, b: 42 })                //> true
+    print(Small.default())                              //> Small { a: 0, b: 0 }
+    let outer = Outer { a: 1, plain: Plain { r: 2, g: 3 }, b: 4 }
+    print(outer.plain == Plain { r: 2, g: 3 })          //> true
+    print(outer == outer)                               //> true
+    print(outer.plain.sum())                            //> 5
+    print(f"{outer.plain} {outer.b}")                   //> Plain { r: 2, g: 3 } 4
+
+    // A pointer can refer to a field with an alignment that fits.
+    var table = Table { kind: 1, bytes: [1, 2, 3], values: [10, 20, 30], small: [small, small], name: c"x" }
+    let kind = &table.kind
+    *kind = 5
+    for &byte in table.bytes { *byte += 1 }
+    print(f"{table.kind} {table.bytes[..].len()} {table.bytes[2]}")  //> 5 3 4
+    table.small[1].double()
+    print(read_small(&table.small[1]))                  //> 83
+    if let name = table.name { print(*name) }           //> 120
+
+    var total: u32 = 0
+    for value in table.values { total += value }
+    print(total)                                        //> 60
+    let Table { kind: _, bytes: _, values, small: _, name: _ } = table
+    print(values[1])                                    //> 20
+
+    // An assignment that reads and changes a field finds it once.
+    var count: usize = 0
+    table.values[next(&count)] += 5
+    table.values[next(&count)] += 5
+    table.small[next(&count) - 1].b += 1
+    var tables = [table, table]
+    tables[next(&count) - 2].values[next(&count) - 2] *= 2
+    let pointer = &tables[0]
+    pointer.values[count - 5] += 1
+    print(f"{count} {table.values[0]} {table.values[1]} {table.small[1].b}")  //> 5 15 25 83
+    print(f"{tables[1].values[2]} {tables[0].values[2]} {tables[0].values[0]}")  //> 60 30 16
+
+    var derived = Derived { small, c: 3 }
+    derived.double()
+    print(f"{derived.b} {size_of<Derived>()}")          //> 82 7
+}

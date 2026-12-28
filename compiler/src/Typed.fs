@@ -268,6 +268,8 @@ type Layouts(load: int -> unit, substitute: Map<int, Type> -> Type -> Type) =
     /// The types that are marked with `@align(n)`, and the ones that are declared with `extern union`.
     member val Alignments = Dictionary<int, int64>()
     member val Unions = HashSet<int>()
+    /// The structs with `@layout(c, pack: n)`, with the largest alignment that a field has in them.
+    member val Packs = Dictionary<int, int64>()
     /// The structs that are declared with `owned`.
     member val Owned = HashSet<int>()
     member _.IsKnown id = structs.ContainsKey id || enums.ContainsKey id
@@ -281,15 +283,18 @@ type Layouts(load: int -> unit, substitute: Map<int, Type> -> Type -> Type) =
 let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
     let roundUp size alignment = (size + alignment - 1L) / alignment * alignment
 
-    let together types =
+    let togetherIn pack types =
         let size, alignment =
             types
             |> List.map (sizeAndAlignment layouts)
             |> List.filter (fun (_, alignment) -> alignment > 0L)
+            |> List.map (fun (size, alignment) -> size, min alignment pack)
             |> List.fold (fun (size, most) (s, a) -> roundUp size a + s, max most a) (0L, 0L)
 
         // An empty struct contains one byte in C.
         if alignment = 0L then 1L, 1L else roundUp size alignment, alignment
+
+    let together = togetherIn System.Int64.MaxValue
 
     let tagged (variants: Type list list) =
         let tag = if variants.Length <= 256 then 1L else 4L
@@ -327,7 +332,9 @@ let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
                 let alignment = parts |> List.map snd |> List.max |> max 1L
                 roundUp (parts |> List.map fst |> List.max) alignment, alignment
             else
-                together types
+                match layouts.Packs.TryGetValue id.Id with
+                | true, pack -> togetherIn pack types
+                | _ -> together types
 
         match layouts.Alignments.TryGetValue id.Id with
         | true, wanted when wanted > alignment -> roundUp size wanted, wanted
@@ -596,6 +603,25 @@ let rec isPlace (e: TypedExpr) =
     | Element({ Type = SliceOf _ }, _, _) -> true
     | Element(inner, _, _) -> isPlace inner
     | _ -> false
+
+/// The packed struct because of which a place can have an address that is not aligned for its type.
+let misalignedIn (layouts: Layouts) (place: TypedExpr) : TypeId option =
+    /// The smallest `pack` around the place, and its struct. A pointer or a variable always has an aligned address.
+    let rec smallest (e: TypedExpr) =
+        match e.Kind with
+        | Part({ Type = NamedStruct id } as inner, _) when layouts.Packs.ContainsKey id.Id ->
+            let pack = layouts.Packs[id.Id]
+
+            match smallest inner with
+            | Some(other, _) as found when other <= pack -> found
+            | _ -> Some(pack, id)
+        | Part(inner, _) | Contents(inner, _, _) | Constant inner | FromJoin inner
+        | Element({ Type = ArrayOf _ } as inner, _, _) -> smallest inner
+        | _ -> None
+
+    match smallest place with
+    | Some(pack, id) when snd (sizeAndAlignment layouts place.Type) > pack -> Some id
+    | _ -> None
 
 /// Whether a place can be changed, and otherwise what keeps it from being changed.
 type Permission =

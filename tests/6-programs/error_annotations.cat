@@ -42,4 +42,16 @@ fn q() {}
 let (r, s) = (1, 2)
 @noinline                                     // error: `@noinline` is for a function, not for this declaration
 let t = 1
+@layout(c, pack: 3)                           // error: `pack` must be 1, 2, 4, 8, or 16
+struct U { x: i32 }
+@layout(c, size: 3)                           // error: `@layout` has no option `size`
+struct V { x: i32 }
+@align(8, pack: 1)                            // error: `@align` has no option `pack`
+struct W { x: i32 }
+@layout(c, pack: 1, pack: 1)                  // error: `pack` is written twice
+struct X { x: i32 }
+@layout(pack: 1)                              // error: the only layout is `@layout(c)`
+struct Y { x: i32 }
+@layout(c, pack: 1)                           // error: a packed struct has no type parameters
+struct Z<T> { x: T }
 fn main() {}

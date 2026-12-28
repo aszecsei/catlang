@@ -976,16 +976,25 @@ and private annotation c p : Reply<Annotation> =
             return! expr
         }
 
+    let option =
+        parser {
+            let! name = name
+            do! symbol ":"
+            let! value = token "a number" (fun t -> match t.Kind with IntToken _ -> Some t.Text | _ -> None)
+            return name, value
+        }
+
     (parser {
         do! symbol "@"
         let! name = name
-        let! args = optional (between "(" ")" (sepBy1 comma (choice [ condition |> map Choice2Of2; argument |> map Choice1Of2 ])))
+        let! args = optional (between "(" ")" (sepBy1 comma (choice [ condition |> map Choice3Of3; option |> map Choice2Of3; argument |> map Choice1Of3 ])))
         let! _ = optional newLine
         let args = defaultArg args []
         return
             { Name = name
-              Args = args |> List.choose (function Choice1Of2 text -> Some text | _ -> None)
-              Conditions = args |> List.choose (function Choice2Of2 e -> Some e | _ -> None) }
+              Args = args |> List.choose (function Choice1Of3 text -> Some text | _ -> None)
+              Options = args |> List.choose (function Choice2Of3 option -> Some option | _ -> None)
+              Conditions = args |> List.choose (function Choice3Of3 e -> Some e | _ -> None) }
     })
         c
         p
