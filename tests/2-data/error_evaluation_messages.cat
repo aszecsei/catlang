@@ -8,7 +8,7 @@ fn third(number: i32) -> i32 {
 }
 
 let TWO = half(4)
-let ROOMS = half(5)                     // error: it stops with a message that only a running program can display
+let ROOMS = half(5)                     // error: it stops with a message that cannot be displayed during compilation
 let WALLS = third(5)                    // error: it stops with "there is a rest"
 
 fn main() { _ = TWO + ROOMS + WALLS }

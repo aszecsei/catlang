@@ -638,7 +638,7 @@ type Evaluator(source: Source, maxSteps: int64) =
             this.Then message (function
                 | StringResult text -> impossible e.Pos $"it stops with \"{text}\""
                 | _ -> failwith "the message must be a string")
-        | DisplayPanic _ -> impossible e.Pos "it stops with a message that only a running program can display"
+        | DisplayPanic _ -> impossible e.Pos "it stops with a message that cannot be displayed during compilation"
         | Sequence(statements, value) ->
             let deferred = Stack<TypedStatement * DeferKind>()
 
