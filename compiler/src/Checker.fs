@@ -450,6 +450,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let coreFunctions = HashSet<Function>(HashIdentity.Reference)
     let typePositions = Dictionary<string, Pos>()
     let layouts = Layouts((fun id -> this.LoadLayout id), (fun args t -> this.Substitute args t))
+    /// What enums declare as the type of their numbers, by the id of the enum.
+    let numberTypes = Dictionary<int, TypeExpr>()
     let unfinishedLayouts = HashSet<int>()
     /// The owned structs that the pattern being checked takes apart.
     let apart = ResizeArray<TypedExpr>()
@@ -1204,15 +1206,19 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         finally
             surrounding <- outer
 
-    member private this.ArrayLength(e: Expr) : int =
-        let length = this.Outside(fun () -> withTypeNames Map.empty None (fun () -> this.Expect (emptyScope ()) (IntegerType USize) e))
+    /// An integer that the compiler needs, such as a length. `what` names it.
+    member private this.KnownNumber what t (e: Expr) : bigint =
+        let value = this.Outside(fun () -> withTypeNames Map.empty None (fun () -> this.Expect (emptyScope ()) (IntegerType t) e))
 
-        match evaluator.Value.Number(instances.Expr length) with
-        | Ok n when n <= 2147483647I -> int n
-        | Ok n -> fail e.Pos $"an array of {n} elements is too large"
+        match evaluator.Value.Number(instances.Expr value) with
+        | Ok n -> n
         | Error(pos, reason) ->
             if reason = "" then raise AlreadyReported
-            fail e.Pos $"this length cannot be computed during compilation: {reason} ({lineOf e.Pos pos})"
+            fail e.Pos $"this {what} cannot be computed during compilation: {reason} ({lineOf e.Pos pos})"
+
+    member private this.ArrayLength(e: Expr) : int =
+        let n = this.KnownNumber "length" USize e
+        if n <= 2147483647I then int n else fail e.Pos $"an array of {n} elements is too large"
 
     /// Whether an annotation has an effect on this platform.
     member private this.IsActive(a: Annotation) =
@@ -1286,6 +1292,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | SliceOf _ | ArrayOf _ -> ". Use a pointer to the first element"
                     | CharType -> ". Use `u32`, or `c.char` for a byte"
                     | Optional _ -> ". Only a pointer can be missing"
+                    | NamedEnum _ ->
+                        match layouts.Numbers t with
+                        | Some(number, _) -> $". Use {intName number}, because C could give a number without a variant, and cast it"
+                        | None -> ""
                     | _ -> ""
 
                 fail pos $"{typeName t} has no equivalent in C{hint}"
@@ -3261,9 +3271,16 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 typed (Arithmetic(op, left, right, overflow scope op, not scope.Unchecked)) left.Type pos
             | _, t -> fail pos $"`{operatorText op}` does not apply to {typeName t}"
 
+    /// The number of a variant, if the enum declares numbers. Any other value stays as it is.
+    member private _.NumberOf(value: TypedExpr) =
+        match layouts.Numbers value.Type with
+        | Some(t, _) -> typed (VariantNumber(asPlace value)) (IntegerType t) value.Pos
+        | None -> value
+
     member private this.Cast scope pos value target isChecked =
         let target = withoutConst (this.ResolveIn scope target)
         let value = this.Infer scope None value
+        let value = (match target with IntegerType _ -> this.NumberOf value | _ -> value)
         let v = newVariable { Text = "value"; Pos = value.Pos } value.Type false
         let read = typed (Read v) v.Type value.Pos
 
@@ -3277,6 +3294,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 Some(Fits(read, target)), typed (CheckedCast(read, false)) target pos, $"the character does not fit in {typeName target}"
             | IntegerType _, CharType ->
                 Some(Fits(read, target)), typed (CheckedCast(read, false)) target pos, "the value is not a valid character"
+            | IntegerType _, NamedEnum _ when (layouts.Numbers target).IsSome ->
+                Some(Fits(read, target)), typed (CheckedCast(read, false)) target pos, $"{typeName target} has no variant with this number"
             | JoinOf types, _ when membersOf target |> List.forall (fun t -> List.contains t types) ->
                 Some(HoldsType(read, target)), typed (FromJoin read) target pos, $"the value does not hold a {typeName target}"
             | DynOf(bound, isFixed), PointerTo(t, isConst) ->
@@ -4717,6 +4736,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ -> None
 
         let value = this.Infer scope expected arg
+        let value = (match target with IntegerType _ -> this.NumberOf value | _ -> value)
 
         match value.Type, target with
         | t, _ when t = target -> value
@@ -4728,6 +4748,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | (IntegerType _ | FloatingType _), _ ->
             let wrap = if isNumber value.Type && value.Type <> f32Type && value.Type <> FloatingType F64 then $", or `{name}.wrap(x)` to keep the low bits" else ""
             fail pos $"{typeName value.Type} might not fit in {name}. Write `x as! {name}` to stop the program if it does not{wrap}"
+        | NamedEnum { Id = id }, IntegerType _ when id <> optionId && id <> resultId ->
+            fail pos $"{typeName value.Type} has no numbers. Declare them with a type, as in `enum {typeName value.Type}: u8`"
         | from, _ -> fail pos $"{typeName from} cannot be converted to {name}"
 
     /// Calls a method on a value, or on what a pointer refers to.
@@ -6147,7 +6169,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Struct(name, typeParams, fields, isOwned) ->
             let id = declareType name typeParams (fun id -> StructDeclaration(id, typeParams, fields))
             if isOwned then layouts.Owned.Add id |> ignore
-        | Enum(name, typeParams, variants) -> declareType name typeParams (fun id -> EnumDeclaration(id, typeParams, variants)) |> ignore
+        | Enum(name, typeParams, numbers, variants) ->
+            let id = declareType name typeParams (fun id -> EnumDeclaration(id, typeParams, variants))
+            numbers |> Option.iter (fun t -> numberTypes[id] <- t)
         | Global(isVar, binding, t, start) ->
             let declare (name: Name) isVar whole binding =
                 if globals.ContainsKey name.Text then fail name.Pos $"`{name.Text}` is already declared"
@@ -6346,6 +6370,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         if f.IsPrivate then fail f.Name.Pos "the contents of a variant cannot be `private`"
                 | _ -> ()
 
+            this.MakeNumbers id variants
+
             layouts.SetEnum(
                 id.Id,
                 parameters id,
@@ -6361,6 +6387,41 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     for f in contents do this.RefuseOwned v.Name.Pos "a variant" f.Type
                     { Name = v.Name.Text; Fields = contents; HasNames = hasNames })
             )
+
+    /// Finds the numbers of the variants of an enum, if it declares them.
+    member private this.MakeNumbers (id: TypeId) (variants: EnumVariant list) =
+        match numberTypes.TryGetValue id.Id with
+        | true, written ->
+            let t =
+                match this.Resolve written with
+                | IntegerType t -> t
+                | t -> fail written.Pos $"the numbers of an enum need an integer type, but this is {typeName t}"
+
+            if not id.Args.IsEmpty then fail written.Pos "an enum with numbers has no type parameters"
+            let values = Dictionary<bigint, string>()
+
+            let next (before: bigint) (v: EnumVariant) =
+                if v.Payload <> NoPayload then
+                    fail v.Name.Pos $"`{v.Name.Text}` cannot carry a value, because the variants of `{id.Name}` are numbers"
+
+                let pos, n =
+                    match v.Number with
+                    | Some e -> e.Pos, this.KnownNumber "number" t e
+                    | None -> v.Name.Pos, before + 1I
+
+                if n > maxValue t then fail pos $"the number of `{v.Name.Text}` would be {n}, which does not fit in {intName t}"
+
+                match values.TryGetValue n with
+                | true, other -> fail pos $"`{other}` already has the number {n}"
+                | _ -> values[n] <- v.Name.Text
+
+                n
+
+            layouts.SetNumbers(id.Id, t, variants |> List.scan next -1I |> List.tail)
+        | _ ->
+            match variants |> List.tryPick _.Number with
+            | Some e -> fail e.Pos $"the numbers of variants need a type, as in `enum {id.Name}: u8`"
+            | None -> ()
 
     /// The fields of embedded structs must not have the same name as another field.
     member private _.CheckEmbedding(id: TypeId) =
@@ -6614,7 +6675,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 items
                 |> List.choose (fun item ->
                     match item.Declaration with
-                    | Struct(name, _, _, _) | Enum(name, _, _) -> Some(name.Text, name.Pos)
+                    | Struct(name, _, _, _) | Enum(name, _, _, _) -> Some(name.Text, name.Pos)
                     | _ -> None)
 
             forEachWithoutCircle named this.CheckSize

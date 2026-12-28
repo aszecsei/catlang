@@ -1106,7 +1106,15 @@ let private variant: Parser<EnumVariant> =
                       between "(" ")" (sepBy1 comma typeExpr) |> map TuplePayload ]
             )
 
-        return { Name = name; Payload = defaultArg payload NoPayload }
+        let! number =
+            optional (
+                parser {
+                    do! symbol "="
+                    return! expr
+                }
+            )
+
+        return { Name = name; Payload = defaultArg payload NoPayload; Number = number }
     }
 
 let private memberDeclaration: Parser<Member> =
@@ -1256,7 +1264,19 @@ let rec private item c p : Reply<Item> =
                   do! keyword "owned"
                   return! named "struct" (fun name typeParams -> braced field |> map (fun fields -> Struct(name, typeParams, fields, true)))
               }
-              named "enum" (fun name typeParams -> braced variant |> map (fun variants -> Enum(name, typeParams, variants)))
+              named "enum" (fun name typeParams ->
+                  parser {
+                      let! numbers =
+                          optional (
+                              parser {
+                                  do! symbol ":"
+                                  return! typeExpr
+                              }
+                          )
+
+                      let! variants = braced variant
+                      return Enum(name, typeParams, numbers, variants)
+                  })
               named "type" (fun name typeParams ->
                   parser {
                       do! symbol "="

@@ -83,6 +83,10 @@ let private byVariant (place: TypedExpr) variants make (otherwise: TypedExpr) =
 
 let private fieldsOf variants = variants |> List.map (fun (_, _, fields) -> List.map snd fields)
 
+/// The number of the variant that a value holds, in the type that the enum declares for it.
+let private variantNumber core (e: TypedExpr) =
+    at (VariantNumber e) (IntegerType(core.Layouts.Numbers e.Type |> Option.map fst |> Option.defaultValue I32))
+
 let private equal core (a: TypedExpr) (b: TypedExpr) =
     let both a b = at (ShortCircuit(true, a, b)) BoolType
     let same (a: TypedExpr, b: TypedExpr) = at (CallFunction(core.Member "Equal" "equal", [ a.Type ], [ addressOf core a; addressOf core b ])) BoolType
@@ -92,7 +96,7 @@ let private equal core (a: TypedExpr) (b: TypedExpr) =
     | OfParts a, OfParts b -> all (List.zip (List.map snd a) (List.map snd b))
     | OfElements a, OfElements b -> same (a, b)
     | OfVariants x, OfVariants y ->
-        let number e = at (VariantNumber e) (IntegerType I32)
+        let number e = variantNumber core e
         let pairs = List.map2 List.zip (fieldsOf x) (fieldsOf y)
         both (at (Compare(Equal, number a, number b)) BoolType) (byVariant a pairs all (all []))
     | _ -> failwith "this type is compared directly"
@@ -120,7 +124,7 @@ let private compare core (a: TypedExpr) (b: TypedExpr) =
     | _, OfVariants x, OfVariants y ->
         let v = { Id = core.NewId(); Name = "order"; Type = core.Ordering; CanChange = false; IsGlobal = false }
         let read = at (Read v) v.Type
-        let number e = at (VariantNumber e) (IntegerType I32)
+        let number e = variantNumber core e
         let pairs = List.map2 List.zip (fieldsOf x) (fieldsOf y)
         sequence
             [ Declare(v, compare (number a, number b)) ]
@@ -141,7 +145,7 @@ let private hash core (self: TypedExpr) (hasher: TypedExpr) =
     | OfParts parts -> all (List.map snd parts)
     | OfElements slice -> all [ slice ]
     | OfVariants variants ->
-        sequence [ hash (at (VariantNumber place) (IntegerType I32)) ] (byVariant place (fieldsOf variants) all unit)
+        sequence [ hash (variantNumber core place) ] (byVariant place (fieldsOf variants) all unit)
     | OfSimple ->
         match place.Type with
         | StringType -> at (CallFunction(core.Helper "hash_string", [], [ place; hasher ])) UnitType

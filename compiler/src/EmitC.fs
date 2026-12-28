@@ -178,6 +178,18 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | JoinOf types -> types |> List.map List.singleton
         | _ -> failwith "this type has no variants"
 
+    /// The type of the tag of an enum or a join in C.
+    let tagType t =
+        match program.Layouts.Numbers t with
+        | Some(number, _) -> simpleType (IntegerType number)
+        | None -> if (variantsOf t).Length <= 256 then "uint8_t" else "uint32_t"
+
+    /// The tag of a variant, which is its number if the enum declares one.
+    let tagOf t variant =
+        match program.Layouts.Numbers t with
+        | Some(number, values) -> integerConstant number (List.item variant values)
+        | None -> string variant
+
     /// The name of a type, which might not be defined yet.
     let rec nameOf t =
         match plain t with
@@ -250,7 +262,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             | NamedStruct id -> fields ((program.Layouts.Struct id) |> List.map _.Type)
             | NamedEnum _ | JoinOf _ ->
                 let variants = variantsOf t
-                let tag = if variants.Length <= 256 then "uint8_t tag;" else "uint32_t tag;"
+                let tag = $"{tagType t} tag;"
 
                 let contents =
                     variants
@@ -340,7 +352,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | VariantResult(i, cells), (NamedEnum _ | JoinOf _ as t) ->
             let types = List.item i (variantsOf t)
             let contents = if List.exists hasValue types then $", .as.v{i} = {{ {parts types cells} }}" else ""
-            $"{{ .tag = {i}{contents} }}"
+            $"{{ .tag = {tagOf t i}{contents} }}"
         | PointerResult cell, _ when not (isNull cell.CText) -> cString cell.CText
         | PointerResult cell, PointerTo(t, isConst) ->
             let named name =
@@ -586,6 +598,30 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                     $"{sign}0x1p{int (System.Math.Log2(abs limit))}"
 
             [ $"!(trunc((double){value}) >= {text low} && trunc((double){value}) < {text high})" ]
+        | IntegerType from, NamedEnum _ ->
+            let numbers = program.Layouts.Numbers target |> Option.map snd |> Option.defaultValue []
+
+            /// The numbers without gaps between them, as their first and last one.
+            let ranges =
+                (List.sort numbers, [])
+                ||> List.foldBack (fun n ranges ->
+                    match ranges with
+                    | (first, last) :: rest when first = n + 1I -> (n, last) :: rest
+                    | _ -> (n, n) :: ranges)
+
+            // A number that `from` cannot represent never occurs, and would change if C converted it.
+            let tests =
+                [ for first, last in ranges do
+                      let first, last = max first (minValue from), min last (maxValue from)
+
+                      if first = minValue from && last = maxValue from then "true"
+                      elif first = last then $"{value} == {integerConstant from first}"
+                      elif first < last then
+                          $"({value} >= {integerConstant from first} && {value} <= {integerConstant from last})" ]
+
+            if List.contains "true" tests then []
+            elif tests.IsEmpty then [ "true" ]
+            else [ $"""!({String.concat " || " tests})""" ]
         | _ -> []
 
     /// Tells the runtime which line is running. Code of core.cat and of the standard library keeps the line of the program that called it.
@@ -708,7 +744,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             match plain value.Type with
             | t when isUnknown t -> hold BoolType $"{unknownVariant t (this.Place value)} == {variant}"
             | OptionalPointer _ -> hold BoolType $"""{this.Place value} {if variant = 0 then "!=" else "=="} 0"""
-            | _ -> hold BoolType $"{this.Place value}.tag == {variant}"
+            | t -> hold BoolType $"{this.Place value}.tag == {tagOf t variant}"
         | VariantNumber value ->
             match plain value.Type with
             | t when isUnknown t -> hold e.Type (unknownVariant t (this.Place value))
@@ -776,7 +812,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | BuildVariant(variant, parts) ->
             let contents = this.Parts parts
             let contents = if contents = "0" then "" else $", .as.v{variant} = {{ {contents} }}"
-            hold e.Type $"({cType e.Type}){{ .tag = {variant}{contents} }}"
+            hold e.Type $"({cType e.Type}){{ .tag = {tagOf e.Type variant}{contents} }}"
         | NegateValue(value, overflow) ->
             let v = this.Expr value
 
@@ -865,7 +901,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                 for condition in misfits value.Type e.Type v do
                     failIf condition e.Pos $"the value does not fit in {typeName e.Type}"
 
-            hold e.Type $"({cType e.Type}){v}"
+            match e.Type with
+            | NamedEnum _ -> hold e.Type $"({cType e.Type}){{ .tag = ({tagType e.Type}){v} }}"
+            | _ -> hold e.Type $"({cType e.Type}){v}"
         | CallFunction(id, _, args) ->
             let values = args |> List.map (fun arg -> arg.Type, this.Expr arg)
             let values = values |> List.filter (fst >> hasValue) |> List.map snd |> String.concat ", "

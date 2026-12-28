@@ -6,7 +6,8 @@ import std.hardware.{read_volatile, write_volatile}
 let WIDTH = 240
 let HEIGHT = 160
 
-enum Button { A, B, Select, Start, Right, Left, Up, Down, R, L }
+/// The number of a button is its bit in the register for the buttons.
+enum Button: u8 { A, B, Select, Start, Right, Left, Up, Down, R, L }
 
 /// The start of a game, which the console and emulators read. A game needs one:
 ///
@@ -57,20 +58,8 @@ fn wait_for_frame() {
 }
 
 fn is_down(button: Button) -> bool {
-    let bit = match button {
-        case .A => 0
-        case .B => 1
-        case .Select => 2
-        case .Start => 3
-        case .Right => 4
-        case .Left => 5
-        case .Up => 6
-        case .Down => 7
-        case .R => 8
-        case .L => 9
-    }
     // The bit of a button is 0 while it is down.
-    (read_volatile(register(0x130)) >> bit) & 1 == 0
+    (read_volatile(register(0x130)) >> u8(button)) & 1 == 0
 }
 
 /// A place in memory that controls the hardware.

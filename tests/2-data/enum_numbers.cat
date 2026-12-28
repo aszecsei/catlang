@@ -1,0 +1,97 @@
+import std.{print, List, HashMap}
+
+enum Mode: u8 { Tiles = 0, Mixed = 1, Bitmap = 3 }
+
+let FIRST: u16 = 4
+enum Key: u16 {
+    A                // 0
+    B                // 1
+    Start = 1 << 3
+    Select           // 9
+    Up = FIRST
+}
+
+enum Offset: i8 { Down = -2, None, Same, Up = 127 }
+enum Big: u64 { Small = 5, Huge = 0xFFFF_FFFF_FFFF_FFFF }
+enum Signed: i32 { Minus = -1, Zero }
+enum Wide: u32 { Zero, Max = 0xFFFF_FFFF }
+enum Bits: u8 { A, B, C, D }
+
+type Number = u16
+enum Aliased: Number { X = 700 }
+
+implement Equal for Mode
+implement Comparable for Mode
+implement Hash for Mode
+implement Display for Mode
+implement Default for Mode
+implement Display for Key
+implement Equal for Big
+implement Comparable for Big
+implement Comparable for Backwards
+implement Equal for Backwards
+
+enum Backwards: u8 { High = 9, Low = 2 }
+
+let KNOWN = u8(Mode.Bitmap)
+let FROM_NUMBER = 3 as! Mode
+let MODES: [2]Mode = [.Bitmap, .Mixed]
+let MISSING = 2 as Mode
+let FOUR: [u8(Mode.Bitmap) + 1]i32 = [1, 2, 3, 4]
+
+fn name(m: Mode) -> string {
+    match m {
+        case .Tiles => "tiles"
+        case .Mixed => "mixed"
+        case .Bitmap => "bitmap"
+    }
+}
+
+fn mode(n: i32) -> string { if let m = n as Mode { name(m) } else { "no mode" } }
+
+fn main() {
+    print((u8(Mode.Tiles), u8(Mode.Mixed), u8(Mode.Bitmap)))   //> (0, 1, 3)
+    print((u16(Key.A), u16(Key.B), u16(Key.Start), u16(Key.Select), u16(Key.Up)))  //> (0, 1, 8, 9, 4)
+    print((i8(Offset.Down), i8(Offset.None), i8(Offset.Same), i32(Offset.Up)))     //> (-2, -1, 0, 127)
+    print((u64(Big.Huge), u16(Aliased.X)))                     //> (18446744073709551615, 700)
+
+    print((mode(0), mode(1), mode(2), mode(3), mode(-1), mode(256)))  //> (tiles, mixed, no mode, bitmap, no mode, no mode)
+    print(name(3 as! Mode))                                  //> bitmap
+    let key: u16 = 9
+    print(key as! Key)                                       //> Select
+
+    // The numbers of other types keep their value, also if C would convert them.
+    let minus: i32 = -1
+    let most: u32 = 0xFFFF_FFFF
+    print(((minus as Wide) == .None, (most as Signed) == .None))  //> (true, true)
+    print((u32((most as Wide)!), i32((minus as Signed)!)))     //> (4294967295, -1)
+
+    // A number casts to another integer in the same way as any other.
+    print(((Key.Start as u8) ?? 0, (Offset.Down as u8) ?? 77)) //> (8, 77)
+    var m = Mode.Mixed
+    let p = &m
+    print((u8(*p), u32(m) << 4))                               //> (1, 16)
+    m = .Bitmap
+    print((u8(*p), name(m), m))                                //> (3, bitmap, Bitmap)
+
+    print((size_of<Mode>(), size_of<Key>(), size_of<Big>(), size_of<?Mode>()))     //> (1, 2, 8, 2)
+    print(*(&m as! *u8))                                     //> 3
+
+    // The order is the one of the numbers.
+    print((Mode.Tiles < Mode.Bitmap, Backwards.High < Backwards.Low, Big.Small < Big.Huge))  //> (true, false, true)
+    print(Big.Small == Big.Huge)                             //> false
+    let start: Mode = default()
+    print(start)                                             //> Tiles
+
+    var counts: HashMap<Mode, i32> = HashMap.init()
+    defer counts.free()
+    counts[.Bitmap] = 5
+    print((counts[.Bitmap]!, counts[.Tiles] ?? 0))             //> (5, 0)
+
+    print((KNOWN, name(FROM_NUMBER), name(MODES[0]), name(MODES[1]), MISSING == .None, FOUR[3]))  //> (3, bitmap, bitmap, mixed, true, 4)
+    let n: u8 = 2
+    print((n as Aliased) == .None)                           //> true
+    print(unchecked { u8((n as! Bits)) })                    //> 2
+    let bad = n as! Mode                                     // stops: Mode has no variant with this number
+    print(name(bad))
+}

@@ -175,7 +175,8 @@ type Field =
       Type: TypeExpr
       Default: Expr option }
 
-type EnumVariant = { Name: Name; Payload: VariantPayload }
+/// `Number` is the expression after `=`.
+type EnumVariant = { Name: Name; Payload: VariantPayload; Number: Expr option }
 
 and VariantPayload =
     | NoPayload
@@ -197,7 +198,8 @@ and Declaration =
     | Module of Name * Item list
     | FunctionItem of Function
     | Struct of Name * TypeParam list * Field list * isOwned: bool
-    | Enum of Name * TypeParam list * EnumVariant list
+    /// `numbers` is the type after `:`.
+    | Enum of Name * TypeParam list * numbers: TypeExpr option * EnumVariant list
     | TypeAlias of Name * TypeParam list * TypeExpr
     | Interface of Name * TypeParam list * requires: TypeExpr list * Member list
     | Implement of TypeParam list * interfaceName: TypeExpr option * target: TypeExpr * ImplementBody

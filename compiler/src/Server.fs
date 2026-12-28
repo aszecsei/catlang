@@ -290,7 +290,7 @@ let private outline (src: string) =
             | Module(name, items) -> whole OutlineKind.Module name (entries items)
             | FunctionItem f -> [ functionEntry OutlineKind.Function f item.Pos ]
             | Struct(name, _, fields, _) | ExternUnion(name, fields) -> whole OutlineKind.Struct name (fieldEntries fields)
-            | Enum(name, _, variants) ->
+            | Enum(name, _, _, variants) ->
                 whole OutlineKind.Enum name (variants |> List.map (fun v -> part OutlineKind.EnumMember v.Name []))
             | TypeAlias(name, _, _) -> whole OutlineKind.Class name []
             | Interface(name, _, _, members) -> whole OutlineKind.Interface name (memberEntries members)

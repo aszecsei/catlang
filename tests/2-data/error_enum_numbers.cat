@@ -1,0 +1,10 @@
+enum NoType { A = 1 }                    // error: the numbers of variants need a type, as in `enum NoType: u8`
+enum Text: string { A }                  // error: the numbers of an enum need an integer type, but this is string
+enum Generic<T>: u8 { A }                // error: an enum with numbers has no type parameters
+enum Carries: u8 { A = 1, B(i32) }       // error: `B` cannot carry a value, because the variants of `Carries` are numbers
+enum Large: u8 { A = 256 }               // error: 256
+enum Next: u8 { A = 255, B }             // error: the number of `B` would be 256, which does not fit in u8
+enum Same: u8 { A = 1, B = 0, C }        // error: `A` already has the number 1
+enum Itself: u8 { A = u8(Itself.B), B }  // error: the contents of `Itself` depend on themselves
+
+fn main() {}
