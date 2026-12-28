@@ -1,0 +1,9 @@
+fn half(size: usize) -> usize {
+    assert(size % 2 == 0, f"{size} is odd")
+    size / 2
+}
+
+global var items: [half(6)]i32 = uninit
+global var others: [half(7)]i32 = uninit  // error: it stops with "7 is odd"
+
+fn main() { items[0] = others[0] }

@@ -43,6 +43,97 @@ and [<NoEquality; NoComparison>] Value =
 /// Whether a number is the code point of a character. Surrogates are not characters.
 let private isCharacter n = n >= 0I && n <= lastChar && not (n >= firstSurrogate && n <= lastSurrogate)
 
+// --- Text of numbers ---
+// These give the same text as the functions in runtime.c with the same names.
+
+let private textInBase (n: bigint) (numberBase: int) =
+    let digits = System.Text.StringBuilder()
+    let mutable rest = abs n
+
+    while rest > 0I || digits.Length = 0 do
+        digits.Insert(0, "0123456789abcdef"[int (rest % bigint numberBase)]) |> ignore
+        rest <- rest / bigint numberBase
+
+    (if n < 0I then "-" else "") + digits.ToString()
+
+/// Divides, and rounds to the nearest number. A number in the middle of two others becomes the even one.
+let private divideRounded (a: bigint) (b: bigint) =
+    let whole = a / b
+    let twice = 2I * (a % b)
+    if twice > b || (twice = b && not whole.IsEven) then whole + 1I else whole
+
+let private special n =
+    if System.Double.IsNaN n then Some "nan"
+    elif System.Double.IsInfinity n then Some(if n < 0.0 then "-inf" else "inf")
+    else None
+
+/// The number is `fraction * 2^exponent`, without its sign. The last part is whether the next smaller number is only half as
+/// far away as the next larger one.
+let private partsOfFloat t (n: float) =
+    let bits, fractionBits, exponentBits =
+        match t with
+        | F32 -> uint64 (System.BitConverter.SingleToUInt32Bits(float32 n)), 23, 8
+        | F64 -> System.BitConverter.DoubleToUInt64Bits n, 52, 11
+
+    let fraction = bits &&& ((1UL <<< fractionBits) - 1UL)
+    let exponent = int (bits >>> fractionBits) &&& ((1 <<< exponentBits) - 1)
+    let shift = fractionBits + (1 <<< (exponentBits - 1)) - 1
+
+    if exponent = 0 then bigint fraction, 1 - shift, false
+    else bigint (fraction ||| (1UL <<< fractionBits)), exponent - shift, fraction = 0UL && exponent > 1
+
+/// The number with the fewest digits that identify it, such as -1.25 or 1.25e20.
+let private textOfFloat t (n: float) =
+    let fraction, power, isPower = partsOfFloat t n
+
+    let digits, exponent =
+        if fraction.IsZero then
+            "0", 0
+        else
+            // All numbers here are multiples of 1 / divisor. What is between `low` and `high` is read as the same number.
+            let scale = if power >= 2 then bigint.Pow(2I, power - 2) else 1I
+            let divisor = if power >= 2 then 1I else bigint.Pow(2I, 2 - power)
+            let exact = 4I * fraction * scale
+            let low = (4I * fraction - (if isPower then 1I else 2I)) * scale
+            let high = (4I * fraction + 2I) * scale
+
+            /// 10^position, as a fraction.
+            let unitAt position =
+                if position >= 0 then bigint.Pow(10I, position) * divisor, 1I else divisor, bigint.Pow(10I, -position)
+
+            let reaches position = (let above, below = unitAt position in exact * below >= above)
+            let mutable top = int (floor (bigint.Log10 exact - bigint.Log10 divisor))
+            while not (reaches top) do top <- top - 1
+            while reaches (top + 1) do top <- top + 1
+
+            let rec shortest count =
+                let above, below = unitAt (top - count + 1)
+                let rounded = divideRounded (exact * below) above
+                let n = rounded * above
+                let isSame = (n > low * below && n < high * below) || (fraction.IsEven && (n = low * below || n = high * below))
+                if count = 17 || isSame then rounded.ToString(), count else shortest (count + 1)
+
+            let digits, count = shortest 1
+            // 9.9 can become 10.
+            digits.TrimEnd '0', top + digits.Length - count
+
+    let sign = if System.Double.IsNegative n then "-" else ""
+    let orZero digits = if digits = "" then "0" else digits
+
+    if exponent < -5 || exponent > 15 then $"{sign}{digits[0]}.{orZero digits[1..]}e{exponent}"
+    elif exponent < 0 then sign + "0." + String.replicate (-exponent - 1) "0" + digits
+    else
+        let whole = digits.PadRight(exponent + 1, '0')
+        $"{sign}{whole[..exponent]}.{orZero whole[exponent + 1 ..]}"
+
+let private textWithDecimals (n: float) decimals =
+    let fraction, power, _ = partsOfFloat F64 n
+    let scaled = fraction * bigint.Pow(10I, decimals)
+    let rounded = if power >= 0 then scaled * bigint.Pow(2I, power) else divideRounded scaled (bigint.Pow(2I, -power))
+    let digits = rounded.ToString().PadLeft(decimals + 1, '0')
+    let point = digits.Length - decimals
+    (if System.Double.IsNegative n then "-" else "") + digits[.. point - 1] + (if decimals > 0 then "." + digits[point..] else "")
+
 /// Whether a function that returns this value reports a failure.
 let private isFailure t value =
     match t, value with
@@ -107,6 +198,8 @@ type Evaluator(source: Source, maxSteps: int64) =
     let mutable leaving = Staying
     let mutable steps = 0L
     let mutable depth = 0
+    /// The message that a program that stops is displaying, if any.
+    let mutable message: System.Text.StringBuilder = null
 
     let impossible pos message : 'a = raise (Impossible(pos, message))
 
@@ -638,7 +731,18 @@ type Evaluator(source: Source, maxSteps: int64) =
             this.Then message (function
                 | StringResult text -> impossible e.Pos $"it stops with \"{text}\""
                 | _ -> failwith "the message must be a string")
-        | DisplayPanic _ -> impossible e.Pos "it stops with a message that cannot be displayed during compilation"
+        // A mistake in this message ends the evaluation too, so another message would not explain more.
+        | DisplayPanic _ when not (isNull message) -> impossible e.Pos "it stops while it displays a message"
+        | DisplayPanic call ->
+            try
+                try
+                    this.Eval call |> ignore
+                with Impossible(_, reason) when not (isNull message) && reason <> "" ->
+                    impossible e.Pos $"it stops with a message that cannot be displayed during compilation, because {reason}"
+
+                if isNull message then UnitResult else impossible e.Pos $"it stops with \"{message}\""
+            finally
+                message <- null
         | Sequence(statements, value) ->
             let deferred = Stack<TypedStatement * DeferKind>()
 
@@ -739,7 +843,24 @@ type Evaluator(source: Source, maxSteps: int64) =
         | None, ("core_heap_alloc" | "core_heap_free" | "core_address"), _ -> impossible pos "it uses the heap"
         | None, name, _ when name.StartsWith "core_atomic" -> impossible pos "it uses an atomic operation"
         | None, name, _ when name.StartsWith "core_volatile" -> impossible pos "it uses the hardware"
-        | None, _, _ -> impossible pos "it converts a value to text"
+        | None, ("core_text_signed" | "core_text_unsigned"), IntegerResult n :: IntegerResult numberBase :: _ ->
+            StringResult(textInBase n (int numberBase))
+        | None, "core_text_char", CharResult code :: _ -> StringResult(System.Char.ConvertFromUtf32 code)
+        | None, ("core_text_f32" | "core_text_f64" | "core_text_decimals"), FloatResult n :: _ when (special n).IsSome ->
+            StringResult (special n).Value
+        | None, "core_text_f32", FloatResult n :: _ -> StringResult(textOfFloat F32 n)
+        | None, "core_text_f64", FloatResult n :: _ -> StringResult(textOfFloat F64 n)
+        | None, "core_text_decimals", FloatResult n :: IntegerResult decimals :: _ -> StringResult(textWithDecimals n (int decimals))
+        | None, "core_begin_panic", _ ->
+            message <- System.Text.StringBuilder()
+            BoolResult true
+        | None, "core_write", [ StringResult text; _ ] when not (isNull message) ->
+            message.Append text |> ignore
+            UnitResult
+        // `DisplayPanic` reports the message.
+        | None, "core_end_panic", _ -> UnitResult
+        | None, "core_write", _ -> impossible pos "it prints"
+        | None, _, _ -> impossible pos $"it calls `{f.Name}`"
         | Some body, _, _ ->
             if depth >= maxDepth then impossible pos $"`{f.Name}` calls itself too deeply"
             let outer = variables

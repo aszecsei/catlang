@@ -1,3 +1,19 @@
+enum Problem { NoFish(i32), TooDark }
+implement Display for Problem
+
+struct Loud { size: usize }
+implement Display for Loud {
+    fn display(self: *const Self, out: dyn Writer) {
+        let memory: dyn Allocator = default()
+        _ = memory.alloc(self.size, 1)
+        out.write("loud")
+    }
+}
+struct Broken {}
+implement Display for Broken {
+    fn display(self: *const Self, out: dyn Writer) { panic(self) }
+}
+
 fn half(number: i32) -> i32 {
     assert(number % 2 == 0, f"{number} is odd")
     number / 2
@@ -6,9 +22,15 @@ fn third(number: i32) -> i32 {
     assert(number % 3 == 0, "there is a rest")
     number / 3
 }
+fn stop<T: Display>(problem: T) -> i32 { panic(problem) }
 
 let TWO = half(4)
-let ROOMS = half(5)                     // error: it stops with a message that cannot be displayed during compilation
+let ROOMS = half(5)                     // error: it stops with "5 is odd"
 let WALLS = third(5)                    // error: it stops with "there is a rest"
+let FISH = stop(Problem.NoFish(3))      // error: it stops with "NoFish(3)"
+let WIDE = stop(f"[{-7:05}] [{'ü':^3}] [{2.0 / 3.0:.2}] [{255:x}] {1.0e22} {0.1}")  // error: it stops with "[-0007] [ ü ] [0.67] [ff] 1.0e22 0.1"
+let LOUD = stop(Loud { size: 5 })       // error: cannot be displayed during compilation, because it uses the heap
+let BROKEN = stop(Broken {})            // error: cannot be displayed during compilation, because it stops while it displays a message
+let ARGUMENT = stop(f"{1 / (TWO - 2)}")  // error: it divides an integer by zero
 
-fn main() { _ = TWO + ROOMS + WALLS }
+fn main() { _ = TWO + ROOMS + WALLS + FISH + WIDE + LOUD + BROKEN + ARGUMENT }
