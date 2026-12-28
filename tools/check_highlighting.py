@@ -25,6 +25,9 @@ KINDS = {
                 "constant.language", "variable.language", "support.type.catlang"),
 }
 
+# Names that are keywords in some places.
+CONTEXTUAL = {"default": ("keyword.control",), "bits": ("storage.type",), "at": ("keyword.other.position",)}
+
 # Texts with the last scope that a part of them must have.
 SAMPLES = [
     ('f"{score:08}!"', "score", "variable.other"), ('f"{score:08}!"', ":08", "constant.other.format"),
@@ -37,6 +40,10 @@ SAMPLES = [
     ("case .A => 1\ndefault => 2", "default", "keyword.control"), ("fn default() {}", "default", "entity.name.function"),
     ("0..5", "..", "keyword.operator"), ("pair.0.1", "0", "constant.numeric.integer"),
     ("f(x)", "f", "entity.name.function.call"), ("@inline fn f()", "inline", "storage.modifier.annotation"),
+    ("bits Flags: u8 {", "bits", "storage.type"), ("bits flags: u8 {", "flags", "entity.name.type"),
+    ("a: List<u8> at 0..=2", "at", "keyword.other.position"), ("a: u8 at FIRST", "at", "keyword.other.position"),
+    ("let bits = at + 1", "bits", "variable.other"), ("let bits = at + 1", "at", "variable.other"),
+    ("case at if x", "at", "variable.other"), ("bits: i32", "bits", "variable.other"),
 ]
 
 
@@ -99,8 +106,8 @@ def main():
             for i in {pos, pos + len(word) - 1}:
                 scopes = at.get(i, [""])
                 expected = KINDS[kind]
-                if word == "default" and kind == "NAME":
-                    expected += ("keyword.control",)
+                if word in CONTEXTUAL and kind == "NAME":
+                    expected += CONTEXTUAL[word]
                 outer = scopes if kind.endswith("STRING") else scopes[-1:]
                 if not any(s.startswith(expected) for s in outer):
                     failures.append(f"{name}:{text.count(chr(10), 0, pos) + 1}: {kind} {word!r} is {' '.join(scopes) or 'plain'}")

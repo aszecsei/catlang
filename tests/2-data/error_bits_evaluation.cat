@@ -1,0 +1,9 @@
+bits Control: u16 { mode: u8 at 0..=2 }
+
+let TOO_LARGE = Control { mode: later() }  // error: does not fit in the bits of `mode`
+fn later() -> u8 { 9 }
+
+let NINE = 9
+let FROM_NUMBER = (NINE * 9000) as! Control  // error: fit
+
+fn main() {}

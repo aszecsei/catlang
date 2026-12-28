@@ -124,6 +124,8 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
         | SliceFrom(p, count) -> SliceFrom(inside p, inside count)
         | SizeOf target -> SizeOf(t target)
         | AlignmentOf target -> AlignmentOf(t target)
+        | SameBits e -> SameBits(inside e)
+        | IntoField(e, id, i) -> IntoField(inside e, id, i)
         | Wrap e -> Wrap(inside e)
         | CheckedCast(e, isChecked) -> CheckedCast(inside e, isChecked)
         // It is a copy already.

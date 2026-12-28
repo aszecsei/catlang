@@ -452,6 +452,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let layouts = Layouts((fun id -> this.LoadLayout id), (fun args t -> this.Substitute args t))
     /// What enums declare as the type of their numbers, by the id of the enum.
     let numberTypes = Dictionary<int, TypeExpr>()
+    /// What `bits` types declare as their integer and as the positions of their fields, by the id of the type.
+    let bitsDeclarations = Dictionary<int, TypeExpr * Expr list>()
     let unfinishedLayouts = HashSet<int>()
     /// The owned structs that the pattern being checked takes apart.
     let apart = ResizeArray<TypedExpr>()
@@ -881,7 +883,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match e.Kind with
         | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | UnitValue | Read _ -> true
         | Part(inner, _) | Contents(inner, _, _) | Follow inner | Constant inner | FromJoin inner | IntoJoin inner
-        | AddressOf inner | Convert inner | Temporary inner -> changesNothing inner
+        | AddressOf inner | Convert inner | SameBits inner | Temporary inner -> changesNothing inner
         | Element(inner, index, _) -> changesNothing inner && changesNothing index
         | Build parts | BuildVariant(_, parts) -> parts |> List.forall (snd >> changesNothing)
         | BuildArray parts -> List.forall changesNothing parts
@@ -905,16 +907,20 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | ConstantPart t -> Some $"this has the type const {typeName t}, so it cannot be changed"
 
     /// Why no pointer can refer to a place, or `None` if one can.
-    let misalignment (place: TypedExpr) =
-        misalignedIn layouts place
-        |> Option.map (fun id -> $"its address may not be aligned for {typeName place.Type}, because `{id.Name}` is packed. Copy it to a variable first")
+    let noAddress (place: TypedExpr) =
+        withoutAddress layouts place
+        |> Option.map (fun id ->
+            if layouts.IsBits id.Id then
+                $"it is in the bits of `{id.Name}`, and an address refers to a whole byte. Copy it to a variable first"
+            else
+                $"its address may not be aligned for {typeName place.Type}, because `{id.Name}` is packed. Copy it to a variable first")
 
     let addressOf (place: TypedExpr) =
-        misalignment place |> Option.iter (fun reason -> fail place.Pos $"no pointer can refer to this field: {reason}")
+        noAddress place |> Option.iter (fun reason -> fail place.Pos $"no pointer can refer to this field: {reason}")
         typed (AddressOf place) (PointerTo(place.Type, (obstacle place).IsSome)) place.Pos
 
-    /// A place for a value, so that a pointer can refer to it. This is a copy if the value has no address, or not an aligned one.
-    let asPlace (e: TypedExpr) = if isPlace e && (misalignment e).IsNone then e else typed (Temporary e) e.Type e.Pos
+    /// A place for a value, so that a pointer can refer to it. This is a copy if the value has no address, or not one for a pointer.
+    let asPlace (e: TypedExpr) = if isPlace e && (noAddress e).IsNone then e else typed (Temporary e) e.Type e.Pos
 
     let core =
         lazy
@@ -1208,8 +1214,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// An integer that the compiler needs, such as a length. `what` names it.
     member private this.KnownNumber what t (e: Expr) : bigint =
-        let value = this.Outside(fun () -> withTypeNames Map.empty None (fun () -> this.Expect (emptyScope ()) (IntegerType t) e))
+        this.Outside(fun () -> withTypeNames Map.empty None (fun () -> this.Expect (emptyScope ()) (IntegerType t) e))
+        |> this.NumberIn what e
 
+    /// Computes an integer that is a part of the expression `e`, or all of it.
+    member private _.NumberIn what (e: Expr) (value: TypedExpr) : bigint =
         match evaluator.Value.Number(instances.Expr value) with
         | Ok n -> n
         | Error(pos, reason) ->
@@ -1238,7 +1247,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match e.Kind with
             | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ -> true
             | Read v -> v.IsGlobal && not v.CanChange
-            | NotValue e | NegateValue(e, _) | BitNotValue e | Convert e -> isConstant e
+            | NotValue e | NegateValue(e, _) | BitNotValue e | Convert e | SameBits e -> isConstant e
             | Arithmetic(_, a, b, _, _) | Compare(_, a, b) | ShortCircuit(_, a, b) -> isConstant a && isConstant b
             | _ -> false
 
@@ -1701,6 +1710,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let c = callables[id.Id]
                 let args = List.zip c.TypeParameters id.Args |> Map.ofList
                 [ { builtIn with Args = c.Parameters @ [ c.Result ] |> List.map (substitute args); Reason = IsCallable } ]
+            | NamedStruct id when layouts.IsBits id.Id && isNamed "core_AtomicValue" -> [ builtIn ]
             | NamedStruct id when isNamed "Display" && formatted.ContainsKey id.Id -> [ { builtIn with Reason = IsFormatted id.Id } ]
             | _ -> []
 
@@ -2343,6 +2353,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             fail pos $"the compiler cannot write an implementation of `{i.Name.Text}`. Add a block with its functions"
         | Automatic when (match target with NamedStruct id -> layouts.Unions.Contains id.Id | _ -> false) ->
             fail pos $"`{i.Name.Text}` cannot be automatic here, because nothing records which field of a union has a value"
+        | Automatic when (match target with NamedStruct id -> layouts.IsBits id.Id && i.Name.Text <> "Display" | _ -> false) ->
+            // The others use the integer, so the fields do not matter.
+            if i.Name.Text = "Comparable" then
+                fail pos "`Comparable` cannot be automatic for a `bits` type, because the order of its bits rarely means anything. Add a block with its functions"
         | Automatic ->
             let isMissing (f: FieldLayout, value: Expr option) =
                 not (i.Name.Text = "Default" && value.IsSome) && not (this.Meets bound (withoutConst f.Type))
@@ -2406,7 +2420,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                     if not (this.Meets bound t) then
                         if boundName bound = "core_AtomicValue" then
-                            fail typeUse.Pos $"an `Atomic` can hold an integer, a bool, or a pointer, but not {typeName t}"
+                            fail typeUse.Pos $"an `Atomic` can hold an integer, a bool, a `bits` type, or a pointer, but not {typeName t}"
 
                         let owner, reason =
                             match typeUse.Alias with
@@ -2961,8 +2975,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         match value.Type with
         | SliceOf _ -> take value.Type
-        | ArrayOf _ when (misalignment value).IsSome ->
-            fail pos $"no slice can refer to this field: {(misalignment value).Value}"
+        | ArrayOf _ when (noAddress value).IsSome ->
+            fail pos $"no slice can refer to this field: {(noAddress value).Value}"
         | ArrayOf(t, _) when isPlace value -> 
             match t with
             | Const t -> take (SliceOf(t, true))
@@ -3090,6 +3104,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | Negate, IntegerType _ -> fail pos $"{typeName value.Type} has no negative values, so `-` does not apply to it"
             | Not, BoolType -> typed (NotValue value) BoolType pos
             | BitNot, IntegerType _ -> typed (BitNotValue value) value.Type pos
+            | BitNot, NamedStruct id when layouts.IsBits id.Id ->
+                let number = this.FlagsOf pos "~" value
+                typed (SameBits(typed (BitNotValue number) number.Type pos)) value.Type pos
             | (Deref | UnaryOp.AddressOf), _ -> failwith "handled above"
             | Not, _ -> fail pos $"`!` needs a bool, but this is {typeName value.Type}"
             | BitNot, _ -> fail pos $"`~` needs an integer, but this is {typeName value.Type}"
@@ -3269,13 +3286,67 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _, IntegerType _
             | (Add | Sub | Mul | Div | Rem), FloatingType _ ->
                 typed (Arithmetic(op, left, right, overflow scope op, not scope.Unchecked)) left.Type pos
+            | (BitAnd | BitOr | BitXor), NamedStruct id when layouts.IsBits id.Id ->
+                let a, b = this.FlagsOf pos (operatorText op) left, this.FlagsOf pos (operatorText op) right
+                typed (SameBits(typed (Arithmetic(op, a, b, Wraps, false)) a.Type pos)) left.Type pos
             | _, t -> fail pos $"`{operatorText op}` does not apply to {typeName t}"
 
-    /// The number of a variant, if the enum declares numbers. Any other value stays as it is.
+    /// The number of a variant, if the enum declares numbers, or the integer of a `bits` type. Any other value stays as it is.
     member private _.NumberOf(value: TypedExpr) =
-        match layouts.Numbers value.Type with
-        | Some(t, _) -> typed (VariantNumber(asPlace value)) (IntegerType t) value.Pos
-        | None -> value
+        match layouts.Numbers value.Type, layouts.Bits value.Type with
+        | Some(t, _), _ -> typed (VariantNumber(asPlace value)) (IntegerType t) value.Pos
+        | _, Some bits -> typed (SameBits value) (IntegerType bits.Integer) value.Pos
+        | _ -> value
+
+    /// The integer of a `bits` type, for an operator that needs a type with only flags.
+    member private this.FlagsOf pos operator (value: TypedExpr) =
+        let number = this.NumberOf value
+
+        match value.Type with
+        | NamedStruct id ->
+            match layouts.Struct id |> List.tryFind (fun f -> withoutConst f.Type <> BoolType) with
+            | Some f ->
+                fail pos $"`{operator}` does not apply to `{id.Name}`, because `{f.Name}` is {typeName f.Type} and not a bool. Use the integer, as in `{typeName number.Type}(x)`"
+            | None -> number
+        | _ -> number
+
+    /// `T(x)` for a `bits` type, where `x` must fit in the integer for every value of its type.
+    member private this.ConvertToBits scope pos target arg =
+        let integer = IntegerType (layouts.Bits target).Value.Integer
+        let value = this.Infer scope (literalType arg |> Option.filter ((=) i32Type) |> Option.map (fun _ -> integer)) arg
+
+        match value.Type, (this.NumberOf value).Type with
+        | NeverType, _ -> convert value target
+        | IntegerType _ as from, _ when convertsTo from integer -> typed (SameBits(convert value integer)) target pos
+        | IntegerType _ as from, _ ->
+            fail pos $"{typeName from} might not fit in {typeName integer}. Write `x as! {typeName target}` to stop the program if it does not"
+        | from, (IntegerType _ as number) -> fail pos $"{typeName from} cannot be converted to {typeName target}. Convert its integer, as in `{typeName target}({typeName number}(x))`"
+        | from, _ -> fail pos $"{typeName from} cannot be converted to {typeName target}"
+
+    /// Checks a new value for a field of a `bits` type. The bits that do not fit in unchecked code are dropped later.
+    member private this.IntoField (scope: Scope) (id: TypeId) i (e: Expr) (value: TypedExpr) =
+        let t = withoutConst (List.item i (layouts.Struct id)).Type
+        let _, count = List.item i (layouts.Bits(NamedStruct id)).Value.Positions
+        let low, high = numbersInField layouts t count
+
+        let rec isLiteral (e: Expr) =
+            match e.Kind with
+            | Int _ | Unary(Negate, { Kind = Int _ }) -> true
+            | Tuple [ inner ] -> isLiteral inner
+            | _ -> false
+
+        let needsCheck =
+            match t, layouts.Bits t with
+            | IntegerType t, _ -> minValue t < low || maxValue t > high
+            | _, Some inner -> maxValue inner.Integer > high
+            | _ -> false
+
+        match value.Kind with
+        | IntValue n when isLiteral e ->
+            if n < low || n > high then fail value.Pos $"""{n} does not fit in {quantity count "bit"}"""
+            value
+        | _ when needsCheck && not scope.Unchecked -> typed (IntoField(value, id, i)) value.Type value.Pos
+        | _ -> value
 
     member private this.Cast scope pos value target isChecked =
         let target = withoutConst (this.ResolveIn scope target)
@@ -3296,6 +3367,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 Some(Fits(read, target)), typed (CheckedCast(read, false)) target pos, "the value is not a valid character"
             | IntegerType _, NamedEnum _ when (layouts.Numbers target).IsSome ->
                 Some(Fits(read, target)), typed (CheckedCast(read, false)) target pos, $"{typeName target} has no variant with this number"
+            | IntegerType _, NamedStruct id when layouts.IsBits id.Id ->
+                let integer = IntegerType (layouts.Bits target).Value.Integer
+                let number = typed (CheckedCast(read, false)) integer pos
+                Some(Fits(read, integer)), typed (SameBits number) target pos, $"the value does not fit in {typeName integer}"
+            | NamedStruct a, NamedStruct b when layouts.IsBits a.Id && layouts.IsBits b.Id && a <> b ->
+                fail pos $"{typeName value.Type} cannot be cast to {typeName target}. Cast its integer, as in `{typeName (this.NumberOf value).Type}(x) as {typeName target}`"
             | JoinOf types, _ when membersOf target |> List.forall (fun t -> List.contains t types) ->
                 Some(HoldsType(read, target)), typed (FromJoin read) target pos, $"the value does not hold a {typeName target}"
             | DynOf(bound, isFixed), PointerTo(t, isConst) ->
@@ -3464,6 +3541,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let scope = bindings |> List.fold (fun scope (v, _) -> bind scope v) scope
         { Test = test; Bindings = bindings; Apart = places; Guard = None; Body = unitAt pattern.Pos }, scope, shape
 
+    /// Reports a number in a pattern that the field of a `bits` type never holds.
+    member private _.CheckHolds (subject: TypedExpr) pos (n: bigint) =
+        match bitsOf layouts subject with
+        | Some(_, _, _, count) ->
+            let low, high = numbersInField layouts subject.Type count
+            if n < low || n > high then fail pos $"""{n} does not fit in {quantity count "bit"}, so this never matches"""
+        | None -> ()
+
     /// A pattern that is the name of a constant in another module.
     member private this.ConstantPattern (subject: TypedExpr) t (name: Name) =
         let g = globals[name.Text]
@@ -3474,7 +3559,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match t with
             | IntegerType _ ->
                 match evaluator.Value.Number(instances.Expr value) with
-                | Ok n -> Coverage.Numbers(n, n)
+                | Ok n ->
+                    this.CheckHolds subject name.Pos n
+                    Coverage.Numbers(n, n)
                 | Error _ -> raise AlreadyReported
             | StringType | FloatingType _ -> Coverage.Literal name.Text
             | _ -> fail name.Pos $"a constant can be a pattern only for a number or a string, but this is {typeName t}"
@@ -3622,6 +3709,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 None, (if name.Text = "_" then [] else [ v, subject ]), Coverage.Anything
             | LiteralPattern e, _ ->
                 let value, shape = literal e
+                (match value.Kind with IntValue n -> this.CheckHolds subject e.Pos n | _ -> ())
                 Some(compare Equal value), [], shape
             | RangePattern(first, last, inclusive), _ ->
                 let low, lowShape = literal first
@@ -3631,6 +3719,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | Coverage.Built(Coverage.Numbers(a, _), _), Coverage.Built(Coverage.Numbers(b, _), _) ->
                     let b = if inclusive then b else b - 1I
                     if b < a then fail pos "this range is empty, so it never matches"
+                    this.CheckHolds subject first.Pos a
+                    this.CheckHolds subject last.Pos b
                     let isBelow = compare (if inclusive then LessEqual else Less) high
                     let test = typed (ShortCircuit(true, compare GreaterEqual low, isBelow)) BoolType pos
                     Some test, [], Coverage.Built(Coverage.Numbers(a, b), [])
@@ -3824,21 +3914,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// `isStart` tells whether the struct value is an argument or a starting value, so that its fields can use temporary
     /// storage as well.
     member private this.FieldValues scope isStart pos checkField owner (layout: FieldLayout list) (defaults: Expr option list) typeNames fields =
-        let written =
-            fields
-            |> List.map (fun (name: Name, value) ->
-                match layout |> List.tryFindIndex (fun f -> f.Name = name.Text) with
-                | None -> fail name.Pos $"`{owner}` has no field `{name.Text}`"
-                | Some i ->
-                    checkField i name
-                    i, name, defaultArg value { Kind = Name name.Text; Pos = name.Pos })
+        let values =
+            this.WrittenValues checkField owner layout fields (fun i value ->
+                (if isStart then this.ExpectStart else this.Expect) scope layout[i].Type value)
 
-        for _, group in written |> List.groupBy (fun (i, _, _) -> i) do
-            if group.Length > 1 then
-                let _, name, _ = group[1]
-                fail name.Pos $"the field `{name.Text}` has two values"
-
-        let values = written |> List.map (fun (i, _, value) -> i, (if isStart then this.ExpectStart else this.Expect) scope layout[i].Type value)
         let isWritten i = values |> List.exists (fun (j, _) -> i = j)
 
         let rest =
@@ -3854,6 +3933,24 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         values @ (rest |> List.map (fun (i, (f, value)) -> 
             i, withTypeNames typeNames None (fun () -> this.Expect (emptyScope ()) f.Type value.Value)))
+
+    /// The values of the fields that are written, in this order. `check` gets the number of the field.
+    member private _.WrittenValues checkField owner (layout: FieldLayout list) (fields: (Name * Expr option) list) check : (int * TypedExpr) list =
+        let written =
+            fields
+            |> List.map (fun (name: Name, value) ->
+                match layout |> List.tryFindIndex (fun f -> f.Name = name.Text) with
+                | None -> fail name.Pos $"`{owner}` has no field `{name.Text}`"
+                | Some i ->
+                    checkField i name
+                    i, name, defaultArg value { Kind = Name name.Text; Pos = name.Pos })
+
+        for _, group in written |> List.groupBy (fun (i, _, _) -> i) do
+            if group.Length > 1 then
+                let _, name, _ = group[1]
+                fail name.Pos $"the field `{name.Text}` has two values"
+
+        written |> List.map (fun (i, _, value) -> i, check i value)
 
     /// The types of the fields that a struct value writes, with their values.
     member private _.FieldPairs (layout: FieldLayout list) (fields: (Name * Expr option) list) : (Type * Expr) list =
@@ -3912,6 +4009,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     useField name.Pos id None i layout[i].Type
                     this.CheckField id i name
 
+                if layouts.IsBits id.Id then
+                    // A field that is left out has only bits that are 0.
+                    let check i value = this.Expect scope layout[i].Type value |> this.IntoField scope id i value
+                    typed (Build(this.WrittenValues checkField id.Name layout fields check)) (NamedStruct id) pos
+                else
+
                 let values = this.FieldValues scope isStart pos checkField id.Name layout fieldDefaults[id.Id, 0] (this.TypeNamesOf id) fields
                 typed (Build values) (NamedStruct id) pos
             | Some(NamedEnum id), _ -> fail pos $"`{id.Name}` is an enum, so a value needs the name of a variant"
@@ -3945,7 +4048,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.ForEach scope pos label byRef binding sequence body =
         let sequence = this.Infer scope None sequence
         // Without `&`, the loop can use a copy.
-        if byRef then misalignment sequence |> Option.iter (fun reason -> fail sequence.Pos $"no pointer can refer to an element of this field: {reason}")
+        if byRef then noAddress sequence |> Option.iter (fun reason -> fail sequence.Pos $"no pointer can refer to an element of this field: {reason}")
 
         let element, isConst, whole =
             match sequence.Type with
@@ -4543,7 +4646,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// `value[index]` for a type that implements one of the interfaces for it.
     member private this.Indexed scope expected pos (value: TypedExpr) (index: Expr) =
-        misalignment value |> Option.iter (fun reason -> fail pos $"`[]` needs a pointer to this field: {reason}")
+        noAddress value |> Option.iter (fun reason -> fail pos $"`[]` needs a pointer to this field: {reason}")
         let canChange = isPlace value && (obstacle value).IsNone
         let candidates name function' = this.CandidatesOf interfaces[name] value.Type function'
 
@@ -4581,7 +4684,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | [] -> None
         | _ when not (isPlace target) -> fail pos "this value has no variable, so changing it would have no effect"
         | _ when (obstacle target).IsSome -> fail pos (obstacle target).Value
-        | _ when (misalignment target).IsSome -> fail pos $"`[]` needs a pointer to this field: {(misalignment target).Value}"
+        | _ when (noAddress target).IsSome -> fail pos $"`[]` needs a pointer to this field: {(noAddress target).Value}"
         | _ when (this.CandidatesOf interfaces["Index"] target.Type "index").IsEmpty -> Some(set [ index; value ])
         | _ ->
             let isStored = succeeds (fun () -> set [ index; value ] |> ignore; true)
@@ -4634,6 +4737,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Name name when (this.FunctionsIn scope name).IsSome ->
             let candidates = this.NamedCandidates scope callee.Pos name |> useCandidates callee.Pos
             this.CallOverloaded scope expected pos name candidates typeArgs args |> useCalled callee.Pos
+        | Name _ | SelfTypeValue | Access _ when (this.TypeNamed scope callee |> Option.bind layouts.Bits).IsSome ->
+            let target = (this.TypeNamed scope callee).Value
+            this.ConvertToBits scope pos target (one (typeName target))
         | Name "default" ->
             if not args.IsEmpty then fail pos $"`default` takes no arguments, but this call has {args.Length}"
 
@@ -4821,8 +4927,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 match methods |> List.collect (fun (f, receiver) -> this.TryAdapt receiver f) with
                 | [] when (match receiver.Type with DynOf(_, true) -> true | _ -> false) ->
                     fail pos $"`{name.Text}` can change its value, but this is behind a {typeName receiver.Type}"
-                | [] when methods |> List.exists (fun (_, receiver) -> (misalignment receiver).IsSome) ->
-                    let reason = methods |> List.pick (fun (_, receiver) -> misalignment receiver)
+                | [] when methods |> List.exists (fun (_, receiver) -> (noAddress receiver).IsSome) ->
+                    let reason = methods |> List.pick (fun (_, receiver) -> noAddress receiver)
                     fail pos $"`{name.Text}` needs a pointer to this field: {reason}"
                 | [] when not (isPlace receiver) ->
                     fail pos $"`{name.Text}` can change its value, but this one has no variable. Store it with `var` first"
@@ -4858,7 +4964,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | PointerTo(_, false) when isFixed -> []
             | _ -> [ { f with Given = [ receiver ] } ]
         | target, PointerTo(self, isConst) when Some self = f.Info.Owner ->
-            if (misalignment receiver).IsSome then []
+            if (noAddress receiver).IsSome then []
             elif isConst then [ { f with Given = [ convert (addressOf (asPlace receiver)) (PointerTo(target, true)) ] } ]
             elif isPlace receiver && (obstacle receiver).IsNone then [ { f with Given = [ addressOf receiver ] } ]
             else []
@@ -5481,15 +5587,22 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             match obstacle place, op with
             | Some reason, _ -> fail target.Pos reason
-            | None, None -> Store(place, this.Expect scope place.Type value)
+            | None, None -> this.StoreIn scope place value
             | None, Some op when isSimplePlace place ->
-                Store(place, this.Expect scope place.Type { Kind = Binary(op, target, value); Pos = target.Pos })
+                this.StoreIn scope place { Kind = Binary(op, target, value); Pos = target.Pos }
             | None, Some op ->
                 let declared, inner, target = this.FindOnce scope target
-                let changed = this.Expect inner place.Type { Kind = Binary(op, target, value); Pos = target.Pos }
-                let store = Store(this.Infer inner None target, changed)
+                let store = this.StoreIn inner (this.Infer inner None target) { Kind = Binary(op, target, value); Pos = target.Pos }
                 Evaluate(typed (Sequence(declared @ [ store ], unitAt target.Pos)) UnitType target.Pos)
         | _ -> fail target.Pos "this cannot be assigned to"
+
+    /// The assignment of a value to a place, which can be a field of a `bits` type.
+    member private this.StoreIn scope (place: TypedExpr) (value: Expr) =
+        let changed = this.Expect scope place.Type value
+
+        match fieldOfBits layouts place with
+        | Some(_, id, i) -> Store(place, this.IntoField scope id i value changed)
+        | None -> Store(place, changed)
 
     /// Computes what a place depends on, for an assignment that both reads and changes it. The result is the same place,
     /// written with the variables that hold this.
@@ -5504,11 +5617,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         if not (isPlace place) then
             let declare, inner, name = keep scope target place
             [ declare ], inner, name
-        elif (misalignment place).IsNone then
+        elif (noAddress place).IsNone then
             let declare, inner, name = keep scope target (addressOf place)
             [ declare ], inner, { target with Kind = Unary(Deref, name) }
         else
-            // No pointer can refer to a field of a packed struct, but one can refer to the struct.
+            // No pointer can refer to a field of a packed struct or a `bits` type, but one can refer to the whole value.
             match target.Kind with
             | Access(whole, field) ->
                 let declared, inner, whole = this.FindOnce scope whole
@@ -6172,6 +6285,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Enum(name, typeParams, numbers, variants) ->
             let id = declareType name typeParams (fun id -> EnumDeclaration(id, typeParams, variants))
             numbers |> Option.iter (fun t -> numberTypes[id] <- t)
+        | Bits(name, integer, fields) ->
+            if fields.IsEmpty then fail name.Pos "a `bits` type needs at least one field"
+            let list, positions = List.unzip fields
+            let id = declareType name [] (fun id -> StructDeclaration(id, [], list))
+            layouts.DeclareBits id
+            bitsDeclarations[id] <- (integer, positions)
+            // C sees the integer.
+            cStructs.Add id |> ignore
         | Global(isVar, binding, t, start) ->
             let declare (name: Name) isVar whole binding =
                 if globals.ContainsKey name.Text then fail name.Pos $"`{name.Text}` is already declared"
@@ -6352,9 +6473,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             for i in embedded[id.Id] do
                 match withoutConst layout[i].Type with
-                | NamedStruct _ -> ()
+                | NamedStruct inner when not (layouts.IsBits inner.Id) -> ()
                 | t -> fail list[i].Name.Pos $"only a struct can be embedded, but this is {typeName t}"
 
+            if layouts.IsBits id.Id then this.MakeBits id list layout
             layouts.SetStruct(id.Id, parameters id, layout)
         | EnumDeclaration(id, _, variants) ->
             for name, group in variants |> List.map _.Name |> List.groupBy _.Text do
@@ -6422,6 +6544,93 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match variants |> List.tryPick _.Number with
             | Some e -> fail e.Pos $"the numbers of variants need a type, as in `enum {id.Name}: u8`"
             | None -> ()
+
+    /// Finds the integer of a `bits` type and the positions of its fields.
+    member private this.MakeBits (id: TypeId) (list: Field list) (layout: FieldLayout list) =
+        let written, positions = bitsDeclarations[id.Id]
+
+        let integer =
+            match this.Resolve written with
+            | IntegerType(U8 | U16 | U32 | U64 as t) -> t
+            | t -> fail written.Pos $"a `bits` type needs u8, u16, u32, or u64, but this is {typeName t}"
+
+        /// The first and the last bit of a position.
+        let ends (e: Expr) =
+            let value = this.Outside(fun () -> withTypeNames Map.empty None (fun () -> this.Infer (emptyScope ()) None e))
+
+            match value.Type with
+            | IntegerType _ ->
+                let n = this.NumberIn "position" e value
+                n, n
+            | NamedStruct { Name = "Range"; Args = [ t ] } ->
+                let part i = typed (Part(value, i)) t e.Pos
+                let first, last = this.NumberIn "position" e (part 0), this.NumberIn "position" e (part 1)
+                let isInclusive = typed (Part(value, 2)) BoolType e.Pos
+
+                match evaluator.Value.Condition(instances.Expr isInclusive) with
+                | Ok true -> first, last
+                | _ -> first, last - 1I
+            | NeverType -> raise AlreadyReported
+            | t -> fail e.Pos $"a position is an integer or a range of integers, but this is {typeName t}"
+
+        let taken = Dictionary<bigint, string>()
+
+        let position (f: Field) (field: FieldLayout) (e: Expr) =
+            let first, last = ends e
+            if last < first then fail e.Pos "this range contains no bits"
+
+            match [ first; last ] |> List.tryFind (fun bit -> bit < 0I || bit >= bigint (bits integer)) with
+            | Some bit -> fail e.Pos $"{intName integer} has the bits 0 to {bits integer - 1}, but not {bit}"
+            | None -> ()
+
+            for bit in first..last do
+                match taken.TryGetValue bit with
+                | true, other -> fail e.Pos $"bit {bit} already belongs to `{other}`"
+                | _ -> taken[bit] <- f.Name.Text
+
+            let count = int (last - first) + 1
+            this.CheckBitsField f (withoutConst field.Type) count
+            int first, count
+
+        layouts.SetBits(id.Id, { Integer = integer; Positions = List.map3 position list layout positions })
+
+    /// Reports a field of a `bits` type whose type does not fit its number of bits.
+    member private _.CheckBitsField (f: Field) t count =
+        let have = quantity count "bit"
+        let name = $"`{f.Name.Text}`"
+
+        let checkInteger t =
+            if count > bits t then fail f.Type.Pos $"{intName t} has only {bits t} bits, but {name} has {count}"
+            if isSigned t && count < 2 then fail f.Type.Pos $"a signed field needs at least 2 bits, but {name} has 1"
+
+        match t, layouts.Numbers t, layouts.Bits t with
+        | BoolType, _, _ -> if count <> 1 then fail f.Type.Pos $"a bool has exactly 1 bit, but {name} has {count}"
+        | IntegerType t, _, _ -> checkInteger t
+        | NamedEnum id, Some(number, values), _ ->
+            checkInteger number
+            let low, high = numbersIn (isSigned number) count
+            let advice = $"Use {intName number} for the field, and cast it to {typeName t}"
+
+            match List.zip (layouts.Enum id) values |> List.tryFind (fun (_, n) -> n < low || n > high) with
+            | Some(v, n) -> fail f.Type.Pos $"{name} has {have}, which cannot hold the number {n} of `{id.Name}.{v.Name}`. {advice}"
+            | None -> ()
+
+            if bigint values.Length <> high - low + 1I then
+                let known = HashSet values
+                let missing = Seq.initInfinite (fun i -> low + bigint i) |> Seq.find (known.Contains >> not)
+                fail f.Type.Pos $"{name} can hold the number {missing}, but {typeName t} has no variant with this number. {advice}"
+        | NamedEnum _, None, _ when (match t with Optional _ | Outcome _ -> false | _ -> true) ->
+            fail f.Type.Pos $"{typeName t} has no numbers. Declare them with a type, as in `enum {typeName t}: u8`"
+        | _, _, Some inner ->
+            let needed = inner.Positions |> List.map (fun (first, count) -> first + count) |> List.max
+
+            if count > bits inner.Integer then
+                fail f.Type.Pos $"{typeName t} has only {bits inner.Integer} bits, but {name} has {count}"
+
+            if count < needed then
+                fail f.Type.Pos $"""{typeName t} needs {quantity needed "bit"}, but {name} has {count}"""
+        | _ ->
+            fail f.Type.Pos $"a field of a `bits` type is a bool, an integer, an enum with numbers, or another `bits` type, but this is {typeName t}"
 
     /// The fields of embedded structs must not have the same name as another field.
     member private _.CheckEmbedding(id: TypeId) =
@@ -6562,6 +6771,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     // The compiler writes functions that use the ones of the fields.
                     let types =
                         match this.Target implementation.Block with
+                        // Only `Display` uses the fields of a `bits` type.
+                        | NamedStruct id, _, _ when layouts.IsBits id.Id && i.Name.Text <> "Display" -> []
                         | NamedStruct id, _, _ -> layouts.Struct id |> List.map _.Type
                         | NamedEnum id, _, _ -> layouts.Enum id |> List.collect (fun v -> v.Fields |> List.map _.Type)
                         | _ -> []

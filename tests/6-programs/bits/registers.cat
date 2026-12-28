@@ -1,0 +1,26 @@
+import std.build
+
+// A display that has one more field on some platforms.
+bits Control: u16 {
+    mode: u8 at 0..=2
+    second_page: bool at 4
+    private reserved: u8 at 5..=8
+}
+
+bits Flags: u32 { audio: bool at 4, video: bool at 5, private hidden: bool at 6 }
+
+@only(if: build.WINDOWS)
+bits Platform: u8 { is_windows: bool at 0 }
+@only(if: !build.WINDOWS)
+bits Platform: u32 { is_windows: bool at 0 }
+
+implement Display for Control
+implement Equal for Flags
+
+implement Control {
+    fn with_reserved(self, n: u8) -> Self {
+        var copy = self
+        copy.reserved = n
+        copy
+    }
+}

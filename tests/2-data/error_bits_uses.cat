@@ -1,0 +1,68 @@
+import std.{print}
+
+enum Four: u8 { A, B, C, D }
+bits Control: u16 { mode: u8 at 0..=2, offset: i8 at 3..=5, page: bool at 6, ready: const bool at 7, four: Four at 8..10 }
+bits Flags: u8 { a: bool at 0, b: bool at 1 }
+bits Other: u8 { a: bool at 0 }
+
+implement Control {
+    fn clear(self: *Self) { self.mode = 0 }
+}
+implement Flags {
+    fn count(self: *const Self) -> i32 { if self.a { 1 } else { 0 } }
+}
+bits Holder: u8 { flags: Flags at 0..=1 }
+
+fn main() {
+    var c = Control { mode: 3 }
+    c.mode = 9                           // error: 9 does not fit in 3 bits
+    c.mode = (8)                         // error: 8 does not fit in 3 bits
+    c.mode = -1                          // error: -1
+    c.offset = 4                         // error: 4 does not fit in 3 bits
+    c.offset = -5                        // error: -5 does not fit in 3 bits
+    unchecked { c.mode = 9 }             // error: 9 does not fit in 3 bits
+    _ = Control { mode: 8 }              // error: 8 does not fit in 3 bits
+    _ = Control { mode: 1, mode: 2 }     // error: mode
+    _ = Control { missing: 1 }           // error: missing
+    c.mode = true                        // error: expected u8, but this is bool
+    c.ready = true                       // error: const
+    c.four = 1                           // error: expected Four
+
+    let p = &c.mode                      // error: no pointer can refer to this field: it is in the bits of `Control`, and an address refers to a whole byte. Copy it to a variable first
+    let whole = &c
+    let q = &whole.page                  // error: it is in the bits of `Control`
+    var h = Holder {}
+    _ = &h.flags.a                       // error: it is in the bits of `Flags`
+    _ = h.flags.count()                  // error: `count` needs a pointer to this field
+    if let Control { mode: &m } = c { _ = m }  // error: no pointer can refer to this field
+
+    match c {
+        case Control { mode: 9 } => {}   // error: 9 does not fit in 3 bits, so this never matches
+        case _ => {}
+    }
+    if let Control { mode: 5..=8 } = c {}  // error: 8 does not fit in 3 bits
+    if let Control { offset: -5..0 } = c {}  // error: -5 does not fit in 3 bits
+    match c {                            // error: mode: 7
+        case Control { mode: 0..7 } => {}
+    }
+
+    let n: u16 = c                       // error: expected u16, but this is Control
+    let d: Control = 1                   // error: expected Control, but this is i32
+    _ = u8(c)                            // error: u16 might not fit in u8
+    _ = Control(70000)                   // error: 70000
+    _ = Control(-1)                      // error: -1
+    let large = 5
+    _ = Control(large)                   // error: i32 might not fit in u16. Write `x as! Control` to stop the program if it does not
+    _ = Control(true)                    // error: bool cannot be converted to Control
+    _ = Control(Flags {})                // error: Flags cannot be converted to Control. Convert its integer, as in `Control(u8(x))`
+    _ = Flags {} as Control              // error: Flags cannot be cast to Control. Cast its integer, as in `u8(x) as Control`
+    _ = Control(1, 2)                    // error: Control
+    _ = u8.wrap(c)                       // error: Control
+
+    _ = c | c                            // error: `|` does not apply to `Control`, because `mode` is u8 and not a bool
+    _ = ~c                               // error: `~` does not apply to `Control`, because `mode` is u8 and not a bool
+    _ = Flags {} | Other {}              // error: Other
+    _ = Flags {} + Flags {}              // error: `+` does not apply to Flags
+    _ = Flags {} << 1                    // error: Flags
+    _ = Flags {} == Flags {}             // error: Equal
+}

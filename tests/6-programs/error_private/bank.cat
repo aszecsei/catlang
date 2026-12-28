@@ -5,3 +5,4 @@ implement Account {
     fn deposit(self: *Self, n: i32) { self.balance += n; self.audit() }
     private fn audit(self) {}
 }
+bits Lock: u8 { is_open: bool at 0, private code: u8 at 1..=3 }

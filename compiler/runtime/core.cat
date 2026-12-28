@@ -454,6 +454,13 @@ fn core_display_unsigned(value: u64, out: dyn Writer) {
     var buffer: [72]u8 = uninit
     out.write(core_text_unsigned(value, 10, &buffer[0]))
 }
+// The bits of a `bits` type that belong to no field. The compiler calls this after the last field.
+fn core_display_unnamed(value: u64, out: dyn Writer) {
+    if value == 0 { return }
+    var buffer: [72]u8 = uninit
+    out.write(", _: 0x")
+    out.write(core_text_unsigned(value, 16, &buffer[0]))
+}
 fn core_display_f32(value: f32, out: dyn Writer) {
     var buffer: [72]u8 = uninit
     out.write(core_text_f32(value, &buffer[0]))

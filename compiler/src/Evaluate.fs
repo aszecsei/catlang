@@ -156,6 +156,7 @@ type Evaluator(source: Source, maxSteps: int64) =
         | Const t -> uninitialized t
         | ArrayOf(t, length) -> Parts(Array.init length (fun _ -> Cell(uninitialized t)))
         | TupleOf types -> cells types
+        | NamedStruct id when source.Layouts.IsBits id.Id -> NotSet
         | NamedStruct id -> cells (source.Layouts.Struct id |> List.map _.Type)
         | UnitType -> UnitResult
         | _ -> NotSet
@@ -169,6 +170,29 @@ type Evaluator(source: Source, maxSteps: int64) =
         match value with
         | IntegerResult n -> n
         | _ -> failwith "this value is not an integer"
+
+    /// The value of a field of a `bits` type, from the integer that contains it.
+    let fromBits t first count (whole: bigint) =
+        let all = bigint.Pow(2I, count)
+        let low = (whole >>> first) &&& (all - 1I)
+        let number = if low > snd (numbersInField source.Layouts t count) then low - all else low
+
+        match withoutConst t, source.Layouts.Numbers t with
+        | BoolType, _ -> BoolResult(not number.IsZero)
+        | _, Some(_, numbers) -> VariantResult(List.findIndex ((=) number) numbers, [||])
+        | _ -> IntegerResult number
+
+    /// The integer after a field got a new value. The bits that do not fit are dropped.
+    let intoBits t first count value (whole: bigint) =
+        let number =
+            match value, source.Layouts.Numbers t with
+            | IntegerResult n, _ -> n
+            | BoolResult b, _ -> if b then 1I else 0I
+            | VariantResult(i, _), Some(_, numbers) -> numbers[i]
+            | _ -> failwith "a field of a `bits` type holds a number"
+
+        let mask = (bigint.Pow(2I, count) - 1I) <<< first
+        (whole - (whole &&& mask)) ||| ((number <<< first) &&& mask)
 
     let inOrder (parts: (int * TypedExpr) list) (values: Value list) =
         let cells = Array.create<Cell> parts.Length null
@@ -248,6 +272,13 @@ type Evaluator(source: Source, maxSteps: int64) =
             | _ when v.Type = NeverType -> impossible e.Pos ""
             | _ -> impossible e.Pos $"it uses the local variable `{v.Name}`"
         | Part({ Type = NamedStruct id }, _) when source.Layouts.Unions.Contains id.Id -> impossible e.Pos "it uses a field of an `extern union`"
+        | Part({ Type = NamedStruct id }, _) when source.Layouts.IsBits id.Id ->
+            let whole, _, first, count = (bitsOf source.Layouts e).Value
+            let cell = this.Place whole
+
+            match cell.Value with
+            | IntegerResult n when leaving.IsStaying -> Cell(fromBits e.Type first count n, Owner = cell.Owner)
+            | _ -> Cell(NotSet, Owner = cell.Owner)
         | Part(inner, index) ->
             let whole = this.Place inner
             if leaving.IsStaying then (cellsOf whole.Value)[index] else nowhere
@@ -304,6 +335,18 @@ type Evaluator(source: Source, maxSteps: int64) =
                 variables[v.Id] <- Cell value
                 UnitResult)
             |> ignore
+        | Store(target, value) when (bitsOf source.Layouts target).IsSome ->
+            let whole, _, first, count = (bitsOf source.Layouts target).Value
+            let cell = this.Contents whole
+
+            if leaving.IsStaying then
+                this.Then value (fun value ->
+                    match cell.Value with
+                    | IntegerResult n -> cell.Value <- IntegerResult(intoBits target.Type first count value n)
+                    | _ -> impossible target.Pos "it changes a part of memory that has no defined value"
+
+                    UnitResult)
+                |> ignore
         | Store(target, value) ->
             let cell = this.Contents target
 
@@ -451,6 +494,15 @@ type Evaluator(source: Source, maxSteps: int64) =
                 let cells = source.Layouts.Struct id |> List.map (fun _ -> Cell NotSet) |> List.toArray
                 cells[fst parts.Head] <- Cell values.Head
                 Parts cells)
+        | Build parts when (source.Layouts.Bits e.Type).IsSome ->
+            let positions = (source.Layouts.Bits e.Type).Value.Positions
+
+            this.All (List.map snd parts) (fun values ->
+                (0I, parts, values)
+                |||> List.fold2 (fun whole (i, part) value ->
+                    let first, count = positions[i]
+                    intoBits part.Type first count value whole)
+                |> IntegerResult)
         | CStringValue text ->
             let bytes = System.Text.Encoding.UTF8.GetBytes text
             PointerResult(Cell(IntegerResult(if bytes.Length = 0 then 0I else bigint (int bytes[0])), CText = text))
@@ -530,6 +582,17 @@ type Evaluator(source: Source, maxSteps: int64) =
         | CastAddress _ | PointsTo _ | Offset _ | SliceFrom _ -> impossible e.Pos "it works with an address"
         | SizeOf t -> IntegerResult(bigint (fst (sizeAndAlignment source.Layouts t)))
         | AlignmentOf t -> IntegerResult(bigint (max 1L (snd (sizeAndAlignment source.Layouts t))))
+        | SameBits value -> this.Eval value
+        | IntoField(value, id, i) ->
+            this.Then value (fun value ->
+                let _, count = (source.Layouts.Bits(NamedStruct id)).Value.Positions[i]
+                let low, high = numbersInField source.Layouts e.Type count
+                let number = numberOf value
+
+                if number < low || number > high then
+                    impossible e.Pos $"a value does not fit in the bits of `{(List.item i (source.Layouts.Struct id)).Name}`"
+
+                value)
         | Wrap value ->
             this.Then value (fun value ->
                 match value, e.Type with

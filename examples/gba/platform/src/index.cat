@@ -37,8 +37,15 @@ fn header(title: string, code: string) -> [32]u8 {
 /// Mixes a color. Each part is between 0 and 31.
 fn color(red: i32, green: i32, blue: i32) -> u16 { (red | green << 5 | blue << 10) as! u16 }
 
+private bits DisplayControl: u16 {
+    /// In mode 3, every point of the screen has its own color.
+    mode: u8 at 0..=2
+    /// The only background in mode 3.
+    background_2: bool at 10
+}
+
 /// Turns the screen on. Every point of it has its own color.
-fn start() { write_volatile(register(0x000), 0x0403) }
+fn start() { write_volatile(register(0x000), u16(DisplayControl { mode: 3, background_2: true })) }
 
 /// Fills a rectangle. The parts outside of the screen are left out.
 fn fill(x: i32, y: i32, width: i32, height: i32, color: u16) {

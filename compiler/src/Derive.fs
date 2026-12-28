@@ -32,9 +32,12 @@ let private follow (pointer: TypedExpr) =
     | PointerTo(t, _) -> at (Follow pointer) t
     | _ -> pointer
 
-/// The address of a value, which gets temporary storage if it has none of its own, or if a packed struct contains it.
+/// The address of a value, which gets temporary storage if it has none of its own, or if it is in a packed struct or a `bits` type.
 let private addressOf core (e: TypedExpr) =
-    pointerTo (if isPlace e && (misalignedIn core.Layouts e).IsNone then e else at (Temporary e) e.Type)
+    pointerTo (if isPlace e && (withoutAddress core.Layouts e).IsNone then e else at (Temporary e) e.Type)
+
+/// A value of a `bits` type as its integer.
+let private integerOf core (e: TypedExpr) = core.Layouts.Bits e.Type |> Option.map (fun bits -> at (SameBits e) (IntegerType bits.Integer))
 
 let private sequence statements value = at (Sequence(statements, value)) value.Type
 let private choose condition a b = at (Choose(condition, a, b)) (if a.Type = NeverType then b.Type else a.Type)
@@ -92,6 +95,10 @@ let private equal core (a: TypedExpr) (b: TypedExpr) =
     let same (a: TypedExpr, b: TypedExpr) = at (CallFunction(core.Member "Equal" "equal", [ a.Type ], [ addressOf core a; addressOf core b ])) BoolType
     let all pairs = if List.isEmpty pairs then at (BoolValue true) BoolType else pairs |> List.map same |> List.reduce both
 
+    match integerOf core a, integerOf core b with
+    | Some a, Some b -> at (Compare(Equal, a, b)) BoolType
+    | _ ->
+
     match contents core a, contents core b with
     | OfParts a, OfParts b -> all (List.zip (List.map snd a) (List.map snd b))
     | OfElements a, OfElements b -> same (a, b)
@@ -141,6 +148,10 @@ let private hash core (self: TypedExpr) (hasher: TypedExpr) =
 
     let all parts = sequence (List.map hash parts) unit
 
+    match integerOf core place with
+    | Some number -> all [ number ]
+    | None ->
+
     match contents core place with
     | OfParts parts -> all (List.map snd parts)
     | OfElements slice -> all [ slice ]
@@ -171,6 +182,19 @@ let private display core (self: TypedExpr) (out: TypedExpr) =
 
     match contents core place, place.Type with
     | OfParts parts, NamedStruct id when parts.IsEmpty -> sequence [ write (Modules.shortName id.Name + " {}") ] unit
+    | OfParts parts, NamedStruct id when core.Layouts.IsBits id.Id ->
+        let bits = (core.Layouts.Bits place.Type).Value
+        let named = bits.Positions |> List.sumBy (fun (first, count) -> snd (numbersIn false count) <<< first)
+        let unnamed = maxValue bits.Integer - named
+        let u64 = IntegerType U64
+
+        let rest =
+            if unnamed.IsZero then []
+            else
+                let number = at (Convert (integerOf core place).Value) u64
+                [ Evaluate(helper "display_unnamed" [ at (Arithmetic(BitAnd, number, at (IntValue unnamed) u64, Wraps, false)) u64 ]) ]
+
+        sequence (list (Modules.shortName id.Name + " { ") parts "" @ rest @ [ write " }" ]) unit
     | OfParts parts, NamedStruct id -> sequence (list (Modules.shortName id.Name + " { ") parts " }") unit
     | OfParts parts, _ -> sequence (list "(" parts ")") unit
     | OfElements slice, _ -> sequence [ display slice ] unit
@@ -216,6 +240,7 @@ let private defaultOf core t =
     | BoolType -> at (BoolValue false) t
     | StringType -> at (StringValue "") t
     | TupleOf types -> at (Build(types |> List.mapi (fun i t -> i, value (withoutConst t)))) t
+    | NamedStruct id when core.Layouts.IsBits id.Id -> at (Build []) t
     | NamedStruct id -> at (Build(fields id 0 (core.Layouts.Struct id))) t
     | NamedEnum id -> at (BuildVariant(0, fields id 0 (core.Layouts.Enum id).Head.Fields)) t
     | ArrayOf(element, length) ->

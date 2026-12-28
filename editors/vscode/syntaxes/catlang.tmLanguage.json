@@ -106,6 +106,18 @@
           }
         },
         {
+          "comment": "`bits` and `at` are names everywhere else.",
+          "match": "\\b(bits)\\s+([\\p{L}_]\\w*)(?=\\s*:)",
+          "captures": {
+            "1": { "name": "storage.type.catlang" },
+            "2": { "name": "entity.name.type.catlang" }
+          }
+        },
+        {
+          "name": "keyword.other.position.catlang",
+          "match": "(?<=[\\w>)\\]] )at(?=\\s+(?!(?:as|if|else|in|via)\\b)\\w)"
+        },
+        {
           "match": "(@)\\s*([\\p{L}_]\\w*)",
           "captures": {
             "1": { "name": "punctuation.definition.annotation.catlang" },

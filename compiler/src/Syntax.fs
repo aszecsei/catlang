@@ -200,6 +200,8 @@ and Declaration =
     | Struct of Name * TypeParam list * Field list * isOwned: bool
     /// `numbers` is the type after `:`.
     | Enum of Name * TypeParam list * numbers: TypeExpr option * EnumVariant list
+    /// The expression of a field is its position after `at`.
+    | Bits of Name * integer: TypeExpr * (Field * Expr) list
     | TypeAlias of Name * TypeParam list * TypeExpr
     | Interface of Name * TypeParam list * requires: TypeExpr list * Member list
     | Implement of TypeParam list * interfaceName: TypeExpr option * target: TypeExpr * ImplementBody

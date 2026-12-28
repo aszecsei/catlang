@@ -236,12 +236,17 @@ type VariantLayout =
       /// `Sword { sharpness: i32 }`, as opposed to `Bow(i32)`
       HasNames: bool }
 
+/// What a `bits` type says about its integer: the lowest bit and the number of bits of each field.
+type BitsLayout = { Integer: IntType; Positions: (int * int) list }
+
 /// What the declared types contain. `load` is called with the id of a type that is not known yet, and `substitute`
 /// replaces type parameters.
 type Layouts(load: int -> unit, substitute: Map<int, Type> -> Type -> Type) =
     let structs = Dictionary<int, int list * FieldLayout list>()
     let enums = Dictionary<int, int list * VariantLayout list>()
     let numbers = Dictionary<int, IntType * bigint list>()
+    /// The `bits` types, which are structs otherwise. The layout is missing until the fields are known.
+    let bitsTypes = Dictionary<int, BitsLayout option>()
     let structCopies = Dictionary<TypeId, FieldLayout list>()
     let enumCopies = Dictionary<TypeId, VariantLayout list>()
 
@@ -294,6 +299,32 @@ type Layouts(load: int -> unit, substitute: Map<int, Type> -> Type -> Type) =
             | _ -> None
         | _ -> None
 
+    member _.DeclareBits id = bitsTypes[id] <- None
+    member _.SetBits(id, layout: BitsLayout) = bitsTypes[id] <- Some layout
+    member _.IsBits id = bitsTypes.ContainsKey id
+
+    /// The integer of a `bits` type and the positions of its fields.
+    member this.Bits(t: Type) : BitsLayout option =
+        match t with
+        | Const t -> this.Bits t
+        | NamedStruct id when bitsTypes.ContainsKey id.Id ->
+            // This finds the fields, if they are not known yet.
+            this.Struct id |> ignore
+            bitsTypes[id.Id]
+        | _ -> None
+
+/// The smallest and the largest number in some bits.
+let numbersIn isSigned count =
+    if isSigned then -(bigint.Pow(2I, count - 1)), bigint.Pow(2I, count - 1) - 1I
+    else 0I, bigint.Pow(2I, count) - 1I
+
+/// The smallest and the largest number that a field of a `bits` type holds.
+let numbersInField (layouts: Layouts) t count =
+    match withoutConst t with
+    | IntegerType t -> numbersIn (isSigned t) count
+    | NamedEnum _ as t -> numbersIn (layouts.Numbers t |> Option.exists (fst >> isSigned)) count
+    | _ -> numbersIn false count
+
 /// The size and the alignment of a type. The generated C checks that Clang agrees.
 let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
     let roundUp size alignment = (size + alignment - 1L) / alignment * alignment
@@ -338,6 +369,7 @@ let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
     | UnitType | NeverType -> 0L, 0L
     | Const t -> sizeAndAlignment layouts t
     | TupleOf types -> together types
+    | NamedStruct id when layouts.IsBits id.Id -> sizeAndAlignment layouts (IntegerType (layouts.Bits t).Value.Integer)
     | NamedStruct id ->
         let types = layouts.Struct id |> List.map _.Type
 
@@ -473,6 +505,10 @@ and TypedKind =
     | SliceFrom of TypedExpr * TypedExpr
     | SizeOf of Type
     | AlignmentOf of Type
+    /// Converts between a `bits` type and its integer, which have the same bits.
+    | SameBits of TypedExpr
+    /// A new value for a field of a `bits` type, by its number. It stops the program if the value does not fit in the bits.
+    | IntoField of TypedExpr * TypeId * int
     /// `T.wrap(x)`
     | Wrap of TypedExpr
     /// `x as! T`, where `T` can also be an enum with numbers. It stops the program if the value does not fit, unless the code is unchecked.
@@ -623,8 +659,28 @@ let rec isPlace (e: TypedExpr) =
     | Element(inner, _, _) -> isPlace inner
     | _ -> false
 
-/// The packed struct because of which a place can have an address that is not aligned for its type.
-let misalignedIn (layouts: Layouts) (place: TypedExpr) : TypeId option =
+/// The `bits` type that has a place as its field, and the number of the field.
+let rec fieldOfBits (layouts: Layouts) (place: TypedExpr) : (TypedExpr * TypeId * int) option =
+    match place.Kind with
+    | Constant inner -> fieldOfBits layouts inner
+    | Part({ Type = NamedStruct id } as whole, i) when layouts.IsBits id.Id -> Some(whole, id, i)
+    | _ -> None
+
+/// Where a field of a `bits` type is in memory: the outermost value that contains it, its integer, and the lowest bit and
+/// the number of bits in this integer.
+let rec bitsOf (layouts: Layouts) (place: TypedExpr) : (TypedExpr * IntType * int * int) option =
+    fieldOfBits layouts place
+    |> Option.map (fun (whole, _, i) ->
+        let bits = (layouts.Bits whole.Type).Value
+        let first, count = List.item i bits.Positions
+
+        match bitsOf layouts whole with
+        | Some(outer, integer, start, _) -> outer, integer, start + first, count
+        | None -> whole, bits.Integer, first, count)
+
+/// The packed struct or the `bits` type because of which no pointer can refer to a place. In a packed struct, the address
+/// can be one that is not aligned for the type.
+let withoutAddress (layouts: Layouts) (place: TypedExpr) : TypeId option =
     /// The smallest `pack` around the place, and its struct. A pointer or a variable always has an aligned address.
     let rec smallest (e: TypedExpr) =
         match e.Kind with
@@ -638,8 +694,9 @@ let misalignedIn (layouts: Layouts) (place: TypedExpr) : TypeId option =
         | Element({ Type = ArrayOf _ } as inner, _, _) -> smallest inner
         | _ -> None
 
-    match smallest place with
-    | Some(pack, id) when snd (sizeAndAlignment layouts place.Type) > pack -> Some id
+    match fieldOfBits layouts place, smallest place with
+    | Some(_, id, _), _ -> Some id
+    | _, Some(pack, id) when snd (sizeAndAlignment layouts place.Type) > pack -> Some id
     | _ -> None
 
 /// Whether a place can be changed, and otherwise what keeps it from being changed.

@@ -32,7 +32,7 @@ owned params private return self Self struct true type unchecked uninit union
 var via while
 ```
 
-`default` is a keyword at the start of a `match` arm, and the name of a function everywhere else (see [Default Values](#default-values)).
+`default` is a keyword at the start of a `match` arm, and the name of a function everywhere else (see [Default Values](#default-values)). `bits` and `at` have a meaning only in a [`bits` declaration](#bits), and are ordinary names everywhere else.
 
 ### Statement Endings
 
@@ -930,6 +930,86 @@ let y: Sword | Bow = x  // error: x might hold a Staff
 
 `|` is a binary type operator, and its operands can be any types, such as `*Player | List<Enemy>`. The unary type operators apply before it, so `*A | B` means `(*A) | B`. A join of joins is one join: `(A | B) | C` is the same type as `A | B | C`.
 
+### Bits
+
+Hardware registers, flags, and compact file formats put several values into one integer. A `bits` declaration gives names to the parts of an integer:
+
+```
+bits Control: u16 {
+    mode: u8 at 0..=2
+    second_page: bool at 4
+    background_2: bool at 10
+}
+
+var control = Control { mode: 3, background_2: true }  // 0x0403
+control.mode = 4     // changes only these three bits
+control.mode = 9     // error: 9 does not fit in 3 bits
+```
+
+The integer type is `u8`, `u16`, `u32`, or `u64`. The declaration needs at least one field, and has no type parameters. After `at`, each field states its bits, as an integer or a range of integers that is [known during compilation](#compile-time-evaluation). Bit 0 is the lowest bit, which has the value 1. It is a compile error if a range is empty, if two fields share a bit, or if a bit is outside of the integer. Bits that belong to no field are allowed. They are called unnamed bits.
+
+`bits` and `at` are ordinary names everywhere else. `at` must be on the same line as the end of the type and the start of the position.
+
+| Type of a field | Bits | Value |
+| --- | --- | --- |
+| `bool` | exactly 1 | `true` if the bit is 1 |
+| an unsigned integer | at most as many as the type has | the number in the bits |
+| a signed integer | at least 2, and at most as many as the type has | the number in the bits, in two's complement: from -4 to 3 for 3 bits |
+| an [enum with numbers](#enums-with-numbers) | as for the type of its numbers | the variant with this number |
+| another `bits` type | at most as many as its integer has, and enough for its highest field | a value of this type, whose bit 0 is the lowest bit of the field |
+
+The variants of an enum must have exactly the numbers that an integer field with these bits can hold. For any other enum, use an integer field and [cast](#enums-with-numbers) its value.
+
+A field can be [private](#visibility), and can have a `const` type, as in a struct. `private` hides only the name of the field. Every module can still use the whole integer.
+
+#### Values of Bits
+
+A value is written like a struct, but a field can always be left out. Its bits are then 0, as are the unnamed bits. Fields are read, assigned, and used in [patterns](#match) like the fields of a struct. An assignment keeps all other bits, including the unnamed ones.
+
+A number literal that does not fit in the bits of its field is a compile error. For any other expression, a [runtime check](#runtime-checks) stops the program if the value does not fit. In `unchecked` code, the bits that do not fit are dropped, so they never change another field.
+
+In a pattern, only the numbers that the bits can hold count. Arms for `mode: 0..=2` and `mode: 3..=7` therefore cover every value, and a pattern with `mode: 9` is a compile error.
+
+No pointer can refer to a field, because an address refers to a whole byte. The rules are the same as for a misaligned field of a [packed struct](#packed-structs), and a pointer to the whole value is possible.
+
+#### Conversions of Bits
+
+A `bits` type never converts to another type automatically. The [conversions between numbers](#conversions) work for it, with its integer:
+
+```
+// c is a Control, and n is an i32
+u16(c)             // the integer
+u32(c)             // allowed: every u16 fits in a u32
+c as u8            // a ?u8, which is .None if the integer does not fit
+Control(0x0403)    // the literal is a u16
+Control(n)         // error: an i32 might not fit
+n as Control       // a ?Control, which is .None if n does not fit in a u16
+n as! Control      // stops the program if n does not fit in a u16
+```
+
+`wrap` and a conversion to another `bits` type need the integer, as in `u8.wrap(u16(c))`. A conversion keeps every bit, including the unnamed ones. A program that controls hardware can therefore read a register, change a field, and write the other bits back as they were.
+
+#### Flags
+
+If every field is a `bool`, including the private ones, the operators `|`, `&`, `^`, and `~` work for the type, as do `|=`, `&=`, and `^=`. They combine two values of the same type, and use all bits of the integer:
+
+```
+bits InitFlags: u32 { audio: bool at 4, video: bool at 5 }
+
+let wanted = InitFlags { audio: true, video: true }
+let without_audio = flags & ~InitFlags { audio: true }  // keeps the unnamed bits of flags
+```
+
+The unnamed bits in the result of `~` alone are 1. `~InitFlags { audio: true }` is therefore not equal to `InitFlags { video: true }`. To change every flag, use `^` with a value that contains all of them.
+
+#### Bits in Memory
+
+A value has the size, the alignment, and the byte order of its integer. Reading a field reads the whole integer, and assigning a field also writes the whole integer. Two threads can therefore not change two fields of the same value at once.
+
+C functions and structs with `@layout(c)` can use a `bits` type. For C, it is the integer. It does not follow the bit fields of a C compiler, whose positions depend on the compiler. To use a C struct with bit fields, declare the positions that the compiler for the platform chooses.
+
+`@layout` and `@align` do not work for a `bits` type, because the integer decides both. A `bits` type cannot be [embedded](#embedding), and cannot embed another type.
+
 ### Generics
 
 Types and functions can take type parameters, which are written in angle brackets after the name.
@@ -1250,6 +1330,13 @@ implement Equal for Entity {  // written by hand
 | `Default` | `default()` | the default value of each field, or the `Default` of its type if the field has none |
 
 The type of every field must implement the interface, except that `Default` does not require this of a field that has a default value. Otherwise the request is a compile error. For an enum, the automatic `Default` is the first variant that is declared. If that variant carries data, the type of each value in it must implement `Default`, or have a default value if it is a named field. For an enum, two values are equal if they hold the same variant and its contents are equal. A variant that is declared earlier is ordered before one that is declared later, unless the enum has [numbers](#enums-with-numbers). Then the numbers decide the order.
+
+For a [`bits` type](#bits), most automatic implementations use the integer and not the fields, so the types of the fields do not have to implement the interface:
+
+- `Equal` and `Hash` use the whole integer, including the unnamed bits.
+- `Default` is a value whose bits are all 0, even if the `Default` of a field's type is another one.
+- `Display` writes every field, whose type must implement `Display`. If an unnamed bit is 1, the unnamed bits follow, as in `InitFlags { audio: true, video: false, _: 0x100 }`.
+- `Comparable` has no automatic implementation, because the order of the bits rarely means anything.
 
 `Display` and `Hash` pass their result on piece by piece, so an implementation does not allocate memory:
 
@@ -1983,7 +2070,7 @@ The programmer is responsible for making sure that threads share data safely. If
 
 #### Atomic Operations
 
-An `Atomic<T>` holds a value that several threads can use at the same time. `T` can be an integer type, `bool`, a pointer, or an option of a pointer. Any other type is a compile error, because a processor cannot change it in one step.
+An `Atomic<T>` holds a value that several threads can use at the same time. `T` can be an integer type, `bool`, a [`bits` type](#bits), a pointer, or an option of a pointer. Any other type is a compile error, because a processor cannot change it in one step.
 
 ```
 global var loaded = Atomic<i32>.init(0)
@@ -2808,7 +2895,7 @@ widget as *Button  // a ?*Button: .None if widget does not refer to a Button
 
 A join can also be cast to a smaller join. A `dyn const` value can be cast only to a `*const` pointer.
 
-Casts between numeric types, and between integers and characters, are described in [Conversions](#conversions), and casts of enums in [Enums With Numbers](#enums-with-numbers).
+Casts between numeric types, and between integers and characters, are described in [Conversions](#conversions), casts of enums in [Enums With Numbers](#enums-with-numbers), and casts of `bits` types in [Conversions of Bits](#conversions-of-bits).
 
 #### Pointer Casts
 
@@ -2893,6 +2980,8 @@ fn cube<T: Mul<T, Result = T>>(x: T) -> T { x * x * x }
 cube(3)    // 27
 cube(1.5)  // 3.375
 ```
+
+The operators `|`, `&`, `^`, and `~` have no interfaces. They work for integers, and for [`bits` types with only flags](#flags).
 
 A program cannot define new operators, or change what an operator does for the built-in numeric types. The operators `&&`, `||`, `??`, and assignment have no interfaces, because they control what is evaluated or stored. The one exception is assignment to an element, such as `x[key] = value` (see [Indexing](#indexing)). `a += b` means `a = a + b`, except that `a` is evaluated only once (see [Evaluation Order](#evaluation-order)). The other compound assignments follow the same pattern.
 
@@ -3031,7 +3120,7 @@ unchecked {
 }
 ```
 
-If an operation inside an `unchecked` block would have failed its check, the behavior of the program is undefined.
+If an operation inside an `unchecked` block would have failed its check, the behavior of the program is undefined. The one exception is a value that does not fit in the bits of a [`bits` field](#values-of-bits), which loses the bits that do not fit.
 
 `unchecked` covers only the code that is written inside the block. It does not affect the functions that the code calls.
 
@@ -3041,6 +3130,7 @@ The checked operations are:
 
 - an index or range that is outside the bounds of an array or slice
 - `x!` when there is no value, and `x as! T` when the conversion is not possible
+- a value for a field of a [`bits` type](#values-of-bits) that does not fit in its bits
 - integer division by zero
 - integer overflow, only if the program is compiled with `--check-overflow` (see [Integer Overflow](#integer-overflow))
 
@@ -3103,6 +3193,7 @@ extern "C" { fn printf(format: *const u8, ...) -> c.int }
 A function that C provides or calls can use only types that have an equivalent in C:
 
 - the numeric types and `bool`
+- a [`bits` type](#bits), which is its integer in C
 - a pointer to any type, and an option of a pointer, which is a null pointer if it is missing
 - a struct with `@layout(c)`, whose fields must have an equivalent in C too
 - an array of such a type, but only as a field
@@ -3157,7 +3248,7 @@ Copy the field to a variable first. Operators such as `==`, a `for` loop without
 
 A packed struct has no type parameters. It cannot contain a struct with `@align`, because C compilers place such a field in different ways. An [embedded](#embedding) struct must have an alignment of at most `n`, because its methods need a pointer to it.
 
-There are no bit fields, because their layout depends on the C compiler. Use an integer field, with shifts and masks.
+There are no bit fields as in C, because their layout depends on the C compiler. Use a field with a [`bits` type](#bits), which states the positions.
 
 #### C Strings
 
@@ -3397,6 +3488,12 @@ Angle brackets are the most familiar notation for generics, but they are also co
 ### Numbers for enums on request
 
 An enum has numbers only if its declaration says so. Without them, the order of the variants is not visible outside of the program, so moving one cannot break a file or a protocol. A cast from an integer checks that the variant exists, because a value without a variant would make every `match` on it wrong. This is also why C functions cannot use these enums directly.
+
+### Bits state their positions
+
+A `bits` field says where its bits are, and not only how many it has. Hardware manuals and C headers state positions, and a new field cannot silently move the others. The compiler knows the range of each field, so it finds a number that is too large before it changes the field next to it.
+
+The bits of a field that is left out are 0, although a struct reports a missing value. A type with sixteen flags would otherwise need sixteen default values. `unchecked` code drops the bits that do not fit, instead of leaving the behavior undefined. This costs one operation, and a wrong neighbor in a register is hard to find.
 
 ### Joins convert automatically
 

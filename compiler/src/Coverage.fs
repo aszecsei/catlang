@@ -26,12 +26,22 @@ type Shape =
     | Built of Constructor * Shape list
     | OneOf of Shape list
 
-let private partsOf (layouts: Layouts) t constructor =
+/// The type of a part, and the smallest and the largest number in it, if its type can hold more.
+type private PartType = Type * (bigint * bigint) option
+
+let private partsOf (layouts: Layouts) t constructor : PartType list =
+    let whole types : PartType list = types |> List.map (fun t -> t, None)
+
     match t, constructor with
-    | TupleOf types, _ -> types
-    | NamedStruct id, _ -> (layouts.Struct id) |> List.map _.Type
-    | NamedEnum id, OfVariant i -> (List.item i (layouts.Enum id)).Fields |> List.map _.Type
-    | JoinOf types, OfVariant i -> [ types[i] ]
+    | TupleOf types, _ -> whole types
+    | NamedStruct id, _ ->
+        let types = layouts.Struct id |> List.map _.Type
+
+        match layouts.Bits t with
+        | Some bits -> List.map2 (fun t (_, count) -> t, Some(numbersInField layouts t count)) types bits.Positions
+        | None -> whole types
+    | NamedEnum id, OfVariant i -> (List.item i (layouts.Enum id)).Fields |> List.map _.Type |> whole
+    | JoinOf types, OfVariant i -> whole [ types[i] ]
     | _ -> []
 
 /// The constructors at the start of a pattern.
@@ -42,7 +52,7 @@ let rec private heads shape =
     | OneOf shapes -> List.collect heads shapes
 
 /// Divides the values of a type into groups that the patterns cannot tell apart. With `countsNever`, `Never` has a value.
-let private constructors (layouts: Layouts) countsNever t (used: Constructor list) =
+let private constructors (layouts: Layouts) countsNever (t, limits) (used: Constructor list) =
     let numbers low high =
         let starts =
             used
@@ -59,7 +69,7 @@ let private constructors (layouts: Layouts) countsNever t (used: Constructor lis
     | BoolType -> [ Truth true; Truth false ]
     | NamedEnum id -> (layouts.Enum id) |> List.mapi (fun i _ -> OfVariant i)
     | JoinOf types -> types |> List.mapi (fun i _ -> OfVariant i)
-    | IntegerType t -> numbers (minValue t) (maxValue t)
+    | IntegerType t -> limits |> Option.defaultValue (minValue t, maxValue t) ||> numbers
     | CharType -> numbers 0I (bigint 0xD7FF) @ numbers (bigint 0xE000) (bigint 0x10FFFF)
     | StringType | FloatingType _ | PointerTo _ | SliceOf _ | ArrayOf _ | Parameter _ | MemberOf _ | DynOf _ | CFunction _ -> (used |> List.distinct) @ [ Unnamed ]
     | TupleOf _ | NamedStruct _ | UnitType -> [ Whole ]
@@ -80,13 +90,13 @@ let rec private specialize c count (row: Shape list) : Shape list list =
     | [] -> []
 
 /// Finds values that `row` matches and that none of `rows` does.
-let rec private findUncovered (layouts: Layouts) countsNever (types: Type list) (rows: Shape list list) (row: Shape list) : Shape list option =
+let rec private findUncovered (layouts: Layouts) countsNever (types: PartType list) (rows: Shape list list) (row: Shape list) : Shape list option =
     let findUncovered = findUncovered layouts countsNever
 
     match types with
-    | Const t :: otherTypes -> findUncovered (t :: otherTypes) rows row
+    | (Const t, limits) :: otherTypes -> findUncovered ((t, limits) :: otherTypes) rows row
     | [] -> if rows.IsEmpty then Some [] else None
-    | t :: otherTypes ->
+    | (t, limits) :: otherTypes ->
         let used = row :: rows |> List.collect (List.head >> heads)
         let isRelevant = rows |> List.exists (fun r -> r.Head <> Anything) || row.Head <> Anything
 
@@ -95,7 +105,7 @@ let rec private findUncovered (layouts: Layouts) countsNever (types: Type list) 
             if t = NeverType && not countsNever then None
             else findUncovered otherTypes (rows |> List.map List.tail) row.Tail |> Option.map (fun rest -> Anything :: rest)
         else
-            constructors layouts countsNever t used
+            constructors layouts countsNever (t, limits) used
             |> List.tryPick (fun c ->
                 let parts = partsOf layouts t c
                 let next = rows |> List.collect (specialize c parts.Length)
@@ -108,16 +118,16 @@ let rec private findUncovered (layouts: Layouts) countsNever (types: Type list) 
 
 /// An example of a value that no pattern matches.
 let uncovered layouts t (shapes: Shape list) : Shape option =
-    findUncovered layouts false [ t ] (shapes |> List.map List.singleton) [ Anything ] |> Option.map List.head
+    findUncovered layouts false [ t, None ] (shapes |> List.map List.singleton) [ Anything ] |> Option.map List.head
 
 /// Whether a pattern matches every value. A part of the type `Never` is no reason for that: in a program that is not finished,
 /// `Never` often stands for a type that comes later.
 let alwaysMatches layouts t shape =
-    findUncovered layouts true [ t ] [ [ shape ] ] [ Anything ] |> Option.isNone
+    findUncovered layouts true [ t, None ] [ [ shape ] ] [ Anything ] |> Option.isNone
 
 /// Whether a pattern matches some value that the earlier ones do not. Here too, `Never` counts as a type with values.
 let isUseful layouts t (earlier: Shape list) shape =
-    findUncovered layouts true [ t ] (earlier |> List.map List.singleton) [ shape ] |> Option.isSome
+    findUncovered layouts true [ t, None ] (earlier |> List.map List.singleton) [ shape ] |> Option.isSome
 
 /// Writes an example as a pattern.
 let rec describe (layouts: Layouts) t shape : string =
