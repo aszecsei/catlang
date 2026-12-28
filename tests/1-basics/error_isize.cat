@@ -1,0 +1,17 @@
+import std.c
+
+fn main() {
+    let small: isize = -1
+    let length: usize = 1
+    let a: usize = small        // error: expected usize, but this is isize
+    let b: isize = length       // error: expected isize, but this is usize
+    let c1: isize = u32(1)      // error: expected isize, but this is u32
+    let d: isize = i64(1)       // error: expected isize, but this is i64
+    let e: i32 = small          // error: expected i32, but this is isize
+    let f: f64 = small          // error: expected f64, but this is isize
+    let g: i64 = small
+    let h: c.ptrdiff_t = g      // error: expected isize, but this is i64
+    _ = small + length          // error: `+` cannot combine isize and usize
+    _ = [1, 2][small]           // error: usize
+    _ = (a, b, c1, d, e, f, h)
+}

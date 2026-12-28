@@ -86,8 +86,9 @@ struct Player { id: u8, name: string, score: i64 }
 
 let SIZES = [size_of<usize>(), size_of<*u8>(), size_of<string>(), size_of<c.long>(), size_of<c.ptrdiff_t>(), size_of<Player>()]
 let LAST = usize.MAX
+let SIGNED = [usize.wrap(isize.MAX), usize.wrap(isize.MIN), size_of<isize>()]
 let ANSWER = if is_platform("toy") && is_platform("linux") && !is_platform("windows") { WHERE } else { 0 }
-fn main() { panic(if SIZES[0] == LAST { "x" } else if ANSWER == 1 { "y" } else { "z" }) }
+fn main() { panic(if SIZES[0] == LAST || SIGNED[0] == 0 { "x" } else if ANSWER == 1 { "y" } else { "z" }) }
 """)
     has("other.cat", "let WHERE = 1\n")
     has("other.linux.cat", "let WHERE = 2\n")
@@ -95,7 +96,9 @@ fn main() { panic(if SIZES[0] == LAST { "x" } else if ANSWER == 1 { "y" } else {
     def values(*options):
         code, out, err = catc("emit-c", "sizes.cat", *options, folder=folder)
         numbers = lambda name: [int(n) for n in re.findall(r"\)(\d+)U?LL", re.search(rf"^.*_sizes{name} = (.*);$", out, re.M)[1])]
-        return numbers("SIZES"), numbers("LAST")[0], numbers("ANSWER")[0]
+        last = numbers("LAST")[0]
+        check(f"isize {options}", numbers("SIGNED"), [last // 2, last // 2 + 1, numbers("SIZES")[0]])
+        return numbers("SIZES"), last, numbers("ANSWER")[0]
 
     toy = ("--platform", "toy", "--base-platform", "linux", "--target")
     small, large = 2 ** 32 - 1, 2 ** 64 - 1

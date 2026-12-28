@@ -122,6 +122,12 @@ implement RandomNumber for i64 {
         i64.wrap(offset_between(rng, u64.wrap(low), u64.wrap(high), includes_end))
     }
 }
+implement RandomNumber for isize {
+    fn between<R: RandomSource>(rng: *R, low: isize, high: isize, includes_end: bool) -> isize {
+        check_range(low, high, includes_end)
+        isize.wrap(offset_between(rng, u64.wrap(low), u64.wrap(high), includes_end))
+    }
+}
 implement RandomNumber for u8 {
     fn between<R: RandomSource>(rng: *R, low: u8, high: u8, includes_end: bool) -> u8 {
         check_range(low, high, includes_end)

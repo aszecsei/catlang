@@ -133,6 +133,8 @@ implement Add<i32> for i32 { type Result = i32
     fn add(self, other: i32) -> i32 { self + other } }
 implement Add<i64> for i64 { type Result = i64
     fn add(self, other: i64) -> i64 { self + other } }
+implement Add<isize> for isize { type Result = isize
+    fn add(self, other: isize) -> isize { self + other } }
 implement Add<u8> for u8 { type Result = u8
     fn add(self, other: u8) -> u8 { self + other } }
 implement Add<u16> for u16 { type Result = u16
@@ -155,6 +157,8 @@ implement Sub<i32> for i32 { type Result = i32
     fn sub(self, other: i32) -> i32 { self - other } }
 implement Sub<i64> for i64 { type Result = i64
     fn sub(self, other: i64) -> i64 { self - other } }
+implement Sub<isize> for isize { type Result = isize
+    fn sub(self, other: isize) -> isize { self - other } }
 implement Sub<u8> for u8 { type Result = u8
     fn sub(self, other: u8) -> u8 { self - other } }
 implement Sub<u16> for u16 { type Result = u16
@@ -177,6 +181,8 @@ implement Mul<i32> for i32 { type Result = i32
     fn mul(self, other: i32) -> i32 { self * other } }
 implement Mul<i64> for i64 { type Result = i64
     fn mul(self, other: i64) -> i64 { self * other } }
+implement Mul<isize> for isize { type Result = isize
+    fn mul(self, other: isize) -> isize { self * other } }
 implement Mul<u8> for u8 { type Result = u8
     fn mul(self, other: u8) -> u8 { self * other } }
 implement Mul<u16> for u16 { type Result = u16
@@ -199,6 +205,8 @@ implement Div<i32> for i32 { type Result = i32
     fn div(self, other: i32) -> i32 { self / other } }
 implement Div<i64> for i64 { type Result = i64
     fn div(self, other: i64) -> i64 { self / other } }
+implement Div<isize> for isize { type Result = isize
+    fn div(self, other: isize) -> isize { self / other } }
 implement Div<u8> for u8 { type Result = u8
     fn div(self, other: u8) -> u8 { self / other } }
 implement Div<u16> for u16 { type Result = u16
@@ -221,6 +229,8 @@ implement Rem<i32> for i32 { type Result = i32
     fn rem(self, other: i32) -> i32 { self % other } }
 implement Rem<i64> for i64 { type Result = i64
     fn rem(self, other: i64) -> i64 { self % other } }
+implement Rem<isize> for isize { type Result = isize
+    fn rem(self, other: isize) -> isize { self % other } }
 implement Rem<u8> for u8 { type Result = u8
     fn rem(self, other: u8) -> u8 { self % other } }
 implement Rem<u16> for u16 { type Result = u16
@@ -243,6 +253,8 @@ implement Neg for i32 { type Result = i32
     fn neg(self) -> i32 { -self } }
 implement Neg for i64 { type Result = i64
     fn neg(self) -> i64 { -self } }
+implement Neg for isize { type Result = isize
+    fn neg(self) -> isize { -self } }
 implement Neg for f32 { type Result = f32
     fn neg(self) -> f32 { -self } }
 implement Neg for f64 { type Result = f64
@@ -343,6 +355,7 @@ implement core_Integer for i8 { fn core_next(self) -> Self { self + 1 } }
 implement core_Integer for i16 { fn core_next(self) -> Self { self + 1 } }
 implement core_Integer for i32 { fn core_next(self) -> Self { self + 1 } }
 implement core_Integer for i64 { fn core_next(self) -> Self { self + 1 } }
+implement core_Integer for isize { fn core_next(self) -> Self { self + 1 } }
 implement core_Integer for u8 { fn core_next(self) -> Self { self + 1 } }
 implement core_Integer for u16 { fn core_next(self) -> Self { self + 1 } }
 implement core_Integer for u32 { fn core_next(self) -> Self { self + 1 } }
@@ -556,6 +569,7 @@ implement core_Aligned for i8 { fn core_alignment() -> core_Align { .Right } }
 implement core_Aligned for i16 { fn core_alignment() -> core_Align { .Right } }
 implement core_Aligned for i32 { fn core_alignment() -> core_Align { .Right } }
 implement core_Aligned for i64 { fn core_alignment() -> core_Align { .Right } }
+implement core_Aligned for isize { fn core_alignment() -> core_Align { .Right } }
 implement core_Aligned for u8 { fn core_alignment() -> core_Align { .Right } }
 implement core_Aligned for u16 { fn core_alignment() -> core_Align { .Right } }
 implement core_Aligned for u32 { fn core_alignment() -> core_Align { .Right } }
@@ -687,7 +701,9 @@ implement core_AtomicInteger for i16 {}
 implement core_AtomicValue for i32 {}
 implement core_AtomicInteger for i32 {}
 implement core_AtomicValue for i64 {}
+implement core_AtomicValue for isize {}
 implement core_AtomicInteger for i64 {}
+implement core_AtomicInteger for isize {}
 implement core_AtomicValue for u8 {}
 implement core_AtomicInteger for u8 {}
 implement core_AtomicValue for u16 {}

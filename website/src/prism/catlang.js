@@ -41,7 +41,7 @@ export default function addCatLang(Prism) {
       /\bdefault(?=\s*=>)/,
     ],
     boolean: /\b(?:true|false)\b/,
-    builtin: /\b(?:[iu](?:8|16|32|64)|usize|f32|f64|bool|char|string|Never|Self)\b/,
+    builtin: /\b(?:[iu](?:8|16|32|64|size)|f32|f64|bool|char|string|Never|Self)\b/,
     constant: /\b[A-Z][A-Z0-9_]+\b/,
     'class-name': /\b[A-Z]\w*/,
     function: /\b[\p{Ll}_]\w*(?=\()/u,

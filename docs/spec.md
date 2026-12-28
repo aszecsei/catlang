@@ -308,7 +308,7 @@ Functions are first-class values: they can be stored in variables, passed as arg
 
 ### Numeric Types
 
-Integer types are written `i` (signed) or `u` (unsigned) followed by a size in bits. `usize` is described in [Indexes and Lengths](#indexes-and-lengths). Floating-point types are written `f` followed by a size in bits. The numeric types are `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, and `f64`.
+Integer types are written `i` (signed) or `u` (unsigned) followed by a size in bits. `isize` and `usize` have the size of a memory address, and are described in [Indexes and Lengths](#indexes-and-lengths). Floating-point types are written `f` followed by a size in bits. The numeric types are `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, and `f64`.
 
 Every numeric type has constants, which are written after its name, such as `i32.MAX`:
 
@@ -369,7 +369,7 @@ n as char     // a ?char, which is .None if n is not a valid character
 n as! char    // stops the program if n is not a valid character
 ```
 
-`T(c)` works for every integer type that can hold all code points: `i32`, `u32`, `i64`, `u64`, and `usize`. In the other direction, `char(x)` works only for a `u8`, because each of its values is a valid character. An integer is not a valid character if it is negative, greater than `0x10FFFF`, or from `0xD800` to `0xDFFF`. Unicode reserves that last range for surrogates, which are not characters.
+`T(c)` works for every integer type that can hold all code points: `i32`, `u32`, `i64`, `u64`, `isize`, and `usize`. In the other direction, `char(x)` works only for a `u8`, because each of its values is a valid character. An integer is not a valid character if it is negative, greater than `0x10FFFF`, or from `0xD800` to `0xDFFF`. Unicode reserves that last range for surrogates, which are not characters.
 
 A character never converts to an integer automatically, or an integer to a character. `'A' + 1` is therefore a compile error. There is no conversion between characters and floating-point types.
 
@@ -402,6 +402,14 @@ items[i as! usize]  // allowed: stops the program if i is negative
 ```
 
 A subtraction from a length can wrap around. If `items` is empty, `items.len() - 1` is the largest `usize`. The compiler flag [`--check-overflow`](#integer-overflow) reports this.
+
+`isize` is the signed integer with the same size. It is for [C functions](#the-c-interface) whose types have this size, such as `ptrdiff_t` and `intptr_t`, and for differences between indexes. The same rules apply to it: `i8`, `i16`, `i32`, `u8`, and `u16` convert to `isize` automatically, and an `isize` converts to an `i64`. Every other conversion must be written explicitly, also between `isize` and `usize`:
+
+```
+let step: isize = -1
+let next = i as! isize + step  // i is a usize
+items[next as! usize]          // stops the program if next is negative
+```
 
 ### Tuples
 

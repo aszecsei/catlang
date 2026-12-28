@@ -33,15 +33,20 @@ let private f32Type = FloatingType F32
 
 // --- Rules for types ---
 
-/// Whether every value of an integer type is also a value of the other one. `usize` has at least 32 bits, and a program
-/// must not depend on more.
+/// Whether the number of bits depends on the platform.
+let private hasAddressSize t = (t = ISize || t = USize)
+
+/// Whether every value of an integer type is also a value of the other one. `isize` and `usize` have at least 32 bits, and
+/// a program must not depend on more.
 let private integerFits from target =
     match from, target with
     | _ when from = target -> true
     | (U8 | U16 | U32), USize -> true
-    | USize, U64 -> true
-    | USize, _
-    | _, USize -> false
+    | (I8 | I16 | I32 | U8 | U16), ISize -> true
+    | USize, U64
+    | ISize, I64 -> true
+    | (ISize | USize), _
+    | _, (ISize | USize) -> false
     | _ -> minValue from >= minValue target && maxValue from <= maxValue target
 
 /// Whether every character is a value of an integer type.
@@ -517,8 +522,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | from, target when from = target -> true
         | NeverType, _ -> true
         | IntegerType a, IntegerType b -> integerFits a b
-        | IntegerType a, FloatingType F32 -> a <> USize && bits a <= 16
-        | IntegerType a, FloatingType F64 -> a <> USize && bits a <= 32
+        | IntegerType a, FloatingType F32 -> not (hasAddressSize a) && bits a <= 16
+        | IntegerType a, FloatingType F64 -> not (hasAddressSize a) && bits a <= 32
         | FloatingType F32, FloatingType F64 -> true
         // Giving up the right to change something is always possible.
         | PointerTo(a, _), PointerTo(b, true) -> a = b

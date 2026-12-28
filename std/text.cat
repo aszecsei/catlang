@@ -172,6 +172,7 @@ implement i8 { fn parse(text: string) -> ?i8 { parse_signed(text)? as i8 } }
 implement i16 { fn parse(text: string) -> ?i16 { parse_signed(text)? as i16 } }
 implement i32 { fn parse(text: string) -> ?i32 { parse_signed(text)? as i32 } }
 implement i64 { fn parse(text: string) -> ?i64 { parse_signed(text)? as i64 } }
+implement isize { fn parse(text: string) -> ?isize { parse_signed(text)? as isize } }
 implement u8 { fn parse(text: string) -> ?u8 { parse_unsigned(text)? as u8 } }
 implement u16 { fn parse(text: string) -> ?u16 { parse_unsigned(text)? as u16 } }
 implement u32 { fn parse(text: string) -> ?u32 { parse_unsigned(text)? as u32 } }

@@ -14,6 +14,7 @@ open CatLang.Evaluate
 let private simpleType t =
     match t with
     | IntegerType USize -> "size_t"
+    | IntegerType ISize -> "ptrdiff_t"
     | IntegerType t -> $"""{if isSigned t then "int" else "uint"}{bits t}_t"""
     | FloatingType F32 -> "float"
     | FloatingType F64 -> "double"

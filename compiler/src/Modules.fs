@@ -136,7 +136,7 @@ let private moduleName (platform: Platform) (name: string) =
     | _ -> None
 
 let private builtInTypes =
-    set [ "i8"; "i16"; "i32"; "i64"; "u8"; "u16"; "u32"; "u64"; "usize"; "f32"; "f64"; "bool"; "char"; "string"; "Never" ]
+    set [ "i8"; "i16"; "i32"; "i64"; "isize"; "u8"; "u16"; "u32"; "u64"; "usize"; "f32"; "f64"; "bool"; "char"; "string"; "Never" ]
 
 let private builtInFunctions = set [ "size_of"; "align_of"; "slice_from"; "panic"; "assert"; "debug_assert"; "replace"; "forget" ]
 
@@ -152,7 +152,7 @@ let private cTypes () =
     // `char` is signed on some platforms and unsigned on others. C strings in CatLang always contain u8.
     [ "char", "u8"; "schar", "i8"; "uchar", "u8"; "short", "i16"; "ushort", "u16"; "int", "i32"; "uint", "u32"
       "long", $"i{long}"; "ulong", $"u{long}"; "longlong", "i64"; "ulonglong", "u64"; "size_t", "usize"
-      "ptrdiff_t", $"i{Platforms.sizes().Address}"; "float", "f32"; "double", "f64" ]
+      "ptrdiff_t", "isize"; "ssize_t", "isize"; "intptr_t", "isize"; "uintptr_t", "usize"; "float", "f32"; "double", "f64" ]
     |> List.map (fun (name, t) -> $"type {name} = {t}\n")
     |> String.concat ""
 

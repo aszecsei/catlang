@@ -9,6 +9,7 @@ These types, interfaces, and functions are part of the language, and are in scop
 | `i8` `i16` `i32` `i64` | [signed integers](spec.md#numeric-types) |
 | `u8` `u16` `u32` `u64` | unsigned integers |
 | `usize` | [indexes and lengths](spec.md#indexes-and-lengths) |
+| `isize` | [a signed integer with the size of a `usize`](spec.md#indexes-and-lengths) |
 | `f32` `f64` | floating-point numbers |
 | `bool` | `true` or `false` |
 | `char` | one Unicode code point |
