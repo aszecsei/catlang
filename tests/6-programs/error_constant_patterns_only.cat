@@ -1,0 +1,46 @@
+import std.{print}
+@only(if: false)
+import user32.{WM_MOVE}
+@only(if: false)
+let WM_SIZE: u32 = 5
+@only(if: false)
+let (WM_A, WM_B) = (1, 2)
+@only(if: false)
+fn helper() {}
+
+// The function is in the place of a constant, so this name would have two meanings.
+@only(if: false)
+let limit = 5
+@only(if: true)
+fn limit() -> i32 { 5 }
+
+module nested {
+    fn check(message: u32) {
+        match message {
+            case WM_SIZE => {}            // error: there is no `WM_SIZE` here. `@only` leaves it out
+            default => {}
+        }
+    }
+}
+
+fn check(message: u32) {
+    match message {
+        case WM_SIZE => {}                // error: there is no `WM_SIZE` here. `@only` leaves it out
+        default => {}
+    }
+    match message {
+        case WM_MOVE => {}                // error: there is no `WM_MOVE` here. `@only` leaves it out
+        default => {}
+    }
+    match message { case WM_B => {}; default => {} }       // error: there is no `WM_B` here
+    match message { case 0..WM_SIZE => {}; default => {} } // error: there is no `WM_SIZE` here
+    match message { case limit => {} }                     // error: there is no `limit` here. `@only` leaves it out
+    // A function does not count, and neither do places that always declare a variable.
+    match message { case helper => { _ = helper } }
+    let maybe: ?u32 = message
+    if let WM_SIZE = maybe { _ = WM_SIZE }
+    let WM_MOVE = 3
+    match message { case WM_MOVE => {} }
+}
+
+fn main() { check(3) }

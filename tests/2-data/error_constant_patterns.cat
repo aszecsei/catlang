@@ -1,0 +1,82 @@
+enum Weapon { Bow(i32), Unarmed }
+struct Enemy { health: i32 }
+
+let LIMIT = 8
+let config = Enemy { health: 3 }
+let EMPTY: ?i32 = .None
+let NAN = 0.0 / 0.0
+let NAME = "cat"
+let HALF = 0.5
+let ZERO = 0.0
+let TRUE = true
+global var score = 0
+let health = 100
+bits Flags: u8 { mode: u8 at 0..=2 }
+
+fn names(n: i32, enemy: Enemy, local: i32) {
+    match n {
+        case score => {}                  // error: `score` is a global variable that can change, so it cannot be a pattern. Use another name to declare a variable
+        default => {}
+    }
+    match n {
+        case config => {}                 // error: `config` is a constant of the type Enemy, and only a number, a string, a character, or a bool can be a pattern. Use another name
+        default => {}
+    }
+    match enemy {
+        case LIMIT => {}                  // error: `LIMIT` is a constant of the type i32, so it cannot be a pattern for Enemy. Use another name
+    }
+    match enemy {
+        case Enemy { health } | Enemy { health: health } => {}    // error: every alternative must declare the same names
+    }
+}
+
+fn types(count: u32, either: i32 | string, pointer: *i32, maybe: ?i32, flags: Flags) {
+    match count {
+        case LIMIT => {}                  // error: `LIMIT` is a constant of the type i32, so it cannot be a pattern for u32
+        default => {}
+    }
+    match either { case LIMIT => {}; default => {} }     // error: cannot be a pattern for i32 | string
+    match pointer { case LIMIT => {}; default => {} }    // error: cannot be a pattern for *i32
+    match maybe { case LIMIT => {}; default => {} }      // error: cannot be a pattern for ?i32
+    match maybe { case EMPTY => {}; default => {} }      // error: `EMPTY` is a constant of the type ?i32
+    match flags { case Flags { mode: LIMIT } => {}; default => {} }    // error: cannot be a pattern for u8
+    match flags { case Flags { mode: u8.MAX } => {}; default => {} }   // error: 255 does not fit in 3 bits
+    match count { case i32.MAX => {}; default => {} }    // error: `i32.MAX` is a constant of the type i32, so it cannot be a pattern for u32
+    match 0.5 { case NAN => {}; default => {} }          // error: not a number (NaN)
+    if let LIMIT = 5 { }                  // error: this pattern always matches
+}
+
+fn ranges(n: i32, local: i32) {
+    match n { case 0..score => {}; default => {} }            // error: `score` is a global variable that can change
+    match n { case 0..Weapon.Unarmed => {}; default => {} }   // error: `Weapon.Unarmed` is not a constant
+    match n { case LIMIT..8 => {}; default => {} }            // error: this range is empty
+    match 0.5 { case ZERO..HALF => {}; default => {} }        // error: a range pattern needs integers or characters
+}
+
+fn unused(text: string, n: i32, f: f32, b: bool) {
+    match text {
+        case NAME => {}
+        case "cat" => {}                  // error: this arm can never be used
+        default => {}
+    }
+    match f {
+        case -0.0 => {}
+        case ZERO => {}                   // error: this arm can never be used
+        default => {}
+    }
+    match f {
+        case HALF => {}
+        case 0.50 => {}                   // error: this arm can never be used
+        default => {}
+    }
+    match n {
+        case 0..=LIMIT => {}
+        case LIMIT => {}                  // error: this arm can never be used
+        default => {}
+    }
+    match b { case TRUE => {}; case true => {}; default => {} }    // error: this arm can never be used
+}
+
+fn main() {
+    let w = Weapon.Unarmed
+}

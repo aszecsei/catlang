@@ -1,0 +1,24 @@
+// A module can import itself, so these are the constants with their module.
+import error_constant_paths
+
+let LIMIT = 8
+let NAME = "cat"
+struct Enemy { health: i32 }
+let config = Enemy { health: 3 }
+global var score = 0
+
+fn check(n: i32, count: u32, pointer: *i32) {
+    match n { case error_constant_paths.score => {}; default => {} }       // error: `score` is a global variable that can change, so it cannot be a pattern
+    match n { case 0..error_constant_paths.score => {}; default => {} }    // error: `score` is a global variable that can change, so it cannot be a pattern
+    match n { case error_constant_paths.config => {}; default => {} }      // error: `config` is a constant of the type Enemy
+    match count { case error_constant_paths.LIMIT => {}; default => {} }   // error: `LIMIT` is a constant of the type i32, so it cannot be a pattern for u32
+    match pointer { case error_constant_paths.LIMIT => {}; default => {} } // error: Add `*` before the value to look behind it
+    match "cat" {
+        case NAME => {}
+        case error_constant_paths.NAME => {}                               // error: this arm can never be used
+        default => {}
+    }
+    match n { case error_constant_paths.LIMIT => {} }                      // error: does not handle every value, for example `-2147483648..=7`
+}
+
+fn main() { }

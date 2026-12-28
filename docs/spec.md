@@ -205,6 +205,8 @@ The conditions decide which names a program has, so they are computed before any
 
 A condition cannot use a name whose own declaration or import has `@only`.
 
+A bare name in a [pattern](#constants-in-patterns) cannot refer to a global variable or an import that is left out. Otherwise the pattern would compare with a constant on one platform, and match every value on another.
+
 #### Files for One Platform
 
 A file or a folder whose name ends with `.` and the name of a platform is used only for that platform, and replaces the one without that ending:
@@ -2183,7 +2185,7 @@ let LIMIT = 10  // error: LIMIT is already declared
 
 The types, interfaces, functions, global variables, and nested modules of a module share one set of names. A struct and a function, for example, cannot have the same name. Several functions can (see [Function Overloading](#function-overloading)).
 
-A variable in a block can shadow a global variable.
+A variable in a block can shadow a global variable. In the pattern of a `match`, however, the name of a global variable can [mean the constant](#constants-in-patterns) instead of declaring a variable.
 
 #### Destructuring
 
@@ -2681,7 +2683,7 @@ let damage = match weapon {
 
 Each arm starts with `case` and a pattern, or is a `default` arm.
 
-In a pattern, a variant is written with its type or with a leading `.`. A bare name is a new variable, which matches any value and holds a fixed copy of it.
+In a pattern, a variant is written with its type or with a leading `.`. A bare name is a new variable, which matches any value and holds a fixed copy of it, unless the name refers to a [constant](#constants-in-patterns).
 
 With `&` before the name, the variable is a pointer to the matched value instead, as in a [`for` loop](#loops). This makes it possible to change a value inside an enum:
 
@@ -2717,6 +2719,8 @@ let grade: Grade = match score {
     default => .Invalid
 }
 ```
+
+Each end of a range is an integer, a character, or a [constant](#constants-in-patterns) with such a value. An empty range is a compile error.
 
 Patterns can be nested to any depth, so that one arm can test the contents of a variant as well as the variant itself:
 
@@ -2793,6 +2797,72 @@ A pattern for a variant that carries data must have a part for the data, even if
 
 A struct pattern does not have to list every field. A variant with named fields is matched in the same way, as in `.Sword { sharpness: s }`.
 
+#### Constants in Patterns
+
+A constant in a pattern matches the values that are equal to it. It is a fixed [global variable](#global-variables), or a constant of a [numeric type](#numeric-types), such as `u8.MAX`. It can also be an end of a range:
+
+```
+let WM_SIZE: u32 = 5
+let WM_KEYFIRST: u32 = 0x0100
+
+fn describe(message: u32) -> string {
+    match message {
+        case WM_SIZE => "size"
+        case WM_KEYFIRST..=user32.WM_KEYLAST => "key"
+        case u32.MAX => "none"
+        default => "something else"
+    }
+}
+```
+
+A bare name in a pattern is looked up like a name in an expression:
+
+- If it refers to a fixed global variable, it is a constant, and declares nothing.
+- If it refers to a `global var`, it is a compile error, because the value can change.
+- Otherwise, it is a new variable. This includes a name that a local variable already has, even if there is also a constant with this name.
+
+The names of functions, types, and modules do not count, so `case length` declares a variable even if there is a function `length`. If [`@only`](#declarations-for-some-platforms) leaves out the global variable or the import that a bare name would refer to, the name is a compile error.
+
+The names that a pattern declares are visible in the condition and in the body of its arm, but not in the pattern itself:
+
+```
+let health = 100
+
+match (enemy, limit) {
+    // The first `health` is a new variable, and the second one is the constant.
+    case (Enemy { health }, health) => print(health)  // prints the health of the enemy
+    default => {}
+}
+```
+
+In some places, a name is always a new variable, even if a global variable has the same name:
+
+| Place | Example |
+| --- | --- |
+| `let`, `var`, `for`, and the parameters of a closure | `let (WIDTH, y) = size` |
+| the short form of a field | `case Enemy { health }` |
+| a name with `&` | `case .Some(&value)` |
+| a name with a type | `case value: Sword` |
+| the whole pattern of `if let` or `while let` | `if let config = config` |
+
+At an end of a range, a name is never a new variable. It is a compile error if it does not refer to a constant.
+
+A constant in a pattern must be a number, a string, a `char`, or a `bool`. It has a type of its own, which [converts](#conversions) to the type of the matched value as in any other place. In this way it differs from a literal, which takes the type that it needs:
+
+```
+let LIMIT = 5        // an i32
+let SMALL: u8 = 5
+
+match count {        // count is a u32
+    case 5 => {}
+    case SMALL => {} // allowed: every u8 fits in a u32
+    case LIMIT => {} // error: an i32 does not convert to a u32 automatically
+    default => {}
+}
+```
+
+When the compiler checks that a `match` is exhaustive, and that every arm can be used, a constant counts like a literal with the same value. Two floating-point values count as the same if they are equal, so `0.0` and `-0.0` do. A constant that is not a number (NaN) is a compile error in a pattern, because it is not equal to any value.
+
 ### Unwrapping
 
 Four shorthands get the value out of an `Option` or a `Result`. Each is equivalent to a `match`.
@@ -2829,6 +2899,8 @@ match x {
 if let .Bow(b) = weapon { draw_string(b) }
 while let event = events.next() { handle(event) }
 ```
+
+If the whole pattern is a name, it is always a new variable. A [constant](#constants-in-patterns) in a larger pattern is compared, as in `if let .Some(LIMIT) = n`.
 
 #### Changing the Value Inside
 

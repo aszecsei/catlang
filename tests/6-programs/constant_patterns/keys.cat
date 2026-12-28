@@ -1,0 +1,5 @@
+let KEY_UP = 1
+let KEY_DOWN: u8 = 2
+let FIRST = 10
+
+module inner { let LAST = FIRST * 9 }

@@ -241,7 +241,8 @@ type Evaluator(source: Source, maxSteps: int64) =
         match results.TryGetValue g.Variable.Id with
         | true, value -> value
         | _ ->
-            if not (inProgress.Add g.Variable.Id) then
+            // The checker needs the value of an unfinished variable to check the starting value itself.
+            if g.IsUnfinished || not (inProgress.Add g.Variable.Id) then
                 let what = if isConstExpression g.Variable then "it" else $"the starting value of `{g.Variable.Name}`"
                 impossible g.Start.Pos $"{what} depends on itself"
 
@@ -796,6 +797,13 @@ type Evaluator(source: Source, maxSteps: int64) =
             variables <- Dictionary()
             leaving <- Staying
             numberOf (this.Eval e))
+
+    /// Computes a value of any type.
+    member this.Value(e: TypedExpr) : Result<Value, Pos * string> =
+        this.Try(fun () ->
+            variables <- Dictionary()
+            leaving <- Staying
+            this.Eval e)
 
     /// Computes a condition.
     member this.Condition(e: TypedExpr) : Result<bool, Pos * string> =

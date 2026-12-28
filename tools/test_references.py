@@ -557,6 +557,16 @@ fn main() {
     _ = cat.name
 }
 ''')
+    change("a constant in patterns", "TOP", '''let «¦LIMIT→TOP» = 5
+struct Cat { age: i32 }
+fn main() {
+    match 3 { case «LIMIT→TOP» => {}; case 0..«LIMIT→TOP» => {}; default => {} }
+    if let .Some((«LIMIT→TOP») | 7) = maybe() { }
+    if let LIMIT = maybe() { _ = LIMIT }
+    match (Cat { age: 1 }) { case Cat { age: «LIMIT→TOP» } => {}; default => {} }
+}
+fn maybe() -> ?i32 { 3 }
+''')
     change("a long form stays", "title", '''struct Cat { «¦name→title»: string }
 fn main() {
     let title = "Tom"
@@ -629,6 +639,11 @@ fn main() { _ = «area→count»() }
 '''})
 
     # Reasons to refuse.
+    change("a variable that would become a constant", "LIMIT", '''let LIMIT = 5
+fn main() {
+    match 3 { case ¦n => { _ = n } }
+}
+''', "`LIMIT` in main.cat, line 3 would then mean the one in main.cat, line 1")
     change("another variable", "other", '''fn main() {
     let ¦size = 1
     let other = 2

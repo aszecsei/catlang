@@ -1,0 +1,12 @@
+// These mistakes are found before the types are known.
+let LIMIT = 8
+fn length() -> i32 { 3 }
+
+fn ranges(n: i32, local: i32) {
+    match n { case LIMIT..=missing => {}; default => {} }     // error: an end of a range must be a literal or a constant, and `missing` is not a constant
+    match n { case local..=LIMIT => {}; default => {} }       // error: `local` is not a constant
+    match n { case 0..length => {}; default => {} }           // error: `length` is not a constant
+    match n { case _..5 => {}; default => {} }                // error: `_` is not a constant
+}
+
+fn main() { ranges(1, 2) }

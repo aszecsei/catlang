@@ -312,6 +312,8 @@ ACCEPT = [
     "let p: *const u8 = &const first()[0]",
     "let a = -const f() + const -g() as u8",
     "f(a < const b, c > (d))",
+    "match x {\n case LOW..=HIGH => a\n case 0..user32.LAST | u8.MIN..'z' => b\n case (LOW, .Some(-1..HIGH)) => c\n}",
+    "if let LOW..HIGH = n { go() }",
 ]
 REJECT = [
     "match x { case .A => y = 1 }",
@@ -322,6 +324,9 @@ REJECT = [
     "let fn = 1",
     "let const = 1",
     "let a = b const c",
+    "match x { case -LOW..=HIGH => y }",
+    "match x { case LOW.. => y }",
+    "match x { case .A..=.B => y }",
 ]
 ACCEPT_FILES = [
     "interface I {\n fn a() -> List<i32>\n fn b()\n}",

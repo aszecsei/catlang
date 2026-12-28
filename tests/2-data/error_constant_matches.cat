@@ -1,0 +1,42 @@
+enum Weapon { Bow(i32), Pair(i32, i32), Unarmed }
+struct Enemy { health: i32 }
+let power = 10
+let other = 0
+
+fn main() {
+    let w = Weapon.Unarmed
+    let n = 5
+    match w {                             // error: for example `.Bow(-2147483648..=9)`. `power` is a constant, so `.Bow(power)` matches only one value
+        case .Bow(power) => {}
+        case .Pair(_, _) | .Unarmed => {}
+    }
+    match n {                             // error: `power` is a constant, so it matches only one value
+        case power => {}
+    }
+    match n {                             // error: `other` is a constant, so it matches only one value
+        case 1 | other => {}
+    }
+    match w {                             // error: `power` is a constant, so it matches only one value
+        case .Pair(power, _) => {}
+        case .Bow(_) | .Unarmed => {}
+    }
+    match (Enemy { health: 3 }) {           // error: `power` is a constant, so it matches only one value
+        case Enemy { health: power } => {}
+    }
+    let maybe: ?Weapon = w
+    match maybe {                         // error: `power` is a constant, so `.Some(.Bow(power))` matches only one value
+        case .Some(.Bow(power)) => {}
+        case .None | .Some(.Pair(_, _) | .Unarmed) => {}
+    }
+    match w {                             // error: `other` is a constant, so it matches only one value
+        case .Bow(1 | other) => {}
+        case .Pair(_, _) | .Unarmed => {}
+    }
+    match w {                             // error: for example `.Unarmed`
+        case .Bow(power) => {}
+        case .Bow(_) | .Pair(_, _) => {}
+    }
+    match n {                             // error: does not handle every value, for example `_`
+        case power if n > 3 => {}
+    }
+}

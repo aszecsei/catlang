@@ -1,0 +1,164 @@
+import std.{print}
+
+enum Weapon { Sword { sharpness: i32 }, Bow(i32), Unarmed }
+struct Enemy { health: i32, name: string }
+
+let WM_SIZE: u32 = 5
+let LOW = 10
+let HIGH = LOW * 2
+let SMALL: u8 = 7
+let NAME = "cat"
+let LETTER = 'x'
+let FIRST = 'a'
+let READY = !false
+let HALF = 0.5
+let ZERO = -0.0
+let health = 100
+let (LEFT, RIGHT) = (1, 2)
+global var target: ?i32 = .None
+global var score = 0
+
+bits Flags: u8 { mode: u8 at 0..=2, on: bool at 3 }
+let TABLE = match LOW { case LOW => 11; default => 12 }
+
+fn length() -> i32 { 3 }
+
+@shared
+fn shared<T>(value: T, n: i32) -> i32 { match (value, n) { case (_, LOW) => 1; default => 2 } }
+
+fn describe(message: u32) -> string {
+    match message {
+        case WM_SIZE => "size"
+        case SMALL => "small"
+        default => "something else"
+    }
+}
+
+fn weapon(w: Weapon) -> string {
+    match w {
+        case .Bow(LOW | HIGH) => "known bow"
+        case .Bow(LOW..HIGH) => "bow between"
+        case .Sword { sharpness: LOW } => "known sword"
+        case Weapon.Sword { sharpness: _ } | .Bow(_) => "other"
+        case .Unarmed => "unarmed"
+    }
+}
+
+fn limits(n: u8) -> string {
+    match n {
+        case u8.MIN => "min"
+        case 1..SMALL => "low"
+        case SMALL..u8.MAX => "high"
+        case u8.MAX => "max"
+    }
+}
+
+fn sign(n: i32) -> i32 {
+    match n {
+        case i32.MIN..0 => -1
+        case 0 => 0
+        case 1..=i32.MAX => 1
+    }
+}
+
+/// The names of a pattern are only visible after it.
+fn fight(enemy: Enemy, limit: i32) -> i32 {
+    match (enemy, limit) {
+        case (Enemy { health }, health) => health
+        default => 0
+    }
+}
+
+fn shadowed(n: i32) -> i32 {
+    let LOW = 3
+    match n { case LOW => LOW + 1 }
+}
+
+fn parameter(n: i32, LOW: i32) -> i32 {
+    match n { case LOW => LOW }
+}
+
+fn generic<LOW>(value: LOW, n: i32) -> i32 {
+    match n { case LOW => LOW }
+}
+
+fn main() {
+    print(describe(5))                         //> size
+    print(describe(7))                         //> small
+    print(describe(16))                        //> something else
+    print(weapon(.Bow(10)))                    //> known bow
+    print(weapon(.Bow(20)))                    //> known bow
+    print(weapon(.Bow(11)))                    //> bow between
+    print(weapon(.Bow(21)))                    //> other
+    print(weapon(.Sword { sharpness: 10 }))    //> known sword
+    print(weapon(.Sword { sharpness: 1 }))     //> other
+    print(limits(0))                           //> min
+    print(limits(6))                           //> low
+    print(limits(7))                           //> high
+    print(limits(255))                         //> max
+    print(sign(i32.MIN))                       //> -1
+    print(sign(0))                             //> 0
+    print(sign(i32.MAX))                       //> 1
+    print(fight(Enemy { health: 8, name: "a" }, 100))    //> 8
+    print(fight(Enemy { health: 8, name: "a" }, 8))      //> 0
+    print(shadowed(9))                         //> 10
+    print(parameter(9, 1))                     //> 9
+    print(generic("a", 9))                     //> 9
+
+    print(match "cat" { case NAME => 1; default => 2 })                          //> 1
+    print(match 'x' { case FIRST..LETTER => 1; case LETTER => 2; default => 3 }) //> 2
+    print(match false { case READY => 1; case false => 2 })                      //> 2
+    print(match 0.5 { case f32.PI => 1; case HALF => 2; default => 3 })          //> 2
+    print(match 0.0 { case ZERO => 1; default => 2 })                            //> 1
+    let wide: f64 = 0.5
+    print(match wide { case HALF => 1; default => 2 })                           //> 1
+    print(match 2 { case LEFT => "left"; case RIGHT => "right"; default => "" }) //> right
+    // Functions, types, and modules do not count.
+    print(match 9 { case length => length + 1 })                                 //> 10
+    print(match 9 { case Enemy => Enemy + 1 })                                   //> 10
+    print(match 9 { case min => min + 1 })                                       //> 10
+
+    // These places always declare a variable.
+    {
+        let (LOW, y) = (1, 2)
+        print(LOW + y)                         //> 3
+        var HIGH = 4
+        HIGH += 1
+        print(HIGH)                            //> 5
+    }
+    if let target = target { print(target) } else { print("none") }              //> none
+    target = 4
+    if let target = target { print(target) }   //> 4
+    if let (target) = target { print(target) } //> 4
+    if let HIGH = target { print(HIGH) }       //> 4
+    if let &score = target { *score += 1 }
+    if let .Some(&score) = target { *score += 1 }
+    print(target!)                             //> 6
+    if let .Some(LOW) = target { print("not reached") }
+    if let .Some(4..=LOW) = target { print("in range") }                         //> in range
+    let pair: ?(i32, i32) = (1, 10)
+    if let (x, LOW) = pair { print(x) }        //> 1
+    if let (x, HIGH) = pair { print("not reached") }
+    let either: i32 | string = 5
+    print(match either { case LOW: i32 => LOW; case _: string => 0 })            //> 5
+    match (Enemy { health: 3, name: "b" }) { case Enemy { health } => print(health) }     //> 3
+    match (Enemy { health: 100, name: "b" }) {
+        case Enemy { health: health } => print("full")                           //> full
+        default => {}
+    }
+
+    var next: ?i32 = 2
+    while let score = next {
+        print(score)
+        next = if score > 1 { score - 1 } else { .None }
+    }
+    //> 2
+    //> 1
+    for LOW in 0..1 { print(LOW) }             //> 0
+    let add = (LOW: i32) => match 5 { case LOW => LOW }
+    print(add(1))                              //> 5
+    print(shared("a", 10))                     //> 1
+    print(TABLE)                               //> 11
+    print(const match 10 { case 0..LOW => 1; case LOW => 2; default => 3 })      //> 2
+    print(match (Flags { mode: 7, on: true }) { case Flags { mode: SMALL, on: READY } => 1; default => 2 })    //> 1
+}
