@@ -1,0 +1,15 @@
+import std.{print}
+import std.build.{DEBUG}
+
+global var has_checked = false
+
+fn check() -> bool {
+    has_checked = true
+    true
+}
+
+fn main() {
+    // This runs in both kinds of build, and only a debug build calls `check`.
+    debug_assert(check(), "never")
+    print(has_checked == DEBUG)  //> true
+}

@@ -5,7 +5,7 @@
 
 export import c
 export import crypto
-export import platform
+export import build
 export import hardware
 export import terminal
 export import testing

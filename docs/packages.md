@@ -221,7 +221,7 @@ defines = { NOISE_WINDOWS = "1" }
 | `include` | folders in which the C files find their headers |
 | `defines` | macros for the C files |
 
-A library has either `folder` or `sources`. The settings below the name of a [platform](std/platform.md) are added for that platform. If both places have the same setting, lists and `defines` are joined. The settings for the [base](#platforms) of a platform come before its own.
+A library has either `folder` or `sources`. The settings below the name of a [platform](std/build.md#platforms) are added for that platform. If both places have the same setting, lists and `defines` are joined. The settings for the [base](#platforms) of a platform come before its own.
 
 Ready-made files are for one kind of computer, so they are not joined. A `folder` replaces an earlier `folder` or earlier `sources`, and `sources` replace an earlier `folder`. The `copy` next to what is replaced is not used either.
 

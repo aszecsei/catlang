@@ -1,5 +1,5 @@
 import std.{file_extension, file_name, file_stem, is_full_path, join_paths, parent_folder, print}
-import std.platform.{WINDOWS}
+import std.build.{WINDOWS}
 
 fn show(path: string) {
     print(f"[{parent_folder(path)}] [{file_name(path)}] [{file_stem(path)}] [{file_extension(path)}] {is_full_path(path)}")

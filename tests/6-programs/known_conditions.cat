@@ -1,4 +1,4 @@
-import std.{platform, print}
+import std.{build, print}
 
 // None of these functions exist, so the program links only if the calls to them are left out.
 extern "C" {
@@ -12,7 +12,7 @@ let NAME = "game"
 global var is_ready = false
 
 fn count() -> i32 {
-    if platform.is_platform("no such platform") { 1 } else { 2 }
+    if build.is_platform("no such platform") { 1 } else { 2 }
 }
 
 fn pick() -> i32 {

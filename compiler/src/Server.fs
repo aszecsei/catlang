@@ -503,7 +503,7 @@ type private Server(options: Checker.Options, platform: Platform, libraries: Mod
     let analyzeWith recorder target =
         let platform = platformOf target
         let analysis = analyze recorder options platform target (librariesOf target) readFile
-        let core = coreFile platform
+        let core = coreFile options platform
         let files = List.toArray (core :: analysis.Files)
         let firsts = files |> Array.map _.Start
         // Only once for each file, because Windows looks up a short name such as `PROGRA~1` on the disk.
@@ -920,10 +920,10 @@ type private Server(options: Checker.Options, platform: Platform, libraries: Mod
         let name = document.Text.Substring(offset, endOfName document.Text offset - offset)
         let own = targetOf document.Path
         let platform = platformOf own
-        let world = World()
+        let world = World(options)
         let programs = ResizeArray<Modules.Target * Platform>()
         let isCoreText = isCore document.Text
-        let spot = { File = keyOf (if isCoreText then (coreFile platform).Path else document.Path); Offset = offset }
+        let spot = { File = keyOf (if isCoreText then (coreFile options platform).Path else document.Path); Offset = offset }
 
         let add target platform =
             world.Add(analyzeFor platform target, platform)
@@ -1078,7 +1078,7 @@ type private Server(options: Checker.Options, platform: Platform, libraries: Mod
 
                         if File.Exists source.Path then
                             let path = Path.GetFullPath source.Path
-                            let uri = if isCoreText && source.Path = (coreFile platform).Path then document.Uri else uriFor path
+                            let uri = if isCoreText && source.Path = (coreFile options platform).Path then document.Uri else uriFor path
                             let starts, tokens = lineStarts source.Text, allTokens source.Text
 
                             for first, last in uses |> List.map (fun (spot, isBefore) -> rangeOf tokens (spot.Offset, isBefore)) |> List.distinct |> List.sort do
@@ -1170,7 +1170,7 @@ type private Server(options: Checker.Options, platform: Platform, libraries: Mod
                             let path = Path.GetFullPath source.Path
                             documents[path] <- { Uri = uriFor path; Path = path; Text = apply source.Text entry.Value }
 
-                        let after = World()
+                        let after = World(options)
 
                         withProgress $"Checking `{newName}`" (fun step ->
                             programs

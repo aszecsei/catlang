@@ -34,7 +34,7 @@ type ImportedName =
       IsExported: bool }
 
 /// What several programs contain. The same program can be there for several platforms.
-type World() =
+type World(options: Checker.Options) =
     let uses = Dictionary<Spot, ResizeArray<int * Use>>()
     let mutable programs = 0
 
@@ -58,7 +58,7 @@ type World() =
     member this.Add(analysis: Analysis, platform) =
         let number = programs
         programs <- programs + 1
-        let files = List.toArray (coreFile platform :: analysis.Files)
+        let files = List.toArray (coreFile options platform :: analysis.Files)
         let firsts = files |> Array.map _.Start
         let keys = files |> Array.map (fun file -> keyOf file.Path)
         for key, file in Array.zip keys files do this.Files.TryAdd(key, { Path = file.Path; Text = file.Text }) |> ignore

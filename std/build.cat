@@ -5,3 +5,6 @@ fn is_platform(name: string) -> bool { name == core_platform || name == core_bas
 let WINDOWS = is_platform("windows")
 let LINUX = is_platform("linux")
 let MACOS = is_platform("macos")
+
+/// Whether this is a debug build, which is every build without `--release`.
+let DEBUG = core_is_debug

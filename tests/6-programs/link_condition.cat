@@ -1,15 +1,15 @@
-import std.{platform, print}
-import std.platform.{is_platform}
+import std.{build, print}
+import std.build.{is_platform}
 
 // A port to another platform declares a constant of its own.
 let SWITCH = is_platform("switch")
 
-fn on_known_platform() -> bool { platform.WINDOWS || platform.LINUX || platform.MACOS }
+fn on_known_platform() -> bool { build.WINDOWS || build.LINUX || build.MACOS }
 
 // The program uses `abs`, but none of these libraries exist, so each condition must be false.
 @link("no_such_library", if: SWITCH)
 @link("no_such_library_either", if: !on_known_platform())
-@link("nor_this_one", if: platform.WINDOWS && platform.LINUX)
+@link("nor_this_one", if: build.WINDOWS && build.LINUX)
 extern "C" { fn abs(x: i32) -> i32 }
 
 // The same library, without a condition, in a block that nothing uses.

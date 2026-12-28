@@ -1,19 +1,19 @@
 import std.{print}
 import std.hardware.{read_volatile, write_volatile}
-import std.platform
+import std.build
 
 // The object files of macOS name a section together with its segment.
-@only(if: platform.MACOS)
+@only(if: build.MACOS)
 @section("__DATA,registers")
 global var register: u16 = 5
-@only(if: !platform.MACOS)
+@only(if: !build.MACOS)
 @section(".registers")
 global var register: u16 = 5
 
-@only(if: platform.MACOS)
+@only(if: build.MACOS)
 @section("__TEXT,fast")
 fn double(n: i32) -> i32 { n * 2 }
-@only(if: !platform.MACOS)
+@only(if: !build.MACOS)
 @section(".fast-code") @noinline
 fn double(n: i32) -> i32 { n * 2 }
 

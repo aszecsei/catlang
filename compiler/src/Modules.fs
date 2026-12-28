@@ -199,7 +199,7 @@ let rec namesIn (p: Pattern) =
     | ShortVariantPattern(_, p) | PathPattern(_, p) -> payload p
     | NamePattern(_, name, _) -> [ name.Text ]
 
-type private Loader(coreNames: Set<string>, platform: Platform, program: Root, libraries: Map<string, Root>, importable: Root -> Map<string, Root>, shownFolder: Root -> string, isBundled: Root -> bool, readFile: string -> string, symbols: Recorder) =
+type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>, platform: Platform, program: Root, libraries: Map<string, Root>, importable: Root -> Map<string, Root>, shownFolder: Root -> string, isBundled: Root -> bool, readFile: string -> string, symbols: Recorder) =
     let errors = ResizeArray<Diagnostic>()
     let files = ResizeArray<SourceFile>()
     let modules = Dictionary<string, Module option>()
@@ -378,7 +378,7 @@ type private Loader(coreNames: Set<string>, platform: Platform, program: Root, l
                     match this.Compute m condition with
                     | Truth t -> isKept <- t
                     | Text _ -> fail condition.Pos "the condition of `@only` must be a bool"
-                | _ -> fail only.Name.Pos "`@only` needs one condition, as in `@only(if: platform.WINDOWS)`")
+                | _ -> fail only.Name.Pos "`@only` needs one condition, as in `@only(if: build.WINDOWS)`")
 
             isKept
 
@@ -406,6 +406,8 @@ type private Loader(coreNames: Set<string>, platform: Platform, program: Root, l
             | Truth a, Truth b -> Truth((a = b) = (op = Equal))
             | Text a, Text b -> Truth((a = b) = (op = Equal))
             | _ -> fail e.Pos "these values have different types"
+        // The standard library gives other names to what the compiler knows about the build.
+        | Name name when m.Root.Library = Some "std" && coreConstants.ContainsKey name -> coreConstants[name]
         | Name _ | Access _ ->
             match this.Constant m e with
             | owner, { Declaration = Global(false, NameBinding name, _, start) } ->
@@ -420,7 +422,7 @@ type private Loader(coreNames: Set<string>, platform: Platform, program: Root, l
             (match f.Kind with
              | Name _ | Access _ ->
                 match this.Constant m f with
-                | { Path = "std.platform" }, { Declaration = FunctionItem f } -> f.Name.Text = "is_platform"
+                | { Path = "std.build" }, { Declaration = FunctionItem f } -> f.Name.Text = "is_platform"
                 | _ -> false
              | _ -> false)
             ->
@@ -582,7 +584,9 @@ type private Loader(coreNames: Set<string>, platform: Platform, program: Root, l
 
     member private _.CanUsePrivate (user: string) (owner: string) = user = owner || user.StartsWith(owner + ".")
 
-    member private _.LeftOut = $". `@only` leaves it out for the platform `{platform.Name}`"
+    member private _.LeftOut =
+        let build = if coreConstants["core_is_debug"] = Truth true then "debug" else "release"
+        $". `@only` leaves it out in a {build} build for the platform `{platform.Name}`"
 
     /// Reports a name that is missing because of `@only`.
     member private this.CheckLeftOut (m: Module) (name: string) pos =
@@ -1414,6 +1418,16 @@ let loadAll (symbols: Recorder) (coreItems: Item list) (platform: Platform) (tar
             declaredSymbol item name |> Option.iter (symbols.Declare name.Text)
 
     let coreNames = coreItems |> List.collect declaredNames |> List.map _.Text |> set
+
+    let coreConstants =
+        coreItems
+        |> List.choose (fun item ->
+            match item.Declaration with
+            | Global(false, NameBinding name, _, { Kind = Bool b }) -> Some(name.Text, Truth b)
+            | Global(false, NameBinding name, _, { Kind = String s }) -> Some(name.Text, Text s)
+            | _ -> None)
+        |> Map.ofList
+
     let libraries = libraries |> List.map (fun (name, folder) -> name, { Folder = folder; Library = Some name }) |> Map.ofList
     // These libraries are next to the compiler. A program can replace `math`, but not `std`.
     let provided name = { Folder = Path.Combine(AppContext.BaseDirectory, name); Library = Some name }
@@ -1445,7 +1459,7 @@ let loadAll (symbols: Recorder) (coreItems: Item list) (platform: Platform) (tar
             | None -> given.ShownFolder |> Option.defaultValue ""
             | Some name -> ofLibraries.TryFind name |> Option.defaultValue name
 
-    let loader = Loader(coreNames, platform, program, libraries, importable, shownFolder, isBundled, readFile, symbols)
+    let loader = Loader(coreNames, coreConstants, platform, program, libraries, importable, shownFolder, isBundled, readFile, symbols)
 
     if isFolder then
         loader.LoadFolder program []

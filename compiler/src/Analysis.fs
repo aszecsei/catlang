@@ -22,19 +22,20 @@ let resource (name: string) =
     use reader = new StreamReader(stream)
     normalized (reader.ReadToEnd())
 
-/// The text of core.cat for a platform. `is_platform` in std/platform.cat compares with the names.
-let private coreText (platform: Platform) =
+/// The text of core.cat for a platform and a kind of build. std/build.cat uses what this adds.
+let private coreText (options: Checker.Options) (platform: Platform) =
+    let isDebug = if options.IsRelease then "false" else "true"
     let base' = defaultArg platform.Base platform.Name
-    resource "core.cat" + $"\nlet core_platform = \"{platform.Name}\"\nlet core_base_platform = \"{base'}\"\n"
+    resource "core.cat" + $"\nlet core_platform = \"{platform.Name}\"\nlet core_base_platform = \"{base'}\"\nlet core_is_debug = {isDebug}\n"
 
-let coreItems platform = Parser.parseCore (coreText platform)
+let coreItems options platform = Parser.parseCore (coreText options platform)
 
 /// Whether a text is the one of core.cat, which is not a program of its own.
 let isCore (text: string) = text = resource "core.cat"
 
 /// core.cat as a file with the positions that `Parser.parseCore` gives it. The build puts a copy next to the compiler.
-let coreFile platform : Modules.SourceFile =
-    let text = coreText platform
+let coreFile options platform : Modules.SourceFile =
+    let text = coreText options platform
     { Path = Path.Combine(AppContext.BaseDirectory, "core", "core.cat"); ShortPath = "core.cat"; Text = text; Start = -(text.Length + 1) }
 
 /// The file that contains a position. The start of the program stands for a mistake that has no place.
@@ -117,7 +118,7 @@ type Analysis =
 /// something out of the program, so the ones that `Checker` then finds are only consequences.
 let analyze (symbols: Recorder) (options: Checker.Options) platform target libraries readFile : Analysis =
     choose platform
-    let coreItems = coreItems platform
+    let coreItems = coreItems options platform
     let loaded, mistakes = Modules.loadAll symbols coreItems platform target libraries readFile
     let warnings = ResizeArray<Diagnostic>()
 

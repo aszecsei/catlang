@@ -1,6 +1,6 @@
-import std.platform
+import std.build
 import things
-import things.{PART}                          // error: the module `things` has no `PART`. `@only` leaves it out for the platform
+import things.{PART}                          // error: the module `things` has no `PART`. `@only` leaves it out in a debug build for the platform
 import screen                                 // error: there is no module `screen` for the platform
 
 global var changing = true
@@ -18,7 +18,7 @@ fn b() {}
 fn c() {}
 @only(if: HIDDEN)                             // error: there is no such constant
 fn d() {}
-@only(if: platform.WINDOWZ)                   // error: there is no such constant
+@only(if: build.WINDOWZ)                      // error: there is no such constant
 fn e() {}
 @only(if: "windows")                          // error: must be a bool
 fn f() {}

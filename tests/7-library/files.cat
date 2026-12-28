@@ -3,7 +3,7 @@ import std.{
     IoError, args, create_folder, delete_file, delete_folder, environment_variable, file_exists, file_name, folder_exists,
     full_path, is_full_path, join_paths, print, read_folder, temp_folder, write_file
 }
-import std.platform.{WINDOWS}
+import std.build.{WINDOWS}
 
 let a: dyn Allocator = default()
 
