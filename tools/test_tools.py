@@ -118,10 +118,57 @@ fn main() { panic(if SIZES[0] == LAST { "x" } else if ANSWER == 1 { "y" } else {
 
     has("files.cat", 'import std.{read_file}\nfn main() { if let .Ok(_) = read_file("a") {} }\n')
     check("files without an operating system", catc("emit-c", "files.cat", "--platform", "toy", "--no-system", folder=folder),
-          (1, "", "the platform `toy` has no operating system, and the program uses functions of `std.system` that need one\n"))
+          (1, "", "files.cat:2:29: error: `read_file` needs an operating system, and the platform `toy` has none\n"
+                  '    fn main() { if let .Ok(_) = read_file("a") {} }\n' + " " * 32 + "^\n"))
     check("tests without an operating system", catc("emit-c", "files.cat", "--platform", "toy", "--no-system", "--tests", folder=folder),
           (1, "", "the platform `toy` has no operating system, and tests need one to start\n"))
     check("check tests without an operating system", catc("check", "files.cat", "--platform", "toy", "--no-system", "--tests", folder=folder), (0, "", ""))
+
+    # The mistake is at the call that leaves the user's code, however the program gets there. Code without a use does not count.
+    has("uses.cat", """import std.{Instant, args, print, read_file}
+import std.platform.{is_platform}
+import helper
+
+interface Clock { fn ticks(self: *const Self) }
+struct Real {}
+struct Fake {}
+implement Clock for Real {
+    fn ticks(self: *const Self) { let _ = Instant.now() } // here
+}
+implement Clock for Fake { fn ticks(self: *const Self) {} }
+struct Tag {}
+implement Display for Tag {
+    fn display(self: *const Self, out: dyn Writer) { let _ = Instant.now() } // here
+}
+
+let HAS_FILES = !is_platform("toy")
+fn unused() { let _ = read_file("a") }
+fn tick<T: Clock>(clock: *const T) { clock.ticks() }
+fn call<F: fn()>(f: F) { f() }
+
+fn main() {
+    tick(&Fake {})
+    tick(&Real {})
+    let clock: dyn const Clock = &Real {}
+    clock.ticks()
+    call(() => {
+        let _ = read_file("b") // here
+    })
+    let now = Instant.now
+    let _ = now() // here
+    for a in args() { print(a) } // here
+    print(f"{Tag {}}")
+    helper.load()
+    if HAS_FILES { let _ = read_file("c") }
+}
+""")
+    has("helper.cat", 'import std.{read_file}\nfn load() { let _ = read_file("d") } // here\nfn unused() { let _ = read_file("e") }\n')
+    marked = [(name, i) for name in ("helper.cat", "uses.cat")
+              for i, line in enumerate((folder / name).read_text(encoding="utf-8").splitlines(), 1) if line.endswith("// here")]
+    code, _, err = catc("check", "uses.cat", "--platform", "toy", "--no-system", folder=folder)
+    found = re.findall(r"^(?:.*[/\\])?(\w+\.cat):(\d+):\d+: error: `\w+` needs an operating system", err, re.M)
+    check("uses of an operating system", (code, sorted((name, int(line)) for name, line in found)), (1, marked))
+    check("the same with an operating system", catc("check", "uses.cat", "--platform", "toy", folder=folder), (0, "", ""))
 
 
 def test_without_system(folder):

@@ -122,9 +122,6 @@ let private missingLibraries (names: string list) (messages: string) =
         // A function can have the same name as the library, so the name alone does not count.
         Regex.IsMatch(messages, $@"-l{name}(?![\w-])|\b{name}\.lib\b|library '{name}'"))
 
-/// The name in `@link` that stands for system.c, which the standard library uses.
-let private systemPart = "cat_system"
-
 /// The libraries that the C code of a program needs. `names` are the ones of `@link`.
 let private linkedLibraries (platform: Platform) (names: string list) =
     let usesSystem = List.contains systemPart names
@@ -208,14 +205,13 @@ let private compile command (arguments: string list) (path: string) target (outp
             "NULL"
         else
             let file = fileOf files pos
-            // The line of the program that called a library of the compiler is more helpful than a line inside it.
-            if file.ShortPath.StartsWith "std/" || file.Path.StartsWith AppContext.BaseDirectory then "NULL" else
+            if isBundled file then "NULL" else
             let path = file.ShortPath.Replace("\\", "/").Replace("\"", "\\\"")
             $"\"{path}:{lineOf file.Text (pos - file.Start)}\""
 
     let warnings = ResizeArray<Diagnostic>()
 
-    let result = check options warnings coreItems loaded
+    let result = check options platform warnings coreItems loaded
 
     reportAs "warning" files (warnings |> Seq.sortBy _.Pos |> Seq.toList)
 
@@ -223,20 +219,9 @@ let private compile command (arguments: string list) (path: string) target (outp
     | Error diagnostics ->
         report files diagnostics
         1
-    // What tests use is not a part of the program for the platform, so it can be checked.
-    | Ok(program, _) when program.Tests.IsSome && command = "check" -> 0
-    | Ok(program, _) when program.Tests.IsSome && not platform.HasSystem ->
+    // Their mistakes can be found without starting them.
+    | Ok(program, _) when program.Tests.IsSome && not platform.HasSystem && command <> "check" ->
         eprintfn $"the platform `{platform.Name}` has no operating system, and tests need one to start"
-        1
-    | Ok(program, _) when List.contains systemPart program.Libraries && not platform.HasSystem ->
-        let modules =
-            [ for f in program.Functions do
-                  if (Modules.shortName f.Name).StartsWith "cat_sys" then
-                      Path.ChangeExtension((fileOf files f.Pos).ShortPath, null).Replace("\\", "/").Replace('/', '.') ]
-            |> List.distinct
-            |> List.map (fun name -> $"`{name}`")
-
-        eprintfn $"""the platform `{platform.Name}` has no operating system, and the program uses functions of {String.concat " and " modules} that need one"""
         1
     | Ok(program, globals) ->
         // A program of tests reads the name of a test with a function of system.c.

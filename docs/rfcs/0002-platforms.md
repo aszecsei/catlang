@@ -59,7 +59,7 @@ Only the name of the base matters, and not its description. A base has no base o
 
 ### Programs without an operating system
 
-With `system = false`, the runtime uses no library of C. The platform provides four functions in C: one that writes text, one that stops, and two for memory. A program that uses files, threads, or something else that needs an operating system is an error that names the module.
+With `system = false`, the runtime uses no library of C. The platform provides four functions in C: one that writes text, one that stops, and two for memory. A program that uses files, threads, or something else that needs an operating system is an error at the call that needs it.
 
 `output = "binary"` writes the bytes that belong in memory to a file. `purr` does this itself, so it needs no other program such as `objcopy`.
 

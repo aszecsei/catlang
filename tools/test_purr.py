@@ -696,6 +696,9 @@ def test_editor(folder):
     path = folder / "toy/src/main.cat"
     client.open(path)
     check("a file for the platform of the package", (client.mistakes(path), "usize" in (client.hover(path, (1, 18)) or "")), ([], True))
+    client.change(path, 'import std.{read_file}\nfn main() {\n    if let .Ok(_) = read_file("levels.txt") {}\n}\n')
+    check("a function that needs an operating system", [(d["message"], d["range"]["start"]) for d in client.mistakes(path)],
+          [("`read_file` needs an operating system, and the platform `toy` has none", {"line": 2, "character": 20})])
     client.stop()
 
 

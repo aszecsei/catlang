@@ -319,7 +319,7 @@ sysroot = "sysroot"
 
 ### Platforms without an operating system
 
-With `system = false`, a program has no C library, and starts with the code in `sources`. This code calls `main`, and contains [the functions that every program needs](https://github.com/aszecsei/catlang/blob/main/compiler/README.md#platforms-without-an-operating-system). Files, threads, time, the terminal, and other programs are not available, and neither are the memory checks of debug builds. Functions such as `sqrt` and `sin` in `std.math`, and reading an `f32` or `f64` from text, call the C library. They work only if the platform provides these C functions, and the linker names the missing ones.
+With `system = false`, a program has no C library, and starts with the code in `sources`. This code calls `main`, and contains [the functions that every program needs](https://github.com/aszecsei/catlang/blob/main/compiler/README.md#platforms-without-an-operating-system). Files, threads, time, the terminal, and other programs are not available, and neither are the memory checks of debug builds. `purr check` and the editor report each call that needs one of these, if the program uses the function around it. Functions such as `sqrt` and `sin` in `std.math`, and reading an `f32` or `f64` from text, call the C library. They work only if the platform provides these C functions, and the linker names the missing ones.
 
 With `output = "binary"`, `purr` first makes a program that ends with `.elf`, for debuggers. It then writes the bytes that belong in memory to a second file.
 

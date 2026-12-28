@@ -46,8 +46,44 @@ let describeLine files (about: Pos) (pos: Pos) =
     let line = lineOf file.Text (pos - file.Start)
     if file.Start = (fileOf files about).Start then $"line {line}" else $"{file.ShortPath}, line {line}"
 
+/// Whether a file belongs to a library of the compiler. What happens there is more helpful at the place that uses it.
+let isBundled (file: Modules.SourceFile) = file.ShortPath.StartsWith "std/" || file.Path.StartsWith AppContext.BaseDirectory
+
+/// The name in `@link` that stands for system.c, which the standard library uses.
+let systemPart = "cat_system"
+
+/// The places in a program that use functions of system.c, directly or through the libraries of the compiler, although the
+/// platform has no operating system.
+let private systemMistakes (platform: Platform) files (program: Typed.TypedProgram) : Diagnostic list =
+    let functions = program.LibraryFunctions |> List.filter (fst >> (=) systemPart) |> List.map snd
+
+    // What tests use is not a part of the program for the platform.
+    if platform.HasSystem || program.Tests.IsSome || functions.IsEmpty then [] else
+
+    // The places in core.cat are negative.
+    let isOutside, isInside = program.Uses |> List.partition (fun (_, pos, _) -> pos >= 0 && not (isBundled (fileOf files pos)))
+    let users = isInside |> List.groupBy (fun (_, _, used) -> used) |> dict
+    let needSystem = HashSet<int>()
+
+    let rec add id =
+        if needSystem.Add id then
+            match users.TryGetValue id with
+            | true, found -> for user, _, _ in found do add user
+            | _ -> ()
+
+    List.iter add functions
+    let names = program.Functions |> List.map (fun f -> f.Id, f.Name) |> dict
+
+    isOutside
+    |> List.filter (fun (_, _, used) -> needSystem.Contains used)
+    |> List.map (fun (_, pos, used) -> pos, names[used])
+    |> List.sort
+    |> List.distinctBy fst
+    |> List.map (fun (pos, name) ->
+        { Pos = pos; Message = $"`{name}` needs an operating system, and the platform `{platform.Name}` has none" })
+
 /// Checks a program that was loaded without mistakes, and computes its global variables.
-let check (options: Checker.Options) warnings coreItems (loaded: Modules.Program) =
+let check (options: Checker.Options) platform warnings coreItems (loaded: Modules.Program) =
     let describe = describeLine loaded.Files
 
     Checker.check options describe warnings coreItems loaded
@@ -63,7 +99,10 @@ let check (options: Checker.Options) warnings coreItems (loaded: Modules.Program
               Table = fun number -> snd tables[number] }
 
         Evaluate.Evaluator(source, options.EvaluationSteps).Globals program.Globals describe
-        |> Result.map (fun globals -> program, globals))
+        |> Result.bind (fun globals ->
+            match systemMistakes platform loaded.Files program with
+            | [] -> Ok(program, globals)
+            | mistakes -> Error mistakes))
 
 /// What an editor knows about a program.
 type Analysis =
@@ -84,7 +123,7 @@ let analyze (symbols: Recorder) (options: Checker.Options) platform target libra
 
     let found =
         try
-            match check options warnings coreItems loaded with
+            match check options platform warnings coreItems loaded with
             | Error found -> found
             | Ok _ -> []
         with e when not mistakes.IsEmpty ->
