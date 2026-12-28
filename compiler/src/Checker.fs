@@ -3059,7 +3059,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             this.RefuseOwned pos "an array" t
             let array = typed (BuildArray []) (ArrayOf(t, 0)) pos
             typed (TakeSlice(typed (Temporary array) array.Type pos, None, None, false, false)) slice pos
-        | Some(SliceOf _) -> fail pos "an array literal becomes a slice only as an argument or as the starting value of a variable"
+        | Some(SliceOf _) -> fail pos "an array literal becomes a slice only as an argument or as the starting value of a variable. Write `const` before it to keep the array until the program ends"
         | _ when values.IsEmpty -> fail pos "the type of an empty array is not known here"
         | _ ->
             let values, t = values |> List.map (this.Infer scope None) |> this.Join "element" None pos
@@ -3198,7 +3198,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | t -> fail pos $"`*` needs a pointer, but this is {typeName t}"
         | UnaryOp.AddressOf, _ ->
             this.Address scope false expected pos operand
-        | UnaryOp.Const, _ -> this.Constant scope expected false pos operand
+        | UnaryOp.Const, _ ->
+            match operand.Kind, Option.map innermost expected with
+            // The array is kept until the program ends, so a slice of it is allowed everywhere.
+            | Array _, Some(SliceOf _ as slice) -> this.Constant scope (Some slice) true pos operand
+            | _ -> this.Constant scope expected false pos operand
         | _ ->
             let operandType = if op = Not then Some BoolType else expected
             let value = this.Infer scope operandType operand
