@@ -81,7 +81,8 @@ type Manifest =
       /// The platform to build for, if it is not this computer.
       Platform: (string * Place) option
       Platforms: PlatformDescription list
-      Run: (string * RunCommand) list }
+      /// It is missing for a platform whose commands are all for other computers.
+      Run: (string * RunCommand option) list }
 
 /// Whether an `import` can contain a name.
 let isName (name: string) =
@@ -338,8 +339,8 @@ let private platform (folder: string) (name: string) (setting: Setting) : Platfo
           Extension = extension }
     | _ -> fail setting.Name $"the description of a platform is a table, as in [platforms.{name}]"
 
-/// Reads how to start a program for a platform.
-let private runCommand (folder: string) (name: string) (setting: Setting) : RunCommand =
+/// Reads a command that starts a program for a platform.
+let private command (folder: string) (name: string) (setting: Setting) : RunCommand =
     let wrong () = fail setting.Value.Place $"the command is a list of a program and its arguments, as in {name} = [\"mgba\", \"{{program}}\"]"
 
     match setting.Value.Kind with
@@ -353,6 +354,20 @@ let private runCommand (folder: string) (name: string) (setting: Setting) : RunC
         let isPath = program.Contains '/' && not (program.Contains "{program}")
         { Program = (if isPath then Path.GetFullPath(Path.Combine(folder, program)) else program); Arguments = arguments; Place = setting.Name }
     | _ -> wrong ()
+
+/// Reads how this computer starts a program for a platform. There is one command, or one for each kind of computer.
+let private runCommand (folder: string) (name: string) (setting: Setting) : RunCommand option =
+    match setting.Value.Kind with
+    | Table all ->
+        // This reports mistakes for all computers, and not only for this one.
+        let commands =
+            [ for KeyValue(computer, s) in all do
+                  if not (List.contains computer [ "windows"; "linux"; "macos" ]) then
+                      fail s.Name $"`{computer}` is not a computer that `purr` runs on. There is `windows`, `linux`, and `macos`"
+                  computer, command folder computer s ]
+
+        commands |> List.tryFind (fst >> (=) thisPlatform) |> Option.map snd
+    | _ -> Some(command folder name setting)
 
 /// The folders in a folder that contain a manifest, without the ones in them.
 let rec private packagesIn (folder: string) : string seq =

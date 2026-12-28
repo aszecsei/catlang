@@ -418,6 +418,8 @@ def test_platforms(folder):
         "a wrong processor name": (toy + 'cpu = "-x"\n', "`-x` cannot be the `cpu` of a platform"),
         "a name that `build` uses": ('[platforms.release]\ntarget = "x"\n', "`release` cannot be the name of a platform"),
         "a command that is a text": ('[run]\ntoy = "x"\n', "the command is a list of a program and its arguments"),
+        "a command for an unknown computer": ('[run.toy]\namiga = ["{program}"]\n', "`amiga` is not a computer that `purr` runs on"),
+        "a mistake for another computer": ('[run.toy]\nwindows = ["{program}"]\nmacos = ["{program}"]\nlinux = "x"\n', "the command is a list of a program and its arguments"),
         "a command without the program": ('[run]\ntoy = ["x"]\n', "the command does not contain `{program}`"),
     }
     for what, (text, message) in mistakes.items():
@@ -481,6 +483,11 @@ defines = {{ OWN = "3" }}
     manifest(mine + '[run]\nmine = ["{program}"]\n')
     check("a platform with a base", purr(game, "run"), (0, "mine 123\n", ""))
     check("its folder", (game / f"build/mine/debug/game{SUFFIX}").is_file(), True)
+    other = "linux" if this == "windows" else "windows"
+    manifest(mine + f'[run.mine]\n{other} = ["no_such_emulator", "{{program}}"]\n{this} = ["{{program}}"]\n')
+    check("a command for each computer", purr(game, "run"), (0, "mine 123\n", ""))
+    manifest(mine + f'[run.mine]\n{other} = ["{{program}}"]\n')
+    fails("no command for this computer", game, f"has no command for this computer, which would be `{this}`", "run")
     manifest(mine + '[run]\nmine = ["no_such_emulator", "{program}"]\n')
     fails("a command that does not exist", game, "error: could not start `no_such_emulator`", "run")
 
@@ -510,7 +517,7 @@ defines = {{ OWN = "3" }}
     chase = folder / "gba/chase"
     text = (chase / "catlang.toml").read_text(encoding="utf-8")
     show = "import sys; print(sys.argv[1].replace(chr(92), '/').rsplit('/', 2)[1:], sys.argv[2:])"
-    write(chase, {"catlang.toml": text.replace('"mgba-qt"', f"'{sys.executable}', \"-c\", \"{show}\"")})
+    write(chase, {"catlang.toml": text[:text.index("[run")] + f"[run]\ngba = ['{sys.executable}', \"-c\", \"{show}\", \"{{program}}\"]\n"})
     check("a command with arguments", purr(chase, "run", "--release", "--", "a b"), (0, "['release', 'chase.gba'] ['a b']\n", ""))
     rom = (chase / "build/gba/release/chase.gba").read_bytes()
     header = rom[0xA0:0xC0]

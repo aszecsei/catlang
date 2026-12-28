@@ -31,10 +31,12 @@ let private commandFor (build: Build) (target: Target) (path: string) (args: str
     let name = target.Platform.Name
 
     match build.Main.Manifest.Run |> List.tryFind (fst >> (=) name) with
-    | Some(_, command) ->
+    | Some(_, Some command) ->
         let fill (text: string) = text.Replace("{program}", path)
         fill command.Program, List.map fill command.Arguments @ args
-    | None when target.Description.IsNone -> path, args
+    | _ when target.Description.IsNone -> path, args
+    | Some(_, None) ->
+        problem $"built {shownPath path}, but `{name}` in the table [run] in {fileName} has no command for this computer, which would be `{Platforms.thisPlatform}`"
     | None ->
         let example = $"{name} = [\"emulator\", \"{{program}}\"]"
         problem $"built {shownPath path}, but this computer cannot start a program for `{name}` by itself. The table [run] in {fileName} names a program that can, as in {example}"
@@ -42,8 +44,13 @@ let private commandFor (build: Build) (target: Target) (path: string) (args: str
 /// What to tell if the program of a command cannot start.
 let private cannotStart (build: Build) (target: Target) (e: ComponentModel.Win32Exception) =
     match build.Main.Manifest.Run |> List.tryFind (fst >> (=) target.Platform.Name) with
-    | Some(_, command) -> fail command.Place $"could not start `{command.Program}`. It has to be installed, in a folder that the system searches for programs"
-    | None -> problem $"could not start the program: {e.Message}"
+    | Some(_, Some command) ->
+        let advice =
+            if Path.IsPathRooted command.Program then "There is no such program"
+            else "It has to be installed, in a folder that the system searches for programs. The command can also contain its full path"
+
+        fail command.Place $"could not start `{command.Program}`. {advice}"
+    | _ -> problem $"could not start the program: {e.Message}"
 
 let newPackage isLibrary (name: string) =
     nameProblem name |> Option.iter problem
