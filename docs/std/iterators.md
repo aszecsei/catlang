@@ -50,11 +50,12 @@ implement<I: Iterator> I {
     fn count(self) -> usize
     fn min_by<K: Comparable, F: fn(I.Item) -> K>(self, key: F) -> ?I.Item
     fn max_by<K: Comparable, F: fn(I.Item) -> K>(self, key: F) -> ?I.Item
+    fn collect<C: Collect<I.Item>>(self, a: dyn Allocator = default()) -> C
     fn to_list(self, a: dyn Allocator = default()) -> List<I.Item>
 }
 ```
 
-Only `to_list` allocates.
+Only `collect` and `to_list` allocate.
 
 ## Functions that return an iterator
 
@@ -83,7 +84,8 @@ These run the iterator to its end, or until the result is known.
 | `count()` | the number of elements |
 | `min_by(key)` | the element with the smallest `key`, or `.None` if there are no elements |
 | `max_by(key)` | the element with the largest `key`, or `.None` if there are no elements |
-| `to_list(a)` | a [`List`](list.md#list) with every element. The caller frees it |
+| `collect(a)` | a [collection](#collections) of the type `C` with every element. The caller frees it |
+| `to_list(a)` | the same as `collect<List<I.Item>>(a)`, so a [`List`](list.md#list) with every element |
 
 If several elements have the same smallest or largest key, `min_by` and `max_by` give the first one:
 
@@ -96,6 +98,68 @@ A closure that changes a variable has to [list it with `&`](../spec.md#capture-m
 ```
 var total = 0
 enemies.iter().for_each([&total] e => { total += e.health })
+```
+
+## Collections
+
+`collect` builds a collection of any type that implements `Collect` for the elements. The type is a type argument, or follows from the context:
+
+```
+import std.{HashMap, HashSet, print}
+
+struct Player { name: string, team: string }
+
+fn main() {
+    let players = [
+        Player { name: "Mia", team: "red" },
+        Player { name: "Tom", team: "blue" },
+        Player { name: "Ben", team: "red" }
+    ]
+
+    let teams = players.iter().map(p => p.team).collect<HashSet<string>>()
+    defer teams.free()
+    print(teams.len())
+
+    let team_of: HashMap<string, string> = players.iter().map(p => (p.name, p.team)).collect()
+    defer team_of.free()
+    print(team_of["Tom"] ?? "none")
+}
+```
+
+```text
+2
+blue
+```
+
+| Collection | Elements |
+| --- | --- |
+| [`List<T>`](list.md#list) | `T`. They stay in order |
+| [`HashSet<T>`](hash-map.md#hashset) | `T`. A value that occurs several times is stored once |
+| [`HashMap<K, V>`](hash-map.md#hashmap) | pairs `(K, V)`. If a key occurs several times, the last value is stored |
+
+A program or another library can implement `Collect` for its own types:
+
+```
+interface Collect<T> {
+    fn empty(a: dyn Allocator) -> Self
+    fn collect_item(self: *Self, item: T)
+}
+```
+
+`collect` calls `empty` once, with its own allocator, and then `collect_item` with each element in turn. A collection that needs no memory ignores the allocator:
+
+```
+struct Bounds { low: f32, high: f32 }
+
+implement Collect<f32> for Bounds {
+    fn empty(a: dyn Allocator) -> Bounds { Bounds { low: f32.INFINITY, high: -f32.INFINITY } }
+    fn collect_item(self: *Self, item: f32) {
+        self.low = min(self.low, item)
+        self.high = max(self.high, item)
+    }
+}
+
+let bounds = enemies.iter().map(e => e.x).collect<Bounds>()
 ```
 
 ## The types behind them

@@ -10,7 +10,7 @@ export import hardware
 export import terminal
 export import testing
 export import output.{stdout, stderr, print, print_part, print_error}
-export import iterators.{Filter, Map, Enumerate, Zip, Take, Skip}
+export import iterators.{Collect, Filter, Map, Enumerate, Zip, Take, Skip}
 export import sorting
 export import list.{List}
 export import hash_map.{HashMap, MapIter, MapEntries, MapConstEntries, HashSet, SetIter}

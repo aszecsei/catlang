@@ -1,0 +1,68 @@
+import std.{Arena, Collect, HashMap, HashSet, List, print}
+
+// A collection of the program. It needs no memory, so it ignores the allocator.
+struct Bounds { low: i32, high: i32 }
+implement Bounds {
+    fn add(self: *Self, value: i32) {
+        self.low = if value < self.low { value } else { self.low }
+        self.high = if value > self.high { value } else { self.high }
+    }
+}
+implement Collect<i32> for Bounds {
+    fn empty(a: dyn Allocator) -> Bounds { Bounds { low: i32.MAX, high: i32.MIN } }
+    fn collect_item(self: *Self, item: i32) { self.add(item) }
+}
+
+// One type can collect elements of several types.
+implement Collect<string> for Bounds {
+    fn empty(a: dyn Allocator) -> Bounds { Bounds { low: 0, high: 0 } }
+    fn collect_item(self: *Self, item: string) { self.add(item.bytes().len() as! i32) }
+}
+
+fn gather<I: Iterator, C: Collect<I.Item>>(items: I) -> C { items.collect() }
+
+fn main() {
+    let xs = [5, 3, 8, 3, 5]
+
+    let distinct = xs.iter().collect<HashSet<i32>>()
+    defer distinct.free()
+    print(f"{distinct.len()} {distinct.contains(8)} {distinct.contains(4)}")  //> 3 true false
+
+    // The type can also come from the context.
+    let doubled: List<i32> = xs.iter().map(x => x * 2).collect()
+    defer doubled.free()
+    print(doubled.items())                    //> [10, 6, 16, 6, 10]
+
+    // The later value of a key replaces the earlier one.
+    let last = xs.iter().enumerate().map(((i, x)) => (x, i)).collect<HashMap<i32, usize>>()
+    defer last.free()
+    print(f"{last.len()} {last[5]!} {last[3]!} {last[8]!}")  //> 3 4 3 2
+
+    let bounds = xs.iter().collect<Bounds>()
+    print(f"{bounds.low} {bounds.high}")        //> 3 8
+    let words = ["cat", "horse"]
+    print(words.iter().collect<Bounds>().high) //> 5
+
+    let gathered: HashSet<i32> = gather(xs.iter())
+    defer gathered.free()
+    print(gathered.len())                     //> 3
+
+    let nothing = xs.iter().take(0).collect<List<i32>>()
+    defer nothing.free()
+    print(nothing.len())                      //> 0
+
+    // Only the arena is freed, so the test reports a leak if the memory comes from anywhere else.
+    var arena = Arena.init(4096)
+    defer arena.free_all()
+    print(xs.iter().collect<HashSet<i32>>(&arena).len())     //> 3
+    print(xs.iter().collect<List<i32>>(&arena).len())        //> 5
+    print(xs.iter().zip(xs.iter()).collect<HashMap<i32, i32>>(&arena).len())  //> 3
+
+    // `Collect` adds no second function `add`, so this is not ambiguous.
+    var set = HashSet<i32>.init()
+    defer set.free()
+    set.add(1)
+    let add = HashSet<i32>.add
+    add(&set, 2)
+    print(set.len())                          //> 2
+}

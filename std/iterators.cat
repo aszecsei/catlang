@@ -2,6 +2,12 @@
 
 import list.{List}
 
+/// A collection that `collect` can build from elements of the type `T`.
+interface Collect<T> {
+    fn empty(a: dyn Allocator) -> Self
+    fn collect_item(self: *Self, item: T)
+}
+
 struct Filter<I: Iterator, F: fn(I.Item) -> bool> { private source: I, private keep: F }
 struct Map<I: Iterator, U, F: fn(I.Item) -> U> { private source: I, private change: F }
 struct Enumerate<I: Iterator> { private source: I, private index: usize }
@@ -101,11 +107,12 @@ implement<I: Iterator> I {
     }
     fn min_by<K: Comparable, F: fn(I.Item) -> K>(self, key: F) -> ?I.Item { best_by(self, key, .Less) }
     fn max_by<K: Comparable, F: fn(I.Item) -> K>(self, key: F) -> ?I.Item { best_by(self, key, .Greater) }
-    fn to_list(self, a: dyn Allocator = default()) -> List<I.Item> {
-        var result = List<I.Item>.init(a)
-        for item in self { result.push(item) }
+    fn collect<C: Collect<I.Item>>(self, a: dyn Allocator = default()) -> C {
+        var result = C.empty(a)
+        for item in self { result.collect_item(item) }
         result
     }
+    fn to_list(self, a: dyn Allocator = default()) -> List<I.Item> { self.collect(a) }
 }
 
 private fn best_by<I: Iterator, K: Comparable, F: fn(I.Item) -> K>(items: I, key: F, wanted: Ordering) -> ?I.Item {
