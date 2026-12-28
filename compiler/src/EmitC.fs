@@ -984,11 +984,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | Panic message ->
             line $"cat_panic({locationOf e.Pos}, {this.Expr message});"
             ""
-        | Assert(condition, message) ->
-            let holds = this.Expr condition
-            let text = this.Expr message
-            line $"if (!{holds}) cat_panic({locationOf e.Pos}, {text});"
-            ""
+        | DisplayPanic call ->
+            line $"cat_panic_where = {locationOf e.Pos};"
+            this.Expr call
         | Sequence(statements, value) ->
             waiting <- [] :: waiting
 

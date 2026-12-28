@@ -659,12 +659,7 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
                 | _ -> this.RefuseOwned e.Pos id 0 typeArgs
             | CallValue(callee, args) | CallTable(callee, _, args) | CallPointer(callee, args) -> this.All(callee :: args)
             | CallSlot(_, args) -> this.All args
-            | Panic message -> this.Value message
-            | Assert(condition, message) ->
-                this.Value condition
-                // The message is only text.
-                this.Value message
-                refine condition true
+            | Panic inner | DisplayPanic inner -> this.Value inner
             | ShortCircuit(isAnd, a, b) ->
                 this.Value a
                 let start = state

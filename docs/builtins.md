@@ -29,8 +29,8 @@ These types, interfaces, and functions are part of the language, and are in scop
 
 | Function | Effect |
 | --- | --- |
-| `panic(message)` | [stops the program](spec.md#stopping-the-program) with an error message |
-| `assert(condition, message)` | stops the program if the condition is false |
+| `panic(message)` | [stops the program](spec.md#stopping-the-program) with an error message, which is any value that implements `Display` |
+| `assert(condition, message)` | stops the program if the condition is false, and only then evaluates the message |
 | `debug_assert(condition, message)` | the same, but only in debug builds |
 | `default()` | gives the [default value](spec.md#default-values) of the type that the context expects |
 | `replace(place, value)` | [stores a value behind a pointer](spec.md#replacing-a-value), and gives the old one |

@@ -638,12 +638,7 @@ type Evaluator(source: Source, maxSteps: int64) =
             this.Then message (function
                 | StringResult text -> impossible e.Pos $"it stops with \"{text}\""
                 | _ -> failwith "the message must be a string")
-        | Assert(condition, message) ->
-            this.Then condition (fun holds ->
-                this.Then message (fun text ->
-                    match holds, text with
-                    | BoolResult false, StringResult text -> impossible e.Pos $"it stops with \"{text}\""
-                    | _ -> UnitResult))
+        | DisplayPanic _ -> impossible e.Pos "it stops with a message that only a running program can display"
         | Sequence(statements, value) ->
             let deferred = Stack<TypedStatement * DeferKind>()
 
