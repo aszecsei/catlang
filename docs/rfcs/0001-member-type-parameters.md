@@ -301,6 +301,14 @@ Allowing it would need `maybe_owned` in the declaration of a member type, becaus
 
 Existing programs keep their meaning, with one exception: the blocks for a member type that can never be used, which become errors. The declaration `type Of<T>` is a syntax error today, and the use `S.Of<i32>` is refused as a type that the compiler does not support yet.
 
+### No addition to `std`
+
+`Storage` and `Bag` are only examples here. An interface belongs in `std` if a function of `std` needs it, or if libraries that do not know each other have to agree on it.
+
+- **`Storage` meets neither condition.** Nothing in `std` is generic over its containers, and which functions a storage needs depends on the program: an entity system wants to remove by index, and a cache by key. A library can declare its own.
+- **An interface like `Bag` could**, to build any collection from an iterator. It has no member type with parameters, so it does not depend on this RFC. [#109](https://github.com/aszecsei/catlang/issues/109) proposes it.
+- **Functors and monads** become possible, because an interface can declare `type Of<T>` and a function from `Self.Of<A>` to `Self.Of<B>`. They are not a goal. Each call would have to name the implementation, as in `Options.then(x, next)`, because a member type [does not decide](#inference) the type that it belongs to. A library can show whether they are useful in CatLang. They are still a good test for this feature.
+
 ### In the compiler
 
 `MemberOf` in `Typed.fs` contains a type, an interface, and a name. It gets a list of type arguments, and everything that substitutes, compares, or prints types has to include it. The code that `catc` generates does not change, because every member type is known at that point.
@@ -364,15 +372,6 @@ The options are:
 4. **Nothing in the first version.** A function that needs only one container can take it as `B: Bag<i32> + Equal`, without `S`. A struct such as `World` has no such way out.
 
 Options 1 and 2 can be added later without changing the meaning of a program.
-
-### An interface in `std`
-
-`Storage` and `Bag` are only examples here. An interface belongs in `std` if a function of `std` needs it, or if libraries that do not know each other have to agree on it.
-
-- **`Storage` meets neither condition.** Nothing in `std` is generic over its containers, and which functions a storage needs depends on the program: an entity system wants to remove by index, and a cache by key. A library can declare its own.
-- **An interface like `Bag` could.** Iterators have `to_list`, and nothing similar for `HashSet` or for the containers of a program. An interface for types that start empty and accept items would allow `items.collect<HashSet<string>>()`. It has no member type with parameters, so it does not depend on this RFC, and deserves its own proposal.
-
-The draft therefore adds nothing to `std`.
 
 ## Later additions
 
