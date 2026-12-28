@@ -1,0 +1,66 @@
+// options: -- {temp}
+import std.{IoError, args, create_folder, file_exists, folder_exists, join_paths, move_file, print, read_file, write_file}
+
+let a: dyn Allocator = default()
+
+fn show(result: Result<(), IoError>) {
+    match result {
+        case .Ok(_) => print("ok")
+        case .Err(.Other(_)) => print("another error")
+        case .Err(e) => print(e)
+    }
+}
+
+fn show_file(path: string) -> Result<(), IoError> {
+    let bytes = read_file(path)?
+    defer a.free_slice(bytes)
+    print(string.from_utf8(bytes) ?? "not text")
+}
+
+fn main() -> Result<(), IoError> {
+    var words = args()
+    let root = words.next()!
+    let old = join_paths(root, "caf\u{E9}.new")
+    defer a.free_slice(old.bytes())
+    let folder = join_paths(root, "folder")
+    defer a.free_slice(folder.bytes())
+    let new = join_paths(folder, "tr\u{E9}s.txt")
+    defer a.free_slice(new.bytes())
+    let missing = join_paths(root, "missing/file.txt")
+    defer a.free_slice(missing.bytes())
+    create_folder(folder)?
+
+    // Into another folder, where no file has this name.
+    write_file(old, "first".bytes())?
+    show(move_file(old, new))                             //> ok
+    print(file_exists(old))                               //> false
+    show_file(new)?                                       //> first
+
+    // In the place of an existing file.
+    write_file(old, "second".bytes())?
+    show(move_file(old, new))                             //> ok
+    print(file_exists(old))                               //> false
+    show_file(new)?                                       //> second
+
+    // To its own name.
+    show(move_file(new, new))                             //> ok
+    show_file(new)?                                       //> second
+
+    // A failure changes neither file.
+    show(move_file(old, new))                             //> the file does not exist
+    show_file(new)?                                       //> second
+    show(move_file(new, missing))                         //> the file does not exist
+    show(move_file(new, folder))                          //> another error
+    show_file(new)?                                       //> second
+
+    // It moves only files.
+    show(move_file(folder, old))                          //> another error
+    print(f"{folder_exists(folder)} {file_exists(old)}")  //> true false
+
+    // A zero byte would end a path early.
+    let cut = f"{old}\u{0}x".to_string()
+    defer a.free_slice(cut.bytes())
+    show(move_file(new, cut))                             //> another error
+    show(move_file(cut, new))                             //> another error
+    show_file(new)?                                       //> second
+}
