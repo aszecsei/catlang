@@ -10,20 +10,40 @@ open CatLang.Syntax
 open CatLang.Purr.Toml
 open CatLang.Purr.Manifest
 open CatLang.Purr.Packages
+open CatLang.Purr.Targets
 
 let private load isLocked = resolve isLocked (findPackage (Directory.GetCurrentDirectory()))
 
 /// Whether a file directly in the source folder declares `main`. A file with a mistake is read as far as possible.
-let private isProgram (build: Build) =
+let private isProgram (build: Build) (target: Target) =
     Directory.EnumerateFiles(build.Main.Manifest.Source, "*.cat")
     |> Seq.filter (fun path ->
         // A name such as `window.linux` is for one platform.
         match Path.GetExtension(Path.GetFileNameWithoutExtension path) with
         | "" -> true
-        | platform -> platform = "." + Analysis.thisPlatform)
+        | platform -> target.Platform.Is(platform.Substring 1))
     |> Seq.exists (fun path ->
         fst (Parser.parseFile 0 (Analysis.readSource path))
         |> List.exists (fun item -> match item.Declaration with FunctionItem f -> f.Name.Text = "main" | _ -> false))
+
+/// How to start a program: this computer runs its own programs, and `[run]` in the manifest says it for other platforms.
+let private commandFor (build: Build) (target: Target) (path: string) (args: string list) =
+    let name = target.Platform.Name
+
+    match build.Main.Manifest.Run |> List.tryFind (fst >> (=) name) with
+    | Some(_, command) ->
+        let fill (text: string) = text.Replace("{program}", path)
+        fill command.Program, List.map fill command.Arguments @ args
+    | None when target.Description.IsNone -> path, args
+    | None ->
+        let example = $"{name} = [\"emulator\", \"{{program}}\"]"
+        problem $"built {shownPath path}, but this computer cannot start a program for `{name}` by itself. The table [run] in {fileName} names a program that can, as in {example}"
+
+/// What to tell if the program of a command cannot start.
+let private cannotStart (build: Build) (target: Target) (e: ComponentModel.Win32Exception) =
+    match build.Main.Manifest.Run |> List.tryFind (fst >> (=) target.Platform.Name) with
+    | Some(_, command) -> fail command.Place $"could not start `{command.Program}`. It has to be installed, in a folder that the system searches for programs"
+    | None -> problem $"could not start the program: {e.Message}"
 
 let newPackage isLibrary (name: string) =
     nameProblem name |> Option.iter problem
@@ -58,18 +78,20 @@ fn main() {{
 
 let check (options: Compiler.Options) =
     let build = load options.IsLocked
-    if Compiler.check build (isProgram build) then 0 else 1
+    let target = forProgram build options.Platform
+    if Compiler.check build target (isProgram build target) then 0 else 1
 
 let build (options: Compiler.Options) =
     let build = load options.IsLocked
+    let target = forProgram build options.Platform
 
-    if not (isProgram build) then
-        if Compiler.check build false then
+    if not (isProgram build target) then
+        if Compiler.check build target false then
             printfn $"checked {build.Main.Manifest.Name}, which is a library, so there is no program to build"
             0
         else 1
     else
-        match Compiler.buildProgram build options with
+        match Compiler.buildProgram build target options with
         | Some path ->
             printfn $"built {shownPath path}"
             0
@@ -77,28 +99,41 @@ let build (options: Compiler.Options) =
 
 let run (options: Compiler.Options) (args: string list) =
     let build = load options.IsLocked
+    let target = forProgram build options.Platform
 
-    if not (isProgram build) then
+    if not (isProgram build target) then
         problem $"{build.Main.Manifest.Name} is a library, so there is nothing to run. A program has a function `main` in a file directly in `{shownPath build.Main.Manifest.Source}`"
 
-    match Compiler.buildProgram build options with
+    match Compiler.buildProgram build target options with
     | None -> 1
     | Some path ->
+        let program, args = commandFor build target path args
         // Ctrl+C is for the program, which can still have something to do.
         Console.CancelKeyPress.Add(fun e -> e.Cancel <- true)
-        use p = Process.Start(ProcessStartInfo(path, args, WorkingDirectory = build.Main.Manifest.Folder, UseShellExecute = false))
+        use p =
+            try Process.Start(ProcessStartInfo(program, args, WorkingDirectory = build.Main.Manifest.Folder, UseShellExecute = false))
+            with :? ComponentModel.Win32Exception as e -> cannotStart build target e
+
         p.WaitForExit()
         p.ExitCode
 
 let test (options: Compiler.Options) (jobs: int) (wanted: string option) =
     let build = load options.IsLocked
+    let target = forTests build options.Platform
 
-    match Compiler.buildTests build options with
+    match Compiler.buildTests build target options with
     | None -> 1
     | Some path ->
 
     let folder = build.Main.Manifest.Folder
-    let _, list, _ = Processes.runAndRead path [] folder
+
+    let start args =
+        let program, args = commandFor build target path args
+        try Processes.runAndRead program args folder
+        with :? ComponentModel.Win32Exception as e -> cannotStart build target e
+
+    let code, list, messages = start []
+    if code <> 0 then problem $"the program with the tests could not list them, and ended with the exit code {code}:\n{(list + messages).TrimEnd()}"
 
     /// The tests in the source folder have the name of the package in front.
     let shown (test: string) =
@@ -123,7 +158,7 @@ let test (options: Compiler.Options) (jobs: int) (wanted: string option) =
                 do! slots.WaitAsync()
 
                 try
-                    let! result = Tasks.Task.Run(fun () -> Processes.runAndRead path [ test ] folder)
+                    let! result = Tasks.Task.Run(fun () -> start [ test ])
                     return name, result
                 finally
                     slots.Release() |> ignore

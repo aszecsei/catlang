@@ -4,15 +4,41 @@
 #define _DEFAULT_SOURCE
 #define _DARWIN_C_SOURCE
 
-#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#ifdef CAT_NO_SYSTEM
+
+/* What a platform without an operating system has to provide. Clang also calls `memcpy`, `memmove`, `memset`, and `memcmp`. */
+
+/* Shows text to the programmer, for example in an emulator. `is_error` is for messages about a mistake. */
+void cat_platform_write(const uint8_t *text, size_t size, bool is_error);
+/* Called after a failed check, whose message was written before. */
+_Noreturn void cat_platform_stop(void);
+/* Gives memory for `size` bytes, at a multiple of `align`, or NULL if there is not enough. */
+void *cat_platform_allocate(size_t size, size_t align);
+/* `size` is the one that the memory was allocated with. */
+void cat_platform_free(void *memory, size_t size);
+
+void *memcpy(void *restrict to, const void *restrict from, size_t size);
+void *memset(void *to, int byte, size_t size);
+int memcmp(const void *a, const void *b, size_t size);
+/* There is only one thread. */
+#define CAT_EACH_THREAD
+
+#else
+
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define CAT_EACH_THREAD _Thread_local
 
-#ifdef _WIN32
+#endif
+
+#ifdef CAT_NO_SYSTEM
+#elif defined _WIN32
 #include <fcntl.h>
 #include <io.h>
 #include <malloc.h>
@@ -21,12 +47,10 @@
 #include <sys/mman.h>
 #endif
 
-/* The name that the linker uses for a C function. */
-#ifdef __APPLE__
-#define CAT_SYMBOL(name) "_" name
-#else
-#define CAT_SYMBOL(name) name
-#endif
+/* The name that the linker uses for a C function. macOS and 32-bit Windows put `_` before it. */
+#define CAT_TEXT_OF(prefix) #prefix
+#define CAT_PREFIX(prefix) CAT_TEXT_OF(prefix)
+#define CAT_SYMBOL(name) CAT_PREFIX(__USER_LABEL_PREFIX__) name
 
 typedef struct {
     const uint8_t *ptr;
@@ -38,7 +62,7 @@ enum { CAT_STOPPED = 2 };
 
 #ifdef CAT_DEBUG
 /* The line that is running, for a message about code that has no line of its own. The compiler keeps it up to date. */
-static _Thread_local const char *cat_where;
+static CAT_EACH_THREAD const char *cat_where;
 /* At the start of a function, this makes the line of its caller the running one again when the function returns. */
 #define CAT_KEEP_WHERE __attribute__((cleanup(cat_return_to))) const char *cat_caller = cat_where
 __attribute__((always_inline)) static inline void cat_return_to(const char **caller) { cat_where = *caller; }
@@ -57,7 +81,7 @@ static char **cat_arguments;
 static void cat_start(int argument_count, char **arguments) {
     cat_argument_count = argument_count;
     cat_arguments = arguments;
-#ifdef _WIN32
+#if defined _WIN32 && !defined CAT_NO_SYSTEM
     /* Without this, Windows writes \r\n for every \n. */
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
@@ -67,36 +91,67 @@ static void cat_start(int argument_count, char **arguments) {
 #endif
 }
 
+static void cat_core_write(cat_string s, bool is_error) {
+#ifdef CAT_NO_SYSTEM
+    if (s.len) cat_platform_write(s.ptr, s.len, is_error);
+#else
+    fwrite(s.ptr, 1, s.len, is_error ? stderr : stdout);
+#endif
+}
+
+static cat_string cat_text(const char *text) {
+    size_t length = 0;
+    while (text[length]) length++;
+    return (cat_string){(const uint8_t *)text, length};
+}
+
 /* `where` is a file and a line, or NULL for code of core.cat. */
 _Noreturn static void cat_panic(const char *where, cat_string message) {
     cat_core_before_stop();
+#ifndef CAT_NO_SYSTEM
     fflush(stdout);
+#endif
 #ifdef CAT_DEBUG
     if (!where) where = cat_where;
 #endif
-    if (where) fprintf(stderr, "%s: ", where);
-    fputs("stopped: ", stderr);
-    fwrite(message.ptr, 1, message.len, stderr);
-    fputc('\n', stderr);
+    if (where) {
+        cat_core_write(cat_text(where), true);
+        cat_core_write(cat_text(": "), true);
+    }
+    cat_core_write(cat_text("stopped: "), true);
+    cat_core_write(message, true);
+    cat_core_write(cat_text("\n"), true);
+#ifdef CAT_NO_SYSTEM
+    cat_platform_stop();
+#else
     exit(CAT_STOPPED);
+#endif
 }
 
-_Noreturn static void cat_fail(const char *where, const char *message) {
-    cat_panic(where, (cat_string){(const uint8_t *)message, strlen(message)});
+_Noreturn static void cat_fail(const char *where, const char *message) { cat_panic(where, cat_text(message)); }
+
+/* Fails with a message in which each `#` stands for one of the numbers. */
+_Noreturn static void cat_fail_numbers(const char *where, const char *message, const size_t *numbers) {
+    uint8_t text[140];
+    size_t n = 0;
+    for (const char *p = message; *p; p++) {
+        if (*p != '#') {
+            text[n++] = *p;
+            continue;
+        }
+        size_t number = *numbers++, unit = 1;
+        while (number / unit >= 10) unit *= 10;
+        for (; unit; unit /= 10) text[n++] = '0' + number / unit % 10;
+    }
+    cat_panic(where, (cat_string){text, n});
 }
 
 _Noreturn static void cat_fail_index(const char *where, size_t index, size_t length) {
-    char text[100];
-    snprintf(text, sizeof text, "index %llu is out of bounds for the length %llu", (unsigned long long)index,
-             (unsigned long long)length);
-    cat_fail(where, text);
+    cat_fail_numbers(where, "index # is out of bounds for the length #", (size_t[]){index, length});
 }
 
 _Noreturn static void cat_fail_range(const char *where, size_t start, size_t stop, size_t length) {
-    char text[140];
-    snprintf(text, sizeof text, "the range from %llu to %llu is out of bounds for the length %llu",
-             (unsigned long long)start, (unsigned long long)stop, (unsigned long long)length);
-    cat_fail(where, text);
+    cat_fail_numbers(where, "the range from # to # is out of bounds for the length #", (size_t[]){start, stop, length});
 }
 
 /* The address of every value of type (), which has no memory of its own. */
@@ -133,6 +188,26 @@ typedef struct cat_slot {
 /* --- The heap --- */
 
 static uint8_t *cat_core_address(size_t align) { return (uint8_t *)align; }
+
+#ifdef CAT_NO_SYSTEM
+
+static uint8_t *cat_core_heap_alloc(size_t size, size_t align) {
+    uint8_t *ptr = cat_platform_allocate(size, align);
+#ifdef CAT_DEBUG
+    /* A recognizable pattern makes it easier to notice memory without a defined value. */
+    if (ptr) memset(ptr, 0xAA, size);
+#endif
+    return ptr;
+}
+static void cat_core_heap_free(uint8_t *ptr, size_t size) { cat_platform_free(ptr, size); }
+
+#ifdef CAT_DEBUG
+/* Watching over the memory takes more of it than such a platform has. */
+static void cat_start_heap(void) {}
+static bool cat_report_leaks(void) { return false; }
+#endif
+
+#else
 
 static uint8_t *cat_plain_alloc(size_t size, size_t align) {
 #ifdef _WIN32
@@ -316,7 +391,8 @@ static void cat_on_signal(int signal_number, siginfo_t *info, void *context) {
 #endif
 
 static void cat_start_heap(void) {
-    for (size_t pages = (size_t)1 << 30; pages >= 1024; pages /= 2) {
+    /* With 32-bit addresses, more pages would have a size that does not fit in a size_t. */
+    for (size_t pages = (size_t)1 << (sizeof(size_t) > 4 ? 30 : 17); pages >= 1024; pages /= 2) {
         cat_heap = cat_reserve(pages * CAT_PAGE);
         cat_records = cat_heap ? cat_reserve(pages * sizeof(cat_record)) : NULL;
         if (cat_records) {
@@ -374,6 +450,7 @@ static bool cat_report_leaks(void) {
 }
 
 #endif
+#endif
 
 /* The functions of core.cat that have no body there. */
 
@@ -383,6 +460,8 @@ static bool cat_report_leaks(void) {
 #define cat_core_atomic_swap(ptr, value, order) __atomic_exchange_n(ptr, value, order)
 #define cat_core_atomic_add(ptr, amount, order) __atomic_fetch_add(ptr, amount, order)
 #define cat_core_atomic_sub(ptr, amount, order) __atomic_fetch_sub(ptr, amount, order)
+#define cat_core_volatile_read(ptr) (*(const volatile __typeof__(*(ptr)) *)(ptr))
+#define cat_core_volatile_write(ptr, value) (*(volatile __typeof__(*(ptr)) *)(ptr) = (value))
 /* If the value is not the expected one, nothing is written, so there is nothing to release. */
 #define cat_core_atomic_compare_swap(ptr, expected, value, order)                                              \
     ({                                                                                                         \
@@ -393,7 +472,6 @@ static bool cat_report_leaks(void) {
                                                                   : (order));                                  \
     })
 
-static void cat_core_write(cat_string s, bool is_error) { fwrite(s.ptr, 1, s.len, is_error ? stderr : stdout); }
 static uint32_t cat_core_char(uint32_t code) { return code; }
 
 static cat_string cat_core_text_unsigned(uint64_t n, int32_t base, uint8_t *buffer) {
@@ -431,24 +509,164 @@ static cat_string cat_core_text_char(uint32_t c, uint8_t *buffer) {
     return (cat_string){buffer, n};
 }
 
-/* Lays out digits such as "-1.25e+03", which are the fewest that identify the number. */
-static cat_string cat_text_digits(const char *text, uint8_t *buffer) {
-    char digits[32];
-    int count = 0;
-    size_t n = 0;
-    const char *p = text;
+/*
+ * A floating-point number as text. The runtime does this itself, because the functions of C need several times the memory
+ * that a small computer has for a whole program, and differ between systems in the last digit.
+ */
 
-    if (*p == '-') buffer[n++] = *p++;
-    for (; *p != 'e'; p++)
-        if (*p != '.') digits[count++] = *p;
-    int exponent = atoi(p + 1);
+enum { CAT_BEFORE = 36, CAT_AFTER = 120, CAT_BELOW = 9 * CAT_AFTER };
+
+/*
+ * All the decimal digits of a number. Each group has nine of them, and the first CAT_BEFORE groups come before the point.
+ * Groups before `first` and from `end` are 0. This is enough for every f64, and for the numbers between two of them.
+ */
+typedef struct {
+    uint32_t groups[CAT_BEFORE + CAT_AFTER];
+    int first, end;
+} cat_decimal;
+
+static const uint32_t cat_powers[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
+
+/* Computes n * 2^exponent. */
+static void cat_expand(cat_decimal *d, uint64_t n, int exponent) {
+    const uint32_t size = cat_powers[9];
+    d->groups[CAT_BEFORE - 1] = n % size;
+    d->groups[CAT_BEFORE - 2] = n / size;
+    d->first = CAT_BEFORE - 2;
+    d->end = CAT_BEFORE;
+
+    while (exponent > 0) {
+        int shift = exponent < 29 ? exponent : 29;
+        uint32_t carry = 0;
+        for (int i = CAT_BEFORE - 1; i >= d->first; i--) {
+            uint64_t group = ((uint64_t)d->groups[i] << shift) + carry;
+            d->groups[i] = group % size;
+            carry = group / size;
+        }
+        if (carry) d->groups[--d->first] = carry;
+        exponent -= shift;
+    }
+    while (exponent < 0) {
+        int shift = exponent > -9 ? -exponent : 9;
+        uint32_t carry = 0;
+        for (int i = d->first; i < d->end; i++) {
+            uint32_t group = d->groups[i];
+            d->groups[i] = (group >> shift) + carry;
+            carry = (group & ((1u << shift) - 1)) * (size >> shift);
+        }
+        if (carry) d->groups[d->end++] = carry;
+        while (d->first < d->end - 1 && !d->groups[d->first]) d->first++;
+        exponent += shift;
+    }
+    while (d->first < d->end - 1 && !d->groups[d->first]) d->first++;
+}
+
+/* The group with the digit that counts 10^position, and how many digits of the group follow it. */
+static int cat_group_of(int position) { return CAT_BEFORE + CAT_AFTER - 1 - (position + CAT_BELOW) / 9; }
+static int cat_place_of(int position) { return (position + CAT_BELOW) % 9; }
+
+static int cat_digit(const cat_decimal *d, int position) {
+    int i = cat_group_of(position);
+    return i < d->first || i >= d->end ? 0 : d->groups[i] / cat_powers[cat_place_of(position)] % 10;
+}
+
+/* Whether any digit after a position is not 0. */
+static bool cat_has_more(const cat_decimal *d, int position) {
+    int i = cat_group_of(position);
+    if (i >= d->first && i < d->end && d->groups[i] % cat_powers[cat_place_of(position)]) return true;
+    for (i = i < d->first ? d->first : i + 1; i < d->end; i++)
+        if (d->groups[i]) return true;
+    return false;
+}
+
+/* The position of the first digit that is not 0. */
+static int cat_top(const cat_decimal *d) {
+    int position = (CAT_BEFORE + CAT_AFTER - d->first) * 9 - 1 - CAT_BELOW;
+    while (!cat_digit(d, position)) position--;
+    return position;
+}
+
+/* The digits down to a position as a number. There are at most 20 of them. */
+static uint64_t cat_digits_to(const cat_decimal *d, int position) {
+    uint64_t n = 0;
+    for (int i = position + 19; i >= position; i--) n = n * 10 + cat_digit(d, i);
+    return n;
+}
+
+/* A number that is `fraction * 2^exponent`. */
+typedef struct {
+    uint64_t fraction;
+    int exponent;
+    bool is_negative;
+    /* Whether the next smaller number is only half as far away as the next larger one. */
+    bool is_power;
+} cat_float;
+
+static cat_float cat_parts(uint64_t bits, int fraction_bits, int exponent_bits) {
+    uint64_t fraction = bits & (((uint64_t)1 << fraction_bits) - 1);
+    int exponent = (bits >> fraction_bits) & ((1 << exponent_bits) - 1);
+    cat_float f = {fraction, 1, bits >> (fraction_bits + exponent_bits), fraction == 0 && exponent > 1};
+    if (exponent) f.fraction |= (uint64_t)1 << fraction_bits, f.exponent = exponent;
+    f.exponent -= fraction_bits + (1 << (exponent_bits - 1)) - 1;
+    return f;
+}
+
+static cat_float cat_parts_of_f64(double n) {
+    uint64_t bits;
+    memcpy(&bits, &n, sizeof bits);
+    return cat_parts(bits, 52, 11);
+}
+
+/* Writes the number with the fewest digits that identify it, such as -1.25 or 1.25e20. */
+static cat_string cat_text_float(cat_float f, uint8_t *buffer) {
+    char digits[20] = "0";
+    int count = 1, exponent = 0;
+
+    if (f.fraction) {
+        /* Everything between these two becomes the same number when it is read again. */
+        cat_decimal d;
+        cat_expand(&d, 4 * f.fraction, f.exponent - 2);
+        exponent = cat_top(&d);
+        int last = exponent - 18;
+        uint64_t exact = cat_digits_to(&d, last);
+        bool exact_more = cat_has_more(&d, last);
+        cat_expand(&d, 4 * f.fraction - (f.is_power ? 1 : 2), f.exponent - 2);
+        uint64_t low = cat_digits_to(&d, last);
+        bool low_more = cat_has_more(&d, last);
+        cat_expand(&d, 4 * f.fraction + 2, f.exponent - 2);
+        uint64_t high = cat_digits_to(&d, last);
+        bool high_more = cat_has_more(&d, last);
+        /* A number in the middle of two others becomes the one whose fraction is even. */
+        bool is_even = f.fraction % 2 == 0;
+
+        uint64_t unit = 1000000000000000000, rounded = 0;
+        for (count = 1;; count++, unit /= 10) {
+            uint64_t rest = exact % unit;
+            rounded = exact / unit;
+            if (rest > unit / 2 || (rest == unit / 2 && (exact_more || rounded % 2))) rounded++;
+            uint64_t n = rounded * unit;
+            if (count == 17 || ((n > low || (n == low && !low_more && is_even)) &&
+                                (n < high || (n == high && (high_more || is_even))))) break;
+        }
+        /* 9.9 can become 10. */
+        if (rounded * unit >= 10000000000000000000u) rounded /= 10, exponent++;
+        for (int i = count; i-- > 0; rounded /= 10) digits[i] = '0' + rounded % 10;
+        while (count > 1 && digits[count - 1] == '0') count--;
+    }
+
+    size_t n = 0;
+    if (f.is_negative) buffer[n++] = '-';
 
     if (exponent < -5 || exponent > 15) {
         buffer[n++] = digits[0];
         buffer[n++] = '.';
         for (int i = 1; i < count; i++) buffer[n++] = digits[i];
         if (count == 1) buffer[n++] = '0';
-        n += sprintf((char *)buffer + n, "e%d", exponent);
+        buffer[n++] = 'e';
+        if (exponent < 0) buffer[n++] = '-', exponent = -exponent;
+        if (exponent >= 100) buffer[n++] = '0' + exponent / 100;
+        if (exponent >= 10) buffer[n++] = '0' + exponent / 10 % 10;
+        buffer[n++] = '0' + exponent % 10;
     } else if (exponent < 0) {
         buffer[n++] = '0';
         buffer[n++] = '.';
@@ -464,35 +682,51 @@ static cat_string cat_text_digits(const char *text, uint8_t *buffer) {
 }
 
 static bool cat_text_special(double n, cat_string *result) {
-    const char *text = isnan(n) ? "nan" : n < 0 ? "-inf" : "inf";
-    *result = (cat_string){(const uint8_t *)text, strlen(text)};
-    return isnan(n) || isinf(n);
+    if (__builtin_isnan(n)) *result = (cat_string){(const uint8_t *)"nan", 3};
+    else if (!__builtin_isinf(n)) return false;
+    else *result = n < 0 ? (cat_string){(const uint8_t *)"-inf", 4} : (cat_string){(const uint8_t *)"inf", 3};
+    return true;
 }
 
 static cat_string cat_core_text_f64(double n, uint8_t *buffer) {
-    char text[40];
     cat_string special;
-    if (cat_text_special(n, &special)) return special;
-    for (int precision = 0; precision < 17; precision++) {
-        snprintf(text, sizeof text, "%.*e", precision, n);
-        if (strtod(text, NULL) == n) break;
-    }
-    return cat_text_digits(text, buffer);
+    return cat_text_special(n, &special) ? special : cat_text_float(cat_parts_of_f64(n), buffer);
 }
 
 static cat_string cat_core_text_f32(float n, uint8_t *buffer) {
-    char text[40];
     cat_string special;
-    if (cat_text_special(n, &special)) return special;
-    for (int precision = 0; precision < 9; precision++) {
-        snprintf(text, sizeof text, "%.*e", precision, n);
-        if (strtof(text, NULL) == n) break;
-    }
-    return cat_text_digits(text, buffer);
+    uint32_t bits;
+    memcpy(&bits, &n, sizeof bits);
+    return cat_text_special(n, &special) ? special : cat_text_float(cat_parts(bits, 23, 8), buffer);
 }
 
 static cat_string cat_core_text_decimals(double n, int32_t decimals, uint8_t *buffer) {
     cat_string special;
     if (cat_text_special(n, &special)) return special;
-    return (cat_string){buffer, sprintf((char *)buffer, "%.*f", decimals, n)};
+
+    cat_float f = cat_parts_of_f64(n);
+    cat_decimal d;
+    cat_expand(&d, f.fraction, f.exponent);
+    int top = f.fraction ? cat_top(&d) : 0;
+    if (top < 0) top = 0;
+
+    /* Rounding can need one more digit in front, and the sign comes before it. */
+    uint8_t *start = buffer + 2, *end = start;
+    for (int i = top; i >= -decimals; i--) {
+        if (i == -1) *end++ = '.';
+        *end++ = '0' + cat_digit(&d, i);
+    }
+
+    int next = cat_digit(&d, -decimals - 1);
+    if (next > 5 || (next == 5 && (cat_has_more(&d, -decimals - 1) || end[-1] % 2))) {
+        uint8_t *p = end - 1;
+        while (p >= start && (*p == '9' || *p == '.')) {
+            if (*p == '9') *p = '0';
+            p--;
+        }
+        if (p >= start) ++*p;
+        else *--start = '1';
+    }
+    if (f.is_negative) *--start = '-';
+    return (cat_string){start, end - start};
 }

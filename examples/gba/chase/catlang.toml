@@ -1,0 +1,6 @@
+name = "chase"
+platform = "gba"
+dependencies = [{ path = "../platform" }]
+
+[run]
+gba = ["mgba-qt", "{program}"]

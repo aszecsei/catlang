@@ -23,4 +23,6 @@ let SWITCH = is_platform("switch")
 extern "C" { fn present_frame() }
 ```
 
+A platform can be [based on another one](../packages.md#platforms). For a platform `steam_deck` with the base `linux`, both `is_platform("steam_deck")` and `LINUX` are true.
+
 The specification describes how to write [code for some platforms](../spec.md#platform-specific-code), with an `if`, with `@only`, or with separate files.

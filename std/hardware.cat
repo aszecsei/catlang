@@ -1,0 +1,8 @@
+// Memory that is not only memory. On many small computers, reading or writing certain addresses controls the hardware.
+
+/// Reads a value that something outside of the program can change, such as the hardware. The compiler never leaves out such
+/// a read, and keeps the order of all these reads and writes. Between threads, use `Atomic` instead.
+fn read_volatile<T: core_AtomicValue>(place: *const T) -> T { core_volatile_read(place) }
+
+/// Writes a value that something outside of the program can see. The compiler never leaves out such a write.
+fn write_volatile<T: core_AtomicValue>(place: *T, value: T) { core_volatile_write(place, value) }

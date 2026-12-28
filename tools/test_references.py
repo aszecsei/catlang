@@ -696,6 +696,8 @@ fn main() { _ = pick(1); _ = pick("a") }
 # --- The project's own files ---
 
 FOLDERS = ("examples", "std", "math")
+# These examples need `purr`, and the compiler here has none.
+PACKAGES = ("gba",)
 
 # Why some names of these folders cannot change.
 REASONS = re.compile(r"is declared in the language itself$|^a program starts with the function `main`$|^`\w+` is a function for C,")
@@ -708,7 +710,7 @@ class Copy:
         self.folder = Path(tempfile.mkdtemp(prefix="catlang-references-")).resolve()
         shutil.copytree(CATC.parent, self.folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*FOLDERS))
         for name in FOLDERS:
-            shutil.copytree(ROOT / name, self.folder / name, ignore=shutil.ignore_patterns("build"))
+            shutil.copytree(ROOT / name, self.folder / name, ignore=shutil.ignore_patterns("build", *PACKAGES))
         self.compiler = self.folder / CATC.name
         self.client = Client(self.folder / FOLDERS[0], compiler=self.compiler)
         self.client.SECONDS = 120
@@ -818,7 +820,8 @@ def test_uses(uses, wanted, seconds):
 
 
 def test_own_files():
-    files = [p.relative_to(ROOT).as_posix() for folder in FOLDERS for p in sorted((ROOT / folder).rglob("*.cat"))]
+    files = [p.relative_to(ROOT).as_posix() for folder in FOLDERS for p in sorted((ROOT / folder).rglob("*.cat"))
+             if not set(PACKAGES) & set(p.parts)]
     files.sort(key=lambda name: (ROOT / name).stat().st_size)
     workers = max(2, min(6, (os.cpu_count() or 4) // 2))
     seconds = 10**9 if "--all" in sys.argv else 20

@@ -1,0 +1,77 @@
+// The Game Boy Advance. This is a small start, with one way to draw and without sound.
+
+import std.{max, min}
+import std.hardware.{read_volatile, write_volatile}
+
+let WIDTH = 240
+let HEIGHT = 160
+
+enum Button { A, B, Select, Start, Right, Left, Up, Down, R, L }
+
+/// The start of a game, which the console and emulators read. A game needs one:
+///
+/// @section(".header")
+/// let HEADER = gba.header("CHASE", "CCHE")
+///
+/// The title has at most 12 characters, and the code has 4. Both are capital letters and digits.
+fn header(title: string, code: string) -> [32]u8 {
+    let title = title.bytes()
+    let code = code.bytes()
+    assert(title.len() <= 12, "the title of a game has at most 12 characters")
+    assert(code.len() == 4, "the code of a game has 4 characters")
+
+    var bytes: [32]u8 = default()
+    for i in 0..title.len() { bytes[i] = title[i] }
+    for i in 0..code.len() { bytes[12 + i] = code[i] }
+    // The console does not start a game without this number.
+    bytes[18] = 0x96
+
+    // The sum of these bytes shows that the header is complete.
+    var sum: u8 = 0x19
+    for byte in bytes[0..29] { sum +%= byte }
+    bytes[29] = 0 -% sum
+    bytes
+}
+
+/// Mixes a color. Each part is between 0 and 31.
+fn color(red: i32, green: i32, blue: i32) -> u16 { (red | green << 5 | blue << 10) as! u16 }
+
+/// Turns the screen on. Every point of it has its own color.
+fn start() { write_volatile(register(0x000), 0x0403) }
+
+/// Fills a rectangle. The parts outside of the screen are left out.
+fn fill(x: i32, y: i32, width: i32, height: i32, color: u16) {
+    let screen = (0x06000000 as! usize as *u16)!
+    for row in max(y, 0)..min(y + height, HEIGHT) {
+        for column in max(x, 0)..min(x + width, WIDTH) {
+            write_volatile(screen.offset(row * WIDTH + column), color)
+        }
+    }
+}
+
+/// Waits until the screen has shown a whole picture, which happens 60 times each second.
+fn wait_for_frame() {
+    let line = register(0x006)
+    while read_volatile(line) >= 160 {}
+    while read_volatile(line) < 160 {}
+}
+
+fn is_down(button: Button) -> bool {
+    let bit = match button {
+        case .A => 0
+        case .B => 1
+        case .Select => 2
+        case .Start => 3
+        case .Right => 4
+        case .Left => 5
+        case .Up => 6
+        case .Down => 7
+        case .R => 8
+        case .L => 9
+    }
+    // The bit of a button is 0 while it is down.
+    (read_volatile(register(0x130)) >> bit) & 1 == 0
+}
+
+/// A place in memory that controls the hardware.
+private fn register(offset: usize) -> *u16 { ((0x04000000 + offset) as *u16)! }

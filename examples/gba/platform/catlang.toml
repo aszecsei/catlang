@@ -1,0 +1,10 @@
+name = "gba"
+
+[platforms.gba]
+target = "thumbv4t-none-eabi"
+cpu = "arm7tdmi"
+system = false
+sources = ["c/start.s", "c/platform.c", "c/numbers.s", "c/numbers.c"]
+script = "c/gba.ld"
+output = "binary"
+extension = ".gba"

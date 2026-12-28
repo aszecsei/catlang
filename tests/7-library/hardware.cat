@@ -1,0 +1,31 @@
+import std.{print}
+import std.hardware.{read_volatile, write_volatile}
+import std.platform
+
+// The object files of macOS name a section together with its segment.
+@only(if: platform.MACOS)
+@section("__DATA,registers")
+global var register: u16 = 5
+@only(if: !platform.MACOS)
+@section(".registers")
+global var register: u16 = 5
+
+@only(if: platform.MACOS)
+@section("__TEXT,fast")
+fn double(n: i32) -> i32 { n * 2 }
+@only(if: !platform.MACOS)
+@section(".fast-code") @noinline
+fn double(n: i32) -> i32 { n * 2 }
+
+fn main() {
+    print(read_volatile(&register))             //> 5
+    write_volatile(&register, 7)
+    print(register)                             //> 7
+    var flags = [true, false]
+    write_volatile(&flags[1], read_volatile(&flags[0]))
+    print(flags)                                //> [true, true]
+    var target: ?*const u16 = .None
+    write_volatile(&target, &register)
+    print(*read_volatile(&target)!)             //> 7
+    print(double(21))                           //> 42
+}

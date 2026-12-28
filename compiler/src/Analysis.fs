@@ -5,6 +5,7 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Reflection
+open CatLang.Platforms
 open CatLang.Syntax
 open CatLang.Symbols
 
@@ -21,15 +22,10 @@ let resource (name: string) =
     use reader = new StreamReader(stream)
     normalized (reader.ReadToEnd())
 
-/// The name of this computer's platform.
-let thisPlatform =
-    if OperatingSystem.IsWindows() then "windows"
-    elif OperatingSystem.IsMacOS() then "macos"
-    elif OperatingSystem.IsLinux() then "linux"
-    else "unknown"
-
-/// The text of core.cat for a platform. `is_platform` in std/platform.cat compares with the name.
-let private coreText (platform: string) = resource "core.cat" + $"\nlet core_platform = \"{platform}\"\n"
+/// The text of core.cat for a platform. `is_platform` in std/platform.cat compares with the names.
+let private coreText (platform: Platform) =
+    let base' = defaultArg platform.Base platform.Name
+    resource "core.cat" + $"\nlet core_platform = \"{platform.Name}\"\nlet core_base_platform = \"{base'}\"\n"
 
 let coreItems platform = Parser.parseCore (coreText platform)
 
@@ -81,6 +77,7 @@ type Analysis =
 /// Finds the mistakes and the symbols of a program. A mistake that `Modules` finds, such as one in the syntax, leaves
 /// something out of the program, so the ones that `Checker` then finds are only consequences.
 let analyze (symbols: Recorder) (options: Checker.Options) platform target libraries readFile : Analysis =
+    choose platform
     let coreItems = coreItems platform
     let loaded, mistakes = Modules.loadAll symbols coreItems platform target libraries readFile
     let warnings = ResizeArray<Diagnostic>()

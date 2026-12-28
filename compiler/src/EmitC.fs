@@ -78,8 +78,8 @@ let private floatConstant t (digits: string) =
 
     let text =
         match t with
-        | _ when System.Double.IsInfinity value -> if value > 0.0 then "HUGE_VAL" else "-HUGE_VAL"
-        | _ when System.Double.IsNaN value -> "NAN"
+        | _ when System.Double.IsInfinity value -> if value > 0.0 then "__builtin_huge_val()" else "-__builtin_huge_val()"
+        | _ when System.Double.IsNaN value -> "__builtin_nan(\"\")"
         | F32 -> System.Single.Parse(digits, CultureInfo.InvariantCulture).ToString("E8", CultureInfo.InvariantCulture) + "f"
         | F64 -> System.Double.Parse(digits, CultureInfo.InvariantCulture).ToString("E16", CultureInfo.InvariantCulture)
 
@@ -133,7 +133,7 @@ let private operatorText op =
     | And -> "&&"
     | Or -> "||"
 
-type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, locationOf: Pos -> string, isRelease: bool) =
+type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, locationOf: Pos -> string, isRelease: bool, hasSystem: bool) =
     let out = StringBuilder()
     let mutable depth = 0
     let mutable temporaries = 0
@@ -269,8 +269,10 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
         definitions.Append($"struct {name} {{ {body} }}{alignment};\n") |> ignore
 
-    /// Memory that computed values refer to, and that belongs to no global variable.
-    let constants = StringBuilder()
+    /// Memory that computed values refer to, and that belongs to no global variable: its name, its type, and the rest of its declaration.
+    let constants = List<string * string * string>()
+    /// The ones that the program can change, because a pointer without `const` leads there.
+    let changing = HashSet<string>()
     let constantNames = Dictionary<Cell[], string>(HashIdentity.Reference)
     let singleNames = Dictionary<Cell, string>(HashIdentity.Reference)
 
@@ -313,8 +315,8 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
         match value, withoutConst t with
         | IntegerResult n, IntegerType t -> integerConstant t n
-        | FloatResult n, _ when System.Double.IsNaN n -> "NAN"
-        | FloatResult n, _ when System.Double.IsInfinity n -> if n > 0.0 then "INFINITY" else "-INFINITY"
+        | FloatResult n, _ when System.Double.IsNaN n -> "__builtin_nan(\"\")"
+        | FloatResult n, _ when System.Double.IsInfinity n -> if n > 0.0 then "__builtin_inff()" else "-__builtin_inff()"
         | FloatResult n, FloatingType t -> floatConstant t (n.ToString("E16", CultureInfo.InvariantCulture))
         | BoolResult b, _ -> if b then "true" else "false"
         | CharResult c, _ -> string c
@@ -334,20 +336,28 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             let contents = if List.exists hasValue types then $", .as.v{i} = {{ {parts types cells} }}" else ""
             $"{{ .tag = {i}{contents} }}"
         | PointerResult cell, _ when not (isNull cell.CText) -> cString cell.CText
-        | PointerResult cell, PointerTo(t, _) ->
+        | PointerResult cell, PointerTo(t, isConst) ->
+            let named name =
+                if not isConst then changing.Add name |> ignore
+                $"&{name}"
+
             match findInGlobals (fun _ other path -> if obj.ReferenceEquals(other, cell) then Some path else None) with
             | Some path -> $"&{path}"
             | None ->
                 match singleNames.TryGetValue cell with
-                | true, name -> $"&{name}"
+                | true, name -> named name
                 | _ ->
                     let name = $"constant{constantNames.Count + singleNames.Count + 1}"
                     singleNames.Add(cell, name)
                     let content = if hasValue t then initializer t cell.Value else "0"
                     let c = if hasValue t then cType t else "char"
-                    constants.Append($"static {c} {name} = {content};\n") |> ignore
-                    $"&{name}"
-        | SliceResult(cells, start, length), SliceOf(t, _) ->
+                    constants.Add((name, c, $"{name} = {content};\n"))
+                    named name
+        | SliceResult(cells, start, length), SliceOf(t, isConst) ->
+            let from name =
+                if not isConst then changing.Add name |> ignore
+                $"{name} + {start}"
+
             let isElements t (cell: Cell) path =
                 match cell.Value, t with
                 | Parts other, ArrayOf _ when obj.ReferenceEquals(other, cells) -> Some $"{path}.e"
@@ -360,18 +370,19 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                     | Some path -> $"{path} + {start}"
                     | None ->
                         match constantNames.TryGetValue cells with
-                        | true, name -> $"{name} + {start}"
+                        | true, name -> from name
                         | _ ->
                             let name = $"constant{constantNames.Count + singleNames.Count + 1}"
                             constantNames.Add(cells, name)
                             let content = elements t cells
-                            constants.Append($"static {cType t} {name}[{cells.Length}] = {{ {content} }};\n") |> ignore
-                            $"{name} + {start}"
+                            constants.Add((name, cType t, $"{name}[{cells.Length}] = {{ {content} }};\n"))
+                            from name
 
             $"{{ {elementsPath}, {length} }}"
         | DynResult(cell, table), _ ->
-            let t, _ = program.Tables[table]
-            $"{{ (char *){initializer (PointerTo(t, false)) (PointerResult cell)}, table{table} }}"
+            let content, _ = program.Tables[table]
+            let isConst = match withoutConst t with DynOf(_, isConst) -> isConst | _ -> false
+            $"{{ (char *){initializer (PointerTo(content, isConst)) (PointerResult cell)}, table{table} }}"
         | NotSet, OptionalPointer _ -> "0"
         | NotSet, (TupleOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ | ArrayOf _ | SliceOf _ | StringType | DynOf _) -> "{0}"
         | NotSet, _ -> "0"
@@ -489,9 +500,12 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             match f.IsInline with
             | Some true -> "__attribute__((always_inline)) "
             | Some false -> "__attribute__((noinline)) "
+            // Clang would otherwise copy a small function to the place of the call.
+            | None when f.Section.IsSome -> "__attribute__((noinline)) "
             | None -> ""
 
-        $"{attribute}{signature f}{name};\n"
+        let section = match f.Section with Some name -> $" __attribute__((section(\"{name}\")))" | None -> ""
+        $"{attribute}{signature f}{name}{section};\n"
 
     let zero t =
         match t with
@@ -772,8 +786,8 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             match e.Type, op with
             | IntegerType t, (ShiftLeft | ShiftRight) -> shift op t a b
             | IntegerType t, _ -> integerArithmetic e.Pos op t a b overflow checkZero
-            | FloatingType F32, Rem -> hold e.Type $"fmodf({a}, {b})"
-            | _, Rem -> hold e.Type $"fmod({a}, {b})"
+            | FloatingType F32, Rem -> hold e.Type $"__builtin_fmodf({a}, {b})"
+            | _, Rem -> hold e.Type $"__builtin_fmod({a}, {b})"
             | _ -> hold e.Type $"{a} {operatorText op} {b}"
         | Compare(op, left, right) ->
             let a = this.Expr left
@@ -1317,10 +1331,11 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         for s in program.Shared do this.Shared s
 
         line ""
-        line "int main(int argument_count, char **arguments) {"
+        // The code that starts a computer without an operating system has no arguments to pass on.
+        line (if hasSystem then "int main(int argument_count, char **arguments) {" else "int main(void) {")
 
         nested (fun () ->
-            line "cat_start(argument_count, arguments);"
+            line (if hasSystem then "cat_start(argument_count, arguments);" else "cat_start(0, NULL);")
 
             match program.Tests with
             | None ->
@@ -1354,13 +1369,24 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         line "}"
 
         let variables = globals |> List.filter (fun (v, _) -> hasValue v.Type)
+        // Small computers have little memory that can change, so a table does not take any of it.
+        let sections = dict [ for g in program.Globals do for name in Option.toList g.Section -> g.Variable.Id, name ]
+        // Something outside the program can need what is in a section, so it stays even if the program does not use it.
+        let placeOf (v: Variable) =
+            match sections.TryGetValue v.Id with
+            | true, name -> $" __attribute__((used, section(\"{name}\")))"
+            | _ -> ""
+
+        let start canChange t = if canChange then $"static {t}" else $"static {t} const"
         // The variables can refer to each other, so all of them are declared first.
-        let announced = variables |> List.map (fun (v, _) -> $"static {cType v.Type} {variableName v};\n") |> String.concat ""
+        let announced = variables |> List.map (fun (v, _) -> $"{start v.CanChange (cType v.Type)} {variableName v}{placeOf v};\n") |> String.concat ""
 
         let started =
             variables
-            |> List.map (fun (v, cell) -> $"static {cType v.Type} {variableName v} = {initializer v.Type cell.Value};\n")
+            |> List.map (fun (v, cell) -> $"{start v.CanChange (cType v.Type)} {variableName v}{placeOf v} = {initializer v.Type cell.Value};\n")
             |> String.concat ""
+
+        let constants = constants |> Seq.map (fun (name, t, rest) -> $"{start (changing.Contains name) t} {rest}") |> String.concat ""
 
         while undefined.Count > 0 do
             cType (undefined.Dequeue()) |> ignore
@@ -1368,6 +1394,14 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         $"{declarations}{definitions}{prototypes}{announced}{constants}{started}{out}"
 
 /// `locationOf` gives the file and the line of a position as a C expression, for the messages of runtime checks.
-let emit (locationOf: Pos -> string) (runtime: string) (isRelease: bool) (program: TypedProgram) globals : string =
-    let settings = if isRelease then "" else "#define CAT_DEBUG 1\n"
-    $"{settings}{runtime}\n{Emitter(program, globals, locationOf, isRelease).Run()}"
+let emit (locationOf: Pos -> string) (platform: Platforms.Platform) (runtime: string) (isRelease: bool) (program: TypedProgram) globals : string =
+    let settings = (if isRelease then "" else "#define CAT_DEBUG 1\n") + (if platform.HasSystem then "" else "#define CAT_NO_SYSTEM 1\n")
+
+    // The compiler used these sizes, also in values that it has computed.
+    let sizes = Platforms.sizes()
+
+    let check =
+        "struct cat_wide { char c; uint64_t n; };\n"
+        + $"_Static_assert(sizeof(void *) == {sizes.Address / 8} && sizeof(size_t) == {sizes.Address / 8} && sizeof(long) == {sizes.Long / 8}"
+        + $" && offsetof(struct cat_wide, n) == {sizes.Wide / 8}, \"catc has other sizes for this platform\");\n"
+    $"{settings}{runtime}\n{check}{Emitter(program, globals, locationOf, isRelease, platform.HasSystem).Run()}"

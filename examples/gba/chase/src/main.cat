@@ -1,0 +1,81 @@
+// Chase, for the Game Boy Advance. The arrow buttons move the cat, which catches the mouse. The bar at the top grows with
+// each mouse.
+
+import std.{List, Random, clamp, min, print}
+import gba
+
+@section(".header")
+let HEADER = gba.header("CHASE", "CCHE")
+
+let CAT_SIZE = 12
+let MOUSE_SIZE = 6
+let TOP = 8
+
+let GROUND = gba.color(4, 8, 5)
+let CAT = gba.color(31, 18, 6)
+let MOUSE = gba.color(22, 22, 24)
+let BAR = gba.color(31, 31, 31)
+
+struct Place { x: i32, y: i32 }
+
+struct Game {
+    cat: Place
+    mouse: Place
+    /// Where the mouse was caught.
+    caught: List<Place>
+    rng: Random
+}
+
+implement Game {
+    fn init() -> Game {
+        Game {
+            cat: Place { x: 20, y: 80 }, mouse: Place { x: 180, y: 60 }
+            caught: List.init(), rng: Random.from_seed(7)
+        }
+    }
+
+    fn step(self: *Self) {
+        var next = self.cat
+        if gba.is_down(.Left) { next.x -= 2 }
+        if gba.is_down(.Right) { next.x += 2 }
+        if gba.is_down(.Up) { next.y -= 2 }
+        if gba.is_down(.Down) { next.y += 2 }
+        self.cat = Place { x: clamp(next.x, 0, gba.WIDTH - CAT_SIZE), y: clamp(next.y, TOP, gba.HEIGHT - CAT_SIZE) }
+
+        if self.has_caught() {
+            self.caught.push(self.mouse)
+            print(f"caught {self.caught.len()}")
+            self.mouse = Place {
+                x: self.rng.range(0..gba.WIDTH - MOUSE_SIZE)
+                y: self.rng.range(TOP..gba.HEIGHT - MOUSE_SIZE)
+            }
+        }
+    }
+
+    fn has_caught(self: *const Self) -> bool {
+        self.cat.x < self.mouse.x + MOUSE_SIZE && self.mouse.x < self.cat.x + CAT_SIZE
+            && self.cat.y < self.mouse.y + MOUSE_SIZE && self.mouse.y < self.cat.y + CAT_SIZE
+    }
+}
+
+fn draw(place: Place, size: i32, color: u16) { gba.fill(place.x, place.y, size, size, color) }
+
+fn main() {
+    gba.start()
+    gba.fill(0, 0, gba.WIDTH, gba.HEIGHT, GROUND)
+    var game = Game.init()
+
+    while true {
+        let before = game.cat
+        let mouse = game.mouse
+        game.step()
+
+        // Only what changed is drawn again, because the whole screen takes longer than one picture.
+        gba.wait_for_frame()
+        draw(before, CAT_SIZE, GROUND)
+        draw(mouse, MOUSE_SIZE, GROUND)
+        draw(game.mouse, MOUSE_SIZE, MOUSE)
+        draw(game.cat, CAT_SIZE, CAT)
+        gba.fill(0, 0, min(game.caught.len() as! i32 * 4, gba.WIDTH), 4, BAR)
+    }
+}

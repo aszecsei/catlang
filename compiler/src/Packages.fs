@@ -55,7 +55,9 @@ type Package =
       /// The folder does not have to exist.
       Tests: string
       ForProgram: Modules.Libraries
-      ForTests: Modules.Libraries }
+      ForTests: Modules.Libraries
+      /// The platform that its manifest names. It is missing for this computer.
+      Platform: Platforms.Platform option }
 
 type Found =
     | NoPackage
@@ -100,10 +102,19 @@ type Finder() =
                     let root = JsonNode.Parse output.Result
                     let text (name: string) = root[name].GetValue<string>()
 
+                    let platform =
+                        match root["platform"] with
+                        | null -> None
+                        | p ->
+                            let optional (name: string) = match p[name] with null -> None | value -> Some(value.GetValue<string>())
+                            Some { Platforms.Platform.Name = p["name"].GetValue<string>(); Platforms.Platform.Base = optional "base"
+                                   Platforms.Platform.Target = optional "target"; Platforms.Platform.HasSystem = p["system"].GetValue<bool>() }
+
                     match librariesFrom folder root["forProgram"], librariesFrom folder root["forTests"] with
                     | Ok forProgram, Ok forTests ->
                         let package =
-                            { Folder = folder; Id = text "id"; Source = text "source"; Tests = text "tests"; ForProgram = forProgram; ForTests = forTests }
+                            { Folder = folder; Id = text "id"; Source = text "source"; Tests = text "tests"; ForProgram = forProgram; ForTests = forTests
+                              Platform = platform }
 
                         Package package, own @ [ for file in root["files"].AsArray() -> file.GetValue<string>() ]
                     | Error message, _ | _, Error message -> Problem(folder, message), own

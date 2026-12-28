@@ -514,7 +514,9 @@ def main():
         programs = [p for p in tests if not folders & set(p.parents)] + sorted(folders)
         # The server gets no options here.
         programs = [p for p in programs if "// options:" not in (p / "main.cat" if p in folders else p).read_text(encoding="utf-8")]
-        others = [p for folder in ("examples", "std", "math") for p in sorted((ROOT / folder).rglob("*.cat"))]
+        others = [p for folder in ("examples", "std", "math") for p in sorted((ROOT / folder).rglob("*.cat"))
+                  # This is a package, which needs `purr`. The compiler here has none.
+                  if ROOT / "examples/gba" not in p.parents]
         workers = max(2, min(8, (os.cpu_count() or 4) // 2))
         logs = []
         with ThreadPoolExecutor(workers) as pool:
