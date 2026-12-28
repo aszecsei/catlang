@@ -202,6 +202,38 @@ let rec private withoutOneConstant (p: Pattern) : (Name * string option * Patter
         inPayload start payload (fun payload -> { p with Kind = PathPattern(path, payload) })
     | LiteralPattern _ | RangePattern _ | NamePattern _ -> []
 
+/// The constants in a pattern that are written without a `.`.
+let rec private bareConstants (p: Pattern) : Name list =
+    match p.Kind with
+    | ConstantPattern name -> [ name ]
+    | TuplePattern parts | EitherPattern parts -> List.collect bareConstants parts
+    | ShortVariantPattern(_, payload) | PathPattern(_, payload) ->
+        match payload with
+        | Some(Positional parts) -> List.collect bareConstants parts
+        | Some(Fields fields) -> fields |> List.choose snd |> List.collect bareConstants
+        | None -> []
+    | LiteralPattern _ | RangePattern _ | NamePattern _ -> []
+
+/// The pattern with `_` in the place of some of its `bareConstants`.
+let rec private withoutConstants (chosen: Set<Pos>) (p: Pattern) : Pattern =
+    let inside = withoutConstants chosen
+
+    let inPayload payload =
+        match payload with
+        | Positional parts -> Positional(List.map inside parts)
+        | Fields fields -> Fields(fields |> List.map (fun (name, inner) -> name, Option.map inside inner))
+
+    let kind =
+        match p.Kind with
+        | ConstantPattern name when chosen.Contains name.Pos -> NamePattern(false, { Text = "_"; Pos = p.Pos }, None)
+        | TuplePattern parts -> TuplePattern(List.map inside parts)
+        | EitherPattern parts -> EitherPattern(List.map inside parts)
+        | ShortVariantPattern(name, payload) -> ShortVariantPattern(name, Option.map inPayload payload)
+        | PathPattern(path, payload) -> PathPattern(path, Option.map inPayload payload)
+        | ConstantPattern _ | LiteralPattern _ | RangePattern _ | NamePattern _ -> p.Kind
+
+    { p with Kind = kind }
+
 let private quantity count what = if count = 1 then $"1 {what}" else $"{count} {what}s"
 
 /// Explains a mistake that is easy to make: a block that ends with a variant on a line of its own.
@@ -4009,14 +4041,37 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         let _, _, shape = this.Arm scope subject pattern
                         not (Coverage.isUseful layouts subject.Type [ shape ] example)
 
+                    /// Constants of one pattern that only together keep it from matching the example.
+                    let severalConstants pattern =
+                        let matchesWithout (names: Name list) = wouldMatch (withoutConstants (names |> List.map _.Pos |> set) pattern)
+                        let all = bareConstants pattern
+
+                        if all.Length > 1 && matchesWithout all then
+                            // A constant that can stay does not explain the example.
+                            let needed =
+                                (all, all)
+                                ||> List.fold (fun needed name ->
+                                    let others = needed |> List.filter (fun other -> other.Pos <> name.Pos)
+                                    if matchesWithout others then others else needed)
+
+                            Some(needed |> List.map _.Text |> List.distinct)
+                        else
+                            None
+
                     let hint =
-                        patterns
-                        |> List.collect withoutOneConstant
-                        |> List.tryFind (fun (_, _, pattern) -> wouldMatch pattern)
-                        |> Option.map (fun (name, text, _) ->
+                        match patterns |> List.collect withoutOneConstant |> List.tryFind (fun (_, _, pattern) -> wouldMatch pattern) with
+                        | Some(name, text, _) ->
                             let matching = match text with Some text when text <> name.Text -> $"`{text}`" | _ -> "it"
-                            $". `{name.Text}` is a constant, so {matching} matches only one value")
-                        |> Option.defaultValue ""
+                            $". `{name.Text}` is a constant, so {matching} matches only one value"
+                        | None ->
+                            match List.tryPick severalConstants patterns with
+                            | Some [ name ] -> $". `{name}` is a constant, so it matches only one value"
+                            | Some names ->
+                                let quoted = names |> List.map (fun name -> $"`{name}`")
+                                let start = List.take (quoted.Length - 1) quoted |> String.concat ", "
+                                let comma = if quoted.Length > 2 then "," else ""
+                                $". {start}{comma} and {List.last quoted} are constants, so they match only one value each"
+                            | None -> ""
 
                     fail pos $"this `match` does not handle every value, for example `{Coverage.describe layouts subject.Type example}`{hint}"
                 | None -> ()
