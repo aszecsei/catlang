@@ -123,13 +123,16 @@ and Pattern = { Kind: PatternKind; Pos: Pos }
 
 and PatternKind =
     | LiteralPattern of Expr
-    | RangePattern of Expr * Expr * inclusive: bool
+    /// Each end is a literal, or a name or a path that means a constant.
+    | RangePattern of Pattern * Pattern * inclusive: bool
     | TuplePattern of Pattern list
     /// `.Bow(b)`
     | ShortVariantPattern of Name * Payload option
     /// `Weapon.Bow(b)` or `Enemy { health }`
     | PathPattern of Name list * Payload option
     | NamePattern of byRef: bool * Name * TypeExpr option
+    /// A name without a `.` that refers to a global variable. The parser gives a `NamePattern`, and `Modules` replaces it.
+    | ConstantPattern of Name
     | EitherPattern of Pattern list
 
 and Payload =

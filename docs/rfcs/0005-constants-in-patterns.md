@@ -1,6 +1,6 @@
 # RFC 0005: Constants in Patterns
 
-**Status:** Accepted
+**Status:** Implemented
 
 A bare name in a pattern compares with a constant, if the name refers to one:
 
@@ -51,7 +51,7 @@ A bare name in a pattern is looked up like a name in an expression:
 - If it refers to a `global var`, it is an error, because the value can change. The form with the module already has this rule.
 - Otherwise, it is a new variable, as today. This includes a name that a local variable already has, even if there is also a constant with this name, because the local variable shadows the constant.
 
-```catlang
+```
 let LIMIT = 8
 global var score = 0
 
@@ -72,7 +72,7 @@ The names of functions, types, and modules do not count. `case length` still dec
 
 The names that a pattern declares are visible in the guard and in the body of its arm, but not in the pattern itself. Every name is looked up in the scope around the pattern:
 
-```catlang
+```
 let health = 100
 
 match (enemy, limit) {
@@ -88,7 +88,7 @@ match (enemy, limit) {
 
 If [`@only`](../spec.md#declarations-for-some-platforms) leaves out a global variable, a bare name in a pattern that would refer to it is an error, as in an expression:
 
-```catlang
+```
 @only(if: build.WINDOWS)
 let WM_SIZE: u32 = 5
 
@@ -134,7 +134,7 @@ If `n` is not an option or a result, `if let LIMIT = n` stays an error, because 
 
 Each end of a range is a literal or a constant, with or without its module:
 
-```catlang
+```
 match message {
     case WM_MOUSEFIRST..=WM_MOUSELAST => handle_mouse()
     case user32.WM_KEYFIRST..=0x0109 => handle_key()
@@ -168,7 +168,7 @@ A constant in a pattern can be a number or a string today. This proposal adds `c
 
 A constant has a type of its own, and [converts](../spec.md#conversions) to the type of the matched value as in any other place. In this way it differs from a literal, which takes the type that it needs:
 
-```catlang
+```
 let LIMIT = 5        // an i32
 let SMALL: u8 = 5
 
@@ -188,7 +188,7 @@ Constants of an `enum` or a `bits` type could be allowed later. They are an erro
 
 A constant counts like a literal with the same value when the compiler checks that a `match` is [exhaustive](../spec.md#match), and that every arm can be used. This includes strings and floating-point numbers, for which the compiler compares only the names of constants today:
 
-```catlang
+```
 let NAME = "cat"
 
 match text {

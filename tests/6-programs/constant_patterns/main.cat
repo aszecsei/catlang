@@ -1,0 +1,39 @@
+import std.{print}
+import keys
+import keys.{KEY_UP, KEY_DOWN}
+
+let KEY_LEFT = 3
+
+fn name(key: i32) -> string {
+    match key {
+        case KEY_UP => "up"
+        case KEY_DOWN => "down"
+        case KEY_LEFT => "left"
+        case keys.FIRST..=keys.inner.LAST => "other"
+        // Not imported by its name.
+        case FIRST => if FIRST == 99 { "unknown" } else { "?" }
+    }
+}
+
+module nested {
+    import std.{print}
+    let KEY_LEFT = 4
+    fn show(key: i32) {
+        match key {
+            case KEY_LEFT => print("inner left")
+            case KEY_UP => print("up")
+            default => print("other")
+        }
+    }
+}
+
+fn main() {
+    print(name(1))          //> up
+    print(name(2))          //> down
+    print(name(3))          //> left
+    print(name(50))         //> other
+    print(name(99))         //> unknown
+    nested.show(4)          //> inner left
+    nested.show(3)          //> other
+    nested.show(1)          //> up
+}

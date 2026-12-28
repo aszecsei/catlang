@@ -165,6 +165,43 @@ let rec private isShortVariant (e: Expr) =
     | Call(inner, _) | StructValue(inner, _) | Unary(UnaryOp.Const, inner) -> isShortVariant inner
     | _ -> false
 
+/// The pattern in other forms, each with `_` in the place of one constant that is written without a `.`. The text is the
+/// alternative with the constant, if this alternative matches only one value.
+let rec private withoutOneConstant (p: Pattern) : (Name * string option * Pattern) list =
+    let inOne wrap make inner = withoutOneConstant inner |> List.map (fun (name, text, inner) -> name, Option.bind wrap text, make inner)
+
+    let inList (parts: Pattern list) make =
+        parts |> List.mapi (fun i part -> inOne (fun _ -> None) (fun part -> make (List.updateAt i part parts)) part) |> List.concat
+
+    let inPayload start payload make =
+        match payload with
+        | Some(Positional [ inner ]) ->
+            let wrap text = match inner.Kind with EitherPattern _ -> None | _ -> Some $"{start}({text})"
+            inOne wrap (fun inner -> make (Some(Positional [ inner ]))) inner
+        | Some(Positional parts) -> inList parts (Positional >> Some >> make)
+        | Some(Fields fields) ->
+            fields
+            |> List.mapi (fun i (name, inner) ->
+                match inner with
+                | Some inner -> inOne (fun _ -> None) (fun inner -> make (Some(Fields(List.updateAt i (name, Some inner) fields)))) inner
+                | None -> [])
+            |> List.concat
+        | None -> []
+
+    match p.Kind with
+    | ConstantPattern name -> [ name, Some name.Text, { p with Kind = NamePattern(false, { Text = "_"; Pos = p.Pos }, None) } ]
+    | TuplePattern parts -> inList parts (fun parts -> { p with Kind = TuplePattern parts })
+    | EitherPattern parts ->
+        parts
+        |> List.mapi (fun i part -> inOne Some (fun part -> { p with Kind = EitherPattern(List.updateAt i part parts) }) part)
+        |> List.concat
+    | ShortVariantPattern(name, payload) ->
+        inPayload $".{name.Text}" payload (fun payload -> { p with Kind = ShortVariantPattern(name, payload) })
+    | PathPattern(path, payload) ->
+        let start = path |> List.map _.Text |> String.concat "."
+        inPayload start payload (fun payload -> { p with Kind = PathPattern(path, payload) })
+    | LiteralPattern _ | RangePattern _ | NamePattern _ -> []
+
 let private quantity count what = if count = 1 then $"1 {what}" else $"{count} {what}s"
 
 /// Explains a mistake that is easy to make: a block that ends with a variant on a line of its own.
@@ -3541,7 +3578,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | Some(Positional parts) -> List.exists takesPointer parts
                 | Some(Fields fields) -> fields |> List.exists (fun (_, p) -> Option.exists takesPointer p)
                 | None -> false
-            | LiteralPattern _ | RangePattern _ -> false
+            | LiteralPattern _ | RangePattern _ | ConstantPattern _ -> false
 
         let value = this.Infer scope None value
         let byPointer = List.exists takesPointer patterns && value.Type <> NeverType
@@ -3596,24 +3633,49 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if n < low || n > high then fail pos $"""{n} does not fit in {quantity count "bit"}, so this never matches"""
         | None -> ()
 
-    /// A pattern that is the name of a constant in another module.
-    member private this.ConstantPattern (subject: TypedExpr) t (name: Name) =
-        let g = globals[name.Text]
-        if g.IsVar then fail name.Pos $"`{name.Text}` can change, so it cannot be a pattern"
-        let value = this.Expect (emptyScope ()) t { Kind = Name name.Text; Pos = name.Pos }
-
-        let shape =
+    /// The value of a constant in a pattern, with the type of the matched value. The constant is a global variable, or belongs
+    /// to a type of number. `hint` says what to do if the name should be a variable.
+    member private this.PatternConstant t (constant: Expr) hint : TypedExpr =
+        let isSimple t =
             match t with
-            | IntegerType _ ->
-                match evaluator.Value.Number(instances.Expr value) with
-                | Ok n ->
-                    this.CheckHolds subject name.Pos n
-                    Coverage.Numbers(n, n)
-                | Error _ -> raise AlreadyReported
-            | StringType | FloatingType _ -> Coverage.Literal name.Text
-            | _ -> fail name.Pos $"a constant can be a pattern only for a number or a string, but this is {typeName t}"
+            | IntegerType _ | FloatingType _ | StringType | CharType | BoolType -> true
+            | _ -> false
 
-        Some(typed (Compare(Equal, subject, value)) BoolType name.Pos), [], Coverage.Built(shape, [])
+        let text =
+            match constant.Kind with
+            | Access({ Kind = Name owner }, name) -> $"{owner}.{name.Text}"
+            | Name name ->
+                if globals[name].IsVar then
+                    fail constant.Pos $"`{name}` is a global variable that can change, so it cannot be a pattern{hint}"
+
+                name
+            | _ -> failwith "a constant has a name"
+
+        let value = this.Infer (emptyScope ()) None constant
+
+        if not (isSimple value.Type || value.Type = NeverType) then
+            fail constant.Pos $"`{text}` is a constant of the type {typeName value.Type}, and only a number, a string, a character, or a bool can be a pattern{hint}"
+        elif not (isSimple t && convertsTo value.Type t) then
+            let hint = match t with PointerTo _ when hint = "" -> ". Add `*` before the value to look behind it" | _ -> hint
+            fail constant.Pos $"`{text}` is a constant of the type {typeName value.Type}, so it cannot be a pattern for {typeName t}{hint}"
+        else
+            convert value t
+
+    /// What a literal or a constant in a pattern matches.
+    member private _.PatternValue(value: TypedExpr) : Coverage.Constructor =
+        match evaluator.Value.Value(instances.Expr value) with
+        | Ok(BoolResult b) -> Coverage.Truth b
+        | Ok(IntegerResult n) -> Coverage.Numbers(n, n)
+        | Ok(CharResult c) -> Coverage.Numbers(bigint c, bigint c)
+        | Ok(StringResult text) -> Coverage.Literal $"\"{text}\""
+        | Ok(FloatResult n) when System.Double.IsNaN n ->
+            fail value.Pos "this constant is not a number (NaN), which is not equal to any value, so this never matches"
+        // `0.0` and `-0.0` are equal.
+        | Ok(FloatResult n) when n = 0.0 -> Coverage.Literal "0"
+        | Ok(FloatResult n) -> Coverage.Literal(if value.Type = FloatingType F32 then string (float32 n) else string n)
+        | Error(_, "") -> raise AlreadyReported
+        | Error(pos, reason) -> fail value.Pos $"this constant cannot be computed during compilation: {reason} ({lineOf value.Pos pos})"
+        | Ok _ -> failwith "a pattern compares only simple values"
 
     /// Checks a pattern against a value. Gives the test for whether it matches, the variables that it declares, and its shape.
     member private this.Pattern (subject: TypedExpr) (pattern: Pattern) =
@@ -3684,14 +3746,22 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let value = this.Expect (emptyScope ()) subject.Type e
 
             match value.Kind with
-            | BoolValue b -> value, Coverage.Built(Coverage.Truth b, [])
-            | IntValue n -> value, Coverage.Built(Coverage.Numbers(n, n), [])
-            | CharValue c -> value, Coverage.Built(Coverage.Numbers(bigint c, bigint c), [])
-            | StringValue text -> value, Coverage.Built(Coverage.Literal $"\"{text}\"", [])
-            | FloatValue digits -> value, Coverage.Built(Coverage.Literal(string (System.Double.Parse digits)), [])
-            | NegateValue({ Kind = FloatValue digits }, _) ->
-                value, Coverage.Built(Coverage.Literal(string -(System.Double.Parse digits)), [])
+            | BoolValue _ | IntValue _ | CharValue _ | StringValue _ | FloatValue _ | NegateValue({ Kind = FloatValue _ }, _) -> value
             | _ -> fail e.Pos "this pattern needs a literal"
+
+        /// The value of a pattern that is a literal or a constant, or of an end of a range.
+        let single (p: Pattern) =
+            let constant kind hint = Some(this.PatternConstant subject.Type { Kind = kind; Pos = p.Pos } hint)
+
+            match p.Kind with
+            | LiteralPattern e -> Some(literal e)
+            | ConstantPattern name -> constant (Name name.Text) ". Use another name to declare a variable"
+            // `raylib.KEY_UP`
+            | PathPattern([ name ], None) when globals.ContainsKey name.Text -> constant (Name name.Text) ""
+            // `u8.MAX`
+            | PathPattern([ owner; name ], None) when (numberConstant owner.Text name.Text).IsSome || (symbols.IsCursor name.Text && (numberType owner.Text).IsSome) ->
+                constant (Access({ Kind = Name owner.Text; Pos = owner.Pos }, name)) ""
+            | _ -> None
 
         let compare op value = typed (Compare(op, subject, value)) BoolType pos
 
@@ -3720,6 +3790,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             None, bindings, shapeOf pattern
         else
+            match single pattern with
+            | Some value ->
+                let constructor = this.PatternValue value
+                (match constructor with Coverage.Numbers(n, _) when value.Type <> CharType -> this.CheckHolds subject pos n | _ -> ())
+                Some(compare Equal value), [], Coverage.Built(constructor, [])
+            | None ->
+
             match pattern.Kind, subject.Type with
             | NamePattern(true, _, None), _ when not (isPlace subject) ->
                 fail pos "this value is a copy, so `&` in the pattern has nothing to point to"
@@ -3754,16 +3831,19 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | NamePattern(false, name, None), _ ->
                 let v = declareVariable VariableSymbol name subject.Type false
                 None, (if name.Text = "_" then [] else [ v, subject ]), Coverage.Anything
-            | LiteralPattern e, _ ->
-                let value, shape = literal e
-                (match value.Kind with IntValue n -> this.CheckHolds subject e.Pos n | _ -> ())
-                Some(compare Equal value), [], shape
             | RangePattern(first, last, inclusive), _ ->
-                let low, lowShape = literal first
-                let high, highShape = literal last
+                let rangeEnd p =
+                    match single p, p.Kind with
+                    | Some value, _ -> value
+                    | None, PathPattern(path, _) ->
+                        let path = path |> List.map _.Text |> String.concat "."
+                        fail p.Pos $"an end of a range must be a literal or a constant, and `{path}` is not a constant"
+                    | None, _ -> fail p.Pos "an end of a range must be a literal or a constant"
 
-                match lowShape, highShape with
-                | Coverage.Built(Coverage.Numbers(a, _), _), Coverage.Built(Coverage.Numbers(b, _), _) ->
+                let low, high = rangeEnd first, rangeEnd last
+
+                match this.PatternValue low, this.PatternValue high with
+                | Coverage.Numbers(a, _), Coverage.Numbers(b, _) ->
                     let b = if inclusive then b else b - 1I
                     if b < a then fail pos "this range is empty, so it never matches"
                     this.CheckHolds subject first.Pos a
@@ -3815,11 +3895,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 fields
                 |> fieldPatterns id.Name id None layout (fun i t -> placeOf (Part(subject, i)) t pos)
                 |> parts layout.Length Coverage.Whole
-            // `raylib.KEY_UP`
-            | PathPattern([ name ], None), t when globals.ContainsKey name.Text -> this.ConstantPattern subject t name
             | PathPattern(path, _), t ->
                 let path = path |> List.map _.Text |> String.concat "."
                 fail pos $"`{path}` cannot match {typeName t}"
+            | (LiteralPattern _ | ConstantPattern _), _ -> failwith "`single` handles these patterns"
             | EitherPattern patterns, _ ->
                 let before = apart.Count
 
@@ -3878,6 +3957,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     member private this.Match scope expected pos value (arms: Arm list) =
         this.Matching scope value (arms |> List.choose _.Pattern) (fun subject ->
+            let patterns = arms |> List.filter _.Guard.IsNone |> List.choose _.Pattern
             let mutable earlier = []
 
             let arms =
@@ -3895,7 +3975,21 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if subject.Type <> NeverType then
                 match Coverage.uncovered layouts subject.Type (List.rev earlier) with
                 | Some example ->
-                    fail pos $"this `match` does not handle every value, for example `{Coverage.describe layouts subject.Type example}`"
+                    /// Whether the pattern would match the example with a variable in the place of a constant.
+                    let wouldMatch pattern =
+                        let _, _, shape = this.Arm scope subject pattern
+                        not (Coverage.isUseful layouts subject.Type [ shape ] example)
+
+                    let hint =
+                        patterns
+                        |> List.collect withoutOneConstant
+                        |> List.tryFind (fun (_, _, pattern) -> wouldMatch pattern)
+                        |> Option.map (fun (name, text, _) ->
+                            let matching = match text with Some text when text <> name.Text -> $"`{text}`" | _ -> "it"
+                            $". `{name.Text}` is a constant, so {matching} matches only one value")
+                        |> Option.defaultValue ""
+
+                    fail pos $"this `match` does not handle every value, for example `{Coverage.describe layouts subject.Type example}`{hint}"
                 | None -> ()
 
             let bodies, t = this.Join "branch" expected pos (arms |> List.map _.Body)

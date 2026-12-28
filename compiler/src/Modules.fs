@@ -190,6 +190,7 @@ let rec private namesOf binding =
     | StructBinding(_, fields) ->
         fields |> List.collect (fun (name, inner) -> match inner with Some b -> namesOf b | None -> [ name.Text ])
 
+/// The names that a pattern declares, once `Loader` has found out which ones are constants.
 let rec namesIn (p: Pattern) =
     let payload p =
         match p with
@@ -199,7 +200,7 @@ let rec namesIn (p: Pattern) =
             fields |> List.collect (fun (name, inner) -> match inner with Some p -> namesIn p | None -> [ name.Text ])
 
     match p.Kind with
-    | LiteralPattern _ | RangePattern _ -> []
+    | LiteralPattern _ | RangePattern _ | ConstantPattern _ -> []
     | TuplePattern parts | EitherPattern parts -> List.collect namesIn parts
     | ShortVariantPattern(_, p) | PathPattern(_, p) -> payload p
     | NamePattern(_, name, _) -> [ name.Text ]
@@ -218,6 +219,8 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
     let top = HashSet<Module>()
     /// The declarations that `@only` leaves out, by their module and name.
     let leftOut = HashSet<string * string>()
+    /// The names among them that a pattern could compare with: global variables, and imported names, which can be anything.
+    let leftOutValues = HashSet<string * string>()
     /// The constants whose values are being computed, to notice a circle.
     let computing = HashSet<string * string>()
     let mutable nextStart = 0
@@ -313,6 +316,14 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                 if not isKept then
                     let names = match item.Declaration with Module(name, _) -> [ name ] | _ -> declaredNames item
                     for name in names do leftOut.Add((m.Path, name.Text)) |> ignore
+
+                    let values =
+                        match item.Declaration with
+                        | Global _ -> names
+                        | Import(_, Some imported, _) -> imported
+                        | _ -> []
+
+                    for name in values do leftOutValues.Add((m.Path, name.Text)) |> ignore
 
                 isKept)
             |> List.map (fun (item, stop) -> { item with Annotations = List.filter (isOnly >> not) item.Annotations }, stop)
@@ -809,14 +820,14 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         for root in libraries.Values do
             attempt (fun () -> if (this.Find root []).IsNone then this.LoadFolder root [])
 
-    member private this.OfferNames (env: Env) onlyTypes =
-        symbols.Place <- if onlyTypes then TypeName else Expression
+    member private this.OfferNames (env: Env) place isValueWanted =
+        symbols.Place <- place
 
         symbols.Offer(fun () ->
             let isWanted (o: Offer) =
                 match o.Symbol.Kind with
                 | StructSymbol | EnumSymbol | InterfaceSymbol | AliasSymbol | ModuleSymbol -> true
-                | _ -> not onlyTypes
+                | _ -> isValueWanted o.Symbol
 
             let visible = this.VisibleNames env.Module
             let names = visible |> List.map fst |> set
@@ -947,7 +958,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
 
         match names with
         | first :: _ when symbols.IsCursor first.Text ->
-            this.OfferNames env true
+            this.OfferNames env TypeName (fun _ -> false)
             names
         | first :: rest when not (isHidden first.Text) ->
             match this.Lookup env.Module first.Text with
@@ -993,7 +1004,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
 
         match e.Kind with
         | Name name when symbols.IsCursor name ->
-            this.OfferNames env false
+            this.OfferNames env Expression (fun _ -> true)
             // The checker knows their types, unless it does not get here.
             symbols.Offer(fun () ->
                 [ for name in env.Locals - env.Unusable do offer (symbol VariableSymbol { Text = name; Pos = nowhere }) Plain ])
@@ -1072,10 +1083,12 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                 let arms =
                     arms
                     |> List.map (fun arm ->
-                        let env = bind (arm.Pattern |> Option.map namesIn |> Option.defaultValue [])
+                        // The names of a pattern do not hide a constant in the pattern itself.
+                        let pattern = Option.map (this.Pattern env) arm.Pattern
+                        let env = bind (pattern |> Option.map namesIn |> Option.defaultValue [])
 
                         { arm with
-                            Pattern = Option.map (this.Pattern env) arm.Pattern
+                            Pattern = pattern
                             Guard = Option.map (this.Expr env) arm.Guard
                             Body = this.Expr env arm.Body })
 
@@ -1098,7 +1111,42 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
     member private this.Condition env condition =
         match condition with
         | Test e -> Test(this.Expr env e), []
-        | LetTest(pattern, e) -> LetTest(this.Pattern env pattern, this.Expr env e), namesIn pattern
+        | LetTest(pattern, e) ->
+            let pattern =
+                match pattern.Kind with
+                // `if let target = target` unwraps an option, even if there is a global variable `target`.
+                | NamePattern(byRef, name, t) -> { pattern with Kind = this.NewName env byRef name t }
+                | _ -> this.Pattern env pattern
+
+            LetTest(pattern, this.Expr env e), namesIn pattern
+
+    /// A name in a pattern that is a new variable.
+    member private this.NewName env byRef name t =
+        this.OfferInPattern env name
+        NamePattern(byRef, name, Option.map (this.Type env) t)
+
+    /// A name at the cursor can become the one of a type or of a constant.
+    member private this.OfferInPattern env (name: Name) =
+        if symbols.IsCursor name.Text then
+            this.OfferNames env TypeName (fun s -> s.Kind = VariableSymbol && not s.CanChange && not (env.Locals.Contains s.Name))
+
+    /// The global variable that a name without a `.` in a pattern refers to. Other declarations do not count.
+    member private this.GlobalInPattern (env: Env) (name: Name) hint : Name option =
+        /// Whether the name would refer to something that `@only` leaves out.
+        let rec isLeftOut (m: Module) =
+            leftOutValues.Contains((m.Path, name.Text))
+            || not (m.Names.ContainsKey name.Text || m.Imports.ContainsKey name.Text) && Option.exists isLeftOut m.Parent
+
+        if name.Text = "_" || env.Locals.Contains name.Text || env.TypeParams.Contains name.Text then
+            None
+        else
+            match this.Lookup env.Module name.Text with
+            | Some(Declared unique as found) when (match symbols.Global unique with Some s -> s.Kind = VariableSymbol | None -> false) ->
+                this.Record name.Pos found
+                Some { name with Text = unique }
+            | _ when isLeftOut env.Module ->
+                fail name.Pos $"there is no `{name.Text}` here{this.LeftOut}{hint}"
+            | _ -> None
 
     member private this.Pattern env (p: Pattern) : Pattern =
         let inside = this.Pattern env
@@ -1111,14 +1159,25 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         let kind =
             match p.Kind with
             | LiteralPattern e -> LiteralPattern(this.Expr env e)
-            | RangePattern(a, b, inclusive) -> RangePattern(this.Expr env a, this.Expr env b, inclusive)
+            | RangePattern(first, last, inclusive) ->
+                let rangeEnd (p: Pattern) =
+                    match p.Kind with
+                    | NamePattern(_, name, _) when not (symbols.IsCursor name.Text) ->
+                        match this.GlobalInPattern env name "" with
+                        | Some name -> { p with Kind = ConstantPattern name }
+                        | None -> fail name.Pos $"an end of a range must be a literal or a constant, and `{name.Text}` is not a constant"
+                    | _ -> inside p
+
+                RangePattern(rangeEnd first, rangeEnd last, inclusive)
             | TuplePattern parts -> TuplePattern(List.map inside parts)
             | ShortVariantPattern(name, p) -> ShortVariantPattern(name, payload p)
             | PathPattern(names, p) -> PathPattern(this.Path env env.TypeParams.Contains names, payload p)
-            | NamePattern(byRef, name, t) ->
-                // It can become the name of a type or of a constant.
-                if symbols.IsCursor name.Text then this.OfferNames env true
-                NamePattern(byRef, name, Option.map (this.Type env) t)
+            | NamePattern(false, name, None) ->
+                match this.GlobalInPattern env name ". Use another name to declare a variable" with
+                | Some name -> ConstantPattern name
+                | None -> this.NewName env false name None
+            | NamePattern(byRef, name, t) -> this.NewName env byRef name t
+            | ConstantPattern _ -> p.Kind
             | EitherPattern parts -> EitherPattern(List.map inside parts)
 
         { p with Kind = kind }

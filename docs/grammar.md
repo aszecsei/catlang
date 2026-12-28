@@ -224,7 +224,8 @@ A range can leave out its start, its end, or both only as the whole expression i
 
 ```ebnf
 pattern = single-pattern ('|' single-pattern)*
-single-pattern = literal-pattern
+single-pattern = range-pattern
+               / literal
                / '(' pattern (',' pattern)* ','? ')'
                / '.' NAME payload?
                / path payload
@@ -233,10 +234,11 @@ single-pattern = literal-pattern
 payload = '(' pattern (',' pattern)* ','? ')'
         / '{' NL* (pattern-field (comma-or-nl pattern-field)* comma-or-nl?)? '}'
 pattern-field = NAME (':' pattern)?
-literal-pattern = literal (('..=' / '..') literal)?
+range-pattern = range-end ('..=' / '..') range-end
+range-end = literal / path
 literal = '-'? (INT / FLOAT) / STRING / CHAR / 'true' / 'false'
 ```
 
-A name without a `.` is a new variable, and never a constant. A pattern can refer to a constant of another module, as in `raylib.KEY_UP`.
+A name without a `.` means a constant if it refers to one, and is a new variable otherwise. The specification lists [the places where it is always a new variable](spec.md#constants-in-patterns). A `path` without a `payload` can also be a variant, as in `Weapon.Unarmed`, or a constant, as in `raylib.KEY_UP` or `u8.MAX`.
 
 A join in a pattern must be in parentheses, as in `case x: (Sword | Bow)`, because `|` separates alternatives.

@@ -278,23 +278,24 @@ and private payload c p : Reply<Payload> =
         p
 
 and private singlePattern c p : Reply<Pattern> =
-    let literalPattern =
+    let rangeEnd =
         parser {
-            let! first = literal
+            let! pos = position
 
-            let! rest =
-                optional (
-                    parser {
-                        let! inclusive = choice [ symbol "..=" |> map (fun () -> true); symbol ".." |> map (fun () -> false) ]
-                        let! last = literal
-                        return last, inclusive
-                    }
-                )
+            let! kind =
+                choice
+                    [ literal |> map LiteralPattern
+                      path |> map (function [ name ] -> NamePattern(false, name, None) | names -> PathPattern(names, None)) ]
 
-            return
-                match rest with
-                | Some(last, inclusive) -> RangePattern(first, last, inclusive)
-                | None -> LiteralPattern first
+            return ({ Kind = kind; Pos = pos }: Pattern)
+        }
+
+    let range =
+        parser {
+            let! first = rangeEnd
+            let! inclusive = choice [ symbol "..=" |> map (fun () -> true); symbol ".." |> map (fun () -> false) ]
+            let! last = rangeEnd
+            return RangePattern(first, last, inclusive)
         }
 
     let bound =
@@ -316,7 +317,8 @@ and private singlePattern c p : Reply<Pattern> =
 
     let kind =
         choice
-            [ literalPattern
+            [ range
+              literal |> map LiteralPattern
               between "(" ")" (sepBy1 comma pattern) |> map (function [ one ] -> one.Kind | parts -> TuplePattern parts)
               parser {
                   do! symbol "."
