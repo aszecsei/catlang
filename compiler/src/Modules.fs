@@ -1135,7 +1135,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         let functions =
             block.Statements |> List.choose (fun s -> match s.Kind with LocalFunction(_, f) -> Some f.Name.Text | _ -> None)
 
-        let mutable env = { env with Locals = Set.union env.Locals (set functions) }
+        let mutable env = { env with Locals = Set.union env.Locals (set functions); Unusable = env.Unusable - set functions }
 
         let statements =
             [ for s in block.Statements do

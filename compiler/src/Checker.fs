@@ -406,8 +406,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// The hidden global variables for a `const` expression, by its operand. The code around it can be checked several times,
     /// and can expect different types.
     let constants = Dictionary<Expr, ResizeArray<(Type option * bool) * TypedGlobal>>(HashIdentity.Reference)
-    /// The same variables by their ids.
-    let constantsById = Dictionary<int, TypedGlobal>()
+    /// The same variables by their ids, with the operands.
+    let constantsById = Dictionary<int, Expr * TypedGlobal>()
+    /// The variables for the `const` expressions in default values of fields. A default value is checked again for each type that
+    /// uses it, but these stay the same for all type arguments.
+    let constantsInDefaults = Dictionary<Expr, TypedGlobal>(HashIdentity.Reference)
     /// The default values of fields.
     let checkedDefaults = ResizeArray<TypedExpr>()
     let types = Dictionary<string, DeclaredType>()
@@ -1237,7 +1240,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// The type that is written in a function.
     member private this.ResolveIn (scope: Scope) t =
         let outer = surrounding
-        surrounding <- scope.Variables
+        surrounding <- Map.fold (fun all name v -> Map.add name v all) outer scope.Variables
 
         try
             this.Resolve t
@@ -5742,7 +5745,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     member private this.TypedGlobalOf(v: Variable) : TypedGlobal option =
         if isConstExpression v then
-            Some constantsById[v.Id]
+            Some(snd constantsById[v.Id])
         else
             let g = this.Global 0 globals[v.Name]
             if g.Start.Type = NeverType then None else Some g
@@ -5757,9 +5760,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         if not (constants.ContainsKey operand) then constants.Add(operand, ResizeArray())
 
         let g =
-            match constants[operand] |> Seq.tryFind (fst >> (=) key) with
-            | Some(_, g) -> g
-            | None ->
+            match constantsInDefaults.TryGetValue operand, constants[operand] |> Seq.tryFind (fst >> (=) key) with
+            | (true, g), _
+            | _, Some(_, g) -> g
+            | _ ->
                 let rec around (scope: Scope) =
                     let outside = scope.Closure |> Option.map (fun c -> around c.Outside) |> Option.defaultValue Map.empty
                     Map.fold (fun all name v -> Map.add name v all) outside scope.Variables
@@ -5792,7 +5796,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     // A mistake in the value is reported at the `const`.
                     let g = { Variable = v; Start = { start with Pos = pos }; Section = None }
                     constants[operand].Add((key, g))
-                    constantsById.Add(v.Id, g)
+                    constantsById.Add(v.Id, (operand, g))
                     g
                 finally
                     surrounding <- outerSurrounding
@@ -5800,6 +5804,20 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     isSharedBody <- outerShared
 
         typed (Read g.Variable) g.Variable.Type pos
+
+    /// Remembers the hidden global variables in the default value of a field, also the ones in its closures.
+    member private _.KeepConstants(value: TypedExpr) =
+        let rec keep e =
+            e |> visit (fun e ->
+                match e.Kind, e.Type with
+                | Read v, _ when isConstExpression v ->
+                    let operand, g = constantsById[v.Id]
+                    constantsInDefaults.TryAdd(operand, g) |> ignore
+                | Build _, NamedStruct id when callables.ContainsKey id.Id && not (infos.ContainsKey callables[id.Id].Function) ->
+                    checkedFunctions[callables[id.Id].Function] |> Option.bind _.Body |> Option.iter keep
+                | _ -> ())
+
+        keep value
 
     /// The hidden global variables that the program contains, each one after the ones that it needs. Others were only made
     /// while the checker tried something.
@@ -5811,7 +5829,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             e |> visit (fun e ->
                 match e.Kind with
                 | Read v when isConstExpression v && found.Add v.Id ->
-                    let g = constantsById[v.Id]
+                    let _, g = constantsById[v.Id]
                     search g.Start
                     result.Add g
                 | _ -> ())
@@ -5826,18 +5844,23 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         /// Whether `const` accepts a condition.
         let isIndependent condition =
             let declared = HashSet<int>()
+            let loops = HashSet<LoopId>()
             let mutable result = true
 
             condition |> visit (fun e ->
                 match e.Kind with
                 | Sequence(statements, _) -> for s in statements do (match s with Declare(v, _) -> declared.Add v.Id |> ignore | _ -> ())
-                | RangeLoop(_, v, _, _, _, _) -> declared.Add v.Id |> ignore
+                | RangeLoop(id, v, _, _, _, _) ->
+                    declared.Add v.Id |> ignore
+                    loops.Add id |> ignore
+                | WhileLoop(id, _, _) -> loops.Add id |> ignore
                 | Select arms -> for arm in arms do for v, _ in arm.Bindings do declared.Add v.Id |> ignore
                 | _ -> ()
 
                 match e.Kind with
                 | Read v when (if v.IsGlobal then v.CanChange else not (declared.Contains v.Id)) -> result <- false
-                | ReturnValue _ | BreakLoop _ | ContinueLoop _ -> result <- false
+                | ReturnValue _ -> result <- false
+                | BreakLoop id | ContinueLoop id when not (loops.Contains id) -> result <- false
                 | SizeOf t | AlignmentOf t when dependsOnParameter t -> result <- false
                 | CallFunction(_, typeArgs, _) | FunctionPointer(_, typeArgs) when List.exists dependsOnParameter typeArgs -> result <- false
                 | _ when dependsOnParameter e.Type -> result <- false
@@ -6847,7 +6870,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let check names owner index (layout: FieldLayout list) =
             for f, value in List.zip layout fieldDefaults[(owner, index)] do
                 match value with
-                | Some value -> withTypeNames names None (fun () -> this.Expect (emptyScope ()) f.Type value |> checkedDefaults.Add)
+                | Some value ->
+                    let value = withTypeNames names None (fun () -> this.Expect (emptyScope ()) f.Type value)
+                    this.KeepConstants value
+                    checkedDefaults.Add value
                 | None -> ()
 
         match declared with

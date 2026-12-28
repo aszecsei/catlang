@@ -18,6 +18,8 @@ fn left_out() {
 }
 struct Unused { a: i32 = const divide(4, 0) }        // error: it divides an integer by zero (line 4)
 fn unused_closure() { _ = () => const divide(5, 0) } // error: it divides an integer by zero (line 4)
+struct Generic<T> { a: i32, b: T | i32 = const divide(8, 0) }  // error: it divides an integer by zero (line 4)
+fn make() { _ = Generic<string> { a: 1 } }
 let NESTED = 1 + const divide(6, 0)                  // error: it divides an integer by zero (line 4)
 // The same mistake is reported only once.
 fn inferred() { const { const divide(7, 0) } + 1 }   // error: it divides an integer by zero (line 4)

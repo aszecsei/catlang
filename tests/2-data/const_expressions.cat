@@ -12,6 +12,17 @@ implement Square {
     fn make() -> Self { const Self {} }
 }
 
+/// The types of the default values depend on the type parameter.
+struct Generic<T> {
+    a: i32
+    b: Result<i32, T> = const square(3)
+    c: T | i32 = const 1 + const square(2)
+    d: ?T = .None
+    e: i32 = { let f = () => const square(7); f() }
+}
+implement<T> Default for Generic<T>
+fn from_default<T>() -> Generic<T> { default() }
+
 global var calls = 0
 
 fn build_table() -> [5]i32 {
@@ -92,6 +103,12 @@ fn main() {
 
     // Other places.
     print(Vec2 { x: 0.0 }.y)                     //> 2.0
+    let generic: Generic<string> = default()
+    print(generic.b!)                            //> 9
+    if let n: i32 = generic.c { print(n) }       //> 5
+    print(generic.e)                             //> 49
+    print(from_default<bool>().b!)               //> 9
+    print(Generic<i32> { a: 1 }.c)               //> 5
     print(default_size())                        //> 36
     print(Square.corners())                      //> 5
     print(Square.twice())                        //> 8

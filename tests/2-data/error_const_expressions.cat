@@ -11,6 +11,7 @@ fn area(size: i32) -> i32 {
     let d = const f()                                // error: `f` is a local variable
     let e = () => const n                            // error: `n` is a local variable
     let g = const { let m = 1; m + size }            // error: `size` is a parameter
+    let h = const { let a: [size]u8 = uninit; 1 }    // error: `size` is a parameter
     a + c + d
 }
 

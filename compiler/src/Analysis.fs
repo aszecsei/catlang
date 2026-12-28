@@ -61,15 +61,15 @@ let private withConst (text: string) (start: int) : string option =
         | _ -> None
 
     let rest = text.Substring start
+    let tokens = Lexer.tokenize rest (ResizeArray())
+
+    if not (tokens[0].Kind = Lexer.Keyword && tokens[0].Text = "if") then None else
 
     // The condition ends at the first brace after a complete expression.
-    if not (rest.StartsWith "if ") then None else
-
-    Seq.initInfinite id
-    |> Seq.scan (fun at _ -> if at < 0 then -1 else rest.IndexOf('{', at + 1)) 0
-    |> Seq.tail
-    |> Seq.takeWhile (fun at -> at >= 0 && at < 1000)
-    |> Seq.map (fun at -> rest.Substring(3, at - 3).Trim())
+    tokens
+    |> Seq.filter (fun t -> t.Kind = Lexer.Symbol && t.Text = "{")
+    |> Seq.truncate 50
+    |> Seq.map (fun brace -> rest.Substring(tokens[1].Pos, brace.Pos - tokens[1].Pos).Trim())
     |> Seq.tryFind (fun condition -> (parse condition).IsSome)
     // The message has only one line.
     |> Option.filter (fun condition -> not (condition.Contains '\n'))

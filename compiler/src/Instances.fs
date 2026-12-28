@@ -209,6 +209,11 @@ type Instances(rules: Rules) =
     /// How to make each copy. The one with the id -1 is the first.
     let makers = ResizeArray<Type list * (unit -> TypedFunction option)>()
     let finished = Dictionary<int, TypedFunction option>()
+    /// The functions that were only made to compute something during compilation. They can still contain code that a known
+    /// condition excludes, if that condition was being computed at the time.
+    let temporary = Dictionary<int, TypedFunction option>()
+    /// Whether what is made now is a part of the program, and not only needed to compute something.
+    let mutable isForProgram = false
     /// The original and the type arguments of each copy of a function of the program.
     let origins = Dictionary<int, int * Type list>()
     /// The shared functions, by the id of the original: the functions that fill their slots, which still have type
@@ -226,7 +231,7 @@ type Instances(rules: Rules) =
     let isNeeded = HashSet<int>()
 
     let need id =
-        if isNeeded.Add id then needed.Add id
+        if isForProgram && isNeeded.Add id then needed.Add id
         id
 
     let add typeArgs make =
@@ -245,7 +250,7 @@ type Instances(rules: Rules) =
 
     and copyOf id typeArgs make =
         match ids.TryGetValue((id, typeArgs)) with
-        | true, copy -> copy
+        | true, copy -> need copy
         | _ ->
             let number = add typeArgs make
             ids.Add((id, typeArgs), number)
@@ -255,11 +260,11 @@ type Instances(rules: Rules) =
         let result = callOf pos id typeArgs args
 
         match result with
-        | Choice1Of2(id, _) ->
+        | Choice1Of2(id, _) when isForProgram ->
             if not (calls.ContainsKey caller) then calls[caller] <- HashSet()
             calls[caller].Add id |> ignore
             uses.Add(struct (caller, pos, id)) |> ignore
-        | Choice2Of2 _ -> ()
+        | _ -> ()
 
         result
 
@@ -286,15 +291,26 @@ type Instances(rules: Rules) =
                 tableContents.Add((target, slots |> List.map (fun make -> add [ target ] (fun () -> Some(copy 0 Map.empty (make ()))))))
                 number
 
-        for id in snd tableContents[number] do uses.Add(struct (caller, pos, id)) |> ignore
+        if isForProgram then
+            for id in snd tableContents[number] do uses.Add(struct (caller, pos, need id)) |> ignore
+
         number
+
+    and known condition =
+        let outer = isForProgram
+        isForProgram <- false
+
+        try
+            rules.Known condition
+        finally
+            isForProgram <- outer
 
     and replacer args =
         { Type = rules.Substitute args
           Call = call
           CallValue = rules.CallValue
           Table = table
-          Known = rules.Known
+          Known = known
           Slot = fun _ -> None }
 
     /// The one body of a shared function. What depends on the type arguments moves to functions of its own.
@@ -371,7 +387,9 @@ type Instances(rules: Rules) =
     member _.Table number = snd tableContents[number]
 
     member _.Function(id: int) : TypedFunction option =
-        match finished.TryGetValue id with
+        let made = if isForProgram then finished else temporary
+
+        match made.TryGetValue id with
         | true, f -> f
         | _ ->
             let outer = caller
@@ -382,12 +400,20 @@ type Instances(rules: Rules) =
                 else rules.Find id |> Option.map (copy id Map.empty)
 
             caller <- outer
-            finished[id] <- f
+            made[id] <- f
             f
 
     /// A program without generic functions, which contains only the functions that it uses.
     /// C can call the functions `forC`, so the program needs them even if nothing else calls them.
     member this.Program(globals: TypedGlobal list, layouts, forC: int list, libraries: (int * string) list, avoidable, main, tests: TypedTest list option) : Result<TypedProgram, Diagnostic> =
+        isForProgram <- true
+
+        try
+            this.Build(globals, layouts, forC, libraries, avoidable, main, tests)
+        finally
+            isForProgram <- false
+
+    member private this.Build(globals: TypedGlobal list, layouts, forC, libraries, avoidable, main, tests) : Result<TypedProgram, Diagnostic> =
         let globals = globals |> List.map (fun g -> { g with Start = this.Expr g.Start })
         let main = this.Expr main
         let expr = Option.map (fun (name: string, e) -> name, this.Expr e)
@@ -448,7 +474,8 @@ type Instances(rules: Rules) =
                   Shared = [ for definition, _, copies in shared.Values -> { Definition = definition; Copies = List.ofSeq copies } ]
                   Globals = globals
                   Layouts = layouts
-                  Tables = List.ofSeq tableContents
+                  // The numbers stay the same, but the functions in a table that the program does not use are not a part of it.
+                  Tables = [ for t, slots in tableContents -> t, (if List.forall isNeeded.Contains slots then slots else []) ]
                   Libraries = libraryFunctions |> List.map fst |> List.distinct
                   LibraryFunctions = libraryFunctions
                   Uses = [ for struct (user, pos, used) in uses -> user, pos, used ]
