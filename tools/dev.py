@@ -1,6 +1,7 @@
 """Work on `catc` and `purr`. Every command first builds both from this repository. The installed `catc` stays as it is.
 
 Usage: python tools/dev.py test [--all]        runs every suite. --all also runs the long versions, which take over 20 minutes
+       python tools/dev.py test --docs         runs only the suites that read docs/
        python tools/dev.py test loops ...      runs the test programs with "loops" in their path
        python tools/dev.py run <arguments>     is the same as `catc run <arguments>`
        python tools/dev.py catc <arguments>    is the same as `catc <arguments>`
@@ -19,6 +20,10 @@ ROOT = Path(__file__).resolve().parent.parent
 CATC = ROOT / "compiler/bin/Release/net10.0/catc.dll"
 PURR = ROOT / "purr/bin/Release/net10.0/purr.dll"
 EXTENSION = ROOT / "editors/vscode"
+
+
+# The suites that a change in docs/ can break. For a pull request that changes nothing else, CI runs only these.
+DOCUMENT_SUITES = {"grammar", "documents"}
 
 
 def suites(is_all):
@@ -45,7 +50,7 @@ def build():
 
 def test(args):
     build()
-    parts = [arg for arg in args if arg != "--all"]
+    parts = [arg for arg in args if arg not in ("--all", "--docs")]
     if parts:
         return subprocess.run([sys.executable, str(ROOT / "tools/run_tests.py"), "--no-build", *parts]).returncode
 
@@ -58,6 +63,8 @@ def test(args):
     failed = []
     all = suites("--all" in args)
     left_out = {"terminal", "highlighting"} - {name for name, _ in all}
+    if "--docs" in args:
+        all, left_out = [suite for suite in all if suite[0] in DOCUMENT_SUITES], set()
     # Most suites use several processors themselves. On a small computer, all of them at once would exceed their time limits.
     at_once = min(len(all), max(2, (os.cpu_count() or 2) // 2))
     with ThreadPoolExecutor(at_once) as pool:

@@ -163,16 +163,12 @@ def main():
     failures = 0
     filters = [part for part in sys.argv[1:] if part != "--no-build"]
 
-    # Every sample and every code block in the documentation must parse, except for the ones that show mistakes.
-    sources = sorted((ROOT / "examples").rglob("*.cat")) + sorted((ROOT / "docs").rglob("*.md"))
+    # Every sample must parse. check_docs.py does the same for the documentation.
     if not filters:
-        _, _, stderr = run("dotnet", CATC, "parse", *sources)
-        found = re.findall(r"^(.*?:\d+):\d+: error: (.*)\n    (.*)$", stderr, re.M)
-        allowed = ("case .Bow(_) => 1", "var a: [4096]u8 ")
-        for place, message, line in found:
-            if not line.startswith(allowed):
-                failures += 1
-                print(f"FAIL {place}: {message}")
+        _, _, stderr = run("dotnet", CATC, "parse", *sorted((ROOT / "examples").rglob("*.cat")))
+        for place, message in re.findall(r"^(.*?:\d+):\d+: error: (.*)$", stderr, re.M):
+            failures += 1
+            print(f"FAIL {place}: {message}")
 
     programs = {next((folder for folder in p.parents if (folder / "main.cat").exists()), p)
                 for p in (ROOT / "tests").rglob("*.cat")}
