@@ -2,5 +2,7 @@ name = "chase"
 platform = "gba"
 dependencies = [{ path = "../platform" }]
 
-[run]
-gba = ["mgba-qt", "{program}"]
+[run.gba]
+windows = ["C:/Program Files/mGBA/mGBA.exe", "{program}"]
+macos = ["/Applications/mGBA.app/Contents/MacOS/mGBA", "{program}"]
+linux = ["mgba-qt", "{program}"]

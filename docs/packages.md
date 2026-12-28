@@ -329,6 +329,17 @@ The folder [`examples/gba`](https://github.com/aszecsei/catlang/tree/main/exampl
 
 `purr run` cannot start a program for another platform by itself. The table `run` contains a command for it, as a list of a program and its arguments. `{program}` stands for the full path of the file that was built, and arguments after `--` are added at the end. The table counts only in the package that is built, so a dependency cannot start programs.
 
+A program can have another name or place on each kind of computer. A table then contains the command for each one:
+
+```toml
+[run.gba]
+windows = ["C:/Program Files/mGBA/mGBA.exe", "{program}"]
+macos = ["/Applications/mGBA.app/Contents/MacOS/mGBA", "{program}"]
+linux = ["mgba-qt", "{program}"]
+```
+
+A name such as `mgba-qt` is looked up in the folders that the system searches for programs. The installer of mGBA for Windows does not add its folder to them, so the command contains the full path. A path that is not a full one is relative to the manifest.
+
 `purr check` checks the code and the tests for the chosen platform. `purr test` runs the tests on this computer, unless it has the option `--platform`. A platform without an operating system cannot run tests.
 
 ## Tests
