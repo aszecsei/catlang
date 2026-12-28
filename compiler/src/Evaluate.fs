@@ -18,6 +18,9 @@ type Cell(value: Value) =
     /// The text of a C string, if this is its first byte. The other bytes have no cells.
     member val CText: string = null with get, set
 
+    /// The same for a UTF-16 string.
+    member val Utf16Text: string = null with get, set
+
 and [<NoEquality; NoComparison>] Value =
     | IntegerResult of bigint
     /// An f32 is stored as the f64 with the same value.
@@ -510,6 +513,8 @@ type Evaluator(source: Source, maxSteps: int64) =
         | CStringValue text ->
             let bytes = System.Text.Encoding.UTF8.GetBytes text
             PointerResult(Cell(IntegerResult(if bytes.Length = 0 then 0I else bigint (int bytes[0])), CText = text))
+        | Utf16StringValue text ->
+            PointerResult(Cell(IntegerResult(if text = "" then 0I else bigint (int text[0])), Utf16Text = text))
         | FunctionPointer(id, _) -> FunctionResult id
         | CallPointer _ -> impossible e.Pos "it calls a function through a C function pointer"
         | Build parts ->

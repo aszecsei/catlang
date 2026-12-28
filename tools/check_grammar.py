@@ -26,7 +26,7 @@ def read(path):
 
 # --- Grammar -------------------------------------------------------------
 
-TOKEN_CLASSES = {"NAME", "INT", "FLOAT", "STRING", "CSTRING", "FSTRING", "CHAR", "NL", "END"}
+TOKEN_CLASSES = {"NAME", "INT", "FLOAT", "STRING", "CSTRING", "WSTRING", "FSTRING", "CHAR", "NL", "END"}
 # Rules that grammar.md defines in prose.
 PROSE_RULES = {"head", "shift-right", "shift-right-assign"}
 
@@ -142,7 +142,7 @@ class Lexer:
                 self.pos = len(src) if end < 0 else end
             elif src.startswith("/*", self.pos):
                 self.block_comment()
-            elif c == '"' or src[self.pos:self.pos + 2] in ('c"', 'f"'):
+            elif c == '"' or src[self.pos:self.pos + 2] in ('c"', 'w"', 'f"'):
                 self.string()
             elif m := CHAR.match(src, self.pos):
                 self.add("CHAR", m[0])
@@ -173,7 +173,7 @@ class Lexer:
 
     def string(self):
         src, start = self.src, self.pos
-        prefix = src[start] if src[start] in "cf" else ""
+        prefix = src[start] if src[start] in "cwf" else ""
         q, depth, expr_start = start + len(prefix) + 1, 0, 0
         while True:
             if q >= len(src):
@@ -194,7 +194,7 @@ class Lexer:
             elif c == '"' and depth == 0:
                 break
             q += 1
-        self.add({"": "STRING", "c": "CSTRING", "f": "FSTRING"}[prefix], src[start:q + 1])
+        self.add({"": "STRING", "c": "CSTRING", "w": "WSTRING", "f": "FSTRING"}[prefix], src[start:q + 1])
 
 
 # --- Parser --------------------------------------------------------------

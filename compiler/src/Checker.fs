@@ -2743,6 +2743,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Char value -> typed (CharValue value) CharType e.Pos
         | CString text when text.Contains '\000' -> fail e.Pos "a C string ends at the first zero byte, so it cannot contain one"
         | CString text -> typed (CStringValue text) (PointerTo(IntegerType U8, true)) e.Pos
+        | Utf16String text when text.Contains '\000' -> fail e.Pos "a UTF-16 string ends at the first zero, so it cannot contain one"
+        | Utf16String text -> typed (Utf16StringValue text) (PointerTo(IntegerType U16, true)) e.Pos
         | FString parts -> this.Formatted scope e parts
         | Uninit ->
             match expected with

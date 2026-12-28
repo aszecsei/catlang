@@ -32,7 +32,7 @@ export default function addCatLang(Prism) {
         string: /[^]+/,
       },
     },
-    string: {pattern: /\bc?"(?:\\.|[^"\\\n])*"|"(?:\\.|[^"\\\n])*"/, greedy: true, inside: {constant: ESCAPE}},
+    string: {pattern: /\b[cw]?"(?:\\.|[^"\\\n])*"|"(?:\\.|[^"\\\n])*"/, greedy: true, inside: {constant: ESCAPE}},
     char: {pattern: /'(?:\\u\{[0-9A-Fa-f]+\}|\\[nt"'\\]|[^\\'\n])'/u, greedy: true, alias: 'string'},
     annotation: {pattern: /@\s*[a-z_]\w*/, alias: 'attr-name'},
     'function-definition': {pattern: /(\bfn\s+)[\p{L}_]\w*/u, lookbehind: true, alias: 'function'},

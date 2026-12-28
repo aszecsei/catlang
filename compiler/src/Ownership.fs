@@ -611,7 +611,7 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
             match e.Kind with
             | Read _ | Part _ | Contents _ | Constant _ | Follow _ | Element _ | FromJoin _ | Temporary _ ->
                 if isOwned e.Type && isPlace e then this.Move e else this.Look e
-            | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | CStringValue _ | UnitValue
+            | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | CStringValue _ | Utf16StringValue _ | UnitValue
             | FunctionPointer _ | SizeOf _ | AlignmentOf _ -> ()
             | Uninitialized -> if isOwned e.Type then fail e.Pos $"{typeName e.Type} is owned, so it cannot be `uninit`"
             | AddressOf place -> this.Look place
