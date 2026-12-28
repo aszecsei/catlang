@@ -8,6 +8,7 @@ An RFC (request for comments) proposes a change to CatLang before anybody builds
 | [0002: Platforms](0002-platforms.md) | Implemented |
 | [0003: Const Expressions](0003-const-expressions.md) | Implemented |
 | [0004: Bits](0004-bits.md) | Implemented |
+| [0005: Constants in Patterns](0005-constants-in-patterns.md) | Accepted |
 
 ## Status
 
