@@ -1565,25 +1565,25 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | None -> fail field.Pos $"`{id.Name}` has no field `{field.Text}`"
         | t, _, _ -> fail field.Pos $"{typeName t} has no fields"
 
+    /// Another type parameter with the same requirements, in which `replaced` gives the meaning of type parameters.
+    member private this.CopyOf p (replaced: unit -> Map<int, Type>) : Type =
+        let id, name = newId (), (match p with Parameter(_, name) -> name | _ -> "")
+        if maybeOwned.Contains(idOf p) then maybeOwned.Add id |> ignore
+        requirements.Add(id, lazy (this.StatedFor p |> List.map (substituteBound (replaced ()))))
+        Parameter(id, name)
+
     /// Another type parameter with the same requirements, for a parameter of an `implement` block that is not decided yet.
     /// Code inside of the block can use the block for a type that contains the parameter itself, which means something else.
     member private this.StandIn (block: ImplementBlock) p : Type =
         match standIns.TryGetValue(idOf p) with
         | true, standIn -> standIn
         | _ ->
-            let id, name = newId (), (match p with Parameter(_, name) -> name | _ -> "")
-            let standIn = Parameter(id, name)
+            let standIn =
+                this.CopyOf p (fun () ->
+                    let _, parameters, _ = this.Target block
+                    parameters |> List.map (fun p -> idOf p, this.StandIn block p) |> Map.ofList)
+
             standIns[idOf p] <- standIn
-            if maybeOwned.Contains(idOf p) then maybeOwned.Add id |> ignore
-
-            requirements.Add(
-                id,
-                lazy
-                    (let _, parameters, _ = this.Target block
-                     let others = parameters |> List.map (fun p -> idOf p, this.StandIn block p) |> Map.ofList
-                     this.StatedFor p |> List.map (substituteBound others))
-            )
-
             standIn
 
     /// Every way in which a type implements an interface, with any type arguments of the interface.
@@ -2160,11 +2160,16 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                               | _ -> info.Result <- Some result
 
                               // The implementation cannot require more than the interface says.
-                              for own, t in List.zip (ownOf info) (ownOf d) do
-                                  for bound in this.RequiredOf own do
-                                      let back = List.zip (ownOf info) (ownOf d) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
+                              // The copies require what the interface says, for the type arguments of this implementation.
+                              let known = ref args
+                              for p in ownOf d do
+                                  known.Value <- known.Value.Add(idOf p, this.CopyOf p (fun () -> known.Value))
 
-                                      if not (this.Meets (substituteBound back bound) t) then
+                              let copies = List.zip (ownOf info) (ownOf d) |> List.map (fun (own, p) -> idOf own, known.Value[idOf p]) |> Map.ofList
+
+                              for own in ownOf info do
+                                  for bound in this.RequiredOf own do
+                                      if not (this.Meets (substituteBound copies bound) copies[idOf own]) then
                                           fail f.Name.Pos $"`{typeName own}` requires `{boundName bound}` here, but not in `{i.Name.Text}`"
 
                               d.Id, info

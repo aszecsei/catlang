@@ -1,0 +1,45 @@
+// A function of an implementation can require what the interface requires for its type arguments.
+import std.{print}
+
+interface Holds<T> { fn held(self: *const Self) -> T }
+interface Source { type Item; fn next(self: *const Self) -> Self.Item }
+interface Apply<T> { fn apply<F: fn(T) -> i32>(self: *const Self, f: F) -> i32 }
+interface Take<T> { fn take<H: Holds<T>>(self: *const Self, from: H) -> T }
+interface Chain<T> { fn chain<S: Source<Item = T>, F: fn(S.Item) -> T>(self: *const Self, from: S, f: F) -> T }
+interface Same { type Out; fn same<H: Holds<Self.Out>>(self: *const Self, from: H) -> Self.Out }
+interface Compare { fn is_held<H: Holds<Self>>(self: *const Self, from: H) -> bool }
+
+struct One { n: i32 }
+struct Box<T> { value: T }
+struct Five {}
+
+implement Holds<i32> for Five { fn held(self: *const Self) -> i32 { 5 } }
+implement Holds<One> for Five { fn held(self: *const Self) -> One { One { n: 5 } } }
+implement Source for Five { type Item = i32; fn next(self: *const Self) -> i32 { 6 } }
+
+implement Apply<i32> for One { fn apply<F: fn(i32) -> i32>(self: *const Self, f: F) -> i32 { f(self.n) } }
+implement Take<i32> for One { fn take<H: Holds<i32>>(self: *const Self, from: H) -> i32 { from.held() + self.n } }
+implement Chain<i32> for One {
+    fn chain<S: Source<Item = i32>, F: fn(i32) -> i32>(self: *const Self, from: S, f: F) -> i32 { f(from.next()) }
+}
+implement Same for One { type Out = i32; fn same<H: Holds<i32>>(self: *const Self, from: H) -> i32 { from.held() } }
+implement Compare for One { fn is_held<H: Holds<One>>(self: *const Self, from: H) -> bool { from.held().n == self.n } }
+
+implement<T> Apply<T> for Box<T> { fn apply<F: fn(T) -> i32>(self: *const Self, f: F) -> i32 { f(self.value) } }
+// It can also require less.
+implement<T> Take<T> for Box<T> { fn take<H>(self: *const Self, from: H) -> T { self.value } }
+
+fn apply_twice<T, A: Apply<T>, F: fn(T) -> i32>(a: A, f: F) -> i32 { a.apply(f) + a.apply(f) }
+
+fn main() {
+    let one = One { n: 1 }
+    print(one.apply(n => n + 1))                         //> 2
+    print(one.take(Five {}))                             //> 6
+    print(one.chain(Five {}, n => n * 2))                //> 12
+    print(one.same(Five {}))                             //> 5
+    print(one.is_held(Five {}))                          //> false
+    print(Box { value: 3 }.apply(n => n * 3))            //> 9
+    print(Box { value: true }.apply(b => if b { 1 } else { 0 }))  //> 1
+    print(Box { value: 7 }.take(Five {}))                //> 7
+    print(apply_twice(one, (n: i32) => n + 4))              //> 10
+}
