@@ -1,0 +1,13 @@
+owned struct Sound { id: i32 }
+
+fn take<T>(values: []const T) { _ = values }
+fn sounds() -> []Sound { return [] }        // error: Sound is owned
+fn give() -> ?[]const i32 { return [1] }    // error: becomes a slice only
+
+fn main() {
+    let a = []                              // error: empty array
+    take([])                                // error: is not known here
+    var b: []const i32 = []
+    b = [1]                                 // error: becomes a slice only
+    let c: [2][]const i32 = [[], [1]]       // error: becomes a slice only
+}

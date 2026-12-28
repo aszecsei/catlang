@@ -2987,7 +2987,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             known[e] <- (scope, value)
             value
 
-    /// Checks an argument, or the starting value of a variable. Only there does an array literal become a slice.
+    /// Checks an argument, or the starting value of a variable. Only there does an array literal with elements become a slice.
     member private this.ExpectStart scope target (e: Expr) : TypedExpr =
         match e.Kind, innermost target with
         | _ when (match this.Known scope e with Some value -> value.Type = withoutConst target | None -> false) ->
@@ -3003,7 +3003,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 convert (convert pointer inner) target
             else
                 convert value target
-        | Array values, SliceOf(t, _) ->
+        | Array(_ :: _ as values), SliceOf(t, _) ->
             let array = this.ArrayValue scope (Some(ArrayOf(t, values.Length))) e.Pos values true
             let place = typed (Temporary array) array.Type e.Pos
             convert (typed (TakeSlice(place, None, None, false, false)) (SliceOf(t, false)) e.Pos) target
@@ -3054,6 +3054,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             this.RefuseOwned pos "an array" t
             typed (BuildArray(values |> List.map (check scope t))) (ArrayOf(t, length)) pos
+        | Some(SliceOf(t, _) as slice) when values.IsEmpty ->
+            // Nothing refers to the array, because it has no elements. So the slice can outlive the block.
+            this.RefuseOwned pos "an array" t
+            let array = typed (BuildArray []) (ArrayOf(t, 0)) pos
+            typed (TakeSlice(typed (Temporary array) array.Type pos, None, None, false, false)) slice pos
         | Some(SliceOf _) -> fail pos "an array literal becomes a slice only as an argument or as the starting value of a variable"
         | _ when values.IsEmpty -> fail pos "the type of an empty array is not known here"
         | _ ->

@@ -1,0 +1,90 @@
+import std.{print}
+
+enum Condition { FromDepth(i32), Hurt }
+
+struct Entry {
+    name: string
+    conditions: []const Condition = []
+}
+
+let ENTRIES: []const Entry = [
+    Entry { name: "potion" },
+    Entry { name: "sword", conditions: [.FromDepth(3)] },
+]
+
+// The slices are also computed during compilation.
+let NOTHING = last()
+let COUNT: usize = numbers(false)!.len() + ENTRIES[0].conditions.len()
+
+struct Bag<T> { items: []T = [], names: ?[]const string = [] }
+enum Shape { Dot, Polygon { points: []const i32 = [] } }
+
+fn last() -> []const i32 { [] }
+fn changing() -> []i32 { return [] }
+fn maybe() -> ?[]const i32 { return [] }
+fn numbers(fails: bool) -> Result<[]const i32, string> {
+    if fails { return .Err("no numbers") }
+    return []
+}
+fn none_of<T>() -> []const T { [] }
+fn empty_bag<T>() -> Bag<T> { Bag { items: [] } }
+fn units() -> []const () { [] }
+
+@shared
+fn shared_none<T>(value: T) -> []const T {
+    _ = value
+    return []
+}
+
+/// Uses the stack again, where a slice that dangles would refer to.
+fn total(values: []const i32) -> i32 {
+    var sum = 0
+    for value in values { sum += value }
+    sum
+}
+
+fn main() {
+    for entry in ENTRIES { print(f"{entry.name}: {entry.conditions.len()}") }
+    //> potion: 0
+    //> sword: 1
+    print(NOTHING.len() + COUNT)        //> 0
+
+    print(last().len())                 //> 0
+    print(total(last()))                //> 0
+    print(changing().len())             //> 0
+    print(maybe()!.len())               //> 0
+    print(numbers(false)!.len())        //> 0
+    print(none_of<f64>().len())         //> 0
+    print(units().len())                //> 0
+    print(shared_none("a").len())       //> 0
+    for _ in last() { print("never") }
+
+    // An empty slice still has an address, so this is not `.None`.
+    let start: ?*const i32 = last().ptr()
+    print(if let .Some(_) = start { "an address" } else { "no address" })  //> an address
+
+    let bag = empty_bag<i64>()
+    print(bag.items.len())              //> 0
+    print(bag.names!.len())             //> 0
+    let shape = Shape.Polygon {}
+    match shape {
+        case .Polygon { points } => print(points.len())  //> 0
+        case .Dot => print("dot")
+    }
+
+    var entry = ENTRIES[1]
+    entry.conditions = []
+    print(entry.conditions.len())       //> 0
+
+    var values: []const i32 = [1, 2]
+    print(values == [])                 //> false
+    values = if values.len() == 2 { [] } else { [] }
+    print(values == [])                 //> true
+
+    let missing: ?[]const i32 = .None
+    print((missing ?? []).len())        //> 0
+    let pair: ([]const i32, i32) = ([], 1)
+    print(pair.0.len())                 //> 0
+    let rows: [2][]const i32 = [[], []]
+    print(rows[1].len())                //> 0
+}
