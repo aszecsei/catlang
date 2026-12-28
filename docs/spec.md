@@ -2793,6 +2793,8 @@ Casts between numeric types, and between integers and characters, are described 
 | from `*A` to `*B` | the address is not correctly aligned for a `B` |
 | from `usize` to `*T` | the address is 0, or is not correctly aligned for a `T` |
 | from `*const T` to `*T` | never |
+| from `*()` to a [C function pointer](#callbacks) | never |
+| from a C function pointer to `*()` | never |
 
 ```
 let level = bytes as! *Level  // bytes is a *u8
@@ -2802,6 +2804,9 @@ A pointer cast checks only what the table shows. It cannot check that the memory
 
 - A program can read memory as a different type than the one that was written, if the bytes are a valid value of the new type. Otherwise the behavior is undefined.
 - If a program removes `const` and changes a value that was declared with `let`, the behavior is undefined.
+- If a program calls a C function pointer whose type is not the type of the function at that address, the behavior is undefined.
+
+In the casts with a C function pointer, the other type can also be `*const ()`.
 
 #### Working With Addresses
 
@@ -3119,6 +3124,18 @@ set_handler(on_event)
 ```
 
 A C function pointer is one address, with no place to store captures. A closure converts to one only if it captures nothing. Otherwise the conversion is a compile error. Many C libraries pass a pointer to data of the program's choice to the callback, which can be used in place of captures.
+
+Some C functions, such as `dlsym` and `GetProcAddress`, find another function by its name and return its address. A [pointer cast](#pointer-casts) turns this address into a C function pointer:
+
+```
+extern "C" { fn dlsym(library: ?*(), name: *const u8) -> ?*() }
+
+let address = dlsym(library, c"get_version") ?? return
+let get_version = address as! extern "C" fn() -> u32
+print(get_version())
+```
+
+The compiler cannot check that the function has this type.
 
 #### Importing Headers
 

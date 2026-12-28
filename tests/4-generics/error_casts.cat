@@ -7,4 +7,8 @@ fn main() {
     _ = q as! i32        // error: cannot be cast
     let r = q.offset("a")  // error: needs an integer
     let n = 1 as! P      // error: cannot be cast to P
+    let f: extern "C" fn(i32) -> i32 = x => x
+    _ = f as! *u8        // error: extern "C" fn(i32) -> i32 cannot be cast to *u8
+    _ = q as! extern "C" fn(i32) -> i32  // error: *const P cannot be cast to extern "C" fn(i32) -> i32
+    _ = f as! extern "C" fn() -> i32     // error: cannot be cast to extern "C" fn() -> i32
 }

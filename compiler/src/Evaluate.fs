@@ -522,7 +522,7 @@ type Evaluator(source: Source, maxSteps: int64) =
                     BoolResult(System.Double.IsFinite n && bigint (truncate n) >= minValue t && bigint (truncate n) <= maxValue t)
                 | _ -> BoolResult true)
         // The compiler itself removes the type of a pointer, to call a function in a table.
-        | CastAddress({ Type = PointerTo(UnitType, _) } as pointer) -> this.Eval pointer
+        | CastAddress({ Type = PointerTo(UnitType, _) } as pointer) when not e.Type.IsCFunction -> this.Eval pointer
         | CastAddress _ | PointsTo _ | Offset _ | SliceFrom _ -> impossible e.Pos "it works with an address"
         | SizeOf t -> IntegerResult(bigint (fst (sizeAndAlignment source.Layouts t)))
         | AlignmentOf t -> IntegerResult(bigint (max 1L (snd (sizeAndAlignment source.Layouts t))))
