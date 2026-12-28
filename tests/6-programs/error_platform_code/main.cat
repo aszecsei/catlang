@@ -1,6 +1,6 @@
 import std.platform
 import things
-import things.{PART}                          // error: the module `things` has no `PART`. `@only` leaves it out for the platform
+import things.{PART}                          // error: the module `things` has no `PART`. `@only` leaves it out in a debug build for the platform
 import screen                                 // error: there is no module `screen` for the platform
 
 global var changing = true

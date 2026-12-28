@@ -23,7 +23,7 @@ The library is a draft. Every part of it can still change.
 | [Files and Folders](files.md) | reading and writing files, folders, and paths |
 | [Programs and Their Environment](processes.md) | arguments, environment variables, and starting other programs |
 | [Time](time.md) | measuring time, and waiting |
-| [Platforms](platform.md) | for which platform a program is compiled |
+| [Platforms](platform.md) | for which platform a program is compiled, and whether it is a debug build |
 | [Hardware](hardware.md) | addresses that control the hardware of small computers |
 | [Terminal](terminal.md) | single keys, the mouse, and drawing on the whole screen |
 | [Math Functions](math.md) | `sqrt`, `sin`, `min`, `clamp`, and others |
@@ -54,7 +54,7 @@ These pages show functions without their bodies.
 | `std.c` | [the types of C](c.md) |
 | `std.crypto` | [`SecureRandom`](random.md#secure-random-numbers) |
 | `std.hardware` | [`read_volatile` `write_volatile`](hardware.md) |
-| `std.platform` | [`is_platform` `LINUX` `MACOS` `WINDOWS`](platform.md) |
+| `std.platform` | [`is_platform` `DEBUG` `LINUX` `MACOS` `WINDOWS`](platform.md) |
 | `std.terminal` | [`Key`](terminal.md#reading-keys) [`KeyEvent`](terminal.md#reading-keys) [`KeyKind`](terminal.md#reading-keys) [`MouseButton`](terminal.md#the-mouse) [`MouseEvent`](terminal.md#the-mouse) [`MouseKind`](terminal.md#the-mouse) [`MouseReports`](terminal.md#the-mouse) [`ScrollDirection`](terminal.md#the-mouse) [`Style`](terminal.md#styles) [`Terminal`](terminal.md#opening-the-terminal) [`TerminalError`](terminal.md#opening-the-terminal) [`TerminalEvent`](terminal.md#other-events) [`TextColor`](terminal.md#styles) |
 | `std.testing` | [`equal`](testing.md#functions) [`shows`](testing.md#functions) |
 

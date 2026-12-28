@@ -189,6 +189,33 @@ def test_no_console(folder):
                                                     if name != "leaks" or not options]))
 
 
+def test_debug(folder):
+    """`DEBUG` depends on `--release`, in a program and in the condition of a declaration."""
+    (folder / "main.cat").write_text("""import std.{print}
+import std.platform.{DEBUG}
+extern "C" { fn no_such_function() }
+@only(if: DEBUG)
+fn name() -> string { "debug" }
+@only(if: !DEBUG)
+fn name() -> string { "release" }
+@link("no_such_library", if: !DEBUG && DEBUG)
+extern "C" { fn abs(n: i32) -> i32 }
+fn main() {
+    if DEBUG && !DEBUG { no_such_function() }
+    print(f"{name()} {DEBUG} {abs(-1)}")
+}
+""", encoding="utf-8")
+    check("DEBUG in a debug build", catc("run", "main.cat", folder=folder), (0, "debug true 1\n", ""))
+    check("DEBUG in a release build", catc("run", "main.cat", "--release", folder=folder), (0, "release false 1\n", ""))
+    (folder / "main.cat").write_text("import std.platform\n@only(if: !platform.DEBUG)\nfn f() {}\nfn main() { f() }\n", encoding="utf-8")
+    code, _, err = catc("check", "main.cat", folder=folder)
+    check("a declaration for release builds", (code, "`@only` leaves it out in a debug build" in err), (1, True))
+    check("the same in a release build", catc("check", "main.cat", "--release", folder=folder), (0, "", ""))
+    # A release build leaves out the call, so it needs no such function.
+    (folder / "main.cat").write_text('import std.platform.{DEBUG}\nextern "C" { fn no_such_function() }\nfn main() { if DEBUG { no_such_function() } }\n', encoding="utf-8")
+    check("code for debug builds", [catc("build", "main.cat", *options, folder=folder)[0] for options in ([], ["--release"])], [1, 0])
+
+
 def test_platforms(folder):
     has = lambda name, text: (folder / name).write_text(text, encoding="utf-8")
     has("sizes.cat", """import std.c
@@ -518,12 +545,12 @@ def stand_ins(folder):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="catlang-tools-", ignore_cleanup_errors=True) as temporary:
-        first, second, third, fourth, fifth, sixth, seventh, eighth = (Path(temporary).resolve() / name for name in "abcdefgh")
-        for folder in (first, second, third, fourth, fifth, sixth, seventh, eighth):
+        first, second, third, fourth, fifth, sixth, seventh, eighth, ninth = (Path(temporary).resolve() / name for name in "abcdefghi")
+        for folder in (first, second, third, fourth, fifth, sixth, seventh, eighth, ninth):
             folder.mkdir()
         with stand_ins(second), ThreadPoolExecutor() as pool:
             jobs = [pool.submit(test_command_line, first), pool.submit(test_readme, third), pool.submit(test_tests, fourth), pool.submit(test_libraries, fifth),
-                    pool.submit(test_platforms, sixth), pool.submit(test_without_system, seventh), pool.submit(test_no_console, eighth),
+                    pool.submit(test_platforms, sixth), pool.submit(test_without_system, seventh), pool.submit(test_no_console, eighth), pool.submit(test_debug, ninth),
                     pool.submit(test_install, second, "--all" in sys.argv)]
             for job in jobs:
                 if problem := job.exception():

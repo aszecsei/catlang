@@ -194,7 +194,7 @@ let private extension (platform: Platform) = if platform.HasSystem && platform.I
 let private compile command (arguments: string list) (path: string) target (output: string option) (linking: Linking) libraries (options: Checker.Options) =
     let platform = linking.Platform
     choose platform
-    let coreItems = coreItems platform
+    let coreItems = coreItems options platform
 
     match Modules.load coreItems platform target libraries readSource with
     | Error(files, diagnostics) ->

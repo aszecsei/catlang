@@ -191,7 +191,7 @@ The conditions decide which names a program has, so they are computed before any
 - `true`, `false`, and strings
 - the operators `!`, `&&`, `||`, `==`, and `!=`
 - `is_platform` from `std.platform`
-- fixed global variables whose starting values are made of the same things, such as `platform.WINDOWS`
+- fixed global variables whose starting values are made of the same things, such as `platform.WINDOWS` and `platform.DEBUG`
 
 A condition cannot use a name whose own declaration or import has `@only`.
 
@@ -3026,7 +3026,7 @@ A program that is stopped in this way ends with the exit code 2. When a failed c
 
 `panic(message)` stops the program with an error message, in the same way as a failed check. Deferred statements do not run.
 
-`assert(condition, message)` stops the program in the same way if the condition is false. It runs in every build. `debug_assert` is the same, but runs only in debug builds.
+`assert(condition, message)` stops the program in the same way if the condition is false. It runs in every build. `debug_assert` is the same, but runs only in debug builds. Other code can ask for the kind of build with the constant [`DEBUG`](std/platform.md#debug-builds).
 
 An `unchecked` block does not affect these functions.
 
