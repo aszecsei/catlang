@@ -1,9 +1,9 @@
-"""Run the complete programs in README.md and docs/, and compare what they print.
+"""Parse every code block in docs/, run the complete programs in README.md and docs/, and compare what they print.
 
 A program is a code block of CatLang that declares `main`, and that a ```text block follows directly. It must print exactly the
-contents of that block. Other code blocks are often incomplete, so only check_grammar.py reads them.
+contents of that block. Other code blocks are often incomplete, so they must only parse.
 
-Usage: python tools/check_docs.py [part of a path ...]
+Usage: python tools/check_docs.py [part of a path ...]     with a part, it only runs programs
 """
 import os
 import re
@@ -16,8 +16,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CATC = ROOT / "compiler/bin/Release/net10.0/catc.dll"
 SECONDS = 60
+# The starts of the lines in docs/ that show mistakes which the parser reports.
+MISTAKES = ("case .Bow(_) => 1", "var a: [4096]u8 ")
 # Two blocks with nothing but empty lines between them. The code cannot contain the end of a block.
 PROGRAM = re.compile(r"^```(?:catlang)?\n((?:(?!```).*\n)*)```\n\s*^```text\n((?:(?!```).*\n)*)```$", re.M)
+
+
+def parse_errors(files):
+    """The place and the message of each mistake that the parser finds, except for the ones that the documents show on purpose."""
+    done = subprocess.run(["dotnet", str(CATC), "parse", *map(str, files)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=SECONDS)
+    errors = done.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
+    found = re.findall(r"^(.*?:\d+):\d+: error: (.*)\n    (.*)$", errors, re.M)
+    if done.returncode and not found:
+        return [("catc parse", f"exit code {done.returncode}\n{errors}")]
+    return [(place, message) for place, message, line in found if not line.startswith(MISTAKES)]
 
 
 def programs(path):
@@ -42,8 +55,12 @@ def problem(program):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
-    files = [ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md"))]
+    documents = sorted((ROOT / "docs").rglob("*.md"))
+    files = [ROOT / "README.md", *documents]
     parts = sys.argv[1:]
+    mistakes = [] if parts else parse_errors(documents)
+    for place, message in mistakes:
+        print(f"FAIL {place}: {message}")
     found = [p for f in files for p in programs(f) if not parts or any(part in p[0] for part in parts)]
     with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
         results = list(pool.map(problem, found))
@@ -51,8 +68,8 @@ def main():
         if text:
             print(f"FAIL {place}: {text}")
     failures = sum(1 for text in results if text)
-    print(f"{len(found)} programs, {failures} failures")
-    return 1 if failures or not found else 0
+    print(f"{len(found)} programs, {failures} failures, {len(mistakes)} code blocks that do not parse")
+    return 1 if failures or mistakes or not found else 0
 
 
 if __name__ == "__main__":

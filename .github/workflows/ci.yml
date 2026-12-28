@@ -1,6 +1,6 @@
 name: CI
 
-# Runs every suite of tools/dev.py on each platform, and makes the files of a release. The branch main can require the one job `CI`, which stands for all of them.
+# Runs every suite of tools/dev.py on each platform, and makes the files of a release. A pull request that changes only documents gets only the suites that read them. The branch main can require the one job `CI`, which stands for all of them.
 on:
   push:
     branches: [main]
@@ -23,12 +23,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A filter for `paths` above would not start the job `CI`, and a pull request would wait for it forever.
+  changes:
+    name: Look for changes
+    runs-on: ubuntu-latest
+    outputs:
+      is-docs: ${{ steps.check.outputs.is-docs }}
+    steps:
+      # The commit of a pull request is a merge, whose first parent is the branch that it goes into.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: check
+        run: |
+          is_docs=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # Without renames, a file that moves into docs/ also counts as deleted from its old place.
+            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            echo "$files"
+            # README.md is not here, because test_tools.py reads it.
+            if [ -n "$files" ] && ! grep -qvE '^(docs/|website/|compiler/README\.md$)' <<< "$files"; then is_docs=true; fi
+          fi
+          echo "is-docs=$is_docs" | tee -a "$GITHUB_OUTPUT"
+
   test:
     name: Test (${{ matrix.os }})
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.changes.outputs.is-docs == 'true' && '["ubuntu-latest"]' || '["windows-latest", "ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -48,10 +72,12 @@ jobs:
           dotnet --version
           clang --version
       - name: Run the tests
-        run: python tools/dev.py test
+        run: python tools/dev.py test ${{ needs.changes.outputs.is-docs == 'true' && '--docs' || '' }}
 
   package:
     name: Package
+    needs: changes
+    if: needs.changes.outputs.is-docs != 'true'
     uses: ./.github/workflows/package.yml
     with:
       version: ${{ inputs.version }}
@@ -60,8 +86,8 @@ jobs:
     name: CI
     # Without this, a failed test would skip the job, and GitHub counts a skipped check as passed.
     if: always()
-    needs: [test, package]
+    needs: [changes, test, package]
     runs-on: ubuntu-latest
     steps:
       - name: Check the results
-        run: test "${{ needs.test.result }} ${{ needs.package.result }}" = "success success"
+        run: test "${{ needs.changes.result }} ${{ needs.test.result }} ${{ needs.package.result }}" = "success success ${{ needs.changes.outputs.is-docs == 'true' && 'skipped' || 'success' }}"
