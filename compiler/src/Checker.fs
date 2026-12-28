@@ -4964,7 +4964,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match path with
             | Some _ when found.IsEmpty -> this.CallValue scope pos (this.Field receiver name pos) args
             | Some(id, path) when canCall id path ->
-                fail pos $"`{name.Text}` could mean the method or the value in the field. Write `(x.{name.Text})(...)` to call the value"
+                fail pos $"`{name.Text}` could mean the method or the value in the field. Write `(x.{name.Text})(...)` to call the value, or `{typeName (snd found.Head).Type}.{name.Text}(...)` to call the method"
             | _ ->
 
             if found.IsEmpty then

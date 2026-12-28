@@ -4,7 +4,7 @@ module door {
     implement Door {
         fn init(call: dyn fn() -> i32) -> Door { Door { is_open: true, on_knock: call, on_ring: call } }
         fn is_open(self: *const Self) -> bool { self.is_open }
-        fn on_knock(self: *const Self) -> i32 { self.on_knock() }  // error: `on_knock` could mean the method or the value in the field
+        fn on_knock(self: *const Self) -> i32 { self.on_knock() }  // error: Write `(x.on_knock)(...)` to call the value, or `Door.on_knock(...)` to call the method
     }
 }
 
