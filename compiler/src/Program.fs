@@ -45,6 +45,7 @@ options:
   --sysroot <folder> the headers and the libraries of the platform
   --script <file>    tells the linker where each part of the program belongs in memory
   --no-system        the platform has no operating system. compiler/README.md lists the C functions that it has to provide
+  --no-console       make a program for Windows that opens no console window. `emit-c` does not need it, but `link` does
   --release          optimize the program, and leave out debug_assert
   --check-overflow   stop the program if an integer operation overflows
   --evaluation-steps <n>
@@ -148,6 +149,8 @@ type private Linking =
     { Platform: Platform
       Tools: Tools
       IsRelease: bool
+      /// Whether Windows opens a console window for the program.
+      HasConsole: bool
       /// Where to look for C libraries.
       Folders: string list
       /// Files that are compiled already.
@@ -162,6 +165,7 @@ let private linkC (linking: Linking) (names: string list) (source: string) (outp
     // -ffp-contract=off: a result must not depend on whether Clang joins two operations into one.
     let options = [ "-std=c17"; "-w"; "-ffp-contract=off"; "-fno-strict-aliasing"; (if linking.IsRelease then "-O2" else "-O0") ]
     let options = options @ compilerOptions linking.Platform linking.Tools @ linkerOptions linking.Platform linking.Tools
+    let options = if linking.HasConsole then options else options @ noConsoleOptions linking.Platform
 
     try
         let code, messages = startAndRead clang (options @ source :: linking.Parts @ [ "-o"; output ] @ libraries)
@@ -291,6 +295,7 @@ type private Arguments =
       Libraries: Modules.Libraries
       /// Where to look for C libraries.
       Folders: string list
+      HasConsole: bool
       HasTests: bool
       /// The library whose tests run as well.
       TestedLibrary: string option
@@ -324,6 +329,7 @@ let rec private read (a: Arguments) (args: string list) : Result<Arguments, stri
     | "--sysroot" :: folder :: rest -> read { a with Tools = { a.Tools with Sysroot = Some folder } } rest
     | "--script" :: file :: rest -> read { a with Tools = { a.Tools with Script = Some file } } rest
     | "--no-system" :: rest -> read { a with Platform = { a.Platform with HasSystem = false } } rest
+    | "--no-console" :: rest -> read { a with HasConsole = false } rest
     | "--release" :: rest -> read { a with Options.IsRelease = true } rest
     | "--check-overflow" :: rest -> read { a with Options.CheckOverflow = true } rest
     | "--evaluation-steps" :: Number steps :: rest -> read { a with Options.EvaluationSteps = steps } rest
@@ -333,7 +339,7 @@ let rec private read (a: Arguments) (args: string list) : Result<Arguments, stri
     | file :: rest -> read { a with Files = file :: a.Files } rest
 
 let private linking (a: Arguments) parts =
-    { Platform = a.Platform; Tools = a.Tools; IsRelease = a.Options.IsRelease; Folders = a.Folders; Parts = parts }
+    { Platform = a.Platform; Tools = a.Tools; IsRelease = a.Options.IsRelease; HasConsole = a.HasConsole; Folders = a.Folders; Parts = parts }
 
 let private run (args: string[]) : int =
     let exists path = File.Exists path || Directory.Exists path
@@ -355,6 +361,7 @@ let private run (args: string[]) : int =
           Tools = noTools
           Libraries = { All = []; OfProgram = None; ShownFolder = None }
           Folders = []
+          HasConsole = true
           HasTests = false
           TestedLibrary = None
           Options = { CheckOverflow = false; IsRelease = false; EvaluationSteps = 10_000_000L } }

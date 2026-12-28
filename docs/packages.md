@@ -73,6 +73,7 @@ A program does not need a package. `catc run cats.cat` still runs a single file.
 | `platform` | the [platform](#platforms) to build the program for | this computer |
 | `platforms` | the platforms that the package describes | none |
 | `run` | the commands that start a program for another platform | none |
+| `console` | whether Windows opens a [console window](#programs-without-a-console) for the program | `true` |
 
 The name must be usable in an `import`, so `wave-survival` is not possible. The name `std` cannot be used.
 
@@ -343,6 +344,27 @@ A name such as `mgba-qt` is looked up in the folders that the system searches fo
 `purr test` runs the tests on this computer, unless it has the option `--platform`. A platform without an operating system cannot run tests.
 
 `purr check` and the editor check the package for the chosen platform, and the `tests` folder for the platform on which `purr test` runs it. The tests import the package, so a package with a `tests` folder must also have no mistakes on this computer. Tests in the source folder are a part of the package, and are checked together with it.
+
+## Programs without a Console
+
+If a program is started from the Explorer, Windows opens a console window next to its own window. A game does not need it:
+
+```toml
+name = "wave_survival"
+console = false
+```
+
+| Value | Console window |
+| --- | --- |
+| `true` | in every build |
+| `"debug"` | only in debug builds, and not with `--release` |
+| `false` | in no build |
+
+Tests always have a console. On other systems, the setting changes nothing. It counts only in the package that is built.
+
+Without a console, `purr run` in a terminal does not show what the program prints. If the output leads nowhere, it goes to the debugger instead, with the Windows function `OutputDebugString`. Visual Studio shows it in the window "Output", and the program DebugView shows it without a debugger. This applies to `print`, `print_error`, and the messages about memory that was never freed, but not to what C libraries write. If another program reads the output, or it goes to a file, nothing changes.
+
+If a failed check or `panic` stops the program, or `main` returns a failure, the message also appears in a window, unless the error output leads somewhere. The exit code stays the same.
 
 ## Tests
 

@@ -159,7 +159,7 @@ let private tests (build: Build) target = testsIn build.Main.Manifest.Tests buil
 
 /// Builds a program, and gives its path. `catc` first writes it in C, which says what C libraries it needs. This way, only
 /// those have to be compiled.
-let private buildAs (name: string) (build: Build) target options args (others: Package list) =
+let private buildAs (name: string) (build: Build) target options hasConsole args (others: Package list) =
     checkTools target
     let libraries = CLibraries.find target build.Main others
     let folder = outputFolder build target options
@@ -173,6 +173,7 @@ let private buildAs (name: string) (build: Build) target options args (others: P
 
         let link =
             "link" :: code :: parts @ "-o" :: output :: (if options.IsRelease then [ "--release" ] else [])
+            @ (if hasConsole then [] else [ "--no-console" ])
             @ linkOptions target
             @ (folders |> List.collect (fun folder -> [ "-L"; folder ]))
 
@@ -187,11 +188,17 @@ let private buildAs (name: string) (build: Build) target options args (others: P
 
 /// Builds the program of a package.
 let buildProgram (build: Build) target options =
-    buildAs build.Main.Manifest.Name build target options (program build target) build.Others
+    let hasConsole =
+        match build.Main.Manifest.Console with
+        | Manifest.AllBuilds -> true
+        | Manifest.DebugBuilds -> not options.IsRelease
+        | Manifest.NoBuilds -> false
 
-/// Builds the program that runs the tests of a package.
+    buildAs build.Main.Manifest.Name build target options hasConsole (program build target) build.Others
+
+/// Builds the program that runs the tests of a package. It always has a console, because `purr` reads what it writes.
 let buildTests (build: Build) target options =
-    buildAs $"{build.Main.Manifest.Name}.tests" build target options (tests build target) (build.Others @ build.TestOthers)
+    buildAs $"{build.Main.Manifest.Name}.tests" build target options true (tests build target) (build.Others @ build.TestOthers)
 
 /// Checks a package for its platform, and its `tests` folder for the platform on which the tests run. If the package is a
 /// program, its function `main` needs a check of its own.

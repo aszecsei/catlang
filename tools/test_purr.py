@@ -201,6 +201,28 @@ fn leaks() {
     check("a test dependency in the code", (code, err.count("error: "), "There is a library `helper`, but the library `game` does not list it" in err), (1, 1, True))
 
 
+def test_console(folder):
+    """`console` says which builds have a console on Windows. It counts only in the package that is built."""
+    write(folder, {"game/catlang.toml": 'name = "game"\nconsole = false\n', "game/src/main.cat": MAIN,
+                   "game/tests/a.cat": "@test\nfn passes() {}\n",
+                   "tool/catlang.toml": 'name = "tool"\ndependencies = [{ path = "../game" }]\n', "tool/src/main.cat": MAIN,
+                   "late/catlang.toml": 'name = "late"\nconsole = "debug"\n', "late/src/main.cat": MAIN})
+
+    def subsystem(path):
+        data = path.read_bytes()
+        return int.from_bytes(data[int.from_bytes(data[60:64], "little") + 92:][:2], "little")
+
+    for name, option, kind, wanted in (("game", [], "debug", 2), ("game", ["--release"], "release", 2), ("tool", [], "debug", 3),
+                                       ("late", [], "debug", 3), ("late", ["--release"], "release", 2)):
+        check(f"build {name} {option}", purr(folder / name, "build", *option)[0], 0)
+        program = folder / name / "build" / kind / (name + SUFFIX)
+        done = subprocess.run([program], capture_output=True, text=True, timeout=60)
+        check(f"output of {name} {option}", (done.returncode, done.stdout, done.stderr), (0, "meow\n", ""))
+        if os.name == "nt":
+            check(f"console of {name} {option}", subsystem(program), wanted)
+    check("tests keep the console", purr(folder / "game", "test", "--release")[:2], (0, "ok      tests.a.passes\n\n1 test passed\n"))
+
+
 def test_manifests(folder):
     write(folder, {"other/catlang.toml": 'name = "other"\n', "other/src/index.cat": "", "bare/src/index.cat": "",
                    "a/catlang.toml": 'name = "a"\ndependencies = [{ path = "../b" }]\n', "a/src/main.cat": MAIN,
@@ -245,6 +267,7 @@ def test_manifests(folder):
         "an address that is an option": (name + 'dependencies = [{ git = "--upload-pack=x:" }]\n', "`git` is the whole address of a repository"),
         "a wrong commit": (name + 'dependencies = [{ git = "https://example.com/a", commit = "main" }]\n', "a commit has at least 4 characters"),
         "a folder outside the repository": (name + 'dependencies = [{ git = "https://example.com/a", folder = "../b" }]\n', "must be a folder in the repository"),
+        "an unknown console": (name + 'console = "no"\n', "catlang.toml:2:11: error: `console` is `true`, `false`, or \"debug\""),
         "a table that is no list": (name + "[[name]]\n", "catlang.toml:2:1: error: The key `name` is already defined"),
     }
 
@@ -819,7 +842,7 @@ def test_examples(_):
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="purr-", ignore_cleanup_errors=True) as temporary:
-        parts = [test_new, test_command_line, test_program, test_tests, test_manifests, test_git, test_versions, test_c_libraries, test_platforms,
+        parts = [test_new, test_command_line, test_program, test_console, test_tests, test_manifests, test_git, test_versions, test_c_libraries, test_platforms,
                  test_editor, test_examples]
         folders = [Path(temporary).resolve() / part.__name__ for part in parts]
         for folder in folders:

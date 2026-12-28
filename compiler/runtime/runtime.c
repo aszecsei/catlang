@@ -71,9 +71,82 @@ static void cat_start_heap(void);
 
 /* Restores the terminal, if the program has changed it. A message can be read only afterwards. */
 static void (*cat_before_stop)(void);
-static void cat_core_before_stop(void) {
+static void cat_restore_before_stop(void) {
     if (cat_before_stop) cat_before_stop();
 }
+
+#ifdef CAT_NO_CONSOLE
+
+/* A program for Windows without a console. Output that leads nowhere goes to the debugger, and the last message also
+   appears in a window. */
+
+__declspec(dllimport) int __stdcall MessageBoxW(void *, const wchar_t *, const wchar_t *, unsigned);
+__declspec(dllimport) void __stdcall OutputDebugStringW(const wchar_t *);
+__declspec(dllimport) void __stdcall AcquireSRWLockExclusive(void **);
+__declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(void **);
+__declspec(dllimport) unsigned long __stdcall GetModuleFileNameW(void *, wchar_t *, unsigned long);
+__declspec(dllimport) int __stdcall MultiByteToWideChar(unsigned, unsigned long, const char *, int, wchar_t *, int);
+__declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long(__stdcall *)(void *), void *, unsigned long, unsigned long *);
+__declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
+__declspec(dllimport) void __stdcall Sleep(unsigned long);
+
+/* What does not fit is left out. */
+enum { CAT_MOST_MESSAGE = 2000 };
+static CAT_EACH_THREAD char cat_message[CAT_MOST_MESSAGE];
+static CAT_EACH_THREAD size_t cat_message_length;
+static CAT_EACH_THREAD bool cat_is_message;
+
+static unsigned long __stdcall cat_show_message(void *text) {
+    wchar_t path[1024];
+    path[GetModuleFileNameW(NULL, path, 1023)] = 0;
+    const wchar_t *name = wcsrchr(path, L'\\');
+    MessageBoxW(NULL, text, name ? name + 1 : path, 0x10 | 0x10000 | 0x40000 /* MB_ICONERROR, MB_SETFOREGROUND, MB_TOPMOST */);
+    return 0;
+}
+
+/* A debugger shows each text on its own, so the parts of a line are collected here. */
+typedef struct {
+    char text[1024];
+    size_t length;
+} cat_log;
+static cat_log cat_output_log, cat_error_log;
+static void *cat_log_lock;
+
+/* Sends the start of the text, and keeps the rest. */
+static void cat_send_log(cat_log *log, size_t length) {
+    wchar_t wide[sizeof log->text + 1];
+    if (!length) return;
+    wide[MultiByteToWideChar(65001 /* CP_UTF8 */, 0, log->text, (int)length, wide, sizeof log->text)] = 0;
+    OutputDebugStringW(wide);
+    log->length -= length;
+    memmove(log->text, log->text + length, log->length);
+}
+
+static void cat_write_log(cat_log *log, cat_string s) {
+    AcquireSRWLockExclusive(&cat_log_lock);
+    for (size_t i = 0; i < s.len; i++) {
+        log->text[log->length++] = (char)s.ptr[i];
+        if (s.ptr[i] == '\n') {
+            cat_send_log(log, log->length);
+        } else if (log->length == sizeof log->text) {
+            /* The last character can be incomplete, so it stays. */
+            size_t end = log->length - 1;
+            while (end > 0 && ((uint8_t)log->text[end] & 0xC0) == 0x80) end--;
+            cat_send_log(log, end ? end : log->length);
+        }
+    }
+    ReleaseSRWLockExclusive(&cat_log_lock);
+}
+
+/* Sends lines that have no end yet. */
+static void cat_finish_log(void) {
+    AcquireSRWLockExclusive(&cat_log_lock);
+    cat_send_log(&cat_output_log, cat_output_log.length);
+    cat_send_log(&cat_error_log, cat_error_log.length);
+    ReleaseSRWLockExclusive(&cat_log_lock);
+}
+
+#endif
 
 static int cat_argument_count;
 static char **cat_arguments;
@@ -86,12 +159,53 @@ static void cat_start(int argument_count, char **arguments) {
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
 #endif
+#ifdef CAT_NO_CONSOLE
+    atexit(cat_finish_log);
+#endif
 #ifdef CAT_DEBUG
     cat_start_heap();
 #endif
 }
 
+/* What this thread writes as an error from here to `cat_core_end_message` is the last message of the program. */
+static void cat_core_begin_message(void) {
+    cat_restore_before_stop();
+#ifdef CAT_NO_CONSOLE
+    cat_finish_log();
+    cat_message_length = 0;
+    /* The number is negative if the errors lead nowhere. */
+    cat_is_message = _fileno(stderr) < 0;
+#endif
+}
+
+static void cat_core_end_message(void) {
+#ifdef CAT_NO_CONSOLE
+    static int is_shown;
+    if (!cat_is_message) return;
+    cat_is_message = false;
+    /* The program ends after the first message, so another thread waits for that. */
+    if (__atomic_exchange_n(&is_shown, 1, __ATOMIC_ACQ_REL)) Sleep(0xFFFFFFFF);
+    static wchar_t wide[CAT_MOST_MESSAGE + 1];
+    wide[MultiByteToWideChar(65001 /* CP_UTF8 */, 0, cat_message, (int)cat_message_length, wide, CAT_MOST_MESSAGE)] = 0;
+    /* The window has a thread of its own. In this one, it would also handle the events of the program's windows, and so call
+       code of a program that has stopped. */
+    void *thread = CreateThread(NULL, 0, cat_show_message, wide, 0, NULL);
+    if (thread) WaitForSingleObject(thread, 0xFFFFFFFF);
+#endif
+}
+
 static void cat_core_write(cat_string s, bool is_error) {
+#ifdef CAT_NO_CONSOLE
+    if (is_error && cat_is_message) {
+        size_t space = CAT_MOST_MESSAGE - cat_message_length, length = s.len < space ? s.len : space;
+        if (length) memcpy(cat_message + cat_message_length, s.ptr, length);
+        cat_message_length += length;
+    }
+    if (_fileno(is_error ? stderr : stdout) < 0) {
+        cat_write_log(is_error ? &cat_error_log : &cat_output_log, s);
+        return;
+    }
+#endif
 #ifdef CAT_NO_SYSTEM
     if (s.len) cat_platform_write(s.ptr, s.len, is_error);
 #else
@@ -107,7 +221,7 @@ static cat_string cat_text(const char *text) {
 
 /* `where` is a file and a line, or NULL for code of core.cat. */
 _Noreturn static void cat_panic(const char *where, cat_string message) {
-    cat_core_before_stop();
+    cat_core_begin_message();
 #ifndef CAT_NO_SYSTEM
     fflush(stdout);
 #endif
@@ -121,6 +235,7 @@ _Noreturn static void cat_panic(const char *where, cat_string message) {
     cat_core_write(cat_text("stopped: "), true);
     cat_core_write(message, true);
     cat_core_write(cat_text("\n"), true);
+    cat_core_end_message();
 #ifdef CAT_NO_SYSTEM
     cat_platform_stop();
 #else
@@ -379,13 +494,13 @@ static void cat_bad_access(const void *address) {
 #ifdef _WIN32
 static long __stdcall cat_on_exception(cat_exception_pointers *e) {
     if (e->exception->code == 0xC0000005) cat_bad_access((void *)e->exception->information[1]);
-    cat_core_before_stop();
+    cat_restore_before_stop();
     return 0; /* EXCEPTION_CONTINUE_SEARCH */
 }
 #else
 static void cat_on_signal(int signal_number, siginfo_t *info, void *context) {
     cat_bad_access(info->si_addr);
-    cat_core_before_stop();
+    cat_restore_before_stop();
     signal(signal_number, SIG_DFL);
 }
 #endif
@@ -415,7 +530,7 @@ static void cat_start_heap(void) {
 
 /* Whether there are leaks. */
 static bool cat_report_leaks(void) {
-    cat_core_before_stop();
+    cat_restore_before_stop();
     enum { MOST = 20 };
     struct { const char *where; size_t count, size; } places[MOST];
     size_t used = cat_next_page < cat_page_count ? cat_next_page : cat_page_count;
@@ -441,11 +556,18 @@ static bool cat_report_leaks(void) {
     }
 
     fflush(stdout);
-    for (size_t i = 0; i < count; i++)
-        fprintf(stderr, "%s%sleaked: %llu %s, %llu bytes in total\n", places[i].where, *places[i].where ? ": " : "",
-                (unsigned long long)places[i].count, places[i].count == 1 ? "allocation" : "allocations",
-                (unsigned long long)places[i].size);
-    if (others) fprintf(stderr, "leaked: %llu allocations in other places\n", (unsigned long long)others);
+    char text[100];
+    for (size_t i = 0; i < count; i++) {
+        cat_core_write(cat_text(places[i].where), true);
+        snprintf(text, sizeof text, "%sleaked: %llu %s, %llu bytes in total\n", *places[i].where ? ": " : "",
+                 (unsigned long long)places[i].count, places[i].count == 1 ? "allocation" : "allocations",
+                 (unsigned long long)places[i].size);
+        cat_core_write(cat_text(text), true);
+    }
+    if (others) {
+        snprintf(text, sizeof text, "leaked: %llu allocations in other places\n", (unsigned long long)others);
+        cat_core_write(cat_text(text), true);
+    }
     return count > 0;
 }
 
