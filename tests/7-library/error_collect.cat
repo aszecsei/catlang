@@ -1,0 +1,11 @@
+import std.{HashMap, HashSet, print}
+
+struct Player { name: string }
+
+fn main() {
+    let numbers = (0..3).iter()
+    let unknown = numbers.collect()                     // error: the type `C` of `collect` is not known here
+    let player = numbers.collect<Player>()              // error: `collect` needs a type that implements `Collect<i32>`, but Player does not
+    let map = numbers.collect<HashMap<i32, i32>>()      // error: `collect` needs a type that implements `Collect<i32>`, but HashMap<i32, i32> does not
+    let set = numbers.map(n => 0.5).collect<HashSet<f32>>()  // error: `HashSet` needs a type that implements `Hash`, but f32 does not
+}

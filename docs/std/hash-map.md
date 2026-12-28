@@ -83,6 +83,8 @@ Adding a key can move every value, and pointers to them then dangle. A key that 
 for (name, score) in scores.entries() { *score += 10 }
 ```
 
+[`collect`](iterators.md#collections) builds a map from an iterator of pairs `(K, V)`.
+
 ## HashSet
 
 ```
@@ -111,3 +113,5 @@ implement<T: Hash + Equal> HashSet<T> {
 | `clear()` | removes every value, and keeps the memory for new ones |
 
 `for value in set` goes through copies of the values, with the iterator `SetIter<T>`. The order is not defined.
+
+[`collect`](iterators.md#collections) builds a set from an iterator of values.

@@ -1,3 +1,4 @@
+import iterators.{Collect}
 import math.{max}
 
 // FNV-1a, with a last step that spreads the result over all bits.
@@ -150,6 +151,14 @@ implement<K: Hash + Equal, V> Iterable for HashMap<K, V> {
     type Iter = MapIter<K, V>
     fn iter(self: *const Self) -> MapIter<K, V> { MapIter { slots: self.slots, index: 0 } }
 }
+// If a key occurs twice, the later value replaces the earlier one.
+implement<K: Hash + Equal, V> Collect<(K, V)> for HashMap<K, V> {
+    fn empty(a: dyn Allocator) -> HashMap<K, V> { HashMap.init(a) }
+    fn collect_item(self: *Self, item: (K, V)) {
+        let (key, value) = item
+        self.set(key, value)
+    }
+}
 
 // --- HashSet ---
 
@@ -175,4 +184,8 @@ implement<T> Iterator for SetIter<T> {
 implement<T: Hash + Equal> Iterable for HashSet<T> {
     type Iter = SetIter<T>
     fn iter(self: *const Self) -> SetIter<T> { SetIter { source: self.map.iter() } }
+}
+implement<T: Hash + Equal> Collect<T> for HashSet<T> {
+    fn empty(a: dyn Allocator) -> HashSet<T> { HashSet.init(a) }
+    fn collect_item(self: *Self, item: T) { self.add(item) }
 }

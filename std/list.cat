@@ -1,3 +1,4 @@
+import iterators.{Collect}
 import math.{max}
 
 struct List<T> {
@@ -93,4 +94,8 @@ implement<T> IterableRef for List<T> {
 implement<T> IterableConstRef for List<T> {
     type ConstRefIter = SliceConstRefIter<T>
     fn iter_const_ref(self: *const Self) -> Self.ConstRefIter { self.items().iter_const_ref() }
+}
+implement<T> Collect<T> for List<T> {
+    fn empty(a: dyn Allocator) -> List<T> { List.init(a) }
+    fn collect_item(self: *Self, item: T) { self.push(item) }
 }
