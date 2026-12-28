@@ -202,16 +202,18 @@ fn leaks() {
 
 
 def test_console(folder):
-    """`console = false` is for release builds on Windows, and only for the package that is built."""
+    """`console` says which builds have a console on Windows. It counts only in the package that is built."""
     write(folder, {"game/catlang.toml": 'name = "game"\nconsole = false\n', "game/src/main.cat": MAIN,
                    "game/tests/a.cat": "@test\nfn passes() {}\n",
-                   "tool/catlang.toml": 'name = "tool"\ndependencies = [{ path = "../game" }]\n', "tool/src/main.cat": MAIN})
+                   "tool/catlang.toml": 'name = "tool"\ndependencies = [{ path = "../game" }]\n', "tool/src/main.cat": MAIN,
+                   "late/catlang.toml": 'name = "late"\nconsole = "debug"\n', "late/src/main.cat": MAIN})
 
     def subsystem(path):
         data = path.read_bytes()
         return int.from_bytes(data[int.from_bytes(data[60:64], "little") + 92:][:2], "little")
 
-    for name, option, kind, wanted in (("game", [], "debug", 3), ("game", ["--release"], "release", 2), ("tool", ["--release"], "release", 3)):
+    for name, option, kind, wanted in (("game", [], "debug", 2), ("game", ["--release"], "release", 2), ("tool", [], "debug", 3),
+                                       ("late", [], "debug", 3), ("late", ["--release"], "release", 2)):
         check(f"build {name} {option}", purr(folder / name, "build", *option)[0], 0)
         program = folder / name / "build" / kind / (name + SUFFIX)
         done = subprocess.run([program], capture_output=True, text=True, timeout=60)
@@ -265,7 +267,7 @@ def test_manifests(folder):
         "an address that is an option": (name + 'dependencies = [{ git = "--upload-pack=x:" }]\n', "`git` is the whole address of a repository"),
         "a wrong commit": (name + 'dependencies = [{ git = "https://example.com/a", commit = "main" }]\n', "a commit has at least 4 characters"),
         "a folder outside the repository": (name + 'dependencies = [{ git = "https://example.com/a", folder = "../b" }]\n', "must be a folder in the repository"),
-        "a console that is no bool": (name + 'console = "no"\n', "catlang.toml:2:11: error: `console` is `true` or `false`, without quotes"),
+        "an unknown console": (name + 'console = "no"\n', "catlang.toml:2:11: error: `console` is `true`, `false`, or \"debug\""),
         "a table that is no list": (name + "[[name]]\n", "catlang.toml:2:1: error: The key `name` is already defined"),
     }
 

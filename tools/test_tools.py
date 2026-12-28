@@ -104,13 +104,55 @@ def last_window(program, title):
             running.kill()
 
 
+def debugger_output(program, title):
+    """Starts a program as its debugger, closes the window with this title, and gives the texts that it sends and the exit code."""
+    import ctypes
+    from ctypes import wintypes
+    kernel, user = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
+    user.FindWindowW.restype = wintypes.HWND
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    kernel.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    number = lambda event, at, size: int.from_bytes(event.raw[at:at + size], "little")
+    running = subprocess.Popen([program], creationflags=subprocess.DETACHED_PROCESS | 2)  # DEBUG_ONLY_THIS_PROCESS
+    texts, end = [], time.monotonic() + 30
+    try:
+        while time.monotonic() < end:
+            event = ctypes.create_string_buffer(176)  # DEBUG_EVENT, whose details start at 16
+            if not kernel.WaitForDebugEventEx(event, 50):
+                if window := user.FindWindowW("#32770", title):
+                    user.PostMessageW(window, 0x0010, 0, 0)  # WM_CLOSE
+                continue
+            kind, answer = number(event, 0, 4), 0x00010002  # DBG_CONTINUE
+            if kind == 1 and number(event, 16, 4) != 0x80000003:  # an exception that is no breakpoint
+                answer = 0x80010001  # DBG_EXCEPTION_NOT_HANDLED
+            elif kind in (3, 6) and number(event, 16, 8):  # a new process or DLL, with a handle of its file
+                kernel.CloseHandle(number(event, 16, 8))
+            elif kind == 8 and number(event, 24, 2):  # a text in UTF-16
+                text = ctypes.create_string_buffer(number(event, 26, 2))  # its size in bytes
+                kernel.ReadProcessMemory(int(running._handle), number(event, 16, 8), text, len(text), None)
+                texts.append(text.raw.decode("utf-16-le").split("\0")[0])
+            kernel.ContinueDebugEvent(number(event, 4, 4), number(event, 8, 4), answer)
+            if kind == 5:  # the end of the process
+                return running.wait(30), texts
+        return None, texts
+    finally:
+        if running.poll() is None:
+            running.kill()
+
+
 def test_no_console(folder):
-    """The last message of a program without a console is in a window, unless something reads its errors."""
+    """Output of a program without a console goes to the debugger, and its last message to a window, unless something reads them."""
+    long = "ü" * 1500
     programs = {
         "fine": ('import std.{print}\nfn main() { print("meow") }\n', 0, "meow\n", ""),
         "stops": ('import std.{print, print_error}\nfn main() {\n    print("a")\n    print_error("b")\n    panic("no fish für Tom")\n}\n',
                   2, "a\n", "b\nstops.cat:5: stopped: no fish für Tom\n"),
         "fails": ('fn main() -> Result<(), string> { .Err("no milk") }\n', 1, "", "no milk\n"),
+        "parts": (f'import std.{{print, print_part}}\nfn main() {{\n    print_part("a")\n    print("b")\n    print("x{long}")\n    print_part("end")\n}}\n',
+                  0, f"ab\nx{long}\nend", ""),
+        "leaks": ('fn main() {\n    let a: dyn Allocator = default()\n    let _ = a.alloc(5, 1)\n}\n',
+                  0, "", "leaks.cat:3: leaked: 1 allocation, 5 bytes in total\n"),
         "thread": ('import std.{Thread}\nfn main() {\n    let t = Thread.start(() => { panic("in a thread") })\n    t.join()\n}\n',
                    2, "", "thread.cat:3: stopped: in a thread\n"),
     }
@@ -134,12 +176,17 @@ def test_no_console(folder):
         check(f"make {program}", made, (0, "", ""))
         check(f"output of {program}", catc(folder=folder, program=(str(folder / program),)), wanted)
         if IS_WINDOWS:
-            message = wanted[2].splitlines()[-1] if wanted[2] else "no window"
+            message = wanted[2].splitlines()[-1] if wanted[0] else "no window"
             found, text = last_window(str(folder / program), program)
             check(f"window of {program}", (found, text.strip()), (wanted[0], message))
+            found, texts = debugger_output(str(folder / program), program)
+            check(f"debugger output of {program}", (found, "".join(texts)), (wanted[0], wanted[1] + wanted[2]))
+            if name == "parts":
+                check("a text for each line", (texts[0], texts[-1]), ("ab\n", "end"))
 
     with ThreadPoolExecutor(4) as pool:
-        list(pool.map(lambda job: run_case(*job), [(name, options) for name in programs for options in ([], ["--release"])]))
+        list(pool.map(lambda job: run_case(*job), [(name, options) for name in programs for options in ([], ["--release"])
+                                                    if name != "leaks" or not options]))
 
 
 def test_platforms(folder):

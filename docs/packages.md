@@ -354,9 +354,17 @@ name = "wave_survival"
 console = false
 ```
 
-This applies to release builds. A debug build keeps the console, because it shows what `print` writes, and the messages about memory that was never freed. Tests keep it too. On other systems, the setting changes nothing. It counts only in the package that is built.
+| Value | Console window |
+| --- | --- |
+| `true` | in every build |
+| `"debug"` | only in debug builds, and not with `--release` |
+| `false` | in no build |
 
-Without a console, the output of `print` is lost, also with `purr run --release`, unless another program reads it or it goes to a file. If a failed check or `panic` stops the program, or `main` returns a failure, the message appears in a window. It goes to the error output instead if that leads somewhere. The exit code stays the same.
+Tests always have a console. On other systems, the setting changes nothing. It counts only in the package that is built.
+
+Without a console, `purr run` in a terminal does not show what the program prints. If the output leads nowhere, it goes to the debugger instead, with the Windows function `OutputDebugString`. Visual Studio shows it in the window "Output", and the program DebugView shows it without a debugger. This applies to `print`, `print_error`, and the messages about memory that was never freed, but not to what C libraries write. If another program reads the output, or it goes to a file, nothing changes.
+
+If a failed check or `panic` stops the program, or `main` returns a failure, the message also appears in a window, unless the error output leads somewhere. The exit code stays the same.
 
 ## Tests
 

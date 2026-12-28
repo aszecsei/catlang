@@ -186,12 +186,17 @@ let private buildAs (name: string) (build: Build) target options hasConsole args
                 Some binary
             | _ -> Some output
 
-/// Builds the program of a package. A debug build always has a console, for `print` and the messages about memory.
+/// Builds the program of a package.
 let buildProgram (build: Build) target options =
-    let hasConsole = build.Main.Manifest.HasConsole || not options.IsRelease
+    let hasConsole =
+        match build.Main.Manifest.Console with
+        | Manifest.AllBuilds -> true
+        | Manifest.DebugBuilds -> not options.IsRelease
+        | Manifest.NoBuilds -> false
+
     buildAs build.Main.Manifest.Name build target options hasConsole (program build target) build.Others
 
-/// Builds the program that runs the tests of a package.
+/// Builds the program that runs the tests of a package. It always has a console, because `purr` reads what it writes.
 let buildTests (build: Build) target options =
     buildAs $"{build.Main.Manifest.Name}.tests" build target options true (tests build target) (build.Others @ build.TestOthers)
 

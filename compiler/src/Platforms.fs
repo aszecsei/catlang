@@ -111,7 +111,7 @@ let linkerOptions (platform: Platform) (tools: Tools) : string list =
 let noConsoleOptions (platform: Platform) : string list =
     if not (platform.HasSystem && platform.Is "windows") then []
     else
-        [ // The runtime then shows the last message of the program in a window.
+        [ // The runtime then writes to the debugger, and shows the last message of the program in a window.
           "-DCAT_NO_CONSOLE"
           if platform.Target |> Option.exists isMinGW then "-mwindows"
           // Without the entry point, the linker would look for `WinMain`.

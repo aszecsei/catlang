@@ -32,7 +32,7 @@ catc emit-c game --platform switch -o game.c
 
 `catc link game.c -o game` makes a program from this C code. Compiled files after `game.c` become a part of it. `purr` builds every program in these two steps, because the first line of the C code says which C libraries it has to provide.
 
-`--no-console` makes a program for Windows that opens no console window. It is an option of `build` and `link`. `emit-c` does not need it, because the C code is the same. `link` defines the macro `CAT_NO_CONSOLE`, with which `runtime.c` shows the last message of the program in a window if its error output leads nowhere. The program still starts with `main`.
+`--no-console` makes a program for Windows that opens no console window. It is an option of `build` and `link`. `emit-c` does not need it, because the C code is the same. `link` defines the macro `CAT_NO_CONSOLE`, with which `runtime.c` handles output that leads nowhere: it goes to the debugger with `OutputDebugStringW`, and the last message of the program also appears in a window. The program still starts with `main`.
 
 `check --platform linux` finds mistakes in code that is only for another platform.
 

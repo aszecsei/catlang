@@ -68,6 +68,12 @@ type PlatformDescription =
 /// How `purr run` starts a program for a platform.
 type RunCommand = { Program: string; Arguments: string list; Place: Place }
 
+/// The builds for which Windows opens a console window.
+type ConsoleBuilds =
+    | AllBuilds
+    | DebugBuilds
+    | NoBuilds
+
 type Manifest =
     { Name: string
       /// The folder that contains the manifest. This and the other paths are full paths.
@@ -81,8 +87,7 @@ type Manifest =
       /// The platform to build for, if it is not this computer.
       Platform: (string * Place) option
       Platforms: PlatformDescription list
-      /// Whether Windows opens a console window for the program in a release build.
-      HasConsole: bool
+      Console: ConsoleBuilds
       /// It is missing for a platform whose commands are all for other computers.
       Run: (string * RunCommand option) list }
 
@@ -453,11 +458,12 @@ let read isMain (folder: string) : Manifest =
         | Some { Value = { Kind = Table all } } -> [ for KeyValue(name, s) in all -> name, runCommand folder name s ]
         | Some s -> fail s.Value.Place "`run` is a table with a command for each platform, as in [run]"
 
-    let hasConsole =
+    let console =
         match find "console" with
-        | None -> true
-        | Some { Value = { Kind = Bool value } } -> value
-        | Some s -> fail s.Value.Place "`console` is `true` or `false`, without quotes"
+        | None | Some { Value = { Kind = Bool true } } -> AllBuilds
+        | Some { Value = { Kind = Bool false } } -> NoBuilds
+        | Some { Value = { Kind = Text "debug" } } -> DebugBuilds
+        | Some s -> fail s.Value.Place "`console` is `true`, `false`, or \"debug\" for a console only in debug builds"
 
     { Name = name
       Folder = folder
@@ -468,7 +474,7 @@ let read isMain (folder: string) : Manifest =
       CLibraries = cLibraries
       Platform = chosen
       Platforms = platforms
-      HasConsole = hasConsole
+      Console = console
       Run = run }
 
 /// The folder of the package around a folder.
