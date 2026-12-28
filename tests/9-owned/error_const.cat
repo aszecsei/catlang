@@ -1,0 +1,9 @@
+owned struct File { id: i32 }
+fn open() -> File { File { id: 1 } }
+fn close(file: File) { let File { id } = file; _ = id }
+
+fn main() {
+    let file = const open()                          // error: only a local variable can be moved
+    close(file)
+    _ = (&const open()).id
+}

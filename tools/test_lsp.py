@@ -339,6 +339,8 @@ def test_offers():
         check("types", ("Pet" in types, "i32" in types, "pet" in types, "pick" in types), (True, True, False, False))
         every = offers("|")
         check("names and keywords", {"pet", "fixed", "Pet", "pick", "List", "terminal", "panic", "let", "while"} <= set(every), True)
+        inside = offers("let count = 3\n    let a: i32 = const |")
+        check("names in a const expression", ("pick" in inside, "count" in inside), (True, False))
         check("hidden names", [name for name in every if name.startswith(("core_", "cat_"))], [])
         order = list(offers("let a: Direction = |"))
         check("no name twice", len(order), len(set(order)))

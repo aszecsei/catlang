@@ -313,6 +313,63 @@ fn main() {
     check("uses of an operating system", (code, sorted((name, int(line)) for name, line in found)), (1, marked))
     check("the same with an operating system", catc("check", "uses.cat", "--platform", "toy", folder=folder), (0, "", ""))
 
+    # The message suggests `const` only where that would leave the call out.
+    has("conditions.cat", """import std.{read_file}
+import std.build.{is_platform}
+
+fn is_large(size: usize) -> bool { size > 4 }
+global var is_ready = false
+
+fn generic<T>(a: T) {
+    if !is_platform("toy") { _ = read_file("a") } // const !is_platform("toy")
+    if is_large(size_of<T>()) { _ = read_file("a") } // none
+}
+
+fn main() {
+    let count: usize = 2
+    if !is_platform("toy") { _ = read_file("a") } // const !is_platform("toy")
+    if is_platform("toy") { } else { _ = read_file("a") } // const is_platform("toy")
+    if is_platform("toy") { _ = read_file("a") } // none
+    if is_platform("{") && is_large(8) { _ = read_file("a") } // const (is_platform("{") && is_large(8))
+    if is_platform("gba") && is_ready { _ = read_file("a") } // none
+    if is_large(count) { _ = read_file("a") } // none
+    if { is_large(count - count) } { _ = read_file("a") } // none
+    if { is_large(2) } { _ = read_file("a") } // const { is_large(2) }
+    if is_large(9) { if is_large(3) { _ = read_file("a") } } // const is_large(3)
+    if const is_platform("gba") { _ = read_file("a") }
+    if const !is_platform("toy") { _ = read_file("a") } else if is_large(1) { _ = read_file("a") } // const is_large(1)
+    if(!is_platform("toy")) { _ = read_file("a") } // const (!is_platform("toy"))
+    if { var i = 0; while i < 5 { i += 1; if i == 3 { break } }; i == 0 } { _ = read_file("a") } // const { var i = 0; while i < 5 { i += 1; if i == 3 { break } }; i == 0 }
+    if !is_platform("toy") //{
+        && is_large(1) { _ = read_file("a") } // none
+    while true { if { if count == 1 { break }; false } { _ = read_file("a") } } // none
+    let f = () => { if is_large(1) { _ = read_file("a") } } // const is_large(1)
+    f()
+    generic(3)
+}
+""")
+    lines = (folder / "conditions.cat").read_text(encoding="utf-8").splitlines()
+    wanted = [(i, "" if hint == "none" else f". Write `if {hint}` to leave out this call")
+              for i, line in enumerate(lines, 1) if " // " in line for hint in [line.split(" // ")[1]]]
+    _, _, err = catc("check", "conditions.cat", "--platform", "toy", "--no-system", folder=folder)
+    found = re.findall(r"^conditions\.cat:(\d+):\d+: error: `read_file` needs an operating system, and the platform `toy` has none(.*)$", err, re.M)
+    # Computing a condition does not make what it leaves out a part of the program, even if the function calls itself.
+    has("circle.cat", """import std.{print, read_file}
+import std.build.{is_platform}
+fn circle(n: i32) -> i32 { if n == 0 { 1 } else if const (circle(0) == 1) { 2 } else { _ = read_file("a"); 3 } }
+fn size(n: usize) -> usize { if n == 0 { _ = read_file("a"); 0 } else { n } }
+let IS_ONE = even(0) == 1
+fn even(n: i32) -> i32 { if n == 0 { 1 } else if IS_ONE { odd(n - 1) } else { _ = read_file("a"); 3 } }
+fn odd(n: i32) -> i32 { if IS_ONE { 2 } else { _ = read_file("a"); even(n - 1) } }
+fn main() {
+    let a: [size(2)]u8 = uninit
+    _ = a
+    _ = circle(3) + even(3) + odd(3)
+}
+""")
+    check("code that computed conditions leave out", catc("check", "circle.cat", "--platform", "toy", "--no-system", folder=folder), (0, "", ""))
+    check("the hint about `const`", sorted((int(line), hint) for line, hint in found), wanted)
+
 
 def test_without_system(folder):
     """Runs programs with the runtime for platforms without an operating system. C code provides what such a platform has to."""

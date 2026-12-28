@@ -239,16 +239,20 @@ type Evaluator(source: Source, maxSteps: int64) =
         | true, value -> value
         | _ ->
             if not (inProgress.Add g.Variable.Id) then
-                impossible g.Start.Pos $"the starting value of `{g.Variable.Name}` depends on itself"
+                let what = if isConstExpression g.Variable then "it" else $"the starting value of `{g.Variable.Name}`"
+                impossible g.Start.Pos $"{what} depends on itself"
 
             let outer = variables
             variables <- Dictionary()
-            let value = Cell(this.Eval g.Start)
-            variables <- outer
-            if g.Variable.CanChange then setOwner g.Variable.Name value
-            results[g.Variable.Id] <- value
-            inProgress.Remove g.Variable.Id |> ignore
-            value
+
+            try
+                let value = Cell(this.Eval g.Start)
+                if g.Variable.CanChange then setOwner g.Variable.Name value
+                results[g.Variable.Id] <- value
+                value
+            finally
+                variables <- outer
+                inProgress.Remove g.Variable.Id |> ignore
 
     /// Finds the memory that a place names, to read or change it.
     member private this.Contents(e: TypedExpr) : Cell =
@@ -813,4 +817,4 @@ type Evaluator(source: Source, maxSteps: int64) =
                           { Pos = g.Start.Pos
                             Message = $"this value cannot be computed during compilation: {reason} ({lineOf g.Start.Pos pos})" } ]
 
-        if errors.Count = 0 then Ok values else Error(List.ofSeq errors)
+        if errors.Count = 0 then Ok values else Error(errors |> Seq.sortBy _.Pos |> List.ofSeq)

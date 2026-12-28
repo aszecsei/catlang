@@ -122,7 +122,12 @@ exception private Failed of Diagnostic
 let private fail pos message : 'a = raise (Failed { Pos = pos; Message = message })
 
 /// The names around a piece of code that hide the ones of the module.
-type private Env = { Module: Module; TypeParams: Set<string>; Locals: Set<string> }
+type private Env =
+    { Module: Module
+      TypeParams: Set<string>
+      Locals: Set<string>
+      /// The local variables around a `const` expression, which cannot use them. They still hide other names.
+      Unusable: Set<string> }
 
 let private isOnly (a: Annotation) = a.Name.Text = "only"
 let private isTest (a: Annotation) = a.Name.Text = "test"
@@ -991,7 +996,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
             this.OfferNames env false
             // The checker knows their types, unless it does not get here.
             symbols.Offer(fun () ->
-                [ for name in env.Locals do offer (symbol VariableSymbol { Text = name; Pos = nowhere }) Plain ])
+                [ for name in env.Locals - env.Unusable do offer (symbol VariableSymbol { Text = name; Pos = nowhere }) Plain ])
 
             Choice2Of2 e
         | Name name when not (env.Locals.Contains name || env.TypeParams.Contains name) ->
@@ -1029,7 +1034,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
 
     member private this.Expr (env: Env) (e: Expr) : Expr =
         let inside = this.Expr env
-        let bind names = { env with Locals = Set.union env.Locals (set names) }
+        let bind names = { env with Locals = Set.union env.Locals (set names); Unusable = env.Unusable - set names }
 
         let kind =
             match e.Kind with
@@ -1047,6 +1052,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                 |> FString
             | Tuple parts -> Tuple(List.map inside parts)
             | Array values -> Array(List.map inside values)
+            | Unary(Const, e) -> Unary(Const, this.Expr { env with Unusable = env.Locals } e)
             | Unary(op, e) -> Unary(op, inside e)
             | Binary(op, a, b) -> Binary(op, inside a, inside b)
             | Range(start, stop, inclusive) -> Range(Option.map inside start, Option.map inside stop, inclusive)
@@ -1129,7 +1135,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         let functions =
             block.Statements |> List.choose (fun s -> match s.Kind with LocalFunction(_, f) -> Some f.Name.Text | _ -> None)
 
-        let mutable env = { env with Locals = Set.union env.Locals (set functions) }
+        let mutable env = { env with Locals = Set.union env.Locals (set functions); Unusable = env.Unusable - set functions }
 
         let statements =
             [ for s in block.Statements do
@@ -1138,7 +1144,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                   attempt (fun () -> result <- this.Statement env s)
 
                   match s.Kind with
-                  | Local(_, binding, _, _) -> env <- { env with Locals = Set.union env.Locals (set (namesOf binding)) }
+                  | Local(_, binding, _, _) -> env <- { env with Locals = Set.union env.Locals (set (namesOf binding)); Unusable = env.Unusable - set (namesOf binding) }
                   | _ -> ()
 
                   result ]
@@ -1197,7 +1203,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         |> List.map (fun f -> { f with Type = this.Type env f.Type; Default = Option.map (this.Expr env) f.Default }: Field)
 
     member private this.Item (m: Module) (item: Item) : Item =
-        let env = { Module = m; TypeParams = Set.empty; Locals = Set.empty }
+        let env = { Module = m; TypeParams = Set.empty; Locals = Set.empty; Unusable = Set.empty }
         let unique (name: Name) = { name with Text = $"{m.Path}{separator}{name.Text}" }
 
         let declaration =

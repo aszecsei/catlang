@@ -174,7 +174,7 @@ shift = sum (('<<' / shift-right) sum)*
 sum = product (('+%' / '-%' / '+' / '-') product)*
 product = cast (('*%' / '*' / '/' / '%') cast)*
 cast = unary (('as!' / 'as') type-unary)*
-unary = ('-' / '!' / '~' / '*' / '&') unary / postfix
+unary = ('-' / '!' / '~' / '*' / '&' / 'const') unary / postfix
 
 postfix = primary suffix*
 suffix = '.' (NAME / INT / 'default')

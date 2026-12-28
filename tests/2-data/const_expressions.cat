@@ -1,0 +1,144 @@
+import std.{print}
+
+struct Vec2 { x: f32, y: f32 = const 1.0 + 1.0 }
+struct Settings { name: string, sizes: [3]i32 }
+enum Color: u8 { Red = const 1 + 1, Green }
+
+interface Shape { fn sides() -> i32; fn twice() -> i32 { 2 * Self.sides() } }
+struct Square {}
+implement Shape for Square { fn sides() -> i32 { 4 } }
+implement Square {
+    fn corners() -> i32 { const Self.sides() + 1 }
+    fn make() -> Self { const Self {} }
+}
+
+/// The types of the default values depend on the type parameter.
+struct Generic<T> {
+    a: i32
+    b: Result<i32, T> = const square(3)
+    c: T | i32 = const 1 + const square(2)
+    d: ?T = .None
+    e: i32 = { let f = () => const square(7); f() }
+}
+implement<T> Default for Generic<T>
+fn from_default<T>() -> Generic<T> { default() }
+
+global var calls = 0
+
+fn build_table() -> [5]i32 {
+    var table: [5]i32 = [0, 0, 0, 0, 0]
+    var n = 0
+    for i in 0..table.len() { table[i] = n; n += 10 }
+    table
+}
+
+fn square(n: i32) -> i32 { n * n }
+fn pick(n: u8) -> string { "u8" }
+fn pick(n: string) -> string { "string" }
+fn sum(items: []const i32) -> i32 {
+    var total = 0
+    for item in items { total += item }
+    total
+}
+fn show(value: dyn const Display) { print(value) }
+fn maybe(n: i32) -> ?i32 { if n > 0 { .Some(n) } else { .None } }
+fn apply(f: dyn fn(i32) -> i32, n: i32) -> i32 { f(n) }
+fn default_size(n: i32 = const square(6)) -> i32 { n }
+
+fn first(i: usize) -> i32 { (const build_table())[i] }
+
+/// It does not use its type parameter, so a `const` is possible.
+fn count<T>(items: []const T) -> i32 { const { let n = 3; square(n) } }
+
+fn place() -> *const i32 { &const square(5) }
+
+fn early(n: i32) -> i32 {
+    fn local(n: i32) -> i32 { n + 100 }
+    if n == 0 { return const local(1) }
+    const { fn inner() -> i32 { 7 }; inner() }
+}
+
+fn main() {
+    print(first(3))                              //> 30
+    print(count(["a"]))                      //> 9
+    print(early(0))                              //> 101
+    print(early(1))                              //> 7
+    print(*place())                              //> 25
+    print(place() == place())                    //> true
+
+    // It is a unary operator.
+    print(const square(3) + 1)                   //> 10
+    print(-const square(3))                      //> -9
+    print(const -square(3))                      //> -9
+    print(const !false && calls == 0)            //> true
+    print(const build_table()[2])                //> 20
+    print(const const square(2))                 //> 4
+    print(const 3 as u8)                         //> Some(3)
+    print(square(const square(2)))               //> 16
+
+    // The expected type applies to the expression.
+    let a: u8 = const 200
+    let b: ?i32 = const 3
+    let c: []const i32 = const [1, 2, 3]
+    let d: Color = const .Green
+    let e: *const u8 = &const 7
+    let f: f64 = const 1.0 / 4.0
+    let g: u64 = 1
+    print(a)                                     //> 200
+    print(b!)                                    //> 3
+    print(sum(c))                                //> 6
+    print(sum(const [4, 5]))                     //> 9
+    print(u8(d))                                 //> 3
+    print(*e)                                    //> 7
+    print(f)                                     //> 0.25
+    print(const 4000000000 * 2 + g)              //> 8000000001
+    print(g + const 4000000000 * 2)              //> 8000000001
+    print(pick(const 3))                         //> u8
+    print(pick(const "a"))                       //> string
+    show(const square(4))                        //> 16
+    print(apply(const ((n: i32) => n * 2), 4))   //> 8
+    print(const maybe(0) ?? 5)                   //> 5
+    print(const maybe(2)!)                       //> 2
+    print(const f"{square(2)}!")                 //> 4!
+
+    // Other places.
+    print(Vec2 { x: 0.0 }.y)                     //> 2.0
+    let generic: Generic<string> = default()
+    print(generic.b!)                            //> 9
+    if let n: i32 = generic.c { print(n) }       //> 5
+    print(generic.e)                             //> 49
+    print(from_default<bool>().b!)               //> 9
+    print(Generic<i32> { a: 1 }.c)               //> 5
+    print(default_size())                        //> 36
+    print(Square.corners())                      //> 5
+    print(Square.twice())                        //> 8
+    let settings = const Settings { name: "quiet", sizes: [1, 2, 3] }
+    print(settings.name)                         //> quiet
+    let sizes: [const 1 + 1]u8 = [1, 2]
+    print(sizes.len())                           //> 2
+    print(sum((const build_table())[(const 1)..3]))  //> 30
+    print(sum((const build_table())[const { let from: usize = 1; from..3 }]))  //> 30
+    var total = 0
+    for n in const build_table() { total += n }
+    print(total)                                 //> 100
+    let add = (n: i32) => n + const square(2)
+    print(add(1))                                //> 5
+    let text = match const square(2) {
+        case 4 => "four"
+        default => "other"
+    }
+    print(text)                                  //> four
+    if const { let n = 2; n == 2 } { print("block") }  //> block
+    var i = 0
+    while i < const square(2) { i += 1 }
+    print(i)                                     //> 4
+    defer print(const "last")
+    let n = const { var n = 0; while true { n += 1; if n == 5 { break } }; n }
+    print(n)                                     //> 5
+    let found = const { let find = () => { return 8 }; find() }
+    print(found)                                 //> 8
+    var copy = const build_table()
+    copy[0] = 1
+    print(first(0))                              //> 0
+    //> last
+}

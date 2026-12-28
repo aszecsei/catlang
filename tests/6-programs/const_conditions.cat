@@ -1,0 +1,40 @@
+import std.{print}
+import std.build.{is_platform}
+
+// This function does not exist, so the program links only if the calls to it are left out.
+extern "C" {
+    fn no_such_function() -> i32
+}
+
+global var is_ready = false
+fn has_feature(name: string) -> bool { name == "music" }
+fn square(n: i32) -> i32 { n * n }
+
+fn choose<T>(a: T, b: T) -> T { if const has_feature("music") { a } else { _ = no_such_function(); b } }
+
+@shared
+fn shared<T: Display>(a: T) -> i32 {
+    print(a)
+    let f = (n: i32) => n + const { let g = (x: i32) => x * 2; g(square(2)) }
+    if const has_feature("sound") { no_such_function() } else { f(const square(1)) }
+}
+
+/// The `const` runs the function that contains it, but does not reach itself.
+fn circle(n: i32) -> i32 { if n == 0 { 1 } else if const (circle(0) == 1) { 2 } else { no_such_function() } }
+
+fn main() {
+    if const is_platform("no such platform") { _ = no_such_function() } else { print("else") }   //> else
+    if const has_feature("sound") && is_ready { _ = no_such_function() }
+    if const !has_feature("music") || const square(2) == 5 { _ = no_such_function() }
+    if const (has_feature("music") && square(3) > 9) { _ = no_such_function() }
+    if const { var n = 0; for i in 0..4 { n += i }; n > 6 } { _ = no_such_function() }
+    print(const has_feature("sound") && no_such_function() == 1)                                 //> false
+    print(choose("a", "b"))                                                                      //> a
+    let add = () => if const has_feature("sound") { no_such_function() } else { 3 }
+    print(add())                                                                                 //> 3
+    print(shared("x") + shared(1.5))
+    //> x
+    //> 1.5
+    //> 18
+    print(circle(3))                                                                             //> 2
+}

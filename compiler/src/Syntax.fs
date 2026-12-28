@@ -14,6 +14,8 @@ type UnaryOp =
     | BitNot
     | Deref
     | AddressOf
+    /// `const x`, whose value is computed during compilation.
+    | Const
 
 type BinaryOp =
     | Add

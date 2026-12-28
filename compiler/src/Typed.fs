@@ -422,6 +422,10 @@ type Variable =
       CanChange: bool
       IsGlobal: bool }
 
+/// The name of the hidden global variable for a `const` expression. No variable of a program can have it.
+let constExpression = "const"
+let isConstExpression (v: Variable) = v.IsGlobal && v.Name = constExpression
+
 type LoopId = int
 
 /// How an integer operation treats a result that does not fit.
@@ -642,12 +646,46 @@ type TypedProgram =
       /// Every use of a function: the id of the function that contains it, its place, and the id of the used function. The
       /// first id is 0 outside of functions.
       Uses: (int * Pos * int) list
+      /// Where the `if` around a place starts, if `const` before its condition would leave out the code at the place.
+      Avoidable: Pos -> Pos option
       /// Runs the program. Its value is the exit code, or `()`.
       Main: TypedExpr
       /// The tests to run instead.
       Tests: TypedTest list option }
 
 let typed kind t pos : TypedExpr = { Kind = kind; Type = t; Pos = pos }
+
+/// The expressions that an expression is made of.
+let private partsOf (e: TypedExpr) : TypedExpr list =
+    let rec inStatement s =
+        match s with
+        | Declare(_, value) | Evaluate value -> [ value ]
+        | Store(target, value) -> [ target; value ]
+        | Deferred(s, _) -> inStatement s
+
+    match e.Kind with
+    | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | CStringValue _ | UnitValue | Read _ | FunctionPointer _
+    | Uninitialized | SizeOf _ | AlignmentOf _ | BreakLoop _ | ContinueLoop _ -> []
+    | Part(e, _) | Contents(e, _, _) | HoldsVariant(e, _) | VariantNumber e | IntoJoin e | HoldsType(e, _) | FromJoin e | Follow e
+    | Constant e | AddressOf e | Temporary e | Length e | FirstElement e | BytesOf e | NegateValue(e, _) | NotValue e | BitNotValue e
+    | Convert e | Fits(e, _) | CastAddress e | PointsTo(e, _) | SameBits e | IntoField(e, _, _) | Wrap e | CheckedCast(e, _)
+    | IntoDyn e | RefersTo(e, _) | FromDyn e | BuildDyn(e, _) | HasTable(e, _) | FromJoinSlot(e, _) | Panic e | ReturnValue e -> [ e ]
+    | Element(a, b, _) | Arithmetic(_, a, b, _, _) | Compare(_, a, b) | ShortCircuit(_, a, b) | Offset(a, b) | SliceFrom(a, b)
+    | Assert(a, b) | WhileLoop(_, a, b) -> [ a; b ]
+    | TakeSlice(whole, start, stop, _, _) -> whole :: Option.toList start @ Option.toList stop
+    | BuildArray values | CallFunction(_, _, values) | CallSlot(_, values) -> values
+    | Build parts | BuildVariant(_, parts) -> List.map snd parts
+    | CallPointer(callee, args) | CallValue(callee, args) | CallTable(callee, _, args) -> callee :: args
+    | Sequence(statements, value) -> List.collect inStatement statements @ [ value ]
+    | Choose(condition, a, b) -> [ condition; a; b ]
+    | RangeLoop(_, _, start, stop, _, body) -> [ start; stop; body ]
+    | Select arms ->
+        arms |> List.collect (fun arm -> Option.toList arm.Test @ List.map snd arm.Bindings @ Option.toList arm.Guard @ [ arm.Body ])
+
+/// Does something for an expression and for everything inside it. The functions of closures are not a part of it.
+let rec visit (action: TypedExpr -> unit) (e: TypedExpr) =
+    action e
+    for part in partsOf e do visit action part
 
 /// Whether an expression names memory, so that it can have an address.
 let rec isPlace (e: TypedExpr) =

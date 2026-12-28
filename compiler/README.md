@@ -59,6 +59,12 @@ void cat_platform_free(void *memory, size_t size);
 
 It also provides the code that starts the program and calls `int main(void)`, and the functions that Clang calls: `memcpy`, `memmove`, `memset`, `memcmp`, and the ones for what the processor cannot do. An ARM7 cannot divide, for example, so Clang calls `__aeabi_uidivmod`. The library compiler-rt of LLVM contains the ones that calculate. The linker leaves out what a program does not use, and names what is missing.
 
+A call that needs an operating system, such as `read_file`, is an error. If an `if` around the call could leave it out, the message suggests a [`const` expression](../docs/spec.md#const-expressions):
+
+```text
+error: `read_file` needs an operating system, and the platform `gba` has none. Write `if const !is_platform("gba")` to leave out this call
+```
+
 [`examples/gba`](../examples/gba/platform) contains all of this for the Game Boy Advance, except for calculations with `f32` and `f64`.
 
 ### Tests in a program
