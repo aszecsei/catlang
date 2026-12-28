@@ -1160,6 +1160,7 @@ These rules follow for other features:
 - A `dyn` type must state every member type, as in `dyn Iterator<Item = Enemy>`.
 - A [type join](#type-joins) implements an interface with member types only if they are the same for all of its types.
 - An implementation with `via` uses the member types of the embedded field.
+- A member type does not tell which type it belongs to, because many types can have the same one. `implement<I: Iterator> Display for I.Item` is therefore a compile error: from an `i32`, the compiler could not find `I`.
 
 #### Extending Types
 

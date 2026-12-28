@@ -1,0 +1,8 @@
+interface Make { type Out }
+struct Box<T> { value: T }
+
+implement<M: Make> M.Out { fn show(self: *const Self) {} }       // error: `M` appears only in the member type `M.Out`, so a call could not tell what it is
+implement<M: Make> Box<M.Out> { fn open(self: *const Self) {} }  // error: `M` appears only in the member type `M.Out`
+implement<A> bool { fn flip(self: *const Self) {} }              // error: `A` does not appear in bool
+
+fn main() {}

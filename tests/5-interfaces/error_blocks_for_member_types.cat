@@ -1,0 +1,16 @@
+// From an i32, the compiler cannot find the `M` that has it as `M.Out`, so these blocks could never be used.
+interface Make { type Out }
+interface Outer { type Inner: Make }
+interface Read { fn read(self: *const Self) }
+interface Convert<T> { fn convert(self: *const Self) }
+
+struct Box<T> { value: T }
+
+implement<M: Make> Read for M.Out { fn read(self: *const Self) {} }           // error: `M` appears only in the member type `M.Out`, so a use could not tell what it is
+implement<M: Make> Read for Box<M.Out> { fn read(self: *const Self) {} }      // error: `M` appears only in the member type `M.Out`
+implement<O: Outer> Read for []O.Inner.Out { fn read(self: *const Self) {} }  // error: `O` appears only in the member type `O.Inner.Out`
+implement<M: Make> Convert<M.Out> for i32 { fn convert(self: *const Self) {} }  // error: `M` appears only in the member type `M.Out`
+implement<M: Make> Convert<M> for M.Out { fn convert(self: *const Self) {} }  // error: in M.Out, `M` appears only in the member type `M.Out`
+implement<A> Read for bool { fn read(self: *const Self) {} }                  // error: `A` does not appear in bool or `Read`
+
+fn main() {}

@@ -1,0 +1,31 @@
+// A block can mention a member type if something else decides the type that it belongs to.
+import std.{print}
+
+interface Make { type Out }
+interface Owner { type Maker: Make }
+interface Convert<T> { fn convert(self: *const Self) -> string }
+interface Name { fn name(self: *const Self) -> string }
+
+struct Numbers {}
+struct Shop {}
+struct Pair<A, B> { a: A, b: B }
+
+implement Make for Numbers { type Out = i32 }
+implement Owner for Shop { type Maker = Numbers }
+
+implement<M: Make> Convert<M.Out> for M { fn convert(self: *const Self) -> string { "maker" } }
+implement<M: Make> Name for Pair<M, M.Out> { fn name(self: *const Self) -> string { "pair" } }
+implement<M: Make> Name for Pair<M.Out, M> { fn name(self: *const Self) -> string { "other pair" } }
+implement<M: Make> Convert<(M.Out, M)> for bool { fn convert(self: *const Self) -> string { "arguments" } }
+implement<O: Owner<Maker = M>, M: Make> Convert<M.Out> for *O { fn convert(self: *const Self) -> string { "requirement" } }
+
+fn convert<T, C: Convert<T>>(c: C, x: T) -> string { c.convert() }
+
+fn main() {
+    print(convert(Numbers {}, 1))                  //> maker
+    print(Pair { a: Numbers {}, b: 1 }.name())     //> pair
+    print(Pair { a: 1, b: Numbers {} }.name())     //> other pair
+    print(convert(true, (1, Numbers {})))          //> arguments
+    var shop = Shop {}
+    print(convert(&shop, 1))                       //> requirement
+}
