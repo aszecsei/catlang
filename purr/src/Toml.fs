@@ -35,7 +35,8 @@ and ValueKind =
     | Text of string
     | List of Value list
     | Table of Entries
-    /// A number, a bool, or a date. No setting uses them.
+    | Bool of bool
+    /// A number or a date. No setting uses them.
     | Other
 
 and Entries = Dictionary<string, Setting>
@@ -89,6 +90,7 @@ let read (path: string) : Value =
         let kind =
             match v with
             | :? StringValueSyntax as v -> Text v.Value
+            | :? BooleanValueSyntax as v -> Bool v.Value
             | :? ArraySyntax as v -> List [ for item in v.Items -> value item.Value ]
             | :? InlineTableSyntax as v ->
                 let table = Entries()

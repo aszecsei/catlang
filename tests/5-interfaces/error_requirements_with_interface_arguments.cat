@@ -1,0 +1,12 @@
+interface Holds<T> {}
+interface Other {}
+interface Take<T> { fn take<H: Holds<T>>(self, from: H) }
+struct A {}
+struct B {}
+struct C {}
+struct Box<T> { value: T }
+implement Take<i32> for A { fn take<H: Holds<i32>>(self, from: H) {} }
+implement Take<i32> for B { fn take<H: Holds<u8>>(self, from: H) {} }              // error: `H` requires `Holds<u8>` here, but not in `Take`
+implement Take<i32> for C { fn take<H: Holds<i32> + Other>(self, from: H) {} }     // error: `H` requires `Other` here, but not in `Take`
+implement<T> Take<T> for Box<T> { fn take<H: Holds<i32>>(self, from: H) {} }       // error: `H` requires `Holds<i32>` here, but not in `Take`
+fn main() {}

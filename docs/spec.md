@@ -205,6 +205,8 @@ A file or a folder whose name ends with `.` and the name of a platform is used o
 | `window.windows.cat` | `window.windows.cat` | missing |
 | `window/index.cat`, `window.windows/index.cat` | `window.windows/index.cat` | `window/index.cat` |
 
+A platform can be [based on another one](packages.md#platforms). It then uses the files for its base too, unless there is one for the platform itself.
+
 Other modules import `window` in every case. A folder for a platform replaces the whole general folder, and not only the files that both contain. The compiler does not read files for other platforms.
 
 A port can also be a [library](#finding-modules), so that it can be kept apart from the program. The build then chooses which folder provides the library.
@@ -1557,7 +1559,7 @@ Each provided function that allocates has a version that starts with `try_`, suc
 
 The programmer is responsible for the validity of references. The compiler does not prove that a reference points to live memory, and it does not reject a program because a reference might outlive its memory.
 
-Debug builds detect use-after-free and memory leaks at runtime. Release builds do not perform these checks. A debug build stops the program when it detects a use-after-free, in the same way as a failed [runtime check](#runtime-checks). It also stops the program if memory is freed twice, if the number of bytes that are freed is not the number that was allocated, or if the memory does not come from the heap. When the program ends, a debug build reports memory leaks, which do not change the exit code. The checks apply to memory from the heap, and not to the parts of it that another allocator gives out. In a release build, the behavior of a program after a use-after-free is undefined.
+Debug builds detect use-after-free and memory leaks at runtime. Release builds do not perform these checks. A debug build stops the program when it detects a use-after-free, in the same way as a failed [runtime check](#runtime-checks). It also stops the program if memory is freed twice, if the number of bytes that are freed is not the number that was allocated, or if the memory does not come from the heap. When the program ends, a debug build reports memory leaks, which do not change the exit code. The checks apply to memory from the heap, and not to the parts of it that another allocator gives out. A platform without an operating system does not perform them. In a release build, the behavior of a program after a use-after-free is undefined.
 
 ### Copying
 
@@ -2116,6 +2118,7 @@ struct Vertex { ... }
 | `@shared` | generic functions | one copy is shared by all type arguments (see [Generics](#generics)) |
 | `@layout(c)` | structs | the struct has the memory layout that C uses |
 | `@align(n)` | structs | the address of the struct is a multiple of `n` bytes |
+| `@section("name")` | functions, global variables | the linker places it in the section with this name |
 | `@only(if: condition)` | declarations in a module | the declaration exists only if the condition is true (see [Platform-Specific Code](#platform-specific-code)) |
 | `@test` | functions in a module | the function is a test (see [Tests](#tests)) |
 | `@setup` | functions in a module | the function runs before each test of the module |
@@ -2124,6 +2127,8 @@ struct Vertex { ... }
 | `@link("name", if: condition)` | `extern` blocks | the same, but only if the condition is true |
 
 An annotation is a requirement. If the compiler cannot do what it asks, the program does not compile. For example, `@inline` on a function that calls itself is an error.
+
+The name in `@section` has no meaning for the language. The script for the linker says where the section belongs, for example in faster memory. A function with `@section` is not inlined, and cannot have `@inline` or `@shared`. A global variable with `@section` stays in the program even if nothing uses it. A function stays only if the program uses it or if it is `extern "C"`, which a function that only assembly code or the script refers to has to be. The object files of macOS name a section together with its segment, as in `__DATA,maps`.
 
 A function has at most one of `@inline`, `@noinline`, and `@shared`. `@shared` on a function without type parameters is a compile error. The type parameters of the block or the interface around a function count too.
 
@@ -3016,7 +3021,7 @@ A struct that is shared with C is declared with the [`@layout(c)` annotation](#a
 
 A C pointer can be null, so a pointer that comes from C has the type `?*T`.
 
-The [`@link` annotation](#annotations) names the library that contains the functions. It can be repeated, if the functions need several libraries. The C standard library, including its mathematical functions, is always available and needs no `@link`.
+The [`@link` annotation](#annotations) names the library that contains the functions. It can be repeated, if the functions need several libraries. The C standard library, including its mathematical functions, is always available and needs no `@link`. Only a platform without an operating system does not have it.
 
 A library that is needed only on some platforms has a condition after `if:`. If the condition is false, the annotation has no effect:
 

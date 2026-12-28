@@ -18,21 +18,46 @@ The installed `catc` is a separate copy, so a change that is not finished does n
 
 A program can also be a folder, which stands for all the modules in it. A file stands for that file and the modules that it imports. `--lib physics=path/to/physics` provides a library, and `-L path` names a folder that contains C libraries. What follows `--` are arguments for the program that `run` starts.
 
-`run` and `build` make programs for the computer that they run on. For another platform, `emit-c` writes the C code, and the C compiler of that platform does the rest:
+`run` makes programs for the computer that it runs on. `build` and `link` can also make programs for other platforms, with Clang and its linker `lld`:
+
+```text
+catc build game --platform handheld --base-platform linux --target aarch64-linux-musl --sysroot path/to/sysroot
+```
+
+`purr` gives these options to `catc` for a [platform that a package describes](../docs/packages.md#platforms). For a platform that Clang does not know, `emit-c` writes the C code, and the C compiler of that platform does the rest:
 
 ```text
 catc emit-c game --platform switch -o game.c
 ```
 
-`catc link game.c -o game` makes a program from this C code on the computer itself. `purr` builds every program in these two steps, because the first line of the C code says which C libraries it has to provide.
+`catc link game.c -o game` makes a program from this C code. Compiled files after `game.c` become a part of it. `purr` builds every program in these two steps, because the first line of the C code says which C libraries it has to provide.
 
 `check --platform linux` finds mistakes in code that is only for another platform.
 
-The first line of the C code names the libraries to link. `--platform` takes any name, which `is_platform` in `std.platform` compares with. The C types in `std.c` have the sizes of Windows for `windows`, and those of Linux for every other name. Files, folders, other programs, time, arguments, threads, and the terminal use `runtime/system.c`, which supports only Windows, Linux, and macOS.
+The first line of the C code names the libraries to link. `--platform` takes any name, which `is_platform` in `std.platform` compares with. With `--target`, a `usize` and the C types in `std.c` have the sizes of that processor. Without it, addresses have 64 bits, and `c.long` has the size of Windows for `windows`, and that of Linux for every other name. Files, folders, other programs, time, arguments, threads, and the terminal use `runtime/system.c`, which supports only Windows, Linux, and macOS.
 
 A debug build, which is the default, detects memory that is used after it was freed, and memory that is never freed. Its messages name the lines that allocated and freed the memory. `--release` leaves these checks out.
 
 `catc --help` lists its other commands and options, and `catc --version` shows its version with the commit that it was built from. Projects and packages are not its job: the separate program [`purr`](../docs/packages.md) handles them. It is in the folder `purr`, and calls `catc`, so `catc` gets everything on its command line. The environment variable `CATC_CLANG` selects a different Clang.
+
+### Platforms without an operating system
+
+With `--no-system`, the C code of a program needs only the headers `stdbool.h`, `stddef.h`, and `stdint.h`. The platform provides these functions:
+
+```c
+/* Shows text to the programmer, for example in an emulator. */
+void cat_platform_write(const uint8_t *text, size_t size, bool is_error);
+/* Called after a failed check, whose message was written before. */
+_Noreturn void cat_platform_stop(void);
+/* Gives memory at a multiple of `align`, or NULL if there is not enough. */
+void *cat_platform_allocate(size_t size, size_t align);
+/* `size` is the one that the memory was allocated with. */
+void cat_platform_free(void *memory, size_t size);
+```
+
+It also provides the code that starts the program and calls `int main(void)`, and the functions that Clang calls: `memcpy`, `memmove`, `memset`, `memcmp`, and the ones for what the processor cannot do. An ARM7 cannot divide, for example, so Clang calls `__aeabi_uidivmod`. The library compiler-rt of LLVM contains the ones that calculate. The linker leaves out what a program does not use, and names what is missing.
+
+[`examples/gba`](../examples/gba/platform) contains all of this for the Game Boy Advance, except for calculations with `f32` and `f64`.
 
 ### Tests in a program
 
@@ -84,6 +109,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 
 | File | Purpose |
 | --- | --- |
+| `Platforms.fs` | the platforms: their names, the sizes that depend on them, and the options that Clang needs for them. `purr` uses this too |
 | `Syntax.fs` | the syntax tree |
 | `Symbols.fs` | what each name in a program refers to, for editors. `Modules.fs` and `Checker.fs` fill it in |
 | `Lexer.fs` | text to tokens, including the rules for line ends |

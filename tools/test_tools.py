@@ -76,6 +76,97 @@ def test_command_line(folder):
     check("a missing function", (code, err.count(message)), (1, 0))
 
 
+def test_platforms(folder):
+    has = lambda name, text: (folder / name).write_text(text, encoding="utf-8")
+    has("sizes.cat", """import std.c
+import std.platform.{is_platform}
+import other.{WHERE}
+
+struct Player { id: u8, name: string, score: i64 }
+
+let SIZES = [size_of<usize>(), size_of<*u8>(), size_of<string>(), size_of<c.long>(), size_of<c.ptrdiff_t>(), size_of<Player>()]
+let LAST = usize.MAX
+let ANSWER = if is_platform("toy") && is_platform("linux") && !is_platform("windows") { WHERE } else { 0 }
+fn main() { panic(if SIZES[0] == LAST { "x" } else if ANSWER == 1 { "y" } else { "z" }) }
+""")
+    has("other.cat", "let WHERE = 1\n")
+    has("other.linux.cat", "let WHERE = 2\n")
+
+    def values(*options):
+        code, out, err = catc("emit-c", "sizes.cat", *options, folder=folder)
+        numbers = lambda name: [int(n) for n in re.findall(r"\)(\d+)U?LL", re.search(rf"^.*_sizes{name} = (.*);$", out, re.M)[1])]
+        return numbers("SIZES"), numbers("LAST")[0], numbers("ANSWER")[0]
+
+    toy = ("--platform", "toy", "--base-platform", "linux", "--target")
+    small, large = 2 ** 32 - 1, 2 ** 64 - 1
+    check("sizes for ARM", values(*toy, "thumbv4t-none-eabi"), ([4, 4, 8, 4, 4, 24], small, 2))
+    check("sizes for a 32-bit PC", values(*toy, "i686-linux-gnu"), ([4, 4, 8, 4, 4, 20], small, 2))
+    check("sizes for a 64-bit system", values(*toy, "aarch64-linux-musl"), ([8, 8, 16, 8, 8, 32], large, 2))
+    check("sizes for Windows", values("--platform", "windows"), ([8, 8, 16, 4, 8, 32], large, 0))
+    check("sizes for MinGW", values(*toy, "x86_64-w64-mingw32"), ([8, 8, 16, 4, 8, 32], large, 2))
+    check("sizes for MinGW with 32 bits", values(*toy, "i686-w64-mingw32"), ([4, 4, 8, 4, 4, 24], small, 2))
+    has("other.toy.cat", "let WHERE = 3\n")
+    check("a file for the platform itself", values(*toy, "wasm32-unknown-unknown")[2], 3)
+
+    check("an unknown processor", catc("check", "sizes.cat", "--target", "z80-none", folder=folder), (1, "", "the processor of the target `z80-none` is not known\n"))
+    for name in ("armebv7", "armv7eb", "thumbv7eb"):
+        check(f"{name} has another order of bytes", catc("check", "sizes.cat", "--target", f"{name}-none-eabi", folder=folder)[0], 1)
+    code, _, err = catc("build", "sizes.cat", "--platform", "toy", folder=folder)
+    check("build for a platform without a target", (code, "it also needs `--target`" in err), (1, True))
+    code, _, err = catc("run", "sizes.cat", "--platform", "toy", folder=folder)
+    check("run for another platform", (code, "`run` starts a program on this computer" in err), (1, True))
+
+    has("files.cat", 'import std.{read_file}\nfn main() { if let .Ok(_) = read_file("a") {} }\n')
+    check("files without an operating system", catc("emit-c", "files.cat", "--platform", "toy", "--no-system", folder=folder),
+          (1, "", "the platform `toy` has no operating system, and the program uses functions of `std.system` that need one\n"))
+    check("tests without an operating system", catc("emit-c", "files.cat", "--platform", "toy", "--no-system", "--tests", folder=folder),
+          (1, "", "the platform `toy` has no operating system, and tests need one to start\n"))
+    check("check tests without an operating system", catc("check", "files.cat", "--platform", "toy", "--no-system", "--tests", folder=folder), (0, "", ""))
+
+
+def test_without_system(folder):
+    """Runs programs with the runtime for platforms without an operating system. C code provides what such a platform has to."""
+    (folder / "platform.c").write_text("""#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+void cat_platform_write(const uint8_t *text, size_t size, bool is_error) { fwrite(text, 1, size, is_error ? stderr : stdout); }
+_Noreturn void cat_platform_stop(void) { exit(2); }
+void *cat_platform_allocate(size_t size, size_t align) { return align <= 16 ? malloc(size) : NULL; }
+void cat_platform_free(void *memory, size_t size) { free(memory); }
+""", encoding="utf-8")
+    system = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+    programs = ["1-basics/floats.cat", "1-basics/floats_as_text.cat", "5-interfaces/formatted.cat", "7-library/iterators.cat", "7-library/maps.cat"]
+
+    def run(program, *options):
+        name = Path(program).stem + "".join(options)
+        code, _, err = catc("emit-c", str(ROOT / "tests" / program), "--platform", "toy", "--base-platform", system, "--no-system", "-o", f"{name}.c", *options,
+                            folder=folder)
+        check(f"C code of {name}", (code, err), (0, ""))
+        subprocess.run(["clang", "-w", f"{name}.c", "platform.c", "-o", name + SUFFIX], cwd=folder, check=True)
+        return catc(folder=folder, program=(str(folder / (name + SUFFIX)),))
+
+    for program in programs:
+        wanted = re.findall(r"//> ?(.*)$", (ROOT / "tests" / program).read_text(encoding="utf-8"), re.M)
+        for options in ([], ["--release"]):
+            code, out, err = run(program, *options)
+            check(f"{program} without a system {options}", (code, out.splitlines(), err), (0, [line.rstrip() for line in wanted], ""))
+
+    (folder / "stop.cat").write_text("fn main() {\n    let items = [1, 2, 3]\n    var i: usize = 12\n    let x = items[i]\n}\n", encoding="utf-8")
+    check("a check without a system", run(folder / "stop.cat"), (2, "", "stop.cat:4: stopped: index 12 is out of bounds for the length 3\n"))
+    (folder / "slice.cat").write_text("fn main() {\n    let items = [1, 2, 3]\n    var i: usize = 10\n    let x = items[i..1000]\n}\n", encoding="utf-8")
+    check("a range without a system", run(folder / "slice.cat"),
+          (2, "", "slice.cat:4: stopped: the range from 10 to 1000 is out of bounds for the length 3\n"))
+
+    # On some platforms, the linker expects another name for a C function.
+    (folder / "names.cat").write_text('extern "C" { fn native_total() -> i32 }\nfn main() { if native_total() == 0 { panic("empty") } }\n', encoding="utf-8")
+    for target, name in (("i686-pc-windows-msvc", b"_native_total"), ("x86_64-pc-windows-msvc", b"native_total")):
+        code, _, err = catc("emit-c", "names.cat", "--platform", "toy", "--no-system", "--target", target, "-o", "names.c", folder=folder)
+        check(f"C code for {target}", (code, err), (0, ""))
+        subprocess.run(["clang", "-w", "-ffreestanding", f"--target={target}", "-c", "names.c", "-o", "names.o"], cwd=folder, check=True)
+        check(f"the name of a C function for {target}", b"\0" + name + b"\0" in (folder / "names.o").read_bytes(), True)
+
+
 def test_tests(folder):
     """What a program of tests says, and its exit codes. Tools that run tests depend on both."""
     (folder / "caves.cat").write_text("""
@@ -264,11 +355,12 @@ def stand_ins(folder):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="catlang-tools-", ignore_cleanup_errors=True) as temporary:
-        first, second, third, fourth, fifth = (Path(temporary).resolve() / name for name in "abcde")
-        for folder in (first, second, third, fourth, fifth):
+        first, second, third, fourth, fifth, sixth, seventh = (Path(temporary).resolve() / name for name in "abcdefg")
+        for folder in (first, second, third, fourth, fifth, sixth, seventh):
             folder.mkdir()
         with stand_ins(second), ThreadPoolExecutor() as pool:
             jobs = [pool.submit(test_command_line, first), pool.submit(test_readme, third), pool.submit(test_tests, fourth), pool.submit(test_libraries, fifth),
+                    pool.submit(test_platforms, sixth), pool.submit(test_without_system, seventh),
                     pool.submit(test_install, second, "--all" in sys.argv)]
             for job in jobs:
                 if problem := job.exception():

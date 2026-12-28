@@ -11,6 +11,7 @@ open System.Text
 open System.Text.Json.Nodes
 open System.Text.RegularExpressions
 open System.Threading
+open CatLang.Platforms
 open CatLang.Syntax
 open CatLang.Symbols
 open CatLang.Lexer
@@ -368,10 +369,10 @@ exception private Cancelled
 let private mainFunction = Regex(@"^[ \t]*fn\s+main\s*\(", RegexOptions.Multiline)
 
 /// The platforms that a search checks if code for them is left out on this one.
-let private platforms = [ "windows"; "linux"; "macos" ]
+let private platforms = [ "windows"; "linux"; "macos" ] |> List.map named
 
 /// `isCancelled` tells whether the editor cancelled something, by the number of a request or the name of a progress.
-type private Server(options: Checker.Options, platform: string, libraries: Modules.Libraries, output: Stream, isCancelled: string -> bool) =
+type private Server(options: Checker.Options, platform: Platform, libraries: Modules.Libraries, output: Stream, isCancelled: string -> bool) =
     let documents = Dictionary<string, Document>(comparer)
     let programs = Dictionary<Modules.Target, Known>()
     /// The files for which the editor shows mistakes.
@@ -423,12 +424,18 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
     // --- Packages ---
 
     let packages = Packages.Finder()
-    /// What a program of a package can import, and the folder of the package.
-    let ofPackages = Dictionary<Modules.Target, Modules.Libraries * string>()
+    /// What a program of a package can import, and the package.
+    let ofPackages = Dictionary<Modules.Target, Modules.Libraries * Packages.Package>()
     /// The programs of the files that a package uses from other places, such as downloads.
     let users = Dictionary<string, Modules.Target>(comparer)
 
     let librariesOf target = match ofPackages.TryGetValue target with | true, (found, _) -> found | _ -> libraries
+
+    /// The platform of a program, which the manifest of its package can choose.
+    let platformOf target =
+        match ofPackages.TryGetValue target with
+        | true, (_, { Packages.Package.Platform = Some found }) -> found
+        | _ -> platform
 
     /// Whether a file is in a folder or in one below it.
     let isInside (folder: string) (path: string) = (keyOf path).StartsWith(keyOf folder + string Path.DirectorySeparatorChar)
@@ -442,7 +449,7 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
         match packages.Find path with
         | Packages.Package p ->
             let choose target found =
-                ofPackages[target] <- (found, p.Folder)
+                ofPackages[target] <- (found, p)
                 Some target
 
             if isInside p.Source path && sources p.Source |> List.exists hasMain then choose (Modules.ProgramAt p.Source) p.ForProgram
@@ -488,6 +495,7 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
     // --- Analysis ---
 
     let analyzeWith recorder target =
+        let platform = platformOf target
         let analysis = analyze recorder options platform target (librariesOf target) readFile
         let core = coreFile platform
         let files = List.toArray (core :: analysis.Files)
@@ -597,10 +605,10 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
                     programs[target] <- known
 
                     match ofPackages.TryGetValue target with
-                    | true, (_, folder) ->
+                    | true, (_, package) ->
                         for file in known.Analysis.Files do
                             let path = Path.GetFullPath file.Path
-                            if not (isInside folder path || isInside AppContext.BaseDirectory path) then users[path] <- target
+                            if not (isInside package.Folder path || isInside AppContext.BaseDirectory path) then users[path] <- target
                     | _ -> ()
                 with e ->
                     eprintfn $"{e}"
@@ -711,7 +719,7 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
         let keyword word = item word 14 3 word false []
 
         if characterBefore 1 = '@' then
-            array [ for name in [ "align"; "inline"; "layout"; "link"; "noinline"; "only"; "setup"; "shared"; "teardown"; "test" ] do item name 14 0 name false [] ]
+            array [ for name in [ "align"; "inline"; "layout"; "link"; "noinline"; "only"; "section"; "setup"; "shared"; "teardown"; "test" ] do item name 14 0 name false [] ]
         elif isNumber || (wasTyped && characterBefore 2 = '.') || (first < offset && Char.IsDigit src[first]) then
             array []
         else
@@ -893,7 +901,7 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
 
     let folderOf target =
         match target with
-        | _ when ofPackages.ContainsKey target -> snd ofPackages[target]
+        | _ when ofPackages.ContainsKey target -> (snd ofPackages[target]).Folder
         | Modules.LibraryAt folder -> folder
         | Modules.ProgramAt path | Modules.TestsAt(path, _) -> if Directory.Exists path then path else Path.GetDirectoryName path
 
@@ -902,8 +910,9 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
     let search (document: Document) offset requestId title =
         let name = document.Text.Substring(offset, endOfName document.Text offset - offset)
         let own = targetOf document.Path
+        let platform = platformOf own
         let world = World()
-        let programs = ResizeArray<Modules.Target * string>()
+        let programs = ResizeArray<Modules.Target * Platform>()
         let isCoreText = isCore document.Text
         let spot = { File = keyOf (if isCoreText then (coreFile platform).Path else document.Path); Offset = offset }
 
@@ -912,11 +921,11 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
             programs.Add((target, platform))
 
         let known () = world.Imports.ContainsKey spot || not (world.UsesAt spot).IsEmpty
-        let others = platforms |> List.filter ((<>) platform)
+        let othersOf target = platforms |> List.filter (fun other -> not ((platformOf target).Is other.Name))
         add own platform
 
         // The name can be in code for another platform.
-        for other in others do
+        for other in othersOf own do
             if not (known ()) && writtenNames document.Text name |> List.contains offset then add own other
 
         match wantedAt world spot with
@@ -953,7 +962,7 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
                 |> List.iteri (fun i target ->
                     if isCancelled requestId then raise Cancelled
                     step i targets.Length
-                    add target platform)
+                    add target (platformOf target))
 
                 /// The places in a file where the name has no known meaning.
                 let unclearIn path =
@@ -996,7 +1005,7 @@ type private Server(options: Checker.Options, platform: string, libraries: Modul
                             match target with
                             | Modules.ProgramAt file when File.Exists file -> keyOf file = keyOf path || isInside (folderOf target) path
                             | _ -> isInside (folderOf target) path))
-                    |> List.collect (fun target -> [ for other in others do if not (programs.Contains((target, other))) then target, other ])
+                    |> List.collect (fun target -> [ for other in othersOf target do if not (programs.Contains((target, other))) then target, other ])
 
                 again
                 |> List.iteri (fun i (target, other) ->

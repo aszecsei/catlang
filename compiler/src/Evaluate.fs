@@ -662,6 +662,7 @@ type Evaluator(source: Source, maxSteps: int64) =
         | None, _, _ when f.Linkage <> OnlyHere -> impossible pos $"it calls the C function `{f.Name}`"
         | None, ("core_heap_alloc" | "core_heap_free" | "core_address"), _ -> impossible pos "it uses the heap"
         | None, name, _ when name.StartsWith "core_atomic" -> impossible pos "it uses an atomic operation"
+        | None, name, _ when name.StartsWith "core_volatile" -> impossible pos "it uses the hardware"
         | None, _, _ -> impossible pos "it converts a value to text"
         | Some body, _, _ ->
             if depth >= maxDepth then impossible pos $"`{f.Name}` calls itself too deeply"
