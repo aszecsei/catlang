@@ -1,0 +1,72 @@
+import std.{print}
+
+enum Condition { FromDepth(i32), Hurt }
+
+struct Entry {
+    name: string
+    conditions: []const Condition = const [.Hurt, .FromDepth(2)]
+}
+struct Bag<T> { item: T, sizes: []const i32 = const [1, 2, 3] }
+enum Shape { Dot, Polygon { points: ?[]const i32 = const [7, 8] } }
+
+let ENTRIES: []const Entry = [
+    Entry { name: "potion" },
+    Entry { name: "sword", conditions: [] },
+]
+let SUM = total(primes())
+
+fn primes() -> []const i32 { const [2, 3, 5] }
+fn maybe() -> ?[]const i32 { return const [4, 4] }
+fn checked<E>(error: E, fails: bool) -> Result<[]const i32, E> {
+    if fails { return .Err(error) }
+    return const [6, 1]
+}
+fn rows() -> []const []const i32 { return const [[1], [], [2, 3]] }
+fn choose(first: bool) -> []const i32 { if first { const [1] } else { const [2, 2] } }
+
+@shared
+fn sizes_of<T>(value: T) -> []const i32 {
+    _ = value
+    return const [9, 9]
+}
+
+fn total(values: []const i32) -> i32 {
+    var sum = 0
+    for value in values { sum += value }
+    sum
+}
+
+fn main() {
+    for entry in ENTRIES { print(f"{entry.name}: {entry.conditions.len()}") }
+    //> potion: 2
+    //> sword: 0
+    print(SUM)                              //> 10
+
+    // Other calls in between would overwrite an array on the stack.
+    let a = primes()
+    let b = maybe()!
+    let c = checked("no", false)!
+    let d = sizes_of(1.5)
+    print(total(a))                         //> 10
+    print(total(b))                         //> 8
+    print(total(c))                         //> 7
+    print(total(d))                         //> 18
+    print(total(rows()[2]))                 //> 5
+    print(total(choose(true)) + total(choose(false)))  //> 5
+
+    print(total(Bag { item: "x" }.sizes) + total(Bag { item: 1 }.sizes))  //> 12
+    let shape = Shape.Polygon {}
+    match shape {
+        case .Polygon { points } => print(total(points!))  //> 15
+        case .Dot => print("dot")
+    }
+
+    var entry = ENTRIES[1]
+    entry.conditions = const [.Hurt]
+    print(entry.conditions.len())           //> 1
+    let missing: ?[]const i32 = .None
+    print(total(missing ?? const [3, 4]))   //> 7
+    let pair: ([]const i32, i32) = (const [5], 1)
+    print(total(pair.0))                    //> 5
+    print(a == const [2, 3, 5])             //> true
+}

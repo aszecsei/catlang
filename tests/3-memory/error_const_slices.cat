@@ -1,0 +1,7 @@
+struct Held { items: []const i32 = [1] }                 // error: Write `const` before it
+struct Wrong { items: []const i32 = const [1, "a"] }     // error: expected i32
+
+fn size(n: i32) -> []const i32 { return const [n] }      // error: `n` is a parameter
+fn fixed() -> [2]i32 { return const [1] }                // error: expected 2 elements
+
+fn main() { }
