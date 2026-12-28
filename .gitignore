@@ -7,3 +7,4 @@ node_modules/
 .docusaurus/
 website/build/
 /dist/
+/examples/**/build/

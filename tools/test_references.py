@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from lsp_client import CATC, ROOT, Client
+from lsp_client import CATC, CATC_WITH_PURR, ROOT, Client
 
 failures, count = [], 0
 
@@ -701,15 +701,21 @@ FOLDERS = ("examples", "std", "math")
 REASONS = re.compile(r"is declared in the language itself$|^a program starts with the function `main`$|^`\w+` is a function for C,")
 
 
+def left_out(folder, names):
+    """The results of builds, and the C code of raylib, which is a large repository of its own."""
+    return {"build", "raylib"} & set(names) if Path(folder) == ROOT / "examples/raylib" else {"build"} & set(names)
+
+
 class Copy:
-    """A copy of the folders with a server. The compiler is in it as well, so programs use the copied libraries."""
+    """A copy of the folders with a server. The compiler is in it as well, so programs use the copied libraries, and `purr`,
+    which knows the packages of the examples."""
 
     def __init__(self):
         self.folder = Path(tempfile.mkdtemp(prefix="catlang-references-")).resolve()
-        shutil.copytree(CATC.parent, self.folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*FOLDERS))
+        shutil.copytree(CATC_WITH_PURR.parent, self.folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*FOLDERS))
         for name in FOLDERS:
-            shutil.copytree(ROOT / name, self.folder / name, ignore=shutil.ignore_patterns("build"))
-        self.compiler = self.folder / CATC.name
+            shutil.copytree(ROOT / name, self.folder / name, ignore=left_out)
+        self.compiler = self.folder / CATC_WITH_PURR.name
         self.client = Client(self.folder / FOLDERS[0], compiler=self.compiler)
         self.client.SECONDS = 120
         self.client.notify("workspace/didChangeWorkspaceFolders", {"event": {"removed": [], "added": [
@@ -770,11 +776,12 @@ def rename_declarations(files, seconds):
         client.close(path)
 
     # `catc check` is a judge that knows nothing about names that changed.
-    for target in sorted((copy.folder / "examples").iterdir()):
+    raylib = f"raylib={copy.folder / 'examples/raylib/src'}"
+    for target in sorted(main.parent for main in (copy.folder / "examples").glob("*/src/main.cat")):
         for platform in ("windows", "linux", "macos"):
-            result = subprocess.run(["dotnet", str(copy.compiler), "check", str(target), "--platform", platform],
+            result = subprocess.run(["dotnet", str(copy.compiler), "check", str(target), "--lib", raylib, "--platform", platform],
                                     capture_output=True, text=True, encoding="utf-8")
-            found.append((f"{target.name} for {platform} after new names", (result.returncode, result.stderr[-2000:]), (0, "")))
+            found.append((f"{target.parent.name} for {platform} after new names", (result.returncode, result.stderr[-2000:]), (0, "")))
     return found + copy.end(), number, len(refused), missed
 
 

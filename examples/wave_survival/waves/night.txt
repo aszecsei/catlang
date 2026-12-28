@@ -1,0 +1,6 @@
+grunt 8 1.0
+runner 10 0.7
+grunt 16 0.5
+tank 4 2.0
+runner 24 0.3
+tank 10 1.0
