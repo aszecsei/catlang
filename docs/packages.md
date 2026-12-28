@@ -73,6 +73,7 @@ A program does not need a package. `catc run cats.cat` still runs a single file.
 | `platform` | the [platform](#platforms) to build the program for | this computer |
 | `platforms` | the platforms that the package describes | none |
 | `run` | the commands that start a program for another platform | none |
+| `console` | whether Windows opens a [console window](#programs-without-a-console) for the program | `true` |
 
 The name must be usable in an `import`, so `wave-survival` is not possible. The name `std` cannot be used.
 
@@ -343,6 +344,19 @@ A name such as `mgba-qt` is looked up in the folders that the system searches fo
 `purr test` runs the tests on this computer, unless it has the option `--platform`. A platform without an operating system cannot run tests.
 
 `purr check` and the editor check the package for the chosen platform, and the `tests` folder for the platform on which `purr test` runs it. The tests import the package, so a package with a `tests` folder must also have no mistakes on this computer. Tests in the source folder are a part of the package, and are checked together with it.
+
+## Programs without a Console
+
+If a program is started from the Explorer, Windows opens a console window next to its own window. A game does not need it:
+
+```toml
+name = "wave_survival"
+console = false
+```
+
+This applies to release builds. A debug build keeps the console, because it shows what `print` writes, and the messages about memory that was never freed. Tests keep it too. On other systems, the setting changes nothing. It counts only in the package that is built.
+
+Without a console, the output of `print` is lost, also with `purr run --release`, unless another program reads it or it goes to a file. If a failed check or `panic` stops the program, or `main` returns a failure, the message appears in a window. It goes to the error output instead if that leads somewhere. The exit code stays the same.
 
 ## Tests
 

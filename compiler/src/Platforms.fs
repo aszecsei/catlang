@@ -106,3 +106,13 @@ let linkerOptions (platform: Platform) (tools: Tools) : string list =
       if platform.HasSystem && platform.Is "macos" then "-Wl,-rpath,@executable_path"
       if not platform.HasSystem then yield! [ "-nostdlib"; "-static"; "-Wl,--gc-sections" ]
       for path in Option.toList tools.Script do yield! [ "-T"; path ] ]
+
+/// The options of Clang for a program that opens no console window. Only Windows opens one, so other platforms need none.
+let noConsoleOptions (platform: Platform) : string list =
+    if not (platform.HasSystem && platform.Is "windows") then []
+    else
+        [ // The runtime then shows the last message of the program in a window.
+          "-DCAT_NO_CONSOLE"
+          if platform.Target |> Option.exists isMinGW then "-mwindows"
+          // Without the entry point, the linker would look for `WinMain`.
+          else yield! [ "-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup"; "-luser32" ] ]

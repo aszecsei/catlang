@@ -678,7 +678,9 @@ implement Default for dyn Allocator { fn default() -> Self { &core_heap } }
 // --- Output ---
 
 fn core_write(text: string, is_error: bool)
-fn core_before_stop()
+// What this thread writes as an error between these two is the last message of the program.
+fn core_begin_message()
+fn core_end_message()
 
 struct core_Output { is_error: bool }
 
@@ -771,10 +773,11 @@ fn core_finish<T, E: Display>(result: Result<T, E>) -> i32 {
     match result {
         case .Ok(_) => 0
         case .Err(e) => {
-            core_before_stop()
+            core_begin_message()
             var out = core_Output { is_error: true }
             e.display(&out)
             out.write("\n")
+            core_end_message()
             1
         }
     }

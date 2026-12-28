@@ -81,6 +81,8 @@ type Manifest =
       /// The platform to build for, if it is not this computer.
       Platform: (string * Place) option
       Platforms: PlatformDescription list
+      /// Whether Windows opens a console window for the program in a release build.
+      HasConsole: bool
       /// It is missing for a platform whose commands are all for other computers.
       Run: (string * RunCommand option) list }
 
@@ -382,7 +384,7 @@ let rec private packagesIn (folder: string) : string seq =
 let read isMain (folder: string) : Manifest =
     let path = Path.Combine(folder, fileName)
     let content = Toml.read path
-    let find = settings "a package" [ "name"; "source"; "tests"; "platform"; "dependencies"; "test_dependencies"; "c"; "platforms"; "run" ] content
+    let find = settings "a package" [ "name"; "source"; "tests"; "platform"; "dependencies"; "test_dependencies"; "c"; "platforms"; "run"; "console" ] content
 
     let name =
         match find "name" with
@@ -451,6 +453,12 @@ let read isMain (folder: string) : Manifest =
         | Some { Value = { Kind = Table all } } -> [ for KeyValue(name, s) in all -> name, runCommand folder name s ]
         | Some s -> fail s.Value.Place "`run` is a table with a command for each platform, as in [run]"
 
+    let hasConsole =
+        match find "console" with
+        | None -> true
+        | Some { Value = { Kind = Bool value } } -> value
+        | Some s -> fail s.Value.Place "`console` is `true` or `false`, without quotes"
+
     { Name = name
       Folder = folder
       Source = source
@@ -460,6 +468,7 @@ let read isMain (folder: string) : Manifest =
       CLibraries = cLibraries
       Platform = chosen
       Platforms = platforms
+      HasConsole = hasConsole
       Run = run }
 
 /// The folder of the package around a folder.

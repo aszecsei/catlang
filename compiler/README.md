@@ -32,6 +32,8 @@ catc emit-c game --platform switch -o game.c
 
 `catc link game.c -o game` makes a program from this C code. Compiled files after `game.c` become a part of it. `purr` builds every program in these two steps, because the first line of the C code says which C libraries it has to provide.
 
+`--no-console` makes a program for Windows that opens no console window. It is an option of `build` and `link`. `emit-c` does not need it, because the C code is the same. `link` defines the macro `CAT_NO_CONSOLE`, with which `runtime.c` shows the last message of the program in a window if its error output leads nowhere. The program still starts with `main`.
+
 `check --platform linux` finds mistakes in code that is only for another platform.
 
 The first line of the C code names the libraries to link. `--platform` takes any name, which `is_platform` in `std.platform` compares with. With `--target`, `usize`, `isize`, and the C types in `std.c` have the sizes of that processor. Without it, addresses have 64 bits, and `c.long` has the size of Windows for `windows`, and that of Linux for every other name. Files, folders, other programs, time, arguments, threads, and the terminal use `runtime/system.c`, which supports only Windows, Linux, and macOS.

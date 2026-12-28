@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -74,6 +75,71 @@ def test_command_line(folder):
     (game / "main.cat").write_text('@link("missing_cat", if: false)\nextern "C" { fn missing_cat() }\nfn main() { missing_cat() }\n', encoding="utf-8")
     code, _, err = catc("build", ".", folder=game)
     check("a missing function", (code, err.count(message)), (1, 0))
+
+
+def last_window(program, title):
+    """Starts a program whose output leads nowhere, closes the window with this title, and gives its text and the exit code."""
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32")
+    user.FindWindowW.restype = user.GetDlgItem.restype = wintypes.HWND
+    user.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+    user.SendMessageW.argtypes = user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p]
+    running = subprocess.Popen([program], creationflags=subprocess.DETACHED_PROCESS)
+    try:
+        end = time.monotonic() + 30
+        while running.poll() is None and time.monotonic() < end:
+            window = user.FindWindowW("#32770", title)
+            label = user.GetDlgItem(window, 0xFFFF) if window else None
+            if label:
+                text = ctypes.create_unicode_buffer(4000)
+                user.SendMessageW(label, 0x000D, len(text), text)  # WM_GETTEXT
+                user.PostMessageW(window, 0x0010, 0, None)  # WM_CLOSE
+                return running.wait(30), text.value
+            time.sleep(0.05)
+        return running.poll(), "no window"
+    finally:
+        if running.poll() is None:
+            running.kill()
+
+
+def test_no_console(folder):
+    """The last message of a program without a console is in a window, unless something reads its errors."""
+    programs = {
+        "fine": ('import std.{print}\nfn main() { print("meow") }\n', 0, "meow\n", ""),
+        "stops": ('import std.{print, print_error}\nfn main() {\n    print("a")\n    print_error("b")\n    panic("no fish für Tom")\n}\n',
+                  2, "a\n", "b\nstops.cat:5: stopped: no fish für Tom\n"),
+        "fails": ('fn main() -> Result<(), string> { .Err("no milk") }\n', 1, "", "no milk\n"),
+        "thread": ('import std.{Thread}\nfn main() {\n    let t = Thread.start(() => { panic("in a thread") })\n    t.join()\n}\n',
+                   2, "", "thread.cat:3: stopped: in a thread\n"),
+    }
+    if IS_WINDOWS:
+        # A program can declare the function that the runtime uses in its own way.
+        programs["own"] = ('@link("user32")\nextern "C" { fn MessageBoxW(a: usize, b: usize, c: usize, d: i32) -> i32 }\n'
+                           'fn main() {\n    if size_of<usize>() == 1 { let _ = MessageBoxW(0, 0, 0, 0) }\n    panic("x")\n}\n',
+                           2, "", "own.cat:5: stopped: x\n")
+    for name, (code, *_) in programs.items():
+        (folder / f"{name}.cat").write_text(code, encoding="utf-8")
+
+    def run_case(name, options):
+        wanted = programs[name][1:]
+        program = f"catlang_{name}{len(options)}{SUFFIX}"
+        # Both ways to make a program.
+        if options:
+            made = catc("build", f"{name}.cat", "--no-console", *options, "-o", program, folder=folder)
+        else:
+            catc("emit-c", f"{name}.cat", "-o", f"{name}.c", folder=folder)
+            made = catc("link", f"{name}.c", "--no-console", "-o", program, folder=folder)
+        check(f"make {program}", made, (0, "", ""))
+        check(f"output of {program}", catc(folder=folder, program=(str(folder / program),)), wanted)
+        if IS_WINDOWS:
+            message = wanted[2].splitlines()[-1] if wanted[2] else "no window"
+            found, text = last_window(str(folder / program), program)
+            check(f"window of {program}", (found, text.strip()), (wanted[0], message))
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda job: run_case(*job), [(name, options) for name in programs for options in ([], ["--release"])]))
 
 
 def test_platforms(folder):
@@ -405,12 +471,12 @@ def stand_ins(folder):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="catlang-tools-", ignore_cleanup_errors=True) as temporary:
-        first, second, third, fourth, fifth, sixth, seventh = (Path(temporary).resolve() / name for name in "abcdefg")
-        for folder in (first, second, third, fourth, fifth, sixth, seventh):
+        first, second, third, fourth, fifth, sixth, seventh, eighth = (Path(temporary).resolve() / name for name in "abcdefgh")
+        for folder in (first, second, third, fourth, fifth, sixth, seventh, eighth):
             folder.mkdir()
         with stand_ins(second), ThreadPoolExecutor() as pool:
             jobs = [pool.submit(test_command_line, first), pool.submit(test_readme, third), pool.submit(test_tests, fourth), pool.submit(test_libraries, fifth),
-                    pool.submit(test_platforms, sixth), pool.submit(test_without_system, seventh),
+                    pool.submit(test_platforms, sixth), pool.submit(test_without_system, seventh), pool.submit(test_no_console, eighth),
                     pool.submit(test_install, second, "--all" in sys.argv)]
             for job in jobs:
                 if problem := job.exception():
