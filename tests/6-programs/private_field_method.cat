@@ -1,0 +1,29 @@
+// A private field does not hide a method with the same name from other modules.
+module door {
+    struct Lock { private code: i32 }
+    struct Door { private is_open: bool, private on_knock: dyn fn() -> i32, embed lock: Lock }
+
+    implement Lock {
+        fn code(self: *const Self) -> i32 { self.code + 1 }
+    }
+
+    implement Door {
+        fn init(call: dyn fn() -> i32) -> Door { Door { is_open: true, on_knock: call, lock: Lock { code: 41 } } }
+        fn is_open(self: *const Self) -> bool { self.is_open }
+        fn on_knock(self: *const Self) -> i32 { (self.on_knock)() + 1 }
+        fn inside(self: *const Self) -> bool { self.is_open() }
+    }
+}
+
+import std.{print}
+
+fn main() {
+    let answer = () => 1
+    let d = door.Door.init(&answer)
+    print(f"{d.is_open()}")   //> true
+    print((&d).is_open())     //> true
+    print(d.inside())         //> true
+    print(d.code())           //> 42
+    print(d.lock.code())      //> 42
+    print(d.on_knock())       //> 2
+}

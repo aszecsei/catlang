@@ -620,7 +620,7 @@ In the same way, a method can be used as a function value, as in `vectors.iter()
 
 A function declared outside an `implement` block is not a method, and cannot be called with dot notation on its first argument. `x.f(y)` is not another way to write `f(x, y)`.
 
-A type can have a field and a method with the same name. If the field holds a value that can be called, `x.f()` could mean either one, and is a compile error. `(x.f)()` calls the value in the field.
+A type can have a field and a method with the same name. If the field holds a value that can be called, `x.f()` could mean either one, and is a compile error. `(x.f)()` calls the value in the field. In a module that cannot see the field because it is [private](#visibility), `x.f()` always calls the method.
 
 ### Pointers and Constants
 
@@ -1583,7 +1583,7 @@ let button = Button { on_click: &start }
 button.on_click(3)  // calls the function in the field
 ```
 
-A call such as `button.on_click(3)` calls the value of a field if the type has no method with that name. If it has both, the call is a compile error, and `(button.on_click)(3)` calls the value of the field.
+A call such as `button.on_click(3)` calls the value of a field if the type has no method with that name. If it has both, and the module can see the field, the call is a compile error, and `(button.on_click)(3)` calls the value of the field.
 
 A function value implements only the function type that has exactly its parameter types and return type. Automatic conversions do not apply to them.
 

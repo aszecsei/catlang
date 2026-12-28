@@ -1434,11 +1434,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// Whether code at a position can use what is private in a module.
     member private _.CanUse pos owner = program.Scopes.CanUsePrivate (moduleAt pos) owner
 
+    /// Whether code at a position can use a field.
+    member private this.CanUseField (id: TypeId) i pos =
+        not (privateFields.Contains((id.Id, i))) || this.CanUse pos (Modules.moduleOf id.Name)
+
     /// `name` is where the program names the field.
     member private this.CheckField (id: TypeId) i (name: Name) =
         let owner = Modules.moduleOf id.Name
 
-        if privateFields.Contains((id.Id, i)) && not (this.CanUse name.Pos owner) then
+        if not (this.CanUseField id i name.Pos) then
             let place = if owner = "" then "the language, so use the functions of the type" else $"the module `{owner}`"
             fail name.Pos $"`{List.item i (layouts.Struct id) |> _.Name}` is private to {place}"
 
@@ -4944,18 +4948,24 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | t, _ ->
             let found = this.MethodsOn receiver name
 
-            let field =
+            let path =
                 match t with
-                | NamedStruct id when (this.FindField id name.Text).IsSome ->
-                    let field = this.Field receiver name pos
-                    if (this.SignatureOf field.Type).IsSome || found.IsEmpty then Some field else None
+                | NamedStruct id -> this.FindField id name.Text |> Option.map (fun path -> id, path)
                 | _ -> None
 
-            match field with
-            | Some _ when not found.IsEmpty ->
+            /// Whether the call could also mean the field, if there is a method.
+            let rec canCall (id: TypeId) path =
+                match path with
+                | [] -> false
+                | (i, _) :: _ when not (this.CanUseField id i name.Pos) -> false
+                | [ _, t ] -> (this.SignatureOf (withoutConst t)).IsSome
+                | (_, t) :: rest -> (match withoutConst t with NamedStruct inner -> canCall inner rest | _ -> false)
+
+            match path with
+            | Some _ when found.IsEmpty -> this.CallValue scope pos (this.Field receiver name pos) args
+            | Some(id, path) when canCall id path ->
                 fail pos $"`{name.Text}` could mean the method or the value in the field. Write `(x.{name.Text})(...)` to call the value"
-            | Some field -> this.CallValue scope pos field args
-            | None ->
+            | _ ->
 
             if found.IsEmpty then
                 match t with
