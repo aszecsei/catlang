@@ -58,6 +58,12 @@ implement Number for i64 {
     fn as_f64(x: i64) -> f64 { f64(x) }
     fn as_i32(x: i64) -> i32 { x as! i32 }
 }
+implement Number for isize {
+    fn gap(a: isize, b: isize) -> isize { if a < b { b - a } else { a - b } }
+    fn as_f32(x: isize) -> f32 { f32(x) }
+    fn as_f64(x: isize) -> f64 { f64(x) }
+    fn as_i32(x: isize) -> i32 { x as! i32 }
+}
 implement Number for u8 {
     fn gap(a: u8, b: u8) -> u8 { if a < b { b - a } else { a - b } }
     fn as_f32(x: u8) -> f32 { f32(x) }
@@ -116,6 +122,10 @@ implement Signed for i32 {
 implement Signed for i64 {
     fn magnitude(x: i64) -> i64 { x.abs() }
     fn one() -> i64 { 1 }
+}
+implement Signed for isize {
+    fn magnitude(x: isize) -> isize { x.abs() }
+    fn one() -> isize { 1 }
 }
 implement Signed for f32 {
     fn magnitude(x: f32) -> f32 { x.abs() }

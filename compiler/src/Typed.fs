@@ -9,6 +9,7 @@ type IntType =
     | I16
     | I32
     | I64
+    | ISize
     | U8
     | U16
     | U32
@@ -60,6 +61,7 @@ let intTypes =
       "i16", I16
       "i32", I32
       "i64", I64
+      "isize", ISize
       "u8", U8
       "u16", U16
       "u32", U32
@@ -74,11 +76,11 @@ let bits t =
     | I16 | U16 -> 16
     | I32 | U32 -> 32
     | I64 | U64 -> 64
-    | USize -> Platforms.sizes().Address
+    | ISize | USize -> Platforms.sizes().Address
 
 let isSigned t =
     match t with
-    | I8 | I16 | I32 | I64 -> true
+    | I8 | I16 | I32 | I64 | ISize -> true
     | U8 | U16 | U32 | U64 | USize -> false
 
 let minValue t = if isSigned t then -(bigint.Pow(2I, bits t - 1)) else 0I

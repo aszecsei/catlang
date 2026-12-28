@@ -1,0 +1,49 @@
+import std.{Random, max, print}
+import std.c
+
+fn sum<T: Add<T, Result = T> + Default>(items: []const T) -> T {
+    var result: T = default()
+    for x in items { result = result + x }
+    result
+}
+
+fn main() {
+    // These convert automatically, on every platform.
+    let (a, b, c1, d, e) = (i8(-1), i16(-2), -3, u8(4), u16(5))
+    let items: [5]isize = [a, b, c1, d, e]
+    print(sum(items[..]))                             //> 3
+    let big: i64 = items[0]
+    print(big + items[1])                             //> -3
+
+    let length: usize = 2
+    print(length as! isize - 5)                       //> -3
+    print(items[2] as usize)                          //> None
+    print(usize.wrap(items[0]) == usize.MAX)          //> true
+    print(isize.wrap(usize.MAX))                      //> -1
+    print(usize.MAX as isize)                         //> None
+    print(size_of<isize>() == size_of<usize>())       //> true
+    print(isize.MIN +% -1 == isize.MAX)               //> true
+    print(f"{f32(items[0])} {isize('A')} {-items[2]}")  //> -1.0 65 3
+    print(f"[{items[0]:4}] [{isize(255):x}]")         //> [  -1] [ff]
+    print(isize(-7) / 2 * 10 + isize(-7) % 2)         //> -31
+    print(isize(-8) >> 1)                             //> -4
+
+    for i in isize(-1)..=1 { print(i) }               //> -1
+    //> 0
+    //> 1
+    print(isize.parse("-12") ?? 0)                    //> -12
+    print(isize.parse("99999999999999999999") == .None)  //> true
+    print(max(isize(-4).abs(), 1))                    //> 4
+
+    var rng = Random.from_seed(1)
+    let n = rng.range(isize(-3)..0)
+    print(n >= -3 && n < 0)                           //> true
+
+    var counter = Atomic<isize>.init(-1)
+    _ = counter.add(-1)
+    print(counter.load())                             //> -2
+
+    let difference: c.ptrdiff_t = items[0]
+    print(difference)                                 //> -1
+    print((&items[1]).offset(difference) == &items[0])  //> true
+}

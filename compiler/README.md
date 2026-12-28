@@ -34,7 +34,7 @@ catc emit-c game --platform switch -o game.c
 
 `check --platform linux` finds mistakes in code that is only for another platform.
 
-The first line of the C code names the libraries to link. `--platform` takes any name, which `is_platform` in `std.platform` compares with. With `--target`, a `usize` and the C types in `std.c` have the sizes of that processor. Without it, addresses have 64 bits, and `c.long` has the size of Windows for `windows`, and that of Linux for every other name. Files, folders, other programs, time, arguments, threads, and the terminal use `runtime/system.c`, which supports only Windows, Linux, and macOS.
+The first line of the C code names the libraries to link. `--platform` takes any name, which `is_platform` in `std.platform` compares with. With `--target`, `usize`, `isize`, and the C types in `std.c` have the sizes of that processor. Without it, addresses have 64 bits, and `c.long` has the size of Windows for `windows`, and that of Linux for every other name. Files, folders, other programs, time, arguments, threads, and the terminal use `runtime/system.c`, which supports only Windows, Linux, and macOS.
 
 A debug build, which is the default, detects memory that is used after it was freed, and memory that is never freed. Its messages name the lines that allocated and freed the memory. `--release` leaves these checks out.
 

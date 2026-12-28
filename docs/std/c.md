@@ -17,7 +17,7 @@ The size of some C types depends on the platform:
 | `c.int`, `c.uint` | `i32`, `u32` |
 | `c.long`, `c.ulong` | `i32` and `u32` on Windows and on platforms with 32-bit addresses, `i64` and `u64` elsewhere |
 | `c.longlong`, `c.ulonglong` | `i64`, `u64` |
-| `c.size_t`, `c.ptrdiff_t` | `usize`, and `i32` on platforms with 32-bit addresses or `i64` elsewhere |
+| `c.size_t`, `c.ptrdiff_t` | `usize`, `isize` |
 | `c.float`, `c.double` | `f32`, `f64` |
 
 These are [aliases](../spec.md#type-aliases), so a `c.int` is an `i32`. `c.char` is always `u8`, although C has a signed `char` on some platforms, because C strings in CatLang contain `u8`.

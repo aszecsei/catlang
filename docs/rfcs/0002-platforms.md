@@ -96,4 +96,3 @@ let HEADER = gba.header("CHASE", "CCHE")
 These are left for later:
 
 - A platform cannot refer to files outside of its package, such as an SDK that everybody has to install separately. An environment variable in `sysroot` could allow this.
-- `isize` is missing on every platform, which matters more when the size of an address changes.
