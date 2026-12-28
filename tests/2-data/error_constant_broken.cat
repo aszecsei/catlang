@@ -1,0 +1,11 @@
+// A mistake in a constant is not reported again where a pattern uses it.
+struct Enemy { health: i32 }
+let BAD = missing_name                    // error: there is no variable `missing_name`
+
+fn check(enemy: Enemy, n: i32) {
+    match enemy { case BAD => {}; default => {} }
+    match n { case BAD => {}; default => {} }
+    match n { case 0..BAD => {}; default => {} }
+}
+
+fn main() { }

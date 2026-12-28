@@ -241,10 +241,8 @@ type Evaluator(source: Source, maxSteps: int64) =
         match results.TryGetValue g.Variable.Id with
         | true, value -> value
         | _ ->
-            // The checker is still looking at the starting value, and needs the result for it.
-            let isUnfinished = g.Start.Type = UnitType && g.Variable.Type <> UnitType
-
-            if isUnfinished || not (inProgress.Add g.Variable.Id) then
+            // The checker needs the value of an unfinished variable to check the starting value itself.
+            if g.IsUnfinished || not (inProgress.Add g.Variable.Id) then
                 let what = if isConstExpression g.Variable then "it" else $"the starting value of `{g.Variable.Name}`"
                 impossible g.Start.Pos $"{what} depends on itself"
 

@@ -119,8 +119,13 @@ fn main() {
     print(match 9 { case min => min + 1 })                                       //> 10
 
     // These places always declare a variable.
-    let (LOW2, y) = (1, 2)
-    print(LOW2 + y)                            //> 3
+    {
+        let (LOW, y) = (1, 2)
+        print(LOW + y)                         //> 3
+        var HIGH = 4
+        HIGH += 1
+        print(HIGH)                            //> 5
+    }
     if let target = target { print(target) } else { print("none") }              //> none
     target = 4
     if let target = target { print(target) }   //> 4

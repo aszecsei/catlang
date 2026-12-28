@@ -606,6 +606,8 @@ type TypedFunction =
 type TypedGlobal =
     { Variable: Variable
       Start: TypedExpr
+      /// Whether the checker is still looking at the starting value. `Start` is then not the real one.
+      IsUnfinished: bool
       /// The part of the program's file that `@section` puts it in.
       Section: string option }
 

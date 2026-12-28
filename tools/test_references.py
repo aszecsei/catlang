@@ -561,7 +561,7 @@ fn main() {
 struct Cat { age: i32 }
 fn main() {
     match 3 { case «LIMIT→TOP» => {}; case 0..«LIMIT→TOP» => {}; default => {} }
-    if let .Some(«LIMIT→TOP» | 7) = maybe() { }
+    if let .Some((«LIMIT→TOP») | 7) = maybe() { }
     if let LIMIT = maybe() { _ = LIMIT }
     match (Cat { age: 1 }) { case Cat { age: «LIMIT→TOP» } => {}; default => {} }
 }

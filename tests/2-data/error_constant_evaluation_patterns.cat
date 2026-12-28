@@ -4,6 +4,8 @@ let CIRCLE: i32 = find(3)
 let DIRECT: i32 = match 3 { case DIRECT => 1; default => 2 }    // error: depends on itself
 let INFERRED = match 3 { case INFERRED => 1; default => 2 }     // error: the type of `INFERRED` depends on itself
 
+let NOTHING: () = { let a: [const { let _ = NOTHING; 1 }]i32 = [0]; () }    // error: the starting value of `NOTHING` depends on itself
+
 fn find(n: i32) -> i32 {
     match n { case CIRCLE => 1; default => 2 }      // error: the starting value of `CIRCLE` depends on itself (line 3)
 }

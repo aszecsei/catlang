@@ -3653,7 +3653,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         let value = this.Infer (emptyScope ()) None constant
 
-        if not (isSimple value.Type || value.Type = NeverType) then
+        if value.Type = NeverType then
+            // The mistake is in the starting value.
+            raise AlreadyReported
+        elif not (isSimple value.Type) then
             fail constant.Pos $"`{text}` is a constant of the type {typeName value.Type}, and only a number, a string, a character, or a bool can be a pattern{hint}"
         elif not (isSimple t && convertsTo value.Type t) then
             let hint = match t with PointerTo _ when hint = "" -> ". Add `*` before the value to look behind it" | _ -> hint
@@ -3751,16 +3754,16 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         /// The value of a pattern that is a literal or a constant, or of an end of a range.
         let single (p: Pattern) =
-            let constant kind hint = Some(this.PatternConstant subject.Type { Kind = kind; Pos = p.Pos } hint)
+            let constant kind pos hint = Some(this.PatternConstant subject.Type { Kind = kind; Pos = pos } hint)
 
             match p.Kind with
             | LiteralPattern e -> Some(literal e)
-            | ConstantPattern name -> constant (Name name.Text) ". Use another name to declare a variable"
+            | ConstantPattern name -> constant (Name name.Text) name.Pos ". Use another name to declare a variable"
             // `raylib.KEY_UP`
-            | PathPattern([ name ], None) when globals.ContainsKey name.Text -> constant (Name name.Text) ""
+            | PathPattern([ name ], None) when globals.ContainsKey name.Text -> constant (Name name.Text) name.Pos ""
             // `u8.MAX`
             | PathPattern([ owner; name ], None) when (numberConstant owner.Text name.Text).IsSome || (symbols.IsCursor name.Text && (numberType owner.Text).IsSome) ->
-                constant (Access({ Kind = Name owner.Text; Pos = owner.Pos }, name)) ""
+                constant (Access({ Kind = Name owner.Text; Pos = owner.Pos }, name)) owner.Pos ""
             | _ -> None
 
         let compare op value = typed (Compare(op, subject, value)) BoolType pos
@@ -3793,7 +3796,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match single pattern with
             | Some value ->
                 let constructor = this.PatternValue value
-                (match constructor with Coverage.Numbers(n, _) when value.Type <> CharType -> this.CheckHolds subject pos n | _ -> ())
+                (match constructor with Coverage.Numbers(n, _) when value.Type <> CharType -> this.CheckHolds subject value.Pos n | _ -> ())
                 Some(compare Equal value), [], Coverage.Built(constructor, [])
             | None ->
 
@@ -5808,6 +5811,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       CanChange = g.IsVar
                       IsGlobal = true }
                   Start = start
+                  IsUnfinished = false
                   Section = annotatedSections.TryFind g.Name }
 
             let divide (whole: TypedGlobal) =
@@ -5830,9 +5834,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         | None -> raise AlreadyReported
                     | None, Some t ->
                         let t = this.Resolve t
-                        let unfinished = divide (make t (unitAt g.Start.Pos))
+                        let unfinished = divide { make t (unitAt g.Start.Pos) with IsUnfinished = true }
                         g.Result <- Some unfinished
-                        { unfinished with Start = this.Outside(fun () -> this.ExpectStart (emptyScope ()) t g.Start) }
+                        let start = this.Outside(fun () -> this.ExpectStart (emptyScope ()) t g.Start)
+                        { unfinished with Start = start; IsUnfinished = false }
                     | None, None ->
                         let start = this.Outside(fun () -> this.InferStart (emptyScope ()) None g.Start)
                         divide (make start.Type start)
@@ -5900,7 +5905,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                     let v = { Id = newId (); Name = constExpression; Type = start.Type; CanChange = false; IsGlobal = true }
                     // A mistake in the value is reported at the `const`.
-                    let g = { Variable = v; Start = { start with Pos = pos }; Section = None }
+                    let g = { Variable = v; Start = { start with Pos = pos }; IsUnfinished = false; Section = None }
                     constants[operand].Add((key, g))
                     constantsById.Add(v.Id, (operand, g))
                     g
