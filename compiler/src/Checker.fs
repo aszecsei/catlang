@@ -1493,6 +1493,25 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         mentions t
 
+    /// The member type that hides a type parameter, if the parameter appears nowhere else in these types. A type such as
+    /// i32 can be `M.Out` for many `M`, so it does not tell what `M` is.
+    member private this.HiddenIn (types: Type list) id : Type option =
+        let ids = set [ id ]
+        let found = Dictionary()
+        for t in types do learn ids found t t
+
+        let rec find t =
+            match t with
+            | MemberOf _ when this.Mentions ids t -> Some t
+            | TupleOf types | JoinOf types -> List.tryPick find types
+            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> find t
+            | NamedStruct id | NamedEnum id -> List.tryPick find id.Args
+            | DynOf(bound, _) -> bound.Interface.Args @ List.map snd bound.Members |> List.tryPick find
+            | CFunction(parameters, result) -> List.tryPick find (parameters @ [ result ])
+            | _ -> None
+
+        if found.ContainsKey id then None else List.tryPick find types
+
     /// The interface with its arguments that an implementation is for.
     member private this.BoundOf(implementation: Implementation) =
         match implementation.Bound with
@@ -2200,12 +2219,27 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | _ -> ()
 
         for p in parameters do
-            if not (this.Mentions (set [ idOf p ]) target) && not (bound.Interface.Args |> List.exists (this.Mentions(set [ idOf p ]))) then
+            let hidden = this.HiddenIn (target :: bound.Interface.Args) (idOf p)
+
+            // A block is found by its type first, so the arguments of the interface cannot help with the type.
+            match this.HiddenIn [ target ] (idOf p) with
+            | Some inner ->
+                let place = if hidden.IsNone then $"in {typeName target}, " else ""
+                fail pos $"{place}`{typeName p}` appears only in the member type `{typeName inner}`, so a use could not tell what it is"
+            | None -> ()
+
+            let isGiven = target :: bound.Interface.Args |> List.exists (this.Mentions(set [ idOf p ]))
+
+            if hidden.IsSome || not isGiven then
                 let found = Dictionary()
                 learn ids found target target
                 this.LearnFromRequirements Map.empty ids found
 
                 if not (found.ContainsKey(idOf p)) then
+                    match hidden with
+                    | Some inner -> fail pos $"`{typeName p}` appears only in the member type `{typeName inner}`, so a use could not tell what it is"
+                    | None -> ()
+
                     fail pos $"`{typeName p}` does not appear in {typeName target} or `{boundName bound}`, so a use could not tell what it is"
 
         let isGiven =
@@ -5691,6 +5725,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         this.LearnFromRequirements Map.empty ids found
 
         for p, id in List.zip block.TypeParams (List.map idOf parameters) do
+            match this.HiddenIn [ target ] id with
+            | Some inner -> fail p.Name.Pos $"`{p.Name.Text}` appears only in the member type `{typeName inner}`, so a call could not tell what it is"
+            | None -> ()
+
             if not (found.ContainsKey id) then
                 fail p.Name.Pos $"`{p.Name.Text}` does not appear in {typeName target}, so a call could not tell what it is"
 

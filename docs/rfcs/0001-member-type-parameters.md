@@ -198,7 +198,7 @@ This is how type parameters and member types already behave, so the consequences
 | Overloads `f(x: S.Of<A>)` and `f(x: S.Of<B>)` | both can be declared. If a call fits both equally well, the call is a compile error, as every tie is |
 | `implement<S: Storage, T> X for S.Of<T>` | a compile error, see below |
 
-An `implement` block for `S.Of<T>` could never be used. From a value of type `List<i32>`, the compiler cannot find out which `S` was meant, because many types can have it as their `Of<i32>`. The existing rule for blocks covers this case: every type parameter of a block must follow from the type or from the arguments of the interface. Today, `catc` applies this rule to `implement<A> X for i32`, but accepts `implement<M: Make> X for M.Out`, which is then never found. A parameter that occurs only inside a member type has to count as missing in both cases:
+An `implement` block for `S.Of<T>` could never be used. From a value of type `List<i32>`, the compiler cannot find out which `S` was meant, because many types can have it as their `Of<i32>`. The existing rule for blocks covers this case: every type parameter of a block must follow from the type or from the arguments of the interface. A parameter that occurs only inside a member type counts as missing, as it does today in `implement<M: Make> X for M.Out`:
 
 ```text
 error: `S` appears only in the member type `S.Of<T>`, so a use could not tell what it is
@@ -299,7 +299,7 @@ Allowing it would need `maybe_owned` in the declaration of a member type, becaus
 | [Type joins](../spec.md#type-joins) | a join implements the interface only if the member type is the same for all of its types, for all arguments |
 | `via` | uses the member type of the embedded field |
 
-Existing programs keep their meaning, with one exception: the blocks for a member type that can never be used, which become errors. The declaration `type Of<T>` is a syntax error today, and the use `S.Of<i32>` is refused as a type that the compiler does not support yet.
+Existing programs keep their meaning. The declaration `type Of<T>` is a syntax error today, and the use `S.Of<i32>` is refused as a type that the compiler does not support yet.
 
 ### In the compiler
 
