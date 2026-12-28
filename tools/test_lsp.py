@@ -17,7 +17,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from lsp_client import CATC, ROOT, Client
+from lsp_client import CATC, CATC_WITH_PURR, ROOT, Client
 
 MAIN = '''import shapes.{Shape, area_of}
 import std.{List}
@@ -396,7 +396,7 @@ def test_removed_names(paths, part, parts, limit):
 
     Several of these can run at the same time, and each one tries its part of the names.
     """
-    client = Client(ROOT)
+    client = Client(ROOT, compiler=CATC_WITH_PURR)
     places = []
     for path in paths:
         text = path.read_text(encoding="utf-8")
@@ -430,7 +430,7 @@ def test_removed_names(paths, part, parts, limit):
         except (EOFError, RuntimeError, BrokenPipeError, OSError) as error:
             found.append((where, str(error)[-1500:], "an answer"))
             if client.process.poll() is not None:
-                client = Client(ROOT)
+                client = Client(ROOT, compiler=CATC_WITH_PURR)
     code, log = client.stop()
     found.append(("the end", (code, log[-1500:]), (0, "")))
     return found, len(places), total
@@ -471,7 +471,7 @@ def test_same_mistakes(programs):
 
 def test_typing(paths, seed):
     """Leaves out a part of each file, in several ways. The server must answer every time."""
-    client = Client(ROOT)
+    client = Client(ROOT, compiler=CATC_WITH_PURR)
     chance = random.Random(seed)
     found = []
     for path in paths:
@@ -495,7 +495,7 @@ def test_typing(paths, seed):
             except (EOFError, RuntimeError, BrokenPipeError, OSError) as error:
                 found.append((f"{path.relative_to(ROOT).as_posix()} changed in way {way} at {first}", str(error)[-1500:], "an answer"))
                 if client.process.poll() is not None:
-                    client = Client(ROOT)
+                    client = Client(ROOT, compiler=CATC_WITH_PURR)
                     client.open(path)
         client.close(path)
     code, log = client.stop()
@@ -514,9 +514,7 @@ def main():
         programs = [p for p in tests if not folders & set(p.parents)] + sorted(folders)
         # The server gets no options here.
         programs = [p for p in programs if "// options:" not in (p / "main.cat" if p in folders else p).read_text(encoding="utf-8")]
-        others = [p for folder in ("examples", "std", "math") for p in sorted((ROOT / folder).rglob("*.cat"))
-                  # This is a package, which needs `purr`. The compiler here has none.
-                  if ROOT / "examples/gba" not in p.parents]
+        others = [p for folder in ("examples", "std", "math") for p in sorted((ROOT / folder).rglob("*.cat"))]
         workers = max(2, min(8, (os.cpu_count() or 4) // 2))
         logs = []
         with ThreadPoolExecutor(workers) as pool:

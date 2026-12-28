@@ -768,10 +768,17 @@ def test_versions(folder):
         check("four at once", list(pool.map(lambda i: purr(folder / f"game{i}", "check", **again)[0], range(4))), [0] * 4)
 
 
+def test_examples(_):
+    """The examples of the project have no mistakes, and their recorded versions are current."""
+    for manifest in sorted((ROOT / "examples").rglob("catlang.toml")):
+        check(f"the example {manifest.parent.name}", purr(manifest.parent, "check", "--locked"), (0, "", ""))
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="purr-", ignore_cleanup_errors=True) as temporary:
-        parts = [test_new, test_command_line, test_program, test_tests, test_manifests, test_git, test_versions, test_c_libraries, test_platforms, test_editor]
+        parts = [test_new, test_command_line, test_program, test_tests, test_manifests, test_git, test_versions, test_c_libraries, test_platforms,
+                 test_editor, test_examples]
         folders = [Path(temporary).resolve() / part.__name__ for part in parts]
         for folder in folders:
             folder.mkdir()

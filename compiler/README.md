@@ -5,13 +5,13 @@
 `tools/dev.py` is the one command for that. It always builds the compiler first, so it never uses an old one:
 
 ```text
-python tools/dev.py test                 runs every suite at the same time, in about a minute
-python tools/dev.py test loops           runs the test programs with "loops" in their path
-python tools/dev.py test --all           also runs the long versions of the suites, which take over 20 minutes
-python tools/dev.py run examples/snake   runs a program
-python tools/dev.py catc emit-c game     does the same for every other command of `catc`
-python tools/dev.py purr test            runs `purr` for the package around the current folder
-python tools/dev.py code my-game         opens VS Code with the extension from this repository
+python tools/dev.py test                     runs every suite at the same time, in about a minute
+python tools/dev.py test loops               runs the test programs with "loops" in their path
+python tools/dev.py test --all               also runs the long versions of the suites, which take over 20 minutes
+python tools/dev.py run examples/snake/src   runs a program
+python tools/dev.py catc emit-c game         does the same for every other command of `catc`
+python tools/dev.py purr test                runs `purr` for the package around the current folder
+python tools/dev.py code my-game             opens VS Code with the extension from this repository
 ```
 
 The installed `catc` is a separate copy, so a change that is not finished does not break your games. `python tools/install.py` replaces it.

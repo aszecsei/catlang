@@ -141,16 +141,23 @@ Open the folder in VS Code. The extension shows mistakes while you type, and off
 
 ## Larger examples
 
-The folder [`examples`](https://github.com/aszecsei/catlang/tree/main/examples) of the repository contains complete games. `snake`, `paint`, and `prompt` run in a terminal:
+The folder [`examples`](https://github.com/aszecsei/catlang/tree/main/examples) of the repository contains complete programs, each of which is a package. `snake`, `paint`, and `prompt` run in a terminal:
 
 ```text
-catc run examples/snake
+cd examples/snake
+purr run
 ```
 
-`mouse_hunt` and `wave_survival` open a window, and need [raylib](https://www.raylib.com). `-L` names the folder with its library files:
+`mouse_hunt` and `wave_survival` open a window, and need [raylib](https://www.raylib.com). They share the package `examples/raylib`, which declares its functions.
+
+On Windows, `purr` compiles raylib as a part of the game. Its C code is a submodule of the repository, which this downloads:
 
 ```text
-catc run examples/mouse_hunt -L path/to/raylib/lib
+git submodule update --init
+cd examples/mouse_hunt
+purr run
 ```
+
+On Linux and macOS, install raylib first, so that the linker finds it. Then `purr run` is enough.
 
 The [Tour of the Language](tour.md) goes through the features that these programs use.

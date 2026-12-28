@@ -1,0 +1,2 @@
+name = "wave_survival"
+dependencies = [{ path = "../raylib" }]

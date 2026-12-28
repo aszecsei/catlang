@@ -104,7 +104,7 @@ catc run my-game --lib physics=../physics -L path/to/raylib/lib
 
 In VS Code, open the folder of your game. The extension shows mistakes while you type, and offers completion, find references, and rename. It finds the libraries of a package on its own. Without a manifest, put options such as `--lib` in the setting `catlang.arguments`.
 
-`examples/snake`, `examples/paint`, and `examples/prompt` run in a terminal, and need no other library. `examples/mouse_hunt` and `examples/wave_survival` need [raylib](https://www.raylib.com). `examples/gba/chase` is a package, which `purr build` turns into a ROM for the Game Boy Advance.
+The programs in `examples` are packages, so `purr run` starts the one in the current folder. `snake`, `paint`, and `prompt` run in a terminal, and need no other library. `mouse_hunt` and `wave_survival` need [raylib](https://www.raylib.com), as [Getting Started](docs/getting-started.md#larger-examples) describes. `gba/chase` is a game for the Game Boy Advance: `purr build` turns it into a ROM, and `purr run` needs the emulator mGBA.
 
 ## Documents
 

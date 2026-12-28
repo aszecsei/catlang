@@ -1,0 +1,9 @@
+name = "raylib"
+
+[c.raylib.windows]
+sources = [
+    "raylib/src/rcore.c", "raylib/src/rshapes.c", "raylib/src/rtextures.c", "raylib/src/rtext.c",
+    "raylib/src/rmodels.c", "raylib/src/raudio.c", "raylib/src/utils.c", "raylib/src/rglfw.c",
+]
+include = ["raylib/src", "raylib/src/external/glfw/include"]
+defines = { PLATFORM_DESKTOP = "1", GRAPHICS_API_OPENGL_33 = "1" }

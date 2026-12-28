@@ -1,0 +1,7 @@
+cat 400 300
+mouse 100 80
+mouse 700 90
+mouse 120 500
+mouse 680 520
+mouse 400 60
+mouse 60 300

@@ -1,6 +1,6 @@
 # Terminal
 
-The module `std.terminal` is for programs that react to single keys and draw on the whole screen of a terminal, such as a menu, an editor, or a game without a window. The programs [`snake`](https://github.com/aszecsei/catlang/blob/main/examples/snake/main.cat), [`paint`](https://github.com/aszecsei/catlang/blob/main/examples/paint/main.cat), and [`prompt`](https://github.com/aszecsei/catlang/blob/main/examples/prompt/main.cat) use it.
+The module `std.terminal` is for programs that react to single keys and draw on the whole screen of a terminal, such as a menu, an editor, or a game without a window. The programs [`snake`](https://github.com/aszecsei/catlang/blob/main/examples/snake/src/main.cat), [`paint`](https://github.com/aszecsei/catlang/blob/main/examples/paint/src/main.cat), and [`prompt`](https://github.com/aszecsei/catlang/blob/main/examples/prompt/src/main.cat) use it.
 
 ## Opening the terminal
 
