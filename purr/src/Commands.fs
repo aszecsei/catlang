@@ -86,14 +86,14 @@ fn main() {{
 let check (options: Compiler.Options) =
     let build = load options.IsLocked
     let target = forProgram build options.Platform
-    if Compiler.check build target (isProgram build target) then 0 else 1
+    if Compiler.check build target (forTests build options.Platform) (isProgram build target) then 0 else 1
 
 let build (options: Compiler.Options) =
     let build = load options.IsLocked
     let target = forProgram build options.Platform
 
     if not (isProgram build target) then
-        if Compiler.check build target false then
+        if Compiler.check build target (forTests build options.Platform) false then
             printfn $"checked {build.Main.Manifest.Name}, which is a library, so there is no program to build"
             0
         else 1

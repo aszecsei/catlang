@@ -27,7 +27,8 @@ options for run, build, and test:
 
 options for run, build, check, and test:
   --platform <name> the platform to build for, which a package describes. Without it, it is the one that `platform` in the
-                    manifest names, or this computer. Without it, tests always run on this computer
+                    manifest names, or this computer. Without it, tests always run on this computer, and
+                    `check` checks the folder with the tests for it
 
 option for run, build, check, test, and tree:
   --locked          stop if catlang.lock would have to change

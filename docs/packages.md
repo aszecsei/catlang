@@ -340,7 +340,9 @@ linux = ["mgba-qt", "{program}"]
 
 A name such as `mgba-qt` is looked up in the folders that the system searches for programs. The installer of mGBA for Windows does not add its folder to them, so the command contains the full path. A path that is not a full one is relative to the manifest.
 
-`purr check` checks the code and the tests for the chosen platform. `purr test` runs the tests on this computer, unless it has the option `--platform`. A platform without an operating system cannot run tests.
+`purr test` runs the tests on this computer, unless it has the option `--platform`. A platform without an operating system cannot run tests.
+
+`purr check` and the editor check the package for the chosen platform, and the `tests` folder for the platform on which `purr test` runs it. The tests import the package, so a package with a `tests` folder must also have no mistakes on this computer. Tests in the source folder are a part of the package, and are checked together with it.
 
 ## Tests
 
