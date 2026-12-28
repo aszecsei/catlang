@@ -424,23 +424,22 @@ type private Server(options: Checker.Options, platform: Platform, libraries: Mod
     // --- Packages ---
 
     let packages = Packages.Finder()
-    /// What a program of a package can import, and the package.
-    let ofPackages = Dictionary<Modules.Target, Modules.Libraries * Packages.Package>()
+    /// What a program of a package can import, its platform, and the package.
+    let ofPackages = Dictionary<Modules.Target, Modules.Libraries * Platform * Packages.Package>()
     /// The programs of the files that a package uses from other places, such as downloads.
     let users = Dictionary<string, Modules.Target>(comparer)
 
-    let librariesOf target = match ofPackages.TryGetValue target with | true, (found, _) -> found | _ -> libraries
+    let librariesOf target = match ofPackages.TryGetValue target with | true, (found, _, _) -> found | _ -> libraries
 
     /// The platform of a program, which the manifest of its package can choose.
-    let platformOf target =
-        match ofPackages.TryGetValue target with
-        | true, (_, { Packages.Package.Platform = Some found }) -> found
-        | _ -> platform
+    let platformOf target = match ofPackages.TryGetValue target with | true, (_, found, _) -> found | _ -> platform
 
     /// Whether a file is in a folder or in one below it.
     let isInside (folder: string) (path: string) = (keyOf path).StartsWith(keyOf folder + string Path.DirectorySeparatorChar)
 
-    /// The program for a file of a package. For its tests, the package is a library, and a library is only checked with them.
+    /// The program for a file of a package. For its tests, the package is a library, and a library is checked together with
+    /// them. The tests do not run on the platform that the manifest names, so a library with one also needs a check without
+    /// the `tests` folder.
     let targetInPackage (path: string) =
         match users.TryGetValue path with
         | true, target when not (folders |> List.exists (fun folder -> isInside folder path)) -> Some target
@@ -448,13 +447,20 @@ type private Server(options: Checker.Options, platform: Platform, libraries: Mod
 
         match packages.Find path with
         | Packages.Package p ->
-            let choose target found =
-                ofPackages[target] <- (found, p)
+            let choose target found platform =
+                ofPackages[target] <- (found, platform, p)
                 Some target
 
-            if isInside p.Source path && sources p.Source |> List.exists hasMain then choose (Modules.ProgramAt p.Source) p.ForProgram
-            elif isInside p.Source path || isInside p.Tests path then choose (Modules.TestsAt(p.Tests, Some p.Id)) p.ForTests
-            else None
+            let isSource = isInside p.Source path
+
+            match p.Platform with
+            | own when isSource && sources p.Source |> List.exists hasMain ->
+                choose (Modules.ProgramAt p.Source) p.ForProgram (defaultArg own platform)
+            | Some own when isSource ->
+                // `purr` uses this folder too. It is empty, or does not exist.
+                choose (Modules.TestsAt(Path.Combine(p.Folder, "build", "no_tests"), Some p.Id)) p.ForTests own
+            | _ when isSource || isInside p.Tests path -> choose (Modules.TestsAt(p.Tests, Some p.Id)) p.ForTests platform
+            | _ -> None
         | _ -> None
 
     /// The program or the library that a file belongs to. A folder with one `main` is a program of all the modules in it, and
@@ -605,7 +611,7 @@ type private Server(options: Checker.Options, platform: Platform, libraries: Mod
                     programs[target] <- known
 
                     match ofPackages.TryGetValue target with
-                    | true, (_, package) ->
+                    | true, (_, _, package) ->
                         for file in known.Analysis.Files do
                             let path = Path.GetFullPath file.Path
                             if not (isInside package.Folder path || isInside AppContext.BaseDirectory path) then users[path] <- target
@@ -900,8 +906,11 @@ type private Server(options: Checker.Options, platform: Platform, libraries: Mod
         analyze recorder options platform target (librariesOf target) readFile
 
     let folderOf target =
+        match ofPackages.TryGetValue target with
+        | true, (_, _, package) -> package.Folder
+        | _ ->
+
         match target with
-        | _ when ofPackages.ContainsKey target -> (snd ofPackages[target]).Folder
         | Modules.LibraryAt folder -> folder
         | Modules.ProgramAt path | Modules.TestsAt(path, _) -> if Directory.Exists path then path else Path.GetDirectoryName path
 

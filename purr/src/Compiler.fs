@@ -141,18 +141,21 @@ let describe (build: Build) =
     root.Add("files", files)
     root.ToJsonString()
 
-/// The arguments for the tests of a package. For them, the package is a library.
-let private tests (build: Build) target =
+/// The arguments for the tests in a folder, and for those in the source folder of a package. For them, the package is a library.
+let private testsIn (tests: string option) (build: Build) target =
     let libraries = Path.Combine(buildFolder build target, "test_libraries.json")
 
     let folder =
-        build.Main.Manifest.Tests |> Option.defaultWith (fun () ->
+        tests |> Option.defaultWith (fun () ->
             let empty = Path.Combine(buildFolder build target, "no_tests")
             Directory.CreateDirectory empty |> ignore
             empty)
 
     writeLibraries libraries build folder build.TestImports (packagesForTests build)
     [ folder; "--tests-of"; build.Main.Id; "--libraries"; libraries ] @ Targets.options target
+
+/// The arguments for all tests of a package.
+let private tests (build: Build) target = testsIn build.Main.Manifest.Tests build target
 
 /// Builds a program, and gives its path. `catc` first writes it in C, which says what C libraries it needs. This way, only
 /// those have to be compiled.
@@ -190,8 +193,13 @@ let buildProgram (build: Build) target options =
 let buildTests (build: Build) target options =
     buildAs $"{build.Main.Manifest.Name}.tests" build target options (tests build target) (build.Others @ build.TestOthers)
 
-/// Checks a package and its tests. If the package is a program, its function `main` needs a check of its own.
+/// Checks a package for its platform, and its `tests` folder for the platform on which the tests run. If the package is a
+/// program, its function `main` needs a check of its own.
 /// The messages of the tests come first, because they also know the packages that only the tests can import.
-let check (build: Build) target isProgram =
-    catc [ "check" :: tests build target
+let check (build: Build) (target: Target) (testTarget: Target) isProgram =
+    catc [ if testTarget.Platform = target.Platform then
+               "check" :: tests build target
+           else
+               if build.Main.Manifest.Tests.IsSome then "check" :: tests build testTarget
+               "check" :: testsIn None build target
            if isProgram then "check" :: program build target ]

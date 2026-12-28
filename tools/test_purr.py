@@ -445,10 +445,26 @@ def test_platforms(folder):
     manifest('platform = "toy"\n' + toy + 'base = "linux"\nsystem = false\n')
     write(game, {"src/place.linux.cat": 'let NAME = 3\n'})
     if this != "linux":
-        fails("a file for the base", game, "place.cat:4:34: error: expected i32, but this is string", "check")
+        fails("a file for the base", game, "place.cat:4:34: error: expected i32, but this is string", "check", "--platform", "toy")
     write(game, {"src/place.toy.cat": 'let NAME = "toy"\n'})
-    check("a file for the platform", purr(game, "check"), (0, "", ""))
+    check("a file for the platform", purr(game, "check", "--platform", "toy"), (0, "", ""))
     (game / "src/place.linux.cat").unlink()
+    # `check` uses the platform of `test` for the `tests` folder, and the one of the manifest for the package.
+    library = folder / "library"
+    answer = lambda name: ('import library\nimport std.platform.{is_platform}\nimport std.testing.{equal}\n'
+                           f'@only(if: is_platform("{name}"))\nfn answer() -> i32 {{ 42 }}\n@test\nfn doubles() {{ equal(library.double(21), answer()) }}\n')
+    manifest('platform = "toy"\n' + toy + "system = false\n", "library")
+    write(library, {"src/index.cat": "fn double(n: i32) -> i32 { n * 2 }\n", "src/own.toy.cat": "fn one() -> i32 { 1 }\n", "tests/numbers.cat": answer(this)})
+    check("a test for this computer", [purr(library, command)[0] for command in ("check", "test", "build")], [0, 0, 0])
+    fails("the same test for the other platform", library, "there is no `answer` here", "check", "--platform", "toy")
+    write(library, {"tests/numbers.cat": answer("toy")})
+    for command in ("check", "test"):
+        fails(f"a test for the other platform, with {command}", library, "there is no `answer` here", command)
+    write(library, {"tests/numbers.cat": answer(this), "src/own.toy.cat": "fn one() -> i32 { true }\n"})
+    fails("a mistake for the platform of a library", library, "own.toy.cat:1:19: error: expected i32", "check")
+    check("the tests do not contain it", purr(library, "test")[0], 0)
+    shutil.rmtree(library / "tests")
+    fails("the same mistake without tests", library, "own.toy.cat:1:19: error: expected i32", "check")
     check("tests are for this computer", purr(game, "test")[:2], (0, "ok      tests.place.is_here\n\n1 test passed\n"))
     fails("tests on the platform", game, "the platform `toy` has no operating system, and tests need one to start", "test", "--platform", "toy")
     check("this computer instead", purr(game, "run", "--platform", this), (0, "here\n", ""))
@@ -699,6 +715,22 @@ def test_editor(folder):
     client.change(path, 'import std.{read_file}\nfn main() {\n    if let .Ok(_) = read_file("levels.txt") {}\n}\n')
     check("a function that needs an operating system", [(d["message"], d["range"]["start"]) for d in client.mistakes(path)],
           [("`read_file` needs an operating system, and the platform `toy` has none", {"line": 2, "character": 20})])
+
+    # A library is checked for its platform, and its tests for this computer.
+    write(folder, {"work/parts/catlang.toml": 'name = "parts"\nplatform = "toy"\n[platforms.toy]\ntarget = "thumbv4t-none-eabi"\nsystem = false\n',
+                   "work/parts/src/index.cat": "import own\nfn double(n: i32) -> i32 { n * 2 }\n",
+                   "work/parts/src/own.toy.cat": "fn bits() -> i32 { 32 }\n", "work/parts/src/own.cat": "fn bits() -> i32 { 64 }\n",
+                   "work/parts/tests/a.cat": 'import parts\nimport std.platform.{is_platform}\nimport std.testing.{equal}\n@only(if: !is_platform("toy"))\nfn answer() -> i32 { 42 }\n'
+                                             "@test\nfn doubles() { equal(parts.double(21), answer()) }\n"})
+    source, own, tests = (work / "parts" / name for name in ("src/index.cat", "src/own.toy.cat", "tests/a.cat"))
+    for path in (source, own, tests):
+        client.open(path)
+    for path in (source, own, tests):
+        check(f"no mistakes for the platform of {path.name}", client.mistakes(path), [])
+    client.change(own, "fn bits() -> i32 { true }\n")
+    check("a mistake for the platform of a library", len(client.mistakes(own)), 1)
+    found = client.about("references", source, (1, 3))
+    check("references in tests for this computer", sorted({use["uri"].rsplit("/", 1)[1] for use in found}), ["a.cat", "index.cat"])
     client.stop()
 
 
