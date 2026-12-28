@@ -241,6 +241,7 @@ type VariantLayout =
 type Layouts(load: int -> unit, substitute: Map<int, Type> -> Type -> Type) =
     let structs = Dictionary<int, int list * FieldLayout list>()
     let enums = Dictionary<int, int list * VariantLayout list>()
+    let numbers = Dictionary<int, IntType * bigint list>()
     let structCopies = Dictionary<TypeId, FieldLayout list>()
     let enumCopies = Dictionary<TypeId, VariantLayout list>()
 
@@ -278,6 +279,20 @@ type Layouts(load: int -> unit, substitute: Map<int, Type> -> Type -> Type) =
     member _.SetEnum(id, parameters, variants) = enums[id] <- (parameters, variants)
     member _.Struct(t: TypeId) : FieldLayout list = find structs structCopies replaceFields t
     member _.Enum(t: TypeId) : VariantLayout list = find enums enumCopies replaceVariants t
+    member _.SetNumbers(id, numberType: IntType, values: bigint list) = numbers[id] <- (numberType, values)
+
+    /// The type of the numbers that an enum declares, and the number of each variant.
+    member this.Numbers(t: Type) : (IntType * bigint list) option =
+        match t with
+        | Const t -> this.Numbers t
+        | NamedEnum id ->
+            // This finds the contents of the enum, if they are not known yet.
+            this.Enum id |> ignore
+
+            match numbers.TryGetValue id.Id with
+            | true, found -> Some found
+            | _ -> None
+        | _ -> None
 
 /// The size and the alignment of a type. The generated C checks that Clang agrees.
 let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
@@ -339,7 +354,10 @@ let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
         match layouts.Alignments.TryGetValue id.Id with
         | true, wanted when wanted > alignment -> roundUp size wanted, wanted
         | _ -> size, alignment
-    | NamedEnum id -> layouts.Enum id |> List.map (fun v -> v.Fields |> List.map _.Type) |> tagged
+    | NamedEnum id ->
+        match layouts.Numbers t with
+        | Some(number, _) -> sizeAndAlignment layouts (IntegerType number)
+        | None -> layouts.Enum id |> List.map (fun v -> v.Fields |> List.map _.Type) |> tagged
     | JoinOf types -> types |> List.map List.singleton |> tagged
     | ArrayOf(t, length) ->
         match sizeAndAlignment layouts t with
@@ -395,7 +413,8 @@ and TypedKind =
     /// A part of the contents of a variant. The value must hold that variant.
     | Contents of TypedExpr * variant: int * index: int
     | HoldsVariant of TypedExpr * int
-    /// The number of the variant that an enum holds, or of the type that a join holds, as an `i32`.
+    /// The number of the variant that an enum holds, or of the type that a join holds. If the enum declares numbers, it is
+    /// the declared one.
     | VariantNumber of TypedExpr
     /// Converts a value to a join that includes its type, or all of its types.
     | IntoJoin of TypedExpr
@@ -442,7 +461,7 @@ and TypedKind =
     | ShortCircuit of isAnd: bool * TypedExpr * TypedExpr
     /// A conversion that cannot fail. It can round a number to a floating-point type.
     | Convert of TypedExpr
-    /// Whether a number has a value in another numeric type.
+    /// Whether a number has a value in another numeric type, or belongs to a variant of an enum with numbers.
     | Fits of TypedExpr * Type
     /// A cast of an address: from a pointer or a `usize`, to a pointer or a `usize`. Either pointer can be a C function pointer.
     | CastAddress of TypedExpr
@@ -456,7 +475,7 @@ and TypedKind =
     | AlignmentOf of Type
     /// `T.wrap(x)`
     | Wrap of TypedExpr
-    /// `x as! T`. It stops the program if the value does not fit, unless the code is unchecked.
+    /// `x as! T`, where `T` can also be an enum with numbers. It stops the program if the value does not fit, unless the code is unchecked.
     | CheckedCast of TypedExpr * isChecked: bool
     /// The function can belong to an interface. `Instances` then replaces the call by one of the implementation.
     | CallFunction of int * typeArgs: Type list * TypedExpr list

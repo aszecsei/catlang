@@ -1,0 +1,13 @@
+enum Plain { A, B }
+enum Mode: u16 { Tiles, Bitmap }
+
+fn main() {
+    let mode = Mode.Tiles
+    _ = u16(Plain.A)                     // error: Plain has no numbers. Declare them with a type, as in `enum Plain: u8`
+    _ = u8(mode)                         // error: u16 might not fit in u8
+    _ = 1 as Plain                       // error: i32 cannot be cast to Plain
+    _ = Plain.A as u8                    // error: Plain cannot be cast to u8
+    let n: u16 = mode                    // error: expected u16, but this is Mode
+    let other: Mode = 1                  // error: expected Mode, but this is i32
+    _ = mode + 1                         // error: `+` does not apply to Mode
+}

@@ -86,8 +86,8 @@ struct = 'owned'? 'struct' NAME type-params? fields
 fields = '{' NL* (field (comma-or-nl field)* comma-or-nl?)? '}'
 field = 'private'? 'embed'? NAME ':' type ('=' expr)?
 
-enum = 'enum' NAME type-params? '{' NL* (variant (comma-or-nl variant)* comma-or-nl?)? '}'
-variant = NAME (fields / '(' type (',' type)* ','? ')')?
+enum = 'enum' NAME type-params? (':' type)? '{' NL* (variant (comma-or-nl variant)* comma-or-nl?)? '}'
+variant = NAME (fields / '(' type (',' type)* ','? ')')? ('=' expr)?
 
 type-alias = 'type' NAME type-params? '=' type
 

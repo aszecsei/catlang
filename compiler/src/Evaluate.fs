@@ -401,7 +401,10 @@ type Evaluator(source: Source, maxSteps: int64) =
             | _ -> UnitResult
         | VariantNumber value ->
             match (this.Contents value).Value with
-            | VariantResult(i, _) -> IntegerResult(bigint i)
+            | VariantResult(i, _) ->
+                match source.Layouts.Numbers value.Type with
+                | Some(_, numbers) -> IntegerResult numbers[i]
+                | None -> IntegerResult(bigint i)
             | NotSet when leaving.IsStaying -> impossible e.Pos "it reads memory that has no defined value"
             | _ -> UnitResult
         | BuildDyn(pointer, table) ->
@@ -517,6 +520,7 @@ type Evaluator(source: Source, maxSteps: int64) =
                 match value, target with
                 | IntegerResult n, IntegerType t -> BoolResult(n >= minValue t && n <= maxValue t)
                 | IntegerResult n, CharType -> BoolResult(isCharacter n)
+                | IntegerResult n, NamedEnum _ -> BoolResult(source.Layouts.Numbers target |> Option.exists (snd >> List.contains n))
                 | CharResult c, IntegerType t -> BoolResult(bigint c <= maxValue t)
                 | FloatResult n, IntegerType t ->
                     BoolResult(System.Double.IsFinite n && bigint (truncate n) >= minValue t && bigint (truncate n) <= maxValue t)
@@ -543,6 +547,10 @@ type Evaluator(source: Source, maxSteps: int64) =
                 | IntegerResult n, CharType ->
                     if not (isCharacter n) then impossible e.Pos "a value is not a valid character"
                     CharResult(int n)
+                | IntegerResult n, NamedEnum _ ->
+                    match source.Layouts.Numbers e.Type |> Option.bind (snd >> List.tryFindIndex ((=) n)) with
+                    | Some i -> VariantResult(i, [||])
+                    | None -> impossible e.Pos $"{typeName e.Type} has no variant with this number"
                 | IntegerResult n, FloatingType F32 -> FloatResult(float (float32 n))
                 | IntegerResult n, _ -> FloatResult(float n)
                 | FloatResult n, IntegerType t ->

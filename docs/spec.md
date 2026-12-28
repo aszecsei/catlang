@@ -833,6 +833,29 @@ This applies both when a program creates a value and in patterns.
 
 If the context expects a [type join](#type-joins), the short form can be used if exactly one enum in the join has a variant with that name. Otherwise the type must be written.
 
+#### Enums With Numbers
+
+Hardware, file formats, and C libraries use numbers for a choice between several things. An enum can give a number to each variant. The type of the numbers follows the name, and can be any integer type:
+
+```
+enum Mode: u8 { Tiles = 0, Mixed = 1, Bitmap = 3 }
+enum Button: u8 { A, B, Select, Start }  // 0, 1, 2, 3
+```
+
+A variant without a number has the number of the variant before it plus 1, and the first one has 0. A number can be any expression that is [known during compilation](#compile-time-evaluation). It is a compile error if two variants have the same number, or if a number does not fit in the type. The variants cannot carry data, and the enum has no type parameters.
+
+An enum with numbers is still a type of its own, so it never converts to an integer automatically. The [conversions between numbers](#conversions) work for it, with the type of its numbers:
+
+```
+// m is a Mode, and n is an i32
+u8(m)        // the number of the variant
+u32(m)       // allowed: every u8 fits in a u32
+n as Mode    // a ?Mode, which is .None if no variant has this number
+n as! Mode   // stops the program if no variant has this number
+```
+
+A value has the size of its number and is stored as the number. A pointer cast does not check whether a variant has this number, so use a cast of the number for data from outside of the program.
+
 #### Type Joins
 
 `A | B` is the type of a value that is either an `A` or a `B`. It works like an anonymous enum with one variant for each type, except that the variants have no names. The value records which type it holds.
@@ -1226,7 +1249,7 @@ implement Equal for Entity {  // written by hand
 | `Display` | conversion to text | the name of the type and every field; for an enum, the name of the variant and its contents, if it has any |
 | `Default` | `default()` | the default value of each field, or the `Default` of its type if the field has none |
 
-The type of every field must implement the interface, except that `Default` does not require this of a field that has a default value. Otherwise the request is a compile error. For an enum, the automatic `Default` is the first variant that is declared. If that variant carries data, the type of each value in it must implement `Default`, or have a default value if it is a named field. For an enum, two values are equal if they hold the same variant and its contents are equal. A variant that is declared earlier is ordered before one that is declared later.
+The type of every field must implement the interface, except that `Default` does not require this of a field that has a default value. Otherwise the request is a compile error. For an enum, the automatic `Default` is the first variant that is declared. If that variant carries data, the type of each value in it must implement `Default`, or have a default value if it is a named field. For an enum, two values are equal if they hold the same variant and its contents are equal. A variant that is declared earlier is ordered before one that is declared later, unless the enum has [numbers](#enums-with-numbers). Then the numbers decide the order.
 
 `Display` and `Hash` pass their result on piece by piece, so an implementation does not allocate memory:
 
@@ -2785,7 +2808,7 @@ widget as *Button  // a ?*Button: .None if widget does not refer to a Button
 
 A join can also be cast to a smaller join. A `dyn const` value can be cast only to a `*const` pointer.
 
-Casts between numeric types, and between integers and characters, are described in [Conversions](#conversions).
+Casts between numeric types, and between integers and characters, are described in [Conversions](#conversions), and casts of enums in [Enums With Numbers](#enums-with-numbers).
 
 #### Pointer Casts
 
@@ -3086,7 +3109,7 @@ A function that C provides or calls can use only types that have an equivalent i
 - an `extern union`
 - a C function pointer, and an option of one
 
-Any other type is a compile error in the declaration, such as `string`, a slice, or `char`.
+Any other type is a compile error in the declaration, such as `string`, a slice, or `char`. This includes an [enum with numbers](#enums-with-numbers), because C could provide a number that no variant has. Use the type of the numbers instead, and cast the value.
 
 The size of some C types depends on the platform. The module [`std.c`](std/c.md) provides a name for each, such as `c.int`, `c.long`, and `c.size_t`.
 
@@ -3371,6 +3394,10 @@ Angle brackets are the most familiar notation for generics, but they are also co
 
 `enum` covers both a plain list of names and variants that carry data, so there is no separate feature for each. The word `union` stays free for the unchecked unions of C. Type joins are convenient when the variants already exist as types, and `match` and exhaustiveness apply to them as they do to enums. A join is matched by type, because its variants are types and have no names of their own. A leading `.` therefore always means a variant that an `enum` declares.
 
+### Numbers for enums on request
+
+An enum has numbers only if its declaration says so. Without them, the order of the variants is not visible outside of the program, so moving one cannot break a file or a protocol. A cast from an integer checks that the variant exists, because a value without a variant would make every `match` on it wrong. This is also why C functions cannot use these enums directly.
+
 ### Joins convert automatically
 
 A conversion to a larger join cannot lose information, so it is automatic, as it is for numbers. This lets a function call others that fail in different ways and combine their errors without conversion code. There are two costs. Joins are compared by their contents, while declared enums are compared by name. Converting a smaller join to a larger one can also take a small amount of work at runtime, because the stored variant can have a different number in the larger join.
@@ -3453,7 +3480,7 @@ Most programs never need a weaker order, so it is an optional argument, and leav
 
 If every type had `==` automatically, the result would be wrong without warning for types where some fields should not count, such as a cached value. If every implementation were written by hand, it would be repetitive, and a new field would be easy to forget. A request takes one line, and it records the decision that comparing every field is correct for the type.
 
-The automatic `Comparable` and `Default` of an enum depend on the order of its variants. The cost is that moving a variant can change what a program does.
+The automatic `Comparable` and `Default` of an enum depend on the order of its variants, unless it has numbers, which then decide `Comparable`. The cost is that moving a variant can change what a program does.
 
 ### Compile-time evaluation without a marker
 

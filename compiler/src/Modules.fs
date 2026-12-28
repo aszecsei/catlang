@@ -159,7 +159,7 @@ let private cTypes () =
 let private declaredNames (item: Item) =
     match item.Declaration with
     | FunctionItem f -> [ f.Name ]
-    | Struct(name, _, _, _) | Enum(name, _, _) | TypeAlias(name, _, _) | Interface(name, _, _, _) | ExternUnion(name, _) -> [ name ]
+    | Struct(name, _, _, _) | Enum(name, _, _, _) | TypeAlias(name, _, _) | Interface(name, _, _, _) | ExternUnion(name, _) -> [ name ]
     | Extern(_, members) -> members |> List.choose (function FunctionMember(_, _, f) -> Some f.Name | _ -> None)
     | Global(_, NameBinding name, _, _) -> [ name ]
     | Global(_, binding, _, _) -> boundNames binding
@@ -1206,7 +1206,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
             | Struct(name, typeParams, fields, isOwned) ->
                 let env, typeParams = this.TypeParams env typeParams
                 Struct(unique name, typeParams, this.FieldList env fields, isOwned)
-            | Enum(name, typeParams, variants) ->
+            | Enum(name, typeParams, numbers, variants) ->
                 let env, typeParams = this.TypeParams env typeParams
 
                 let variants =
@@ -1218,9 +1218,9 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                             | TuplePayload types -> TuplePayload(List.map (this.Type env) types)
                             | StructPayload fields -> StructPayload(this.FieldList env fields)
 
-                        { v with Payload = payload })
+                        { v with Payload = payload; Number = Option.map (this.Expr env) v.Number })
 
-                Enum(unique name, typeParams, variants)
+                Enum(unique name, typeParams, Option.map (this.Type env) numbers, variants)
             | TypeAlias(name, typeParams, t) ->
                 let env, typeParams = this.TypeParams env typeParams
                 TypeAlias(unique name, typeParams, this.Type env t)
