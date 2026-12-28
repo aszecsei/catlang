@@ -2672,6 +2672,24 @@ if let .Bow(b) = weapon { draw_string(b) }
 while let event = events.next() { handle(event) }
 ```
 
+#### Changing the Value Inside
+
+These functions give a new `Option` or `Result`, and do not leave the enclosing function as `?` does:
+
+| Function | If there is a value (`Some` or `Ok`) | If there is no value (`None` or `Err`) |
+| --- | --- | --- |
+| `x.map(change)` | gives a `Some` or an `Ok` with the result of `change(value)` | gives the same `None` or `Err` |
+| `x.then(next)`, only for an `Option` | gives `next(value)`, which is an `Option` itself | gives `.None` |
+| `x.map_error(change)`, only for a `Result` | gives the same `Ok` | gives an `Err` with the result of `change(error)` |
+
+```
+let name = find_player(id).map(p => p.name)                // a ?string
+let weapon = find_player(id).then(p => p.find_weapon())    // a ?Weapon, and not a ??Weapon
+let level = read_file(path).map_error(e => LoadError.File(e))?
+```
+
+The function that is passed runs only if there is something to change. These functions are not available if the `Option` or `Result` holds an [owned value](#owned-structs).
+
 ### Error Propagation
 
 The propagation operator `?` is written after an expression of type `Result` or `Option`. If there is a value, the operator yields it. Otherwise the enclosing function returns the failure, or `.None`, to its caller. Because this leaves the enclosing scope, deferred statements run as they do for any other return.

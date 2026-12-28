@@ -49,6 +49,9 @@ Here `x` is a value of the type.
 | slices, arrays | `x.iter()` `x.iter_ref()` | an iterator of the elements, or of pointers to them |
 | `string` | `x.bytes()` | the text as a `[]const u8` |
 | `string` | `x.chars()` | an iterator of the characters |
+| `Option`, `Result` | `x.map(change)` | [the same with a changed value](spec.md#changing-the-value-inside), if there is one |
+| `Option` | `x.then(next)` | the `Option` that `next` gives for the value, or `.None` |
+| `Result` | `x.map_error(change)` | the same with a changed error, if there is one |
 | pointers | `x.offset(n)` | a pointer `n` elements further. Not checked |
 | pointers | `x.address()` | the address as a `usize` |
 | integers | `u8.wrap(x)` | the low bits of any integer, for every integer type |

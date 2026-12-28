@@ -141,7 +141,7 @@ found at 1
 99
 ```
 
-`x!` gives the value too, and stops the program if there is none. `[]const string` is a slice, which refers to elements that are stored somewhere else.
+`x!` gives the value too, and stops the program if there is none. `x.map(i => i + 1)` changes the value if there is one, and [gives another `?usize`](spec.md#changing-the-value-inside). `[]const string` is a slice, which refers to elements that are stored somewhere else.
 
 ## Failures
 

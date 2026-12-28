@@ -1,0 +1,41 @@
+import std.{print}
+
+struct Player { name: string, score: i32 }
+enum Mistake { Empty, Negative }
+implement Display for Mistake
+implement Equal for Mistake
+
+fn find(id: i32) -> ?Player { if id == 1 { Player { name: "Mia", score: 7 } } else { .None } }
+fn check(n: i32) -> Result<i32, Mistake> { if n >= 0 { n } else { .Err(.Negative) } }
+fn double(n: i32) -> i32 { n * 2 }
+fn half(n: i32) -> ?i32 { if n % 2 == 0 { n / 2 } else { .None } }
+
+fn first_name(id: i32) -> string { find(id).map(p => p.name) ?? "nobody" }
+
+fn checked(n: i32) -> Result<i32, string> { check(n).map_error(e => "mistake")? + 1 }
+
+fn main() {
+    print(find(1).map(p => p.name))                 //> Some(Mia)
+    print(find(2).map(p => p.name))                 //> None
+    print(first_name(2))                            //> nobody
+
+    let four: ?i32 = 4
+    print(four.map(double))                         //> Some(8)
+    print(four.then(half).then(half))               //> Some(1)
+    print(four.map(n => n + 1).then(half))          //> None
+    print(four.map(half))                           //> Some(Some(2))
+    print(find(1).then(p => half(p.score + 1)))     //> Some(4)
+
+    // The closure runs only if there is something to change.
+    let none: ?i32 = .None
+    print(none.map(n => { print("never"); n }))     //> None
+    print(none.then(n => { print("never"); half(n) }))  //> None
+
+    let factor = 10
+    print(check(2).map(n => n * factor))            //> Ok(20)
+    print(check(-2).map(n => { print("never"); n })) //> Err(Negative)
+    print(check(2).map_error(e => { print("never"); 0 }))  //> Ok(2)
+    print(check(-2).map_error(e => e == .Negative)) //> Err(true)
+    print(checked(2))                               //> Ok(3)
+    print(checked(-2))                              //> Err(mistake)
+}
