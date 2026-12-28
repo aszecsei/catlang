@@ -3249,9 +3249,20 @@ A program that is stopped in this way ends with the exit code 2. When a failed c
 
 #### Stopping the Program
 
-`panic(message)` stops the program with an error message, in the same way as a failed check. Deferred statements do not run.
+`panic(message)` stops the program with an error message, in the same way as a failed check. Deferred statements do not run. The message is any value that implements `Display`, as for `print`. A [formatted literal](#formatted-literals) can therefore show the values that caused the failure. Its text goes directly to the error output, so this allocates nothing.
 
 `assert(condition, message)` stops the program in the same way if the condition is false. It runs in every build. `debug_assert` is the same, but runs only in debug builds. Other code can ask for the kind of build with the constant [`DEBUG`](std/build.md#debug-builds).
+
+```
+for seed in 0..300 {
+    let size = level_size(seed)
+    assert(size > 0, f"the level is empty with the seed {seed}")
+}
+```
+
+`assert` evaluates its message only if the condition is false, as if it were written `if !condition { panic(message) }`. A condition that is true therefore costs no more than the test, and the message can use what exists only after a failure. In a release build, `debug_assert` evaluates neither the condition nor the message.
+
+If displaying a message stops the program too, the second message follows on a line of its own. The third one in a row is not displayed, so the program always ends.
 
 An `unchecked` block does not affect these functions.
 

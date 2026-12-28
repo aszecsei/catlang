@@ -150,7 +150,7 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
         | CallSlot(slot, args) -> CallSlot(slot, List.map inside args)
         | FromJoinSlot(e, slot) -> FromJoinSlot(inside e, slot)
         | Panic e -> Panic(inside e)
-        | Assert(condition, message) -> Assert(inside condition, inside message)
+        | DisplayPanic e -> DisplayPanic(inside e)
         | Sequence(statements, value) -> Sequence(List.map statement statements, inside value)
         | Choose(condition, a, b) -> Choose(inside condition, inside a, inside b)
         | WhileLoop(id, condition, body) -> WhileLoop(id, inside condition, inside body)

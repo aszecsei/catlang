@@ -155,6 +155,17 @@ def test_no_console(folder):
                   0, "", "leaks.cat:3: leaked: 1 allocation, 5 bytes in total\n"),
         "thread": ('import std.{Thread}\nfn main() {\n    let t = Thread.start(() => { panic("in a thread") })\n    t.join()\n}\n',
                    2, "", "thread.cat:3: stopped: in a thread\n"),
+        "displayed": ('fn main() {\n    let fish = "für Tom"\n    panic(f"no fish {fish}, {1}")\n}\n',
+                      2, "", "displayed.cat:3: stopped: no fish für Tom, 1\n"),
+        # Displaying the message stops the program too.
+        "nested": ('struct Bad { items: []const i32 }\nimplement Display for Bad {\n    fn display(self: *const Self, out: dyn Writer) {\n'
+                   '        out.write("bad ")\n        f"{self.items[5]}".display(out)\n    }\n}\n'
+                   'fn main() {\n    panic(Bad { items: [1, 2] })\n}\n',
+                   2, "", "nested.cat:9: stopped: bad \nnested.cat:5: stopped: index 5 is out of bounds for the length 2\n"),
+        "endless": ('struct Bad {}\nimplement Display for Bad {\n    fn display(self: *const Self, out: dyn Writer) { panic(self) }\n}\n'
+                    'fn main() { panic(Bad {}) }\n',
+                    2, "", "endless.cat:5: stopped: \nendless.cat:3: stopped: \n"
+                           "endless.cat:3: stopped: the message could not be displayed\n"),
     }
     if IS_WINDOWS:
         # A program can declare the function that the runtime uses in its own way.

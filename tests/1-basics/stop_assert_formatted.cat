@@ -1,0 +1,18 @@
+import std.{print}
+
+fn loud(text: string) -> string {
+    print(text)
+    text
+}
+
+fn main() {
+    // The message is evaluated only if the condition is false.
+    assert(true, loud("not printed"))
+    debug_assert(true, f"{loud("not printed")}")
+
+    for seed in 1..300 {
+        let size = seed % 7
+        assert(size > 0, f"the level is empty with the seed {loud("7")}, {seed:03}")  // stops: the level is empty with the seed 7, 007
+    }
+}
+//> 7

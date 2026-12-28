@@ -2911,8 +2911,25 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         if scope.Unchecked then
             value
         else
-            let check = typed (Assert(condition, typed (StringValue(Modules.readable message)) StringType pos)) UnitType pos
-            typed (Sequence([ Evaluate check ], value)) value.Type pos
+            let stop = typed (Panic(typed (StringValue(Modules.readable message)) StringType pos)) NeverType pos
+            typed (Sequence([ Evaluate(this.StopUnless pos condition stop) ], value)) value.Type pos
+
+    /// `if !condition { stop }`
+    member private _.StopUnless pos condition (stop: TypedExpr) =
+        typed (Choose(typed (NotValue condition) BoolType pos, convert stop UnitType, unitAt pos)) UnitType pos
+
+    /// `panic(message)`, where the message is any value that `print` takes.
+    member private this.Panic scope pos (message: Expr) =
+        let display = (this.FunctionsNamed "core_panic").Head
+        let message = this.ExpectStart scope (snd display.Parameters.Head) message
+
+        let kind =
+            match message.Kind with
+            // A `string` needs no `dyn` value, and an error during compilation can show it.
+            | IntoDyn { Kind = AddressOf { Kind = Temporary({ Type = StringType } as text) } } -> Panic text
+            | _ -> DisplayPanic(typed (CallFunction(display.Id, [], [ message ])) NeverType pos)
+
+        typed kind NeverType pos
 
     /// Returns `.None` or the error of a value to the caller, for `?`.
     member private this.Leave pos (value: TypedExpr) (error: TypedExpr option) =
@@ -4927,16 +4944,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Variant name -> this.ShortVariant scope expected pos name (Some(Choice1Of2 args))
         | Access(owner, name) when (this.VariantOwner scope owner name).IsSome ->
             this.BuildVariant scope pos (this.VariantOwner scope owner name).Value expected name (Some(Choice1Of2 args))
-        | Name "panic" -> typed (Panic(this.Expect scope StringType (one "panic"))) NeverType pos
+        | Name "panic" -> this.Panic scope pos (one "panic")
         | Name("assert" | "debug_assert" as name) ->
             match args with
             | [ condition; message ] ->
                 let condition = this.Expect scope BoolType condition
-                let message = this.Expect scope StringType message
+                // It is evaluated only if the condition is false.
+                let stop = this.Panic scope pos message
 
                 // It is still checked for mistakes in a release build.
                 if name = "debug_assert" && options.IsRelease then unitAt pos
-                else typed (Assert(condition, message)) UnitType pos
+                else this.StopUnless pos condition stop
             | _ -> fail pos $"`{name}` takes 2 arguments, but this call has {args.Length}"
         | Name name when (numberType name).IsSome -> this.ConvertNumber scope pos name (one name)
         | Name "char" ->

@@ -1,0 +1,10 @@
+@shared
+fn check<T: Display>(value: T, level: i32) {
+    assert(level < 3, value)
+    assert(level < 2, f"<{value}> is too high")  // stops: <4> is too high
+}
+
+fn main() {
+    check("a", 1)
+    check(4, 2)
+}

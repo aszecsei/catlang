@@ -1,0 +1,6 @@
+enum Problem { NoFish(i32) }
+implement Display for Problem
+
+fn stop<T: Display>(problem: T) -> i32 { panic(problem) }  // stops: NoFish(3)
+
+fn main() { _ = stop(Problem.NoFish(3)) }

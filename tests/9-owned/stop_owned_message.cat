@@ -1,0 +1,21 @@
+import std.{print}
+
+owned struct Sound { id: i32 }
+implement Display for Sound { fn display(self: *const Self, out: dyn Writer) { f"sound {self.id}".display(out) } }
+
+fn end(sound: Sound) -> string {
+    forget(sound)
+    "ended"
+}
+
+fn main() {
+    let sound = Sound { id: 1 }
+    // A message that moves a value does so only if the program stops.
+    assert(sound.id == 1, end(sound))
+    assert(sound.id == 1, f"{&sound}")
+    let shown: dyn const Display = &sound
+    assert(sound.id == 1, shown)
+    print(sound.id)                     //> 1
+    assert(sound.id == 2, &sound)       // stops: sound 1
+    forget(sound)
+}

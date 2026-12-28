@@ -1,0 +1,11 @@
+struct Plain { x: i32 }
+
+fn main() {
+    let nothing: ?Plain = .None
+    assert(true, Plain { x: 1 })        // error: this is Plain, which does not implement `Display`
+    assert(true, nothing)               // error: this is ?Plain, which does not implement `Display`
+    debug_assert(true, .None)           // error: `.None` cannot be a variant here
+    assert(1, "one")                    // error: expected bool, but this is i32
+    assert(true)                        // error: `assert` takes 2 arguments
+    panic(Plain { x: 1 })               // error: this is Plain, which does not implement `Display`
+}

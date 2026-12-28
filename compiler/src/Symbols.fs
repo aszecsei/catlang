@@ -41,9 +41,9 @@ let nowhere: Pos = Int32.MinValue
 /// What the compiler itself provides, with its signature and a description.
 let builtIns =
     dict
-        [ "panic", (FunctionSymbol, "fn panic(message: string) -> Never", "Stops the program with a message.")
-          "assert", (FunctionSymbol, "fn assert(condition: bool, message: string)", "Stops the program if the condition is false.")
-          "debug_assert", (FunctionSymbol, "fn debug_assert(condition: bool, message: string)", "Stops the program if the condition is false, but only in a debug build.")
+        [ "panic", (FunctionSymbol, "fn panic(message: dyn const Display) -> Never", "Stops the program with a message.")
+          "assert", (FunctionSymbol, "fn assert(condition: bool, message: dyn const Display)", "Stops the program if the condition is false.")
+          "debug_assert", (FunctionSymbol, "fn debug_assert(condition: bool, message: dyn const Display)", "Stops the program if the condition is false, but only in a debug build.")
           "size_of", (FunctionSymbol, "fn size_of<T>() -> usize", "The size of a `T` in bytes.")
           "align_of", (FunctionSymbol, "fn align_of<T>() -> usize", "The alignment of a `T` in bytes.")
           "slice_from", (FunctionSymbol, "fn slice_from(p: *T, count: usize) -> []T", "A slice of `count` elements that starts at `p`. This is not checked.")

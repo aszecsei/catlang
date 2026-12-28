@@ -539,8 +539,10 @@ and TypedKind =
     | CallSlot of slot: int * TypedExpr list
     /// `FromJoin`. The function in the slot does the same, for a type argument whose value the join does not contain as it is.
     | FromJoinSlot of TypedExpr * slot: int
+    /// Stops the program with a `string`.
     | Panic of TypedExpr
-    | Assert of condition: TypedExpr * message: TypedExpr
+    /// Stops the program with a message that is displayed only then. This is a call of `core_panic`.
+    | DisplayPanic of TypedExpr
     | Sequence of TypedStatement list * TypedExpr
     | Choose of TypedExpr * TypedExpr * TypedExpr
     | WhileLoop of LoopId * TypedExpr * TypedExpr
@@ -673,9 +675,9 @@ let private partsOf (e: TypedExpr) : TypedExpr list =
     | Part(e, _) | Contents(e, _, _) | HoldsVariant(e, _) | VariantNumber e | IntoJoin e | HoldsType(e, _) | FromJoin e | Follow e
     | Constant e | AddressOf e | Temporary e | Length e | FirstElement e | BytesOf e | NegateValue(e, _) | NotValue e | BitNotValue e
     | Convert e | Fits(e, _) | CastAddress e | PointsTo(e, _) | SameBits e | IntoField(e, _, _) | Wrap e | CheckedCast(e, _)
-    | IntoDyn e | RefersTo(e, _) | FromDyn e | BuildDyn(e, _) | HasTable(e, _) | FromJoinSlot(e, _) | Panic e | ReturnValue e -> [ e ]
+    | IntoDyn e | RefersTo(e, _) | FromDyn e | BuildDyn(e, _) | HasTable(e, _) | FromJoinSlot(e, _) | Panic e | DisplayPanic e | ReturnValue e -> [ e ]
     | Element(a, b, _) | Arithmetic(_, a, b, _, _) | Compare(_, a, b) | ShortCircuit(_, a, b) | Offset(a, b) | SliceFrom(a, b)
-    | Assert(a, b) | WhileLoop(_, a, b) -> [ a; b ]
+    | WhileLoop(_, a, b) -> [ a; b ]
     | TakeSlice(whole, start, stop, _, _) -> whole :: Option.toList start @ Option.toList stop
     | BuildArray values | CallFunction(_, _, values) | CallSlot(_, values) -> values
     | Build parts | BuildVariant(_, parts) -> List.map snd parts

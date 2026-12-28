@@ -695,6 +695,18 @@ implement Writer for core_Output {
     fn write(self: *Self, text: string) { core_write(text, self.is_error) }
 }
 
+// Begins the message of a program that stops. It gives false if the message cannot be displayed, because displaying two others
+// has stopped the program already.
+fn core_begin_panic() -> bool
+fn core_end_panic() -> Never
+
+// `panic` with a message that is not a `string`. The compiler sets the line before the call.
+fn core_panic(message: dyn const Display) -> Never {
+    var out = core_Output { is_error: true }
+    if core_begin_panic() { message.display(&out) } else { out.write("the message could not be displayed") }
+    core_end_panic()
+}
+
 // --- Atomic operations ---
 
 /// How the threads see an atomic operation in relation to the memory around it.

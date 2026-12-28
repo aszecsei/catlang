@@ -219,8 +219,12 @@ static cat_string cat_text(const char *text) {
     return (cat_string){(const uint8_t *)text, length};
 }
 
+/* How many messages this thread has begun. There are several if displaying one stops the program too. */
+static CAT_EACH_THREAD int cat_panic_count;
+
 /* `where` is a file and a line, or NULL for code of core.cat. */
-_Noreturn static void cat_panic(const char *where, cat_string message) {
+static void cat_begin_panic(const char *where) {
+    if (cat_panic_count++) cat_core_write(cat_text("\n"), true);
     cat_core_begin_message();
 #ifndef CAT_NO_SYSTEM
     fflush(stdout);
@@ -233,7 +237,9 @@ _Noreturn static void cat_panic(const char *where, cat_string message) {
         cat_core_write(cat_text(": "), true);
     }
     cat_core_write(cat_text("stopped: "), true);
-    cat_core_write(message, true);
+}
+
+_Noreturn static void cat_core_end_panic(void) {
     cat_core_write(cat_text("\n"), true);
     cat_core_end_message();
 #ifdef CAT_NO_SYSTEM
@@ -241,6 +247,19 @@ _Noreturn static void cat_panic(const char *where, cat_string message) {
 #else
     exit(CAT_STOPPED);
 #endif
+}
+
+_Noreturn static void cat_panic(const char *where, cat_string message) {
+    cat_begin_panic(where);
+    cat_core_write(message, true);
+    cat_core_end_panic();
+}
+
+/* The line of the `panic` or `assert` that calls `core_panic`. */
+static CAT_EACH_THREAD const char *cat_panic_where;
+static bool cat_core_begin_panic(void) {
+    cat_begin_panic(cat_panic_where);
+    return cat_panic_count <= 2;
 }
 
 _Noreturn static void cat_fail(const char *where, const char *message) { cat_panic(where, cat_text(message)); }

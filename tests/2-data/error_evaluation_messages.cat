@@ -1,0 +1,14 @@
+fn half(number: i32) -> i32 {
+    assert(number % 2 == 0, f"{number} is odd")
+    number / 2
+}
+fn third(number: i32) -> i32 {
+    assert(number % 3 == 0, "there is a rest")
+    number / 3
+}
+
+let TWO = half(4)
+let ROOMS = half(5)                     // error: it stops with a message that cannot be displayed during compilation
+let WALLS = third(5)                    // error: it stops with "there is a rest"
+
+fn main() { _ = TWO + ROOMS + WALLS }
