@@ -132,7 +132,7 @@ let private linkedLibraries (platform: Platform) (names: string list) =
     [ yield! names |> List.filter ((<>) systemPart)
       if platform.HasSystem && platform.Is "windows" then
           // Windows keeps the functions that are inline in its headers, such as `printf`, in a library of their own.
-          if not (platform.Target |> Option.exists _.Contains("gnu")) then "legacy_stdio_definitions"
+          if not (platform.Target |> Option.exists isMinGW) then "legacy_stdio_definitions"
           if usesSystem then yield! [ "synchronization"; "shell32" ]
       elif platform.HasSystem then
           "m"

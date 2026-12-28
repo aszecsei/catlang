@@ -216,11 +216,13 @@ defines = { NOISE_WINDOWS = "1" }
 | --- | --- |
 | `folder` | the folder that contains the ready-made library |
 | `copy` | files to place next to the finished program, such as a `.dll`. The last part of a path can contain `*` |
-| `sources` | the C files to compile, and assembly code in `.s` files. The last part of a path can contain `*` |
+| `sources` | the C files to compile, and assembly code in `.s` files, or in `.S` files that use the preprocessor of C. The last part of a path can contain `*` |
 | `include` | folders in which the C files find their headers |
 | `defines` | macros for the C files |
 
-A library has either `folder` or `sources`. The settings below the name of a [platform](std/platform.md) are added for that platform. If both places have the same setting, lists and `defines` are joined, and the `folder` of the platform is used. The settings for the [base](#platforms) of a platform come before its own.
+A library has either `folder` or `sources`. The settings below the name of a [platform](std/platform.md) are added for that platform. If both places have the same setting, lists and `defines` are joined. The settings for the [base](#platforms) of a platform come before its own.
+
+Ready-made files are for one kind of computer, so they are not joined. A `folder` replaces an earlier `folder` or earlier `sources`, and `sources` replace an earlier `folder`. The `copy` next to what is replaced is not used either.
 
 The paths are relative to the manifest. Those of a package in a repository cannot lead outside of it.
 
@@ -289,7 +291,7 @@ extension = ".gba"
 | `base` | another platform whose code this one uses too | none |
 | `system` | whether there is an operating system, with a C library | `true` |
 | `sysroot` | the folder with the headers and libraries of the system | the one that Clang finds |
-| `sources` | C files and `.s` files that become a part of every program | none |
+| `sources` | C files and assembly code (`.s` or `.S`) that become a part of every program | none |
 | `include` | folders for headers, for these files and for all C libraries | none |
 | `defines` | macros, for these files and for all C libraries | none |
 | `script` | the script that tells the linker where each part of the program belongs in memory | the one of the linker |
@@ -317,7 +319,7 @@ sysroot = "sysroot"
 
 ### Platforms without an operating system
 
-With `system = false`, a program has no C library, and starts with the code in `sources`. This code calls `main`, and contains [the functions that every program needs](https://github.com/aszecsei/catlang/blob/main/compiler/README.md#platforms-without-an-operating-system). Files, threads, time, the terminal, and other programs are not available, and neither are the memory checks of debug builds.
+With `system = false`, a program has no C library, and starts with the code in `sources`. This code calls `main`, and contains [the functions that every program needs](https://github.com/aszecsei/catlang/blob/main/compiler/README.md#platforms-without-an-operating-system). Files, threads, time, the terminal, and other programs are not available, and neither are the memory checks of debug builds. Functions such as `sqrt` and `sin` in `std.math`, and reading an `f32` or `f64` from text, call the C library. They work only if the platform provides these C functions, and the linker names the missing ones.
 
 With `output = "binary"`, `purr` first makes a program that ends with `.elf`, for debuggers. It then writes the bytes that belong in memory to a second file.
 

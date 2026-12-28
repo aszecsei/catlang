@@ -103,10 +103,14 @@ fn main() { panic(if SIZES[0] == LAST { "x" } else if ANSWER == 1 { "y" } else {
     check("sizes for a 32-bit PC", values(*toy, "i686-linux-gnu"), ([4, 4, 8, 4, 4, 20], small, 2))
     check("sizes for a 64-bit system", values(*toy, "aarch64-linux-musl"), ([8, 8, 16, 8, 8, 32], large, 2))
     check("sizes for Windows", values("--platform", "windows"), ([8, 8, 16, 4, 8, 32], large, 0))
+    check("sizes for MinGW", values(*toy, "x86_64-w64-mingw32"), ([8, 8, 16, 4, 8, 32], large, 2))
+    check("sizes for MinGW with 32 bits", values(*toy, "i686-w64-mingw32"), ([4, 4, 8, 4, 4, 24], small, 2))
     has("other.toy.cat", "let WHERE = 3\n")
     check("a file for the platform itself", values(*toy, "wasm32-unknown-unknown")[2], 3)
 
     check("an unknown processor", catc("check", "sizes.cat", "--target", "z80-none", folder=folder), (1, "", "the processor of the target `z80-none` is not known\n"))
+    for name in ("armebv7", "armv7eb", "thumbv7eb"):
+        check(f"{name} has another order of bytes", catc("check", "sizes.cat", "--target", f"{name}-none-eabi", folder=folder)[0], 1)
     code, _, err = catc("build", "sizes.cat", "--platform", "toy", folder=folder)
     check("build for a platform without a target", (code, "it also needs `--target`" in err), (1, True))
     code, _, err = catc("run", "sizes.cat", "--platform", "toy", folder=folder)

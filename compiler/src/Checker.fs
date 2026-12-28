@@ -5924,8 +5924,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | "align", _ -> fail a.Name.Pos "`@align(n)` needs a power of two that is at most 65536"
             | "link", [ name ] when name <> "" -> ()
             | "link", _ -> fail a.Name.Pos "`@link(\"name\")` needs the name of a library"
-            | "section", [ name ] when Regex.IsMatch(name, @"^[\w.$,]+$") -> ()
-            | "section", _ -> fail a.Name.Pos "`@section(\".name\")` needs the name of a section, made of letters, digits, `_`, `.`, `$`, and `,`"
+            | "section", [ name ] when Regex.IsMatch(name, "^[A-Za-z0-9_.$,-]+$") -> ()
+            | "section", _ -> fail a.Name.Pos "`@section(\".name\")` needs the name of a section, made of letters, digits, `_`, `-`, `.`, `$`, and `,`"
             | _ -> ()
 
     /// `@inline`, `@noinline`, `@shared`, and `@section`

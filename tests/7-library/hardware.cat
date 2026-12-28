@@ -14,7 +14,7 @@ global var register: u16 = 5
 @section("__TEXT,fast")
 fn double(n: i32) -> i32 { n * 2 }
 @only(if: !platform.MACOS)
-@section(".fast") @noinline
+@section(".fast-code") @noinline
 fn double(n: i32) -> i32 { n * 2 }
 
 fn main() {

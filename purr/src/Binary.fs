@@ -11,26 +11,32 @@ type private Part = { Address: uint64; Offset: int; Size: int }
 
 /// The parts of a program in the ELF format that have bytes. Every platform here has the lowest byte of a number first.
 let private partsOf (path: string) (file: byte array) : Part list =
-    let isElf = file.Length >= 52 && ReadOnlySpan(file, 0, 4).SequenceEqual(ReadOnlySpan "\127ELF"B) && file[5] = 1uy
+    let hasStart = file.Length >= 52 && ReadOnlySpan(file, 0, 4).SequenceEqual(ReadOnlySpan "\127ELF"B) && file[5] = 1uy
+    let isWide = hasStart && file[4] = 2uy
+    let isElf = hasStart && (if isWide then file.Length >= 64 else file[4] = 1uy)
     if not isElf then problem $"{shownPath path} is not a program in the ELF format, so it cannot become a binary"
+
+    /// A place in the file, if so many bytes are there.
+    let inside (offset: uint64) (size: uint64) =
+        let length = uint64 file.Length
+        if size > length || offset > length - size then problem $"{shownPath path} is not complete, so it cannot become a binary"
+        int offset
 
     let short offset = int (BinaryPrimitives.ReadUInt16LittleEndian(ReadOnlySpan(file, offset, 2)))
     let word offset = uint64 (BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(file, offset, 4)))
     let long offset = BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(file, offset, 8))
-    let isWide = file[4] = 2uy
 
     let first, size, count =
-        if isWide then int (long 32), short 54, short 56 else int (word 28), short 42, short 44
+        if isWide then long 32, short 54, short 56 else word 28, short 42, short 44
 
     [ for i in 0 .. count - 1 do
-          let at = first + i * size
+          let at = inside (first + uint64 (i * size)) (if isWide then 56UL else 32UL)
 
-          let part =
-              if isWide then { Address = long (at + 24); Offset = int (long (at + 8)); Size = int (long (at + 32)) }
-              else { Address = word (at + 12); Offset = int (word (at + 4)); Size = int (word (at + 16)) }
+          let address, offset, size =
+              if isWide then long (at + 24), long (at + 8), long (at + 32) else word (at + 12), word (at + 4), word (at + 16)
 
           // 1 is a part that is loaded. Memory that starts as zeros has no bytes in the file.
-          if word at = 1UL && part.Size > 0 then part ]
+          if word at = 1UL && size > 0UL then { Address = address; Offset = inside offset size; Size = int size } ]
     |> List.sortBy _.Address
 
 /// More bytes than this between two parts are a mistake.

@@ -500,10 +500,11 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             match f.IsInline with
             | Some true -> "__attribute__((always_inline)) "
             | Some false -> "__attribute__((noinline)) "
+            // Clang would otherwise copy a small function to the place of the call.
+            | None when f.Section.IsSome -> "__attribute__((noinline)) "
             | None -> ""
 
-        // Clang would otherwise copy a small function to the place of the call.
-        let section = match f.Section with Some name -> $" __attribute__((noinline, section(\"{name}\")))" | None -> ""
+        let section = match f.Section with Some name -> $" __attribute__((section(\"{name}\")))" | None -> ""
         $"{attribute}{signature f}{name}{section};\n"
 
     let zero t =

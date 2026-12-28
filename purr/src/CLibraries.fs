@@ -69,14 +69,16 @@ let private dependencies (text: string) =
     [ for m in Regex.Matches(text, @"(?:\\[ #]|\S)+") do
           if m.Value <> "\\" && m.Value <> "x:" then m.Value.Replace(@"\ ", " ").Replace(@"\#", "#").Replace("$$", "$") ]
 
-/// Whether a file contains assembly code. Both forms can use the preprocessor of C here.
+/// Whether a file contains assembly code. As usual, `.S` uses the preprocessor of C and `.s` does not, because `#` can start
+/// a comment there.
 let private isAssembly (path: string) = (Path.GetExtension path).ToLowerInvariant() = ".s"
+let private isPlainAssembly (path: string) = Path.GetExtension path = ".s"
 
-/// The files that assembly code puts into the program as they are. Clang does not list them.
+/// The files that assembly code includes with commands of its own. Clang does not list them.
 let private contained (folders: string list) (files: string list) =
     [ for file in files do
           if isAssembly file then
-              for m in Regex.Matches(File.ReadAllText file, "\\.incbin\\s+\"([^\"]+)\"") do
+              for m in Regex.Matches(File.ReadAllText file, "\\.(?:incbin|include)\\s+\"([^\"]+)\"") do
                   yield! folders |> List.map (fun folder -> Path.GetFullPath(Path.Combine(folder, m.Groups[1].Value))) |> List.filter File.Exists |> List.truncate 1 ]
 
 /// Compiles C and assembly code, as far as something has changed. The result is the compiled files, and whether one of them
@@ -95,7 +97,7 @@ let private compile (target: Target) (folder: string) (what: string) (library: C
 
     for path, place in sources do
         if Path.GetExtension path <> ".c" && not (isAssembly path) then
-            fail place $"{shownPath path} is not C code, which ends with .c, or assembly code, which ends with .s. Other languages need ready-made files"
+            fail place $"{shownPath path} is not C code, which ends with .c, or assembly code, which ends with .s or .S. Other languages need ready-made files"
 
     let settings =
         [ "-c"; "-O2"; "-w"
@@ -118,11 +120,12 @@ let private compile (target: Target) (folder: string) (what: string) (library: C
 
         /// All files that the result depends on, if they exist.
         let files () =
-            let files = dependencies (File.ReadAllText list)
+            // Clang writes the list with the preprocessor, which does not see these.
+            let files = if isPlainAssembly source then [ source ] else dependencies (File.ReadAllText list)
             if List.forall File.Exists files then Some(files @ contained (own :: (including |> List.map _.Path)) files) else None
 
         let isCurrent =
-            File.Exists result && File.Exists record && File.Exists list
+            File.Exists result && File.Exists record && (isPlainAssembly source || File.Exists list)
             && (match files () with Some files -> File.ReadAllText record = stateOf files | None -> false)
 
         if isCurrent then result, false, None
@@ -131,7 +134,7 @@ let private compile (target: Target) (folder: string) (what: string) (library: C
             File.Delete record
 
             // Assembly code finds the files next to it.
-            let language = if isAssembly source then [ "-x"; "assembler-with-cpp"; $"-I{own}" ] else []
+            let language = if isAssembly source then [ $"-I{own}" ] else []
 
             match runClang (settings @ language @ [ source; "-o"; result; "-MMD"; "-MF"; list; "-MT"; "x" ]) with
             | 0, _, _ ->

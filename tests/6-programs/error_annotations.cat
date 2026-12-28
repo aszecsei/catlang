@@ -32,7 +32,7 @@ extern "C" { fn n() }
 fn l() {}
 @section                                      // error: `@section(".name")` needs the name of a section
 fn o() {}
-@section("a b")                               // error: `@section(".name")` needs the name of a section
+@section(".höhle")                             // error: `@section(".name")` needs the name of a section
 fn p() {}
 @section(".code")                             // error: `@section` is for a function or a global variable, not for this declaration
 struct G { x: i32 }

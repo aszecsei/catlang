@@ -132,7 +132,8 @@ let test (options: Compiler.Options) (jobs: int) (wanted: string option) =
         try Processes.runAndRead program args folder
         with :? ComponentModel.Win32Exception as e -> cannotStart build target e
 
-    let _, list, _ = start []
+    let code, list, messages = start []
+    if code <> 0 then problem $"the program with the tests could not list them, and ended with the exit code {code}:\n{(list + messages).TrimEnd()}"
 
     /// The tests in the source folder have the name of the package in front.
     let shown (test: string) =

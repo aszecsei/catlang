@@ -2,6 +2,7 @@
 module CatLang.Purr.Targets
 
 open System
+open System.IO
 open CatLang
 open CatLang.Platforms
 open CatLang.Purr.Toml
@@ -73,6 +74,15 @@ let tools (target: Target) : Tools =
     | None -> noTools
     | Some d -> { Cpu = d.Cpu; Sysroot = d.Sysroot |> Option.map _.Path; Script = d.Script |> Option.map _.Path }
 
+/// Stops if a file or a folder is missing that Clang needs for the platform. Clang ignores a missing `sysroot`.
+let checkTools (target: Target) =
+    for d in Option.toList target.Description do
+        for folder in Option.toList d.Sysroot do
+            if not (Directory.Exists folder.Path) then fail folder.Place $"there is no folder {shownPath folder.Path}"
+
+        for script in Option.toList d.Script do
+            if not (File.Exists script.Path) then fail script.Place $"there is no file {shownPath script.Path}"
+
 /// The options of `catc link` for making a program.
 let linkOptions (target: Target) : string list =
     let tools = tools target
@@ -96,6 +106,6 @@ let libraryName (target: Target) (name: string) =
     let isMicrosoft =
         match target.Platform.Target with
         | None -> OperatingSystem.IsWindows()
-        | Some target -> target.Contains "windows" && not (target.Contains "gnu")
+        | Some target -> isWindows target && not (isMinGW target)
 
     if isMicrosoft then $"{name}.lib" else $"lib{name}.a"

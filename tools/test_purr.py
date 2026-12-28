@@ -412,6 +412,7 @@ def test_platforms(folder):
         "a system that is no bool": (toy + 'system = "no"\n', "`system` is `true` or `false`, without quotes"),
         "a binary with a system": (toy + 'output = "binary"\n', "so it needs `system = false`"),
         "an unknown output": (toy + 'output = "rom"\n', '`output` is "program" or "binary", and not "rom"'),
+        "a platform that is its own base": (toy + 'base = "toy"\n', "the platform `toy` cannot be its own `base`"),
         "a wrong extension": (toy + 'extension = "../x"\n', "`../x` cannot be the `extension` of a platform"),
         "the extension of the program": (toy + 'system = false\noutput = "binary"\nextension = ".elf"\n', "needs another `extension`"),
         "a wrong processor name": (toy + 'cpu = "-x"\n', "`-x` cannot be the `cpu` of a platform"),
@@ -482,6 +483,27 @@ defines = {{ OWN = "3" }}
     check("its folder", (game / f"build/mine/debug/game{SUFFIX}").is_file(), True)
     manifest(mine + '[run]\nmine = ["no_such_emulator", "{program}"]\n')
     fails("a command that does not exist", game, "error: could not start `no_such_emulator`", "run")
+
+    manifest(mine.replace("[c.adding]", 'sysroot = "none"\n[c.adding]', 1))
+    fails("a missing sysroot", game, "error: there is no folder none", "build")
+    manifest(mine.replace("[c.adding]", 'script = "none.ld"\n[c.adding]', 1))
+    fails("a missing script", game, "error: there is no file none.ld", "build")
+    write(folder, {"broken.py": "import sys\nsys.exit('no such machine')\n"})
+    manifest(mine + f"[run]\nmine = ['{sys.executable}', '{folder / 'broken.py'}', '{{program}}']\n")
+    fails("tests that cannot start", game, "could not list them, and ended with the exit code 1:\nno such machine", "test", "--platform", "mine")
+
+    # Ready-made files of the base are not for this platform. `#` starts a comment in assembly code for a PC, but only `.S`
+    # has the macros.
+    write(game, {"lib/base.dll": "base", "lib/own.dll": "own", "c/empty.s": "# if this were for the preprocessor, it would be a mistake\n" if "x86_64" in target else "",
+                 "c/more.S": "#ifndef OWN\n#error no macros\n#endif\n"})
+    ready = mine.replace('[c.adding]\nsources = ["c/adding.c"]\n', "").replace('{ BASE = "20" }', '{ BASE = "20" }\nfolder = "lib"\ncopy = ["lib/base.dll"]')
+    ready = ready.replace('{ OWN = "3" }', '{ OWN = "3" }\nsources = ["c/adding.c", "c/empty.s", "c/more.S"]\ncopy = ["lib/own.dll"]')
+    manifest(ready + '[run]\nmine = ["{program}"]\n')
+    check("C code instead of the files of the base", purr(game, "run"), (0, "mine 123\n", ""))
+    check("only its own files", sorted(p.name for p in (game / "build/mine/debug").glob("*.dll")), ["own.dll"])
+    times = lambda: {p.name.split("-")[0]: p.stat().st_mtime_ns for p in (game / "build/mine/c/adding").glob("*.o")}
+    before = times()
+    check("assembly code is compiled once", (purr(game, "build")[0], times() == before, "empty" in before), (0, True, True))
 
     # The example for the Game Boy Advance.
     shutil.copytree(ROOT / "examples/gba", folder / "gba", ignore=shutil.ignore_patterns("build"))

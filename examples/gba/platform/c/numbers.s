@@ -1,4 +1,5 @@
 @ Divisions that give the result and the rest in registers, which C cannot express. numbers.c does the work.
+@ On this processor, `pop {pc}` stays in Thumb code, so only Thumb code can call these. ARM code would need `bx`.
     .syntax unified
     .thumb
 

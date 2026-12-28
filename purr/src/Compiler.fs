@@ -157,6 +157,7 @@ let private tests (build: Build) target =
 /// Builds a program, and gives its path. `catc` first writes it in C, which says what C libraries it needs. This way, only
 /// those have to be compiled.
 let private buildAs (name: string) (build: Build) target options args (others: Package list) =
+    checkTools target
     let libraries = CLibraries.find target build.Main others
     let folder = outputFolder build target options
     let code, output = Path.Combine(folder, name + ".c"), Path.Combine(folder, name + programSuffix target)

@@ -217,7 +217,14 @@ let private provides (l: CLibrary) = l.Folder.IsSome || not l.Sources.IsEmpty
 let cLibraryFor (names: string list) (description: CDescription) : CLibrary option =
     // The settings for the base of a platform come before its own.
     let own = [ for name in List.rev names do yield! description.ForPlatforms |> List.filter (fst >> (=) name) |> List.map snd ]
-    let all = description.General :: own
+
+    /// Ready-made files are for one platform, so others replace them, together with the files to copy. So does C code.
+    let add (earlier: CLibrary list) (next: CLibrary) =
+        let replaces = next.Folder.IsSome || (not next.Sources.IsEmpty && earlier |> List.exists _.Folder.IsSome)
+        let remaining = if replaces then earlier |> List.map (fun l -> if provides l then { l with Folder = None; Copy = []; Sources = [] } else l) else earlier
+        remaining @ [ next ]
+
+    let all = List.fold add [] (description.General :: own)
 
     let library =
         { description.General with
@@ -318,7 +325,10 @@ let private platform (folder: string) (name: string) (setting: Setting) : Platfo
         if isBinary && extension = Some ".elf" then
             fail (find "extension").Value.Place "`.elf` is the program from which `purr` makes the binary, so the binary needs another `extension`"
 
-        { Platform = { Name = name; Base = matching "base" "^[A-Za-z0-9_-]+$" "linux"; Target = Some target; HasSystem = hasSystem }
+        let base' = matching "base" "^[A-Za-z0-9_-]+$" "linux"
+        if base' = Some name then fail (find "base").Value.Place $"the platform `{name}` cannot be its own `base`"
+
+        { Platform = { Name = name; Base = base'; Target = Some target; HasSystem = hasSystem }
           Place = setting.Name
           Cpu = matching "cpu" @"^\w[\w.+-]*$" "arm7tdmi"
           Sysroot = path "sysroot"

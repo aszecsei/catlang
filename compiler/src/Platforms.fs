@@ -39,14 +39,20 @@ type Sizes =
 
 let private architectureOf (target: string) = target.Split('-')[0]
 
+/// Whether a target of Clang uses the libraries of MinGW, and not the ones of Microsoft.
+let isMinGW (target: string) = target.Contains "mingw" || (target.Contains "windows" && target.Contains "gnu")
+
+/// Whether a target of Clang is Windows, which has several names.
+let isWindows (target: string) = target.Contains "windows" || target.Contains "win32" || isMinGW target
+
 /// The sizes for a target of Clang, or nothing if its processor is not known here.
 let sizesOf (target: string) : Sizes option =
-    let isWindows = target.Contains "windows"
+    let isWindows = isWindows target
     let small = Some { Address = 32; Long = 32; Wide = 64 }
 
     match architectureOf target with
     // These have the bytes of a number in the other order, which nobody has tried.
-    | name when name.StartsWith "armeb" || name.StartsWith "thumbeb" -> None
+    | name when (name.StartsWith "arm" || name.StartsWith "thumb") && (name.EndsWith "eb" || name.Contains "ebv") -> None
     | "x86_64" | "amd64" | "aarch64" | "arm64" | "riscv64" -> Some { Address = 64; Long = (if isWindows then 32 else 64); Wide = 64 }
     | "i386" | "i486" | "i586" | "i686" -> Some { Address = 32; Long = 32; Wide = (if isWindows then 64 else 32) }
     | "riscv32" | "wasm32" | "mipsel" | "arm" | "thumb" -> small
@@ -96,7 +102,7 @@ let linkerOptions (platform: Platform) (tools: Tools) : string list =
     [ // The linker of this computer often knows only programs for this computer.
       if platform.Target.IsSome then "-fuse-ld=lld"
       // A program can find shared libraries in its own folder. Windows does that by itself.
-      if platform.Is "linux" then "-Wl,-rpath,$ORIGIN"
-      if platform.Is "macos" then "-Wl,-rpath,@executable_path"
+      if platform.HasSystem && platform.Is "linux" then "-Wl,-rpath,$ORIGIN"
+      if platform.HasSystem && platform.Is "macos" then "-Wl,-rpath,@executable_path"
       if not platform.HasSystem then yield! [ "-nostdlib"; "-static"; "-Wl,--gc-sections" ]
       for path in Option.toList tools.Script do yield! [ "-T"; path ] ]

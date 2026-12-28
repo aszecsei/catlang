@@ -391,7 +391,8 @@ static void cat_on_signal(int signal_number, siginfo_t *info, void *context) {
 #endif
 
 static void cat_start_heap(void) {
-    for (size_t pages = (size_t)1 << 30; pages >= 1024; pages /= 2) {
+    /* With 32-bit addresses, more pages would have a size that does not fit in a size_t. */
+    for (size_t pages = (size_t)1 << (sizeof(size_t) > 4 ? 30 : 17); pages >= 1024; pages /= 2) {
         cat_heap = cat_reserve(pages * CAT_PAGE);
         cat_records = cat_heap ? cat_reserve(pages * sizeof(cat_record)) : NULL;
         if (cat_records) {
