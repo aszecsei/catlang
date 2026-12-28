@@ -474,7 +474,7 @@ def test_platforms(folder):
     (game / "src/place.linux.cat").unlink()
     # `check` uses the platform of `test` for the `tests` folder, and the one of the manifest for the package.
     library = folder / "library"
-    answer = lambda name: ('import library\nimport std.platform.{is_platform}\nimport std.testing.{equal}\n'
+    answer = lambda name: ('import library\nimport std.build.{is_platform}\nimport std.testing.{equal}\n'
                            f'@only(if: is_platform("{name}"))\nfn answer() -> i32 {{ 42 }}\n@test\nfn doubles() {{ equal(library.double(21), answer()) }}\n')
     manifest('platform = "toy"\n' + toy + "system = false\n", "library")
     write(library, {"src/index.cat": "fn double(n: i32) -> i32 { n * 2 }\n", "src/own.toy.cat": "fn one() -> i32 { 1 }\n", "tests/numbers.cat": answer(this)})
@@ -743,7 +743,7 @@ def test_editor(folder):
     write(folder, {"work/parts/catlang.toml": 'name = "parts"\nplatform = "toy"\n[platforms.toy]\ntarget = "thumbv4t-none-eabi"\nsystem = false\n',
                    "work/parts/src/index.cat": "import own\nfn double(n: i32) -> i32 { n * 2 }\n",
                    "work/parts/src/own.toy.cat": "fn bits() -> i32 { 32 }\n", "work/parts/src/own.cat": "fn bits() -> i32 { 64 }\n",
-                   "work/parts/tests/a.cat": 'import parts\nimport std.platform.{is_platform}\nimport std.testing.{equal}\n@only(if: !is_platform("toy"))\nfn answer() -> i32 { 42 }\n'
+                   "work/parts/tests/a.cat": 'import parts\nimport std.build.{is_platform}\nimport std.testing.{equal}\n@only(if: !is_platform("toy"))\nfn answer() -> i32 { 42 }\n'
                                              "@test\nfn doubles() { equal(parts.double(21), answer()) }\n"})
     source, own, tests = (work / "parts" / name for name in ("src/index.cat", "src/own.toy.cat", "tests/a.cat"))
     for path in (source, own, tests):

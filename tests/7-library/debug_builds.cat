@@ -1,5 +1,5 @@
 import std.{print}
-import std.platform.{DEBUG}
+import std.build.{DEBUG}
 
 global var has_checked = false
 

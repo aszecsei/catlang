@@ -389,28 +389,28 @@ fn main() { _ = «shapes».area() + area() }
 
     # Platforms.
     find("declarations that replace each other", {
-        "main.cat": '''import std.platform
-@only(if: platform.WINDOWS)
+        "main.cat": '''import std.build
+@only(if: build.WINDOWS)
 fn «¦folder»() -> i32 { «start»() }
-@only(if: !platform.WINDOWS)
+@only(if: !build.WINDOWS)
 fn «folder»() -> i32 { 2 }
 fn main() { _ = «folder»() }
-'''.replace("«start»", "start") + '''@only(if: platform.WINDOWS)
+'''.replace("«start»", "start") + '''@only(if: build.WINDOWS)
 fn start() -> i32 { 1 }
 '''})
-    find("uses for another platform", '''import std.platform
+    find("uses for another platform", '''import std.build
 fn «¦value»() -> i32 { 1 }
-@only(if: platform.LINUX)
+@only(if: build.LINUX)
 fn folder() -> i32 { «value»() }
-@only(if: !platform.LINUX)
+@only(if: !build.LINUX)
 fn folder() -> i32 { 2 }
 fn main() { _ = folder() }
 ''')
-    find("the cursor in code for another platform", '''import std.platform
+    find("the cursor in code for another platform", '''import std.build
 fn «value»() -> i32 { 1 }
-@only(if: platform.LINUX)
+@only(if: build.LINUX)
 fn folder() -> i32 { «¦value»() }
-@only(if: !platform.LINUX)
+@only(if: !build.LINUX)
 fn folder() -> i32 { 2 }
 fn main() { _ = folder() }
 ''')
@@ -583,8 +583,8 @@ fn main() { let one = One { x: 1 }; _ = open(&one) }
 ''')
     twins = {
         "main.cat": '''import folders.{«save→keep»}
-import std.platform
-@only(if: platform.LINUX)
+import std.build
+@only(if: build.LINUX)
 fn extra() { «save→keep»() }
 fn main() { «save→keep»() }
 ''',
@@ -658,9 +658,9 @@ fn main() {
     _ = Car { «speed→pace»: 1 }
 }
 ''')
-    change("a mistake on another platform", "side", '''import std.platform
+    change("a mistake on another platform", "side", '''import std.build
 fn ¦area() -> i32 { 1 }
-@only(if: platform.LINUX)
+@only(if: build.LINUX)
 fn side() -> i32 { area() }
 fn main() { _ = area() }
 ''', "there would be a mistake in main.cat, line 4: there are two functions `side()`")

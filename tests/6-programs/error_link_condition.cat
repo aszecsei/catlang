@@ -1,6 +1,6 @@
-import std.platform
+import std.build
 
-@link("a", if: platform.WINDOWZ)              // error: has no `WINDOWZ`
+@link("a", if: build.WINDOWZ)                 // error: has no `WINDOWZ`
 extern "C" { fn a() }
 
 fn main() {}

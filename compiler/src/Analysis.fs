@@ -22,7 +22,7 @@ let resource (name: string) =
     use reader = new StreamReader(stream)
     normalized (reader.ReadToEnd())
 
-/// The text of core.cat for a platform and a kind of build. std/platform.cat uses what this adds.
+/// The text of core.cat for a platform and a kind of build. std/build.cat uses what this adds.
 let private coreText (options: Checker.Options) (platform: Platform) =
     let isDebug = if options.IsRelease then "false" else "true"
     let base' = defaultArg platform.Base platform.Name

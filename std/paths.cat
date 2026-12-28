@@ -1,6 +1,6 @@
 // The parts of a path. These functions only work with the text, and never look at the disk.
 
-import platform.{WINDOWS}
+import build.{WINDOWS}
 import text
 
 private let SLASH: u8 = 47

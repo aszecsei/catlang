@@ -147,17 +147,17 @@ The compiler still checks all the code of a program, so unused code can cause a 
 
 ### Platform-Specific Code
 
-A program can have parts that are only for some platforms. The module [`std.platform`](std/platform.md) tells for which platform the program is compiled. There are three ways to use it, for small, medium, and large differences.
+A program can have parts that are only for some platforms. The module [`std.build`](std/build.md) tells for which platform the program is compiled. There are three ways to use it, for small, medium, and large differences.
 
 #### Known Conditions
 
 If the condition of an `if` consists only of literals, fixed global variables, and operators, its value is known during compilation. The branch that never runs is then not part of the program:
 
 ```
-import std.platform
+import std.build
 
 fn ticks() -> u32 {
-    if platform.WINDOWS { GetTickCount() } else { clock_ticks() }
+    if build.WINDOWS { GetTickCount() } else { clock_ticks() }
 }
 ```
 
@@ -170,15 +170,15 @@ The same applies to the right side of `&&` and `||`, if the left side is known a
 `@only` before a declaration in a module keeps the declaration only if a condition is true. Otherwise the program is compiled as if the declaration were not written:
 
 ```
-import std.platform
+import std.build
 
-@only(if: platform.WINDOWS)
+@only(if: build.WINDOWS)
 struct Socket { handle: usize }
 
-@only(if: !platform.WINDOWS)
+@only(if: !build.WINDOWS)
 struct Socket { file: i32 }
 
-@only(if: platform.WINDOWS)
+@only(if: build.WINDOWS)
 import win32.{closesocket}
 ```
 
@@ -190,8 +190,8 @@ The conditions decide which names a program has, so they are computed before any
 
 - `true`, `false`, and strings
 - the operators `!`, `&&`, `||`, `==`, and `!=`
-- `is_platform` from `std.platform`
-- fixed global variables whose starting values are made of the same things, such as `platform.WINDOWS` and `platform.DEBUG`
+- `is_platform` from `std.build`
+- fixed global variables whose starting values are made of the same things, such as `build.WINDOWS` and `build.DEBUG`
 
 A condition cannot use a name whose own declaration or import has `@only`.
 
@@ -3026,7 +3026,7 @@ A program that is stopped in this way ends with the exit code 2. When a failed c
 
 `panic(message)` stops the program with an error message, in the same way as a failed check. Deferred statements do not run.
 
-`assert(condition, message)` stops the program in the same way if the condition is false. It runs in every build. `debug_assert` is the same, but runs only in debug builds. Other code can ask for the kind of build with the constant [`DEBUG`](std/platform.md#debug-builds).
+`assert(condition, message)` stops the program in the same way if the condition is false. It runs in every build. `debug_assert` is the same, but runs only in debug builds. Other code can ask for the kind of build with the constant [`DEBUG`](std/build.md#debug-builds).
 
 An `unchecked` block does not affect these functions.
 
@@ -3057,16 +3057,16 @@ The [`@link` annotation](#annotations) names the library that contains the funct
 A library that is needed only on some platforms has a condition after `if:`. If the condition is false, the annotation has no effect:
 
 ```
-import std.platform
+import std.build
 
 @link("raylib")
-@link("winmm", if: platform.WINDOWS)
+@link("winmm", if: build.WINDOWS)
 extern "C" { fn CloseWindow() }
 ```
 
 The condition is any `bool` that is [known during compilation](#compile-time-evaluation), so it can use operators, functions, and the constants of the program. An `@link` has at most one condition. The compiler computes every condition, even if the program does not use the functions of the block.
 
-The standard library has a constant for each common platform. A program can declare constants for [other platforms](std/platform.md) in the same way.
+The standard library has a constant for each common platform. A program can declare constants for [other platforms](std/build.md#platforms) in the same way.
 
 An `extern` declaration can end its parameter list with `...`, for a C function that takes a variable number of arguments. This is not possible in any other declaration. It differs from [`params`](#variable-numbers-of-arguments), which passes a slice, because C passes each argument separately and does not pass their number or types.
 

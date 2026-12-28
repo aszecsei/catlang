@@ -1,12 +1,12 @@
-import std.{platform, print}
-import std.platform.{is_platform, WINDOWS}
+import std.{build, print}
+import std.build.{is_platform, WINDOWS}
 import config
 import window
 import audio
 import audio.mixer
 import render
 
-let UNIX = platform.LINUX || platform.MACOS
+let UNIX = build.LINUX || build.MACOS
 
 @only(if: WINDOWS)
 fn family() -> string { "known" }

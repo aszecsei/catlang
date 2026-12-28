@@ -192,7 +192,7 @@ def test_no_console(folder):
 def test_debug(folder):
     """`DEBUG` depends on `--release`, in a program and in the condition of a declaration."""
     (folder / "main.cat").write_text("""import std.{print}
-import std.platform.{DEBUG}
+import std.build.{DEBUG}
 extern "C" { fn no_such_function() }
 @only(if: DEBUG)
 fn name() -> string { "debug" }
@@ -207,19 +207,19 @@ fn main() {
 """, encoding="utf-8")
     check("DEBUG in a debug build", catc("run", "main.cat", folder=folder), (0, "debug true 1\n", ""))
     check("DEBUG in a release build", catc("run", "main.cat", "--release", folder=folder), (0, "release false 1\n", ""))
-    (folder / "main.cat").write_text("import std.platform\n@only(if: !platform.DEBUG)\nfn f() {}\nfn main() { f() }\n", encoding="utf-8")
+    (folder / "main.cat").write_text("import std.build\n@only(if: !build.DEBUG)\nfn f() {}\nfn main() { f() }\n", encoding="utf-8")
     code, _, err = catc("check", "main.cat", folder=folder)
     check("a declaration for release builds", (code, "`@only` leaves it out in a debug build" in err), (1, True))
     check("the same in a release build", catc("check", "main.cat", "--release", folder=folder), (0, "", ""))
     # A release build leaves out the call, so it needs no such function.
-    (folder / "main.cat").write_text('import std.platform.{DEBUG}\nextern "C" { fn no_such_function() }\nfn main() { if DEBUG { no_such_function() } }\n', encoding="utf-8")
+    (folder / "main.cat").write_text('import std.build.{DEBUG}\nextern "C" { fn no_such_function() }\nfn main() { if DEBUG { no_such_function() } }\n', encoding="utf-8")
     check("code for debug builds", [catc("build", "main.cat", *options, folder=folder)[0] for options in ([], ["--release"])], [1, 0])
 
 
 def test_platforms(folder):
     has = lambda name, text: (folder / name).write_text(text, encoding="utf-8")
     has("sizes.cat", """import std.c
-import std.platform.{is_platform}
+import std.build.{is_platform}
 import other.{WHERE}
 
 struct Player { id: u8, name: string, score: i64 }
@@ -269,7 +269,7 @@ fn main() { panic(if SIZES[0] == LAST || SIGNED[0] == 0 { "x" } else if ANSWER =
 
     # The mistake is at the call that leaves the user's code, however the program gets there. Code without a use does not count.
     has("uses.cat", """import std.{Instant, args, print, read_file}
-import std.platform.{is_platform}
+import std.build.{is_platform}
 import helper
 
 interface Clock { fn ticks(self: *const Self) }

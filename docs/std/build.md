@@ -1,6 +1,6 @@
-# Platforms
+# Builds
 
-The module `std.platform` tells for which platform the program is compiled, and whether it is a debug build.
+The module `std.build` tells for which platform the program is compiled, and whether it is a debug build.
 
 ```
 fn is_platform(name: string) -> bool
@@ -14,10 +14,12 @@ let DEBUG = true  // false with --release
 
 The values are known during compilation, so they can be used in the [condition of an `@link`](../spec.md#the-c-interface). The platform is the computer that compiles the program, unless the compiler is given the name of another one.
 
-These constants are not special. A port to another platform chooses a name, and declares a constant in the same way:
+## Platforms
+
+The constants for platforms are not special. A port to another platform chooses a name, and declares a constant in the same way:
 
 ```
-import std.platform.{is_platform}
+import std.build.{is_platform}
 
 let SWITCH = is_platform("switch")
 
@@ -33,7 +35,7 @@ A platform can be [based on another one](../packages.md#platforms). For a platfo
 
 ```
 import std.{print}
-import std.platform.{DEBUG}
+import std.build.{DEBUG}
 
 fn spawn(count: i32) {
     if DEBUG { print(f"spawned {count} enemies") }

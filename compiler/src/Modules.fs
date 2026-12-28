@@ -378,7 +378,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                     match this.Compute m condition with
                     | Truth t -> isKept <- t
                     | Text _ -> fail condition.Pos "the condition of `@only` must be a bool"
-                | _ -> fail only.Name.Pos "`@only` needs one condition, as in `@only(if: platform.WINDOWS)`")
+                | _ -> fail only.Name.Pos "`@only` needs one condition, as in `@only(if: build.WINDOWS)`")
 
             isKept
 
@@ -422,7 +422,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
             (match f.Kind with
              | Name _ | Access _ ->
                 match this.Constant m f with
-                | { Path = "std.platform" }, { Declaration = FunctionItem f } -> f.Name.Text = "is_platform"
+                | { Path = "std.build" }, { Declaration = FunctionItem f } -> f.Name.Text = "is_platform"
                 | _ -> false
              | _ -> false)
             ->

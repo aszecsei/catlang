@@ -1,4 +1,4 @@
-import std.{c, platform}
+import std.{build, c}
 import math.{Color, Vec2f}
 
 let KEY_RIGHT: c.int = 262
@@ -8,10 +8,10 @@ let KEY_UP: c.int = 265
 
 @link("raylib")
 // These are for the static version of raylib.
-@link("user32", if: platform.WINDOWS)
-@link("gdi32", if: platform.WINDOWS)
-@link("winmm", if: platform.WINDOWS)
-@link("shell32", if: platform.WINDOWS)
+@link("user32", if: build.WINDOWS)
+@link("gdi32", if: build.WINDOWS)
+@link("winmm", if: build.WINDOWS)
+@link("shell32", if: build.WINDOWS)
 extern "C" {
     fn InitWindow(width: c.int, height: c.int, title: *const u8)
     fn CloseWindow()

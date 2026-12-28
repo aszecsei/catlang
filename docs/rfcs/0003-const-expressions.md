@@ -16,7 +16,7 @@ If the condition of an `if` is [known](../spec.md#known-conditions), the branch 
 
 ```
 import std.{read_file}
-import std.platform.{is_platform}
+import std.build.{is_platform}
 
 fn load_levels() {
     if !is_platform("gba") { _ = read_file("levels.txt") }

@@ -32,7 +32,7 @@ export default {
         'std/files',
         'std/processes',
         'std/time',
-        'std/platform',
+        'std/build',
         'std/hardware',
         'std/terminal',
         'std/math',
