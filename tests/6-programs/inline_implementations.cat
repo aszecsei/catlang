@@ -1,0 +1,58 @@
+import std.{print}
+
+struct Countdown { left: i32 }
+implement Iterator for Countdown {
+    type Item = i32
+    @inline
+    fn next(self: *Self) -> ?i32 {
+        if self.left == 0 { return .None }
+        self.left -= 1
+        self.left
+    }
+}
+
+interface Shape {
+    fn area(self: *const Self) -> i32
+    fn twice(self: *const Self) -> i32 { self.area() * 2 }
+}
+struct Square { side: i32 }
+implement Shape for Square {
+    @inline
+    fn area(self: *const Self) -> i32 { self.side * self.side }
+    @noinline
+    fn twice(self: *const Self) -> i32 { self.area() + self.area() }
+}
+struct Pair<T> { a: T, b: T }
+implement<T: Shape> Shape for Pair<T> {
+    @shared
+    fn area(self: *const Self) -> i32 { self.a.area() + self.b.area() }
+}
+
+@shared
+fn total<T: Shape>(shapes: []const T) -> i32 {
+    var sum = 0
+    for shape in shapes { sum += shape.area() }
+    sum
+}
+
+fn main() {
+    for n in (Countdown { left: 2 }) { print(n) }
+    //> 1
+    //> 0
+
+    let square = Square { side: 3 }
+    print(square.area())                           //> 9
+    print(square.twice())                          //> 18
+    let pair = Pair { a: square, b: Square { side: 1 } }
+    print(pair.area())                             //> 10
+    let squares = [square, square]
+    print(total(squares[..]))                      //> 18
+
+    // A `dyn` value finds the same functions in its table.
+    var countdown = Countdown { left: 5 }
+    let numbers: dyn Iterator<Item = i32> = &countdown
+    print(numbers.next() ?? -1)                    //> 4
+    let shape: dyn const Shape = &square
+    print(shape.area())                            //> 9
+    print(shape.twice())                           //> 18
+}

@@ -2495,7 +2495,6 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                     if t.IsNone || not required.IsEmpty then
                         fail name.Pos $"an implementation states the type, as in `type {name.Text} = i32`"
-                | FunctionMember(a :: _, _, _) -> unsupported a.Name.Pos $"`@{a.Name.Text}`"
                 | _ -> ()
 
             for name, _ in i.Members do
