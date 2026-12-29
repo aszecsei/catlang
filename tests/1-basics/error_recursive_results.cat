@@ -1,0 +1,38 @@
+fn number(n: i32) {
+    if n == 0 { return 0 }
+    number(n - 1)                       // error: the return type of `number` depends on itself. Write it after the parameters, as in `-> i32`, or `-> ()` if it returns nothing
+}
+
+fn check(n: i32) -> Result<(), string> { if n < 0 { .Err("negative") } else { .Ok(()) } }
+
+// It returns a Result<(), string>, although it has a `return` without a value.
+fn can_fail(n: i32) {
+    if n == 0 { return }
+    can_fail(n - 1)                     // error: the return type of `can_fail` depends on itself
+    check(n)?
+}
+
+// The same without `?`, so only the finished body shows it.
+fn passes_on(n: i32) {
+    if n == 0 { return }
+    if n > 5 { passes_on(n - 1) }       // error: the return type of `passes_on` depends on itself
+    check(n)
+}
+
+fn both(n: i32) {
+    if n == 0 { return }
+    if n == 1 { return 5 }              // error: `both` returns i32 here, but () elsewhere
+    both(n - 1)
+}
+
+fn uses_nothing(n: i32) {
+    if n == 0 { return }
+    let x: i32 = uses_nothing(n - 1)    // error: expected i32, but this is ()
+    _ = x
+}
+
+// Neither function shows what it returns.
+fn left(n: i32) { right(n) }
+fn right(n: i32) { left(n) }            // error: the return type of `left` depends on itself
+
+fn main() {}

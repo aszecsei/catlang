@@ -1,0 +1,151 @@
+import std.{print}
+
+fn main() {
+    countdown(2)               //> 2
+                               //> 1
+    not_last(1)                //> 1
+    no_return(2)               //> 2
+                               //> 1
+    print_tree(1, 2)           //> 1
+                               //> 2
+                               //> 3
+    by_branch(3)               //> done
+    by_arm(3)                  //> matched
+    last_is_let(1)             //> 1
+    ping(3)                    //> pong 2
+                               //> pong 0
+    second(2)                  //> second 2
+                               //> second 1
+                               //> second 0
+    outer(2)                   //> outer 2
+                               //> outer 1
+    with_default(2)            //> 2
+                               //> 1
+    default_first(1)           //> 1
+    with_closure(1)            //> 5
+    around(2)                  //> inner 2
+                               //> inner 1
+    generic("x", 2)            //> x
+                               //> x
+    Node { value: 7 }.visit(2) //> 7
+                               //> 7
+    let nothing: () = countdown(0)
+    nothing
+}
+
+fn countdown(n: i32) {
+    if n == 0 { return }
+    print(n)
+    countdown(n - 1)
+}
+
+fn not_last(n: i32) {
+    if n == 0 { return }
+    not_last(n - 1)
+    let shown = n
+    print(shown)
+}
+
+fn no_return(n: i32) {
+    if n > 0 {
+        print(n)
+        no_return(n - 1)
+    }
+}
+
+// Node n has the children 2n and 2n + 1.
+fn print_tree(node: i32, levels: i32) {
+    print(node)
+    for child in 2 * node..2 * node + 2 {
+        if levels > 1 { print_tree(child, levels - 1) }
+    }
+}
+
+fn by_branch(n: i32) {
+    if n > 0 {
+        by_branch(n - 1)
+    } else {
+        print("done")
+        ()
+    }
+}
+
+fn by_arm(n: i32) {
+    match n {
+        case 0 => { let text = "matched"; print(text); () }
+        default => by_arm(n - 1)
+    }
+}
+
+fn last_is_let(n: i32) {
+    if n > 0 { last_is_let(n - 1); print(n) }
+    let _ = n
+}
+
+// Only `pong` shows that it returns nothing, and `ping` is checked first.
+fn ping(n: i32) { pong(n - 1) }
+fn pong(n: i32) {
+    print(f"pong {n}")
+    if n <= 0 { return }
+    ping(n - 1)
+}
+
+// Only the function that is checked first shows it.
+fn second(n: i32) {
+    print(f"second {n}")
+    if n == 0 { return }
+    third(n)
+}
+fn third(n: i32) { second(n - 1) }
+
+// Only `inner` shows it, and another function is between it and `outer`, which is checked first.
+fn outer(n: i32) { middle(n) }
+fn middle(n: i32) { inner(n) }
+fn inner(n: i32) {
+    if n == 0 { return }
+    print(f"outer {n}")
+    outer(n - 1)
+}
+
+fn with_default(n: i32, step: i32 = 1) {
+    if n <= 0 { return }
+    print(n)
+    with_default(n - step)
+}
+
+fn default_first(n: i32, step: i32 = 1) {
+    if n > 0 { print(n); default_first(n - step, step) }
+}
+
+// The value belongs to the closure.
+fn with_closure(n: i32) {
+    if n == 0 { return }
+    let five = () => { return 5 }
+    print(five())
+    with_closure(n - 1)
+}
+
+fn around(n: i32) {
+    fn local(n: i32) {
+        if n == 0 { return }
+        print(f"inner {n}")
+        local(n - 1)
+    }
+    local(n)
+}
+
+fn generic<T: Display>(x: T, n: i32) {
+    if n == 0 { return }
+    print(x)
+    generic(x, n - 1)
+}
+
+struct Node { value: i32 }
+
+implement Node {
+    fn visit(self: *const Self, times: i32) {
+        if times == 0 { return }
+        print(self.value)
+        self.visit(times - 1)
+    }
+}
