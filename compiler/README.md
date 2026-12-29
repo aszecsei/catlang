@@ -79,7 +79,7 @@ void *cat_platform_allocate(size_t size, size_t align);
 void cat_platform_free(void *memory, size_t size);
 ```
 
-It also provides the code that starts the program and calls `int main(void)`, and the functions that Clang calls: `memcpy`, `memmove`, `memset`, `memcmp`, and the ones for what the processor cannot do. An ARM7 cannot divide, for example, so Clang calls `__aeabi_uidivmod`. The library compiler-rt of LLVM contains the ones that calculate. The linker leaves out what a program does not use, and names what is missing.
+It also provides the code that starts the program and calls `int main(void)`, and the functions that Clang calls: `memcpy`, `memmove`, `memset`, `memcmp`, and the ones for what the processor cannot do. An ARM7 cannot divide, for example, so Clang calls `__aeabi_uidivmod`. For `leading_zeros`, it calls `__clzsi2`. The library compiler-rt of LLVM contains the ones that calculate. The linker leaves out what a program does not use, and names what is missing.
 
 A call that needs an operating system, such as `read_file`, is an error. If an `if` around the call could leave it out, the message suggests a [`const` expression](../docs/spec.md#const-expressions):
 

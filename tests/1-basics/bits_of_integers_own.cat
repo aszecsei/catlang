@@ -1,0 +1,11 @@
+// A program can have methods of its own with these names, and nothing warns about them.
+import std.{print}
+
+implement u64 {
+    fn count_ones(self) -> string { "my own" }
+}
+
+fn main() {
+    print(u64(7).count_ones())  //> my own
+    print(u32(7).count_ones())  //> 3
+}

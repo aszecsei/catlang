@@ -56,6 +56,10 @@ Here `x` is a value of the type.
 | pointers | `x.offset(n)` | a pointer `n` elements further. Not checked |
 | pointers | `x.address()` | the address as a `usize` |
 | integers | `u8.wrap(x)` | the low bits of any integer, for every integer type |
+| integers | `x.count_ones()` | [the number of bits that are 1](spec.md#bits-of-integers) |
+| integers | `x.leading_zeros()` `x.trailing_zeros()` | the number of 0 bits above the highest 1, or below the lowest 1 |
+| integers | `x.swap_bytes()` | the number with its bytes in the opposite order |
+| integers | `x.rotate_left(n)` `x.rotate_right(n)` | the bits moved by `n` places, where the ones that leave come back on the other side |
 | numbers | `i32.MAX` `i32.MIN` | the largest and the smallest value, for every numeric type |
 | `f32`, `f64` | `f32.PI` `f32.TAU` `f32.INFINITY` | [constants](spec.md#numeric-types) |
 

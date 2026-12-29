@@ -615,6 +615,12 @@ static bool cat_report_leaks(void) {
 
 static uint32_t cat_core_char(uint32_t code) { return code; }
 
+static uint32_t cat_core_count_ones(uint64_t bits) { return (uint32_t)__builtin_popcountll(bits); }
+/* The result of these two is undefined for 0. */
+static uint32_t cat_core_leading_zeros(uint64_t bits) { return (uint32_t)__builtin_clzll(bits); }
+static uint32_t cat_core_trailing_zeros(uint64_t bits) { return (uint32_t)__builtin_ctzll(bits); }
+static uint64_t cat_core_swap_bytes(uint64_t bits) { return __builtin_bswap64(bits); }
+
 static cat_string cat_core_text_unsigned(uint64_t n, int32_t base, uint8_t *buffer) {
     size_t start = 64;
     do buffer[--start] = "0123456789abcdef"[n % base];

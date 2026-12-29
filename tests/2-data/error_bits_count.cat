@@ -1,0 +1,10 @@
+import std.{print}
+
+bits Flags: u32 { a: bool at 0, b: bool at 1 }
+
+fn main() {
+    let flags = Flags { a: true, b: true }
+    print(u32(flags).count_ones())
+    print(flags.count_ones())  // error: count_ones
+    print(1.5.count_ones())    // error: count_ones
+}
