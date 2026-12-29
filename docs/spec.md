@@ -314,7 +314,23 @@ CatLang is statically typed. Types are inferred where possible:
 - The parameter and return types of a closure are inferred from its body and from the place where it is used.
 - The parameter types of a named function must be written. Its return type is inferred from its body if it is not written.
 
-A type can be written wherever it could be inferred. If the compiler cannot infer a type, the program must state it. For example, a function that calls itself, directly or through other functions, must state its return type if the compiler cannot determine it otherwise. A function declared in an interface has no body, so it must state its return type.
+A type can be written wherever it could be inferred. If the compiler cannot infer a type, the program must state it. A function declared in an interface has no body, so it must state its return type.
+
+A function that calls itself, directly or through other functions, must state its return type, unless the form of its body shows that it returns nothing. This is the case if the body contains no `?`, and one of these is true:
+
+- It contains a `return` without a value.
+- It can reach its end without a value, for example because its last statement is a loop, an assignment, or an `if` without `else`. If the body ends with an `if` or a `match`, one branch of this kind is enough.
+
+```
+fn countdown(n: i32) {
+    if n == 0 { return }
+    countdown(n - 1)
+}
+
+fn factorial(n: u64) -> u64 { if n <= 1 { 1 } else { n * factorial(n - 1) } }  // `-> u64` is needed
+```
+
+A `return` or `?` in a closure or in a function inside the body does not count. If such a function turns out to return something else, such as a `Result<(), E>`, its return type must be written.
 
 Functions are first-class values: they can be stored in variables, passed as arguments, and returned from functions. See [Closures](#closures).
 

@@ -229,3 +229,57 @@ let rec boundNames binding : Name list =
     | TupleBinding parts -> List.collect boundNames parts
     | StructBinding(_, fields) ->
         fields |> List.collect (fun (name, inner) -> inner |> Option.defaultValue (NameBinding name) |> boundNames)
+
+/// The expressions directly in another one, without those in a closure or in a function, which `return` and `?` cannot leave.
+let private partsOf (e: Expr) : Expr list =
+    let inStatement (statement: Statement) =
+        match statement.Kind with
+        | Local(_, _, _, value) | ExprStatement value -> [ value ]
+        | Assign(target, _, value) -> [ target; value ]
+        | LocalFunction _ | Defer _ -> []
+
+    let inBlock (block: Block) = List.collect inStatement block.Statements
+
+    let inCondition condition =
+        match condition with
+        | Test e | LetTest(_, e) -> e
+
+    match e.Kind with
+    | Int _ | Float _ | String _ | CString _ | Utf16String _ | Char _ | Bool _ | Uninit | SelfValue | SelfTypeValue | Name _ | Variant _
+    | Break _ | Continue _ | Elided | Closure _ | Unary(Const, _) -> []
+    | FString parts -> parts |> List.choose (function Hole(e, _) -> Some e | Text _ -> None)
+    | Tuple parts | Array parts -> parts
+    | Unary(_, e) | Cast(e, _, _) | Access(e, _) | TupleAccess(e, _) | TypeArgs(e, _) | Propagate e | Force e -> [ e ]
+    | Binary(_, a, b) | Fallback(a, b) | Index(a, b) -> [ a; b ]
+    | Range(start, stop, _) -> Option.toList start @ Option.toList stop
+    | StructValue(owner, fields) -> owner :: List.choose snd fields
+    | Call(f, args) -> f :: args
+    | If(condition, block, otherwise) -> inCondition condition :: inBlock block @ Option.toList otherwise
+    | Match(e, arms) -> e :: (arms |> List.collect (fun arm -> Option.toList arm.Guard @ [ arm.Body ]))
+    | While(_, condition, block) -> inCondition condition :: inBlock block
+    | For(_, _, _, sequence, block) -> sequence :: inBlock block
+    | BlockValue block | Unchecked block -> inBlock block
+    | Return e -> Option.toList e
+
+/// Whether the form of a body shows that its function returns nothing: it has a `return` without a value, or a way to
+/// its end that gives no value. With `?`, the function could also return a failure.
+let returnsNothing (body: Block) =
+    let rec exists test e = test e || partsOf e |> List.exists (exists test)
+
+    let rec givesNothing (e: Expr) =
+        match e.Kind with
+        | While _ | For _ | If(_, _, None) | Tuple [] -> true
+        | If(_, block, Some otherwise) -> endsWithNothing block || givesNothing otherwise
+        | Match(_, arms) -> arms |> List.exists (fun arm -> givesNothing arm.Body)
+        | BlockValue block | Unchecked block -> endsWithNothing block
+        | _ -> false
+
+    and endsWithNothing (block: Block) =
+        match List.tryLast block.Statements with
+        | Some { Kind = ExprStatement e } -> givesNothing e
+        | _ -> true
+
+    let whole: Expr = { Kind = BlockValue body; Pos = body.Pos }
+
+    not (whole |> exists (fun e -> e.Kind.IsPropagate))
+    && (endsWithNothing body || whole |> exists (fun e -> e.Kind = Return None))

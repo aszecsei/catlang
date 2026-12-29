@@ -277,6 +277,8 @@ and private FunctionInfo =
       /// Known from the start if it is written, and otherwise after the body has been checked.
       mutable Result: Type option
       mutable IsBeingInferred: bool
+      /// The first call that was checked as if the function returned nothing, while its return type was inferred.
+      mutable AssumedAt: Pos option
       /// Its mistakes have been reported already, while its return type was inferred.
       mutable HasMistakes: bool }
 
@@ -610,6 +612,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// The type parameters of the function whose body is being checked.
     let mutable enclosing: Type list = []
     let returnTypes = ResizeArray<Returned>()
+    /// The functions whose return types are being inferred. The last one comes first.
+    let inferring = Stack<FunctionInfo>()
 
     /// Replaces type parameters. A member type of a type that becomes known is replaced as well.
     let substitute args t = substitute (fun t id name -> this.MemberType t id name) args t
@@ -6412,21 +6416,46 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         if failures.Length > 1 then List.iter (this.RefuseOwned body.Pos "a type join") failures
         if failures.IsEmpty then success else resultOf success (joinOf failures)
 
+    member private this.InferResult(f: FunctionInfo) : Type =
+        inferring.Push f
+
+        try
+            let _, body, returns = this.CheckBody f None
+            this.InferredResult $"`{f.Name.Text}`" body returns
+        finally
+            inferring.Pop() |> ignore
+
     /// The return type of a function, which is inferred from its body if it is not written.
     member private this.ResultOf pos (f: FunctionInfo) : Type =
+        let rec seemsToReturnNothing (f: FunctionInfo) =
+            match f.Body with
+            | Written block -> returnsNothing block
+            | FillsIn(target, _) -> target.Result = Some UnitType || target.Result.IsNone && seemsToReturnNothing target
+            | Missing | InRuntime | InC -> false
+
+        let failEndless pos =
+            fail pos $"the return type of `{f.Name.Text}` depends on itself. Write it after the parameters, as in `-> i32`, or `-> ()` if it returns nothing"
+
         match f.Result with
         | Some t -> t
-        | None when f.IsBeingInferred ->
-            fail pos $"the return type of `{f.Name.Text}` depends on itself. Write it after the parameters, as in `-> i32`"
+        | None when f.IsBeingInferred && seemsToReturnNothing f ->
+            if f.AssumedAt.IsNone then f.AssumedAt <- Some pos
+            UnitType
+        // Another function in the circle can decide the type. Checking this one again uses that, so the result does not
+        // depend on which of them is checked first.
+        | None when f.IsBeingInferred && inferring |> Seq.takeWhile (fun g -> g.Id <> f.Id) |> Seq.exists seemsToReturnNothing ->
+            this.InferResult f
+        | None when f.IsBeingInferred -> failEndless pos
         | None ->
             f.IsBeingInferred <- true
             let errorsBefore = errors.Count
 
             let result =
                 try
-                    let _, body, returns = this.CheckBody f None
-
-                    this.InferredResult $"`{f.Name.Text}`" body returns
+                    match this.InferResult f, f.AssumedAt with
+                    | (UnitType | NeverType), Some _ -> UnitType
+                    | _, Some pos -> failEndless pos
+                    | t, None -> t
                 with Failed _ | AlreadyReported as mistake ->
                     report mistake
                     NeverType
@@ -6637,6 +6666,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                   Body = body
                   Result = result
                   IsBeingInferred = false
+                  AssumedAt = None
                   HasMistakes = false }
 
             infos.Add(info.Id, info)
