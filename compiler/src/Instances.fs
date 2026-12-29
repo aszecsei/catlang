@@ -135,6 +135,8 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
         | CallFunction(id, typeArgs, args) ->
             match r.Call e.Pos id (List.map t typeArgs) (List.map inside args) with
             | Choice1Of2(id, args) -> CallFunction(id, [], args)
+            // The call only stops the program, so it fits the type that is expected here.
+            | Choice2Of2 stop when stop.Type = NeverType && t e.Type <> NeverType -> Convert(inside stop)
             | Choice2Of2 e -> (inside e).Kind
         | CallValue(callee, args) -> (inside { e with Kind = r.CallValue (inside callee) (List.map inside args) (t e.Type) }).Kind
         | IntoDyn e' ->
