@@ -121,6 +121,18 @@ let private numberConstant owner name =
     | Some(FloatingType _), _ when numberConstants.ContainsKey name -> Some(FloatValue numberConstants[name])
     | _ -> None
 
+/// Whether a type is a `dyn const`, or an option or a result with one.
+let private isFixedDynamic t =
+    match innermost t with
+    | DynOf(_, true) -> true
+    | _ -> false
+
+/// Whether the value of an expression is the value of one of its parts, or the last value of a block.
+let private hasBranches (e: Expr) =
+    match e.Kind with
+    | If(_, _, Some _) | Match _ | BlockValue _ | Unchecked _ | Fallback _ -> true
+    | _ -> false
+
 /// The type that a number takes if nothing else decides it, for an expression made only of literals.
 let rec private literalType (e: Expr) : Type option =
     match e.Kind with
@@ -699,6 +711,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         elif convertsTo b a then Some a
         else None
 
+    /// The type that all of these convert to, if it is one of them.
+    let commonOf types =
+        (Some NeverType, types) ||> List.fold (fun common t -> common |> Option.bind (fun common -> commonType common t))
+
     let newId () =
         nextId <- nextId + 1
         nextId
@@ -732,6 +748,19 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         finally
             errors.RemoveRange(count, errors.Count - count)
             warnings.RemoveRange(warningCount, warnings.Count - warningCount)
+
+    /// The checked expression, or nothing if it has a mistake, which is not reported.
+    let withoutMistakes (check: unit -> TypedExpr) =
+        let count = errors.Count
+        let warningCount = warnings.Count
+        let value = try Some(check ()) with Failed _ | AlreadyReported -> None
+
+        if value.IsSome && errors.Count = count then
+            value
+        else
+            errors.RemoveRange(count, errors.Count - count)
+            warnings.RemoveRange(warningCount, warnings.Count - warningCount)
+            None
 
     /// Does something while other type parameters and another `Self` are in scope.
     let withTypeNames names self (action: unit -> 'a) : 'a =
@@ -2970,9 +2999,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Range _ -> fail e.Pos "a range without a start or an end can only take a part of an array or a slice"
         | Fallback(value, otherwise) ->
             this.WithValue scope value "??" (fun _ _ has contents ->
-                let first, second = contents, this.Infer scope (Some(defaultArg expected contents.Type)) otherwise
+                let values =
+                    match expected with
+                    | Some t when isFixedDynamic t -> this.Combined "value" expected e.Pos [ Settled contents; this.Part scope expected otherwise ]
+                    | _ -> this.Join "value" expected e.Pos [ contents; this.Infer scope (Some(defaultArg expected contents.Type)) otherwise ]
 
-                match this.Join "value" expected e.Pos [ first; second ] with
+                match values with
                 | [ first; second ], t -> typed (Choose(has, first, second)) t e.Pos
                 | _ -> failwith "two values stay two values")
         | Force value ->
@@ -3125,7 +3157,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | _, (DynOf(bound, true) as inner) when not (isShortVariant e) ->
             // Only a closure or a function gets its type from a `dyn` type.
             let isFunction = this.IsFunctionValue scope e || isCursor e && (match bound with FunctionBound _ -> true | _ -> false)
-            let value = this.InferStart scope (if isFunction then Some target else None) e
+
+            let value =
+                // Each branch converts separately.
+                if hasBranches e then this.Combined "branch" (Some target) e.Pos [ this.Part scope (Some target) e ] |> fst |> List.head
+                else this.InferStart scope (if isFunction then Some target else None) e
 
             if not (convertsTo value.Type target) && this.Meets bound value.Type then
                 let pointer = typed (AddressOf(typed (Temporary value) value.Type e.Pos)) (PointerTo(value.Type, true)) e.Pos
@@ -3706,26 +3742,44 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Match(_, arms) -> arms |> List.map (fun arm -> Some arm.Body) |> areOpen
         | _ -> this.IsFlexible scope e || this.NeedsContext scope e && not (this.IsFunctionValue scope e)
 
-    /// Checks a branch or an element, unless the others can still decide its type.
+    /// Checks a branch or an element, unless the others can still decide its type. They can also do so if a `dyn const` is
+    /// expected, because that does not decide the type of the value that it refers to.
     member private this.Part scope expected (e: Expr) : Part =
         match expected, e.Kind with
-        | Some _, _ -> Settled(this.Infer scope expected e)
-        | None, BlockValue block -> this.BlockPart scope None block
-        | None, Unchecked block -> this.BlockPart { scope with Unchecked = true } None block
+        | Some t, _ when not (isFixedDynamic t) -> Settled(this.Infer scope expected e)
+        | _, BlockValue block -> this.BlockPart scope expected block
+        | _, Unchecked block -> this.BlockPart { scope with Unchecked = true } expected block
         // A mistake that this finds is reported when the expression is checked.
-        | None, _ when succeeds (fun () -> this.IsOpen scope e) -> Waiting(scope, e, (fun check -> check ()))
-        | None, _ -> Settled(this.Infer scope None e)
+        | _ when succeeds (fun () -> this.IsOpen scope e) -> Waiting(scope, e, (fun check -> check ()))
+        | _ -> Settled(this.InferPart scope expected e)
 
     member private this.BlockPart scope expected (block: Block) : Part =
         match expected with
-        | Some _ -> Settled(this.Block scope expected block)
-        | None ->
+        | Some t when not (isFixedDynamic t) -> Settled(this.Block scope expected block)
+        | _ ->
             let scope, last, finish = this.StatementsBefore scope block.Statements block.End
+
+            let finish check =
+                finish (fun () ->
+                    let value: TypedExpr = check ()
+
+                    match value.Type, expected with
+                    // A result is converted here, so that `errdefer` can see whether it is a failure.
+                    | Outcome _, Some t when convertsTo value.Type t -> convert value t
+                    | _ -> value)
 
             match last with
             | Some e when succeeds (fun () -> this.IsOpen scope e) -> Waiting(scope, e, finish)
-            | Some e -> Settled(finish (fun () -> this.Infer scope None e))
+            | Some e -> Settled(finish (fun () -> this.InferPart scope expected e))
             | None -> Settled(finish (fun () -> unitAt block.End))
+
+    /// Checks a branch or an element that has a type of its own. A `dyn const` decides a type argument of a call only if
+    /// nothing else does. Otherwise the call could return a reference to one of its arguments, which the branch does not keep.
+    member private this.InferPart scope expected (e: Expr) : TypedExpr =
+        match expected, e.Kind with
+        | Some t, Call _ when isFixedDynamic t ->
+            withoutMistakes (fun () -> this.Infer scope None e) |> Option.defaultWith (fun () -> this.Infer scope expected e)
+        | _ -> this.Infer scope expected e
 
     /// The type that tuples decide together, each position by itself.
     member private this.TypeOfTuples pos (values: (Scope * Expr) list) : Type option =
@@ -3761,15 +3815,27 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let own = parts |> List.choose (function Settled value -> Some value | Waiting _ -> None)
         let waiting = parts |> List.choose (function Waiting(scope, e, _) -> Some(scope, e) | Settled _ -> None)
 
+        let decided = own |> List.exists (fun value -> value.Type <> NeverType)
+
         let target =
             if waiting.IsEmpty then None
-            elif own |> List.exists (fun value -> value.Type <> NeverType) then Some(this.Join what None pos own |> snd)
-            else this.TypeOfTuples pos waiting
+            elif decided then
+                // The others can have different types if each of them converts to the expected one.
+                match this.Join what expected pos own |> snd with
+                | t when Some t = expected -> own |> List.map _.Type |> commonOf |> Option.orElse expected
+                | t -> Some t
+            else this.TypeOfTuples pos waiting |> Option.orElse expected
+
+        /// The short form of a variant means one of the expected type, such as `.None`, if the others convert to that.
+        let targetOf e =
+            match expected with
+            | Some t when decided && isShortVariant e && own |> List.forall (fun value -> convertsTo value.Type t) -> expected
+            | _ -> target
 
         parts
         |> List.map (function
             | Settled value -> value
-            | Waiting(scope, e, finish) -> finish (fun () -> this.Infer scope target e))
+            | Waiting(scope, e, finish) -> finish (fun () -> this.Infer scope (targetOf e) e))
         |> this.Join what expected pos
 
     member private this.If scope expected pos condition body otherwise =
@@ -5719,6 +5785,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     match arg.Kind with
                     | Array _ -> None
                     | _ when this.NeedsContext scope arg -> None
+                    // Branches can have different types if each of them converts to the type of the parameter.
+                    | _ when hasBranches arg && candidates.Length = 1 -> withoutMistakes (fun () -> this.InferArgument scope arg)
                     | _ -> Some(this.InferArgument scope arg))
 
             /// Whether an argument that depends on its context can have this type.

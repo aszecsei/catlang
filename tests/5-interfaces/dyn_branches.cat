@@ -1,0 +1,82 @@
+import std.{print}
+
+interface Shape { fn area(self: *const Self) -> i32 }
+struct Ball { size: i32 }
+struct Box { size: i32 }
+implement Shape for Ball { fn area(self: *const Self) -> i32 { self.size } }
+implement Shape for Box { fn area(self: *const Self) -> i32 { self.size * 10 } }
+implement Shape for i32 { fn area(self: *const Self) -> i32 { *self } }
+implement Shape for u64 { fn area(self: *const Self) -> i32 { 64 } }
+
+fn show(shape: dyn const Shape) -> i32 { shape.area() }
+fn total(shapes: params []dyn const Shape) -> i32 {
+    var sum = 0
+    for shape in shapes { sum += shape.area() }
+    sum
+}
+fn identity<T>(value: T) -> T { value }
+
+struct Lost {}
+struct Broken {}
+fn find(works: bool, shape: dyn const Shape) -> Result<dyn const Shape, Lost> { if works { shape } else { .Err(Lost {}) } }
+fn find_either(works: bool, first: bool, ball: *const Ball) -> Result<dyn const Shape, Lost | Broken> {
+    if first {
+        errdefer print("first failed")
+        find(works, ball)
+    } else {
+        errdefer print("second failed")
+        if works { ball } else { .Err(Broken {}) }
+    }
+}
+
+fn main() {
+    let (ball, box) = (Ball { size: 1 }, Box { size: 2 })
+    let c = 3
+
+    // Each branch converts separately.
+    let a: dyn const Shape = if c == 3 { &ball } else { &box }
+    print(a.area())                                             //> 1
+    let b: dyn const Shape = match c {
+        case 1 => &ball
+        case _ => &box
+    }
+    print(b.area())                                             //> 20
+    let nested: dyn const Shape = if c == 1 { &ball } else if c == 2 { &ball } else { &box }
+    print(nested.area())                                        //> 20
+    let block: dyn const Shape = {
+        let other = 1
+        if c == other { &ball } else { &box }
+    }
+    print(block.area())                                         //> 20
+    let constant: dyn const Shape = if c == 3 { const Ball { size: 4 } } else { const Box { size: 5 } }
+    print(constant.area())                                      //> 4
+    print(show(if c == 3 { &ball } else { &box }))              //> 1
+    print(total(if c == 3 { &ball } else { &box }, &box))       //> 21
+
+    // An option of the expected type.
+    let some: ?dyn const Shape = match c {
+        case 1 => .None
+        case 2 => &ball
+        case _ => &box
+    }
+    print(some!.area())                                         //> 20
+    let none: ?dyn const Shape = if c == 3 { .None } else { &ball }
+    print(none == .None)                                        //> true
+    let missing: ?*const Ball = .None
+    let fallback: dyn const Shape = missing ?? &box
+    print(fallback.area())                                      //> 20
+
+    // Values still decide one type together, and the result is copied.
+    let long: u64 = 9
+    let no_long: ?u64 = .None
+    print(show(if c == 3 { 1 } else { long }))                  //> 64
+    print(show(no_long ?? 1))                                   //> 64
+    print(show(if c == 3 { identity(5) } else { 6 }))           //> 5
+    print(show(if c == 3 { Ball { size: 7 } } else { ball }))   //> 7
+
+    // `errdefer` in a branch sees whether the value of the branch is a failure.
+    print(find_either(true, true, &ball)!.area())               //> 1
+    print(find_either(true, false, &ball)!.area())              //> 1
+    _ = find_either(false, true, &ball)                         //> first failed
+    _ = find_either(false, false, &ball)                        //> second failed
+}
