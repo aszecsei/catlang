@@ -511,7 +511,7 @@ let level = match find_level(id) {
 
 A function that never returns can declare `Never` as its return type.
 
-`Never` can stand for every type parameter, whatever the requirements. It has no implementations of its own: code that needs a value of the type cannot run, and calling any other function of an interface for `Never` stops the program.
+`Never` can stand for every type parameter, whatever the requirements. It has no implementations of its own: code that needs a value of the type cannot run, and calling any other function of an interface for `Never` stops the program. Its [member types](#member-types) are `Never` too, unless an implementation for every type says something else.
 
 ### Structs
 

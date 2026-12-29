@@ -1,0 +1,57 @@
+import std.{print}
+
+interface Loader {
+    type Settings: Default + Display
+    fn load() -> Self.Settings
+}
+interface Group { type First: Loader }
+interface Tagged {
+    type Tag: Display
+    fn tag() -> Self.Tag
+}
+implement<T> Tagged for T {
+    type Tag = i32
+    fn tag() -> i32 { 7 }
+}
+struct State<L: Loader> { settings: L.Settings, count: i32 }
+
+fn settings<L: Loader>() -> L.Settings { L.Settings.default() }  // stops: `Never` has no function `default`
+fn use_state<L: Loader>(is_ready: bool) -> i32 {
+    var last: ?State<L> = .None
+    if is_ready { last = State<L> { settings: L.load(), count: 3 } }
+    if let .Some(state) = last { state.count } else { 1 }
+}
+fn first_of<C: Iterable>(items: ?*const C) -> ?C.Iter.Item {
+    if let .Some(c) = items {
+        var it = c.iter()
+        return it.next()
+    }
+    return .None
+}
+fn nested<G: Group>(is_ready: bool) {
+    if is_ready { print(G.First.Settings.default()) } else { print("not ready") }
+}
+@shared
+fn shared<L: Loader>(is_ready: bool) {
+    if is_ready { print(L.Settings.default()) } else { print("not ready") }
+}
+// The requirement states the member type, so the call has another type than `Never`.
+fn stated<L: Loader<Settings = i32>>(is_ready: bool) -> i32 { if is_ready { L.load() } else { 4 } }
+fn total<I: Iterator<Item = i32>>(it: ?I) -> i32 {
+    var sum = 0
+    if let .Some(numbers) = it { for x in numbers { sum += x } }
+    sum
+}
+fn tag<T: Tagged>() -> T.Tag { T.tag() }
+
+fn main() {
+    print(use_state<Never>(false))                  //> 1
+    if let .Some(_) = first_of<Never>(.None) { print("some") } else { print("none") }  //> none
+    nested<Never>(false)                            //> not ready
+    shared<Never>(false)                            //> not ready
+    print(stated<Never>(false))                     //> 4
+    print(total<Never>(.None))                      //> 0
+    // An implementation for every type also counts for `Never`.
+    print(tag<Never>())                             //> 7
+    let x = settings<Never>()
+}

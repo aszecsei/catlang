@@ -2073,12 +2073,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         this.LearnFromImplementation ids found (substituteBound outer bound) t
                 | _ -> ()
 
-    /// The member type of a type, which stays a `MemberOf` if the type is a type parameter.
+    /// The member type of a type, which stays a `MemberOf` if the type is a type parameter. For `Never`, it is `Never`, unless
+    /// a block for every type says something else.
     member private this.MemberType t (id: TypeId) name =
         this.Find id t
         |> this.MostSpecific
         |> List.tryPick (fun m -> m.Member name)
-        |> Option.defaultValue (MemberOf(t, id, name))
+        |> Option.defaultWith (fun () -> if t = NeverType then NeverType else MemberOf(t, id, name))
 
     member private this.OfferMemberTypes t : Offer list =
         [ for i in interfaces.Values do
@@ -2262,8 +2263,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 // `Never` has no values, so only a function without a receiver could run.
                 | [] when self = NeverType ->
                     let message = typed (StringValue $"`Never` has no function `{info.Name.Text}`") StringType pos
-                    let stop = typed (Convert(typed (Panic message) NeverType pos)) result pos
-                    Instead(typed (Sequence(List.map Evaluate args, stop)) result pos)
+                    Instead(typed (Sequence(List.map Evaluate args, typed (Panic message) NeverType pos)) NeverType pos)
                 | [] -> fail pos $"{typeName self} does not implement `{i.Name.Text}`"
                 | [ { Reason = Declared(implementation, blockArgs) } ] ->
                     match implementation.Body with
