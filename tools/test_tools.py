@@ -57,10 +57,13 @@ def test_command_line(folder):
     check("run .", catc("run", ".", folder=game), (0, "meow\n", ""))
 
     names = lambda place: {p.name for p in place.iterdir() if p.is_file()} - {"main.cat"}
-    check("build .", (catc("build", ".", folder=game)[0], names(game)), (0, {"my.game" + SUFFIX}))
-    check("build main.cat", (catc("build", "main.cat", folder=game)[0], names(game)), (0, {"my.game" + SUFFIX, "main" + SUFFIX}))
+    # On Windows, the lines for a debugger are in a file of their own.
+    made = lambda name: {name + SUFFIX, *([name + ".pdb"] if IS_WINDOWS else [])}
+    check("build . --release", (catc("build", ".", "--release", folder=game)[0], names(game)), (0, {"my.game" + SUFFIX}))
+    check("build .", (catc("build", ".", folder=game)[0], names(game)), (0, made("my.game")))
+    check("build main.cat", (catc("build", "main.cat", folder=game)[0], names(game)), (0, made("my.game") | made("main")))
     if IS_WINDOWS:
-        check("build a folder", (catc("build", "my.game", folder=folder)[0], names(folder)), (0, {"my.game.exe"}))
+        check("build a folder", (catc("build", "my.game", folder=folder)[0], names(folder)), (0, made("my.game")))
 
     catc("emit-c", "main.cat", "-o", "main.c", folder=game)
     check("link", (catc("link", "main.c", "-o", "linked" + SUFFIX, folder=game), catc(folder=game, program=(str(game / ("linked" + SUFFIX)),))),
@@ -75,6 +78,55 @@ def test_command_line(folder):
     (game / "main.cat").write_text('@link("missing_cat", if: false)\nextern "C" { fn missing_cat() }\nfn main() { missing_cat() }\n', encoding="utf-8")
     code, _, err = catc("build", ".", folder=game)
     check("a missing function", (code, err.count(message)), (1, 0))
+
+
+def test_lines(folder):
+    """The C code says which line of the program each part comes from, and a debugger finds the lines."""
+    place = folder / "für Tom"
+    place.mkdir()
+    lines = ["import std.{print}", "", "fn add(a: i32, b: i32) -> i32 {", "    let sum = a + b", "    sum * 2", "}", "",
+             "@shared", "fn same<T>(value: T) -> T {", "    value", "}", "",
+             "fn main() {", "    let x = add(", "        1,", "        add(2, 3))", "    print(same(x))", "}", ""]
+    (place / "lines.cat").write_text("\n".join(lines), encoding="utf-8")
+
+    emit = lambda *options: catc("emit-c", "lines.cat", *options, folder=place)[1]
+    plain, code = emit(), emit("-g")
+    check("no directives without -g", "#line" in plain or folder.parent.name in plain, False)
+    rest = re.sub(r"(?m)^#(line|pragma clang attribute) .*\n", "", code).replace("__attribute__((nodebug)) ", "")
+    check("the same code with -g", rest.split("\n"), plain.split("\n"))
+
+    # The line that Clang gives to each line of C.
+    found, file, number = {}, "", 0
+    for line in code.splitlines():
+        if m := re.match(r'#line (\d+)(?: "(.*)")?$', line):
+            file, number = m[2] or file, int(m[1])
+        else:
+            if line and file.endswith("/lines.cat"):
+                found.setdefault(number, []).append(line.strip())
+            number += 1
+    check("only lines with code", set(found) - {3, 4, 5, 6, 9, 10, 11, 13, 14, 16, 17}, set())
+    for number, part in ((3, "_linesadd(int32_t"), (4, "_sum = "), (5, "return "), (14, "_linesadd("), (16, "_linesadd("), (17, "_stdoutputprint(")):
+        contains(f"line {number}", "\n".join(found.get(number, [])), part)
+    check("the C function main has no line", any(" main(int" in line for lines in found.values() for line in lines), False)
+
+    check("run -g", catc("run", "lines.cat", "-g", folder=place)[::2],
+          (1, "`run` deletes the program when it has ended, so it does not take `-g`. `build` makes a program for a debugger\n"))
+    (place / "lines.c").write_text(code, encoding="utf-8")
+    programs = {"debug": ("build", "lines.cat"), "release": ("build", "lines.cat", "--release", "-g"), "linked": ("link", "lines.c", "-g")}
+    for name, command in programs.items():
+        check(name, catc(*command, "-o", name + SUFFIX, folder=place), (0, "", ""))
+        check(f"run {name}", catc(folder=place, program=(str(place / (name + SUFFIX)),)), (0, "22\n", ""))
+
+    try:
+        has_debugger = subprocess.run(["lldb", "--version"], capture_output=True).returncode == 0
+    except FileNotFoundError:
+        has_debugger = False
+    if has_debugger:
+        for name in ("debug", "linked"):
+            _, out, err = catc("-b", *(part for n in (4, 5, 17) for part in ("-o", f"breakpoint set --file lines.cat --line {n}")),
+                               name + SUFFIX, folder=place, program=("lldb",))
+            places = re.findall(r"where = .*?`\w*?_([a-z]+)\b.* at lines\.cat:(\d+)", out)
+            check(f"breakpoints in {name}\n{out}{err}", places, [("linesadd", "4"), ("linesadd", "5"), ("linesmain", "17")])
 
 
 def last_window(program, title):
@@ -652,13 +704,13 @@ def stand_ins(folder):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="catlang-tools-", ignore_cleanup_errors=True) as temporary:
-        first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth = (Path(temporary).resolve() / name for name in "abcdefghij")
-        for folder in (first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth):
+        first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh = (Path(temporary).resolve() / name for name in "abcdefghijk")
+        for folder in (first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh):
             folder.mkdir()
         with stand_ins(second), ThreadPoolExecutor() as pool:
             jobs = [pool.submit(test_command_line, first), pool.submit(test_readme, third), pool.submit(test_tests, fourth), pool.submit(test_libraries, fifth),
                     pool.submit(test_platforms, sixth), pool.submit(test_without_system, seventh), pool.submit(test_no_console, eighth), pool.submit(test_debug, ninth),
-                    pool.submit(test_vectorized, tenth),
+                    pool.submit(test_vectorized, tenth), pool.submit(test_lines, eleventh),
                     pool.submit(test_install, second, "--all" in sys.argv)]
             for job in jobs:
                 if problem := job.exception():

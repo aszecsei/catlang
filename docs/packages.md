@@ -427,6 +427,8 @@ A command works in every folder inside a package. `purr` looks for the nearest `
 
 Finished programs are in `build/debug` and `build/release`. For a platform that a package describes, these folders are in `build/<platform>`. The folder `build` also contains compiled C code. It can be deleted at any time.
 
+A debugger such as LLDB shows the lines of the `.cat` files for a program in `build/debug`. The names and values in it are those of the C code: a variable `x` is called something like `v12_x`. On Windows, the lines are in the `.pdb` file next to the program.
+
 `purr run` starts the program in the folder that contains the manifest, so a path such as `levels/1.txt` means the same file in the program and in its tests.
 
 ### The compiler and the editor

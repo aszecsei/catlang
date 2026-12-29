@@ -93,6 +93,9 @@ let private flags (options: Options) =
     [ if options.IsRelease then "--release"
       if options.CheckOverflow then "--check-overflow" ]
 
+/// A debug build is for a debugger too, which needs the lines of the program in the C code and in the program.
+let private lineFlags (options: Options) = if options.IsRelease then [] else [ "-g" ]
+
 /// The folder for the results of a package. A platform that a package describes has a folder of its own.
 let private buildFolder (build: Build) target =
     let folder = Path.Combine(build.Main.Manifest.Folder, "build")
@@ -165,7 +168,7 @@ let private buildAs (name: string) (build: Build) target options hasConsole args
     let folder = outputFolder build target options
     let code, output = Path.Combine(folder, name + ".c"), Path.Combine(folder, name + programSuffix target)
 
-    if not (catc [ "emit-c" :: args @ [ "-o"; code ] @ flags options ]) then None
+    if not (catc [ "emit-c" :: args @ [ "-o"; code ] @ flags options @ lineFlags options ]) then None
     else
         let used = CatLang.Program.librariesOf (File.ReadLines code |> Seq.head)
         let folders = CLibraries.prepare target (buildFolder build target) folder libraries used
@@ -174,6 +177,7 @@ let private buildAs (name: string) (build: Build) target options hasConsole args
         let link =
             "link" :: code :: parts @ "-o" :: output :: (if options.IsRelease then [ "--release" ] else [])
             @ (if hasConsole then [] else [ "--no-console" ])
+            @ lineFlags options
             @ linkOptions target
             @ (folders |> List.collect (fun folder -> [ "-L"; folder ]))
 

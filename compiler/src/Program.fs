@@ -2,6 +2,7 @@
 module CatLang.Program
 
 open System
+open System.Collections.Generic
 open System.Diagnostics
 open System.IO
 open System.Reflection
@@ -46,6 +47,8 @@ options:
   --script <file>    tells the linker where each part of the program belongs in memory
   --no-system        the platform has no operating system. compiler/README.md lists the C functions that it has to provide
   --no-console       make a program for Windows that opens no console window. `emit-c` does not need it, but `link` does
+  -g                 tell debuggers and profilers which line of the program each instruction belongs to. `build` does this without
+                     --release too. With `emit-c`, the C code contains the full paths of the files. `link` needs that code
   --release          optimize the program, and leave out debug_assert
   --check-overflow   stop the program if an integer operation overflows
   --evaluation-steps <n>
@@ -149,6 +152,8 @@ type private Linking =
     { Platform: Platform
       Tools: Tools
       IsRelease: bool
+      /// Whether the program contains the lines of its code, for a debugger.
+      HasLines: bool
       /// Whether Windows opens a console window for the program.
       HasConsole: bool
       /// Where to look for C libraries.
@@ -165,6 +170,7 @@ let private linkC (linking: Linking) (names: string list) (source: string) (outp
     // -ffp-contract=off: a result must not depend on whether Clang joins two operations into one.
     let options = [ "-std=c17"; "-w"; "-ffp-contract=off"; "-fno-strict-aliasing"; (if linking.IsRelease then "-O2" else "-O0") ]
     let options = options @ compilerOptions linking.Platform linking.Tools @ linkerOptions linking.Platform linking.Tools
+    let options = if linking.HasLines then options @ lineOptions linking.Platform else options
     let options = if linking.HasConsole then options else options @ noConsoleOptions linking.Platform
 
     try
@@ -213,6 +219,25 @@ let private compile command (arguments: string list) (path: string) target (outp
             let path = file.ShortPath.Replace("\\", "/").Replace("\"", "\\\"")
             $"\"{path}:{lineOf file.Text (pos - file.Start)}\""
 
+    /// Where each line of a file starts. The C code asks for the lines of almost all its positions.
+    let lineStarts = Dictionary<Pos, int array>()
+    let core = coreFile options platform
+
+    let sourceLine (pos: Pos) =
+        let file = if pos < 0 then core else fileOf files pos
+
+        let starts =
+            match lineStarts.TryGetValue file.Start with
+            | true, starts -> starts
+            | _ ->
+                let starts = [| 0; for i, c in Seq.indexed file.Text do if c = '\n' then i + 1 |]
+                lineStarts.Add(file.Start, starts)
+                starts
+
+        let found = Array.BinarySearch(starts, pos - file.Start)
+        let path = Path.GetFullPath file.Path
+        (if OperatingSystem.IsWindows() then path.Replace('\\', '/') else path), (if found >= 0 then found + 1 else ~~~found)
+
     let warnings = ResizeArray<Diagnostic>()
 
     let result = check options platform warnings coreItems loaded
@@ -235,7 +260,7 @@ let private compile command (arguments: string list) (path: string) target (outp
             if List.contains systemPart program.Libraries then resource "runtime.c" + "\n" + resource "system.c"
             else resource "runtime.c"
 
-        let code () = EmitC.emit location platform runtime options.IsRelease program globals
+        let code () = EmitC.emit location (if linking.HasLines then Some sourceLine else None) platform runtime options.IsRelease program globals
         match command with
         | "check" -> 0
         | "emit-c" ->
@@ -296,6 +321,7 @@ type private Arguments =
       /// Where to look for C libraries.
       Folders: string list
       HasConsole: bool
+      HasLines: bool
       HasTests: bool
       /// The library whose tests run as well.
       TestedLibrary: string option
@@ -330,6 +356,7 @@ let rec private read (a: Arguments) (args: string list) : Result<Arguments, stri
     | "--script" :: file :: rest -> read { a with Tools = { a.Tools with Script = Some file } } rest
     | "--no-system" :: rest -> read { a with Platform = { a.Platform with HasSystem = false } } rest
     | "--no-console" :: rest -> read { a with HasConsole = false } rest
+    | "-g" :: rest -> read { a with HasLines = true } rest
     | "--release" :: rest -> read { a with Options.IsRelease = true } rest
     | "--check-overflow" :: rest -> read { a with Options.CheckOverflow = true } rest
     | "--evaluation-steps" :: Number steps :: rest -> read { a with Options.EvaluationSteps = steps } rest
@@ -339,7 +366,7 @@ let rec private read (a: Arguments) (args: string list) : Result<Arguments, stri
     | file :: rest -> read { a with Files = file :: a.Files } rest
 
 let private linking (a: Arguments) parts =
-    { Platform = a.Platform; Tools = a.Tools; IsRelease = a.Options.IsRelease; HasConsole = a.HasConsole; Folders = a.Folders; Parts = parts }
+    { Platform = a.Platform; Tools = a.Tools; IsRelease = a.Options.IsRelease; HasLines = a.HasLines; HasConsole = a.HasConsole; Folders = a.Folders; Parts = parts }
 
 let private run (args: string[]) : int =
     let exists path = File.Exists path || Directory.Exists path
@@ -362,6 +389,7 @@ let private run (args: string[]) : int =
           Libraries = { All = []; OfProgram = None; ShownFolder = None }
           Folders = []
           HasConsole = true
+          HasLines = false
           HasTests = false
           TestedLibrary = None
           Options = { CheckOverflow = false; IsRelease = false; EvaluationSteps = 10_000_000L } }
@@ -382,10 +410,12 @@ let private run (args: string[]) : int =
         match command, a.Files with
         | "parse", files when not files.IsEmpty && List.forall File.Exists files -> parseOnly files
         | "run", _ when a.Platform <> thisComputer -> fail $"`run` starts a program on this computer, whose platform is `{thisPlatform}`"
+        | "run", _ when a.HasLines -> fail "`run` deletes the program when it has ended, so it does not take `-g`. `build` makes a program for a debugger"
         | "build", _ when a.Platform.Target.IsNone && a.Platform <> thisComputer ->
             fail $"`build` makes a program for this computer, whose platform is `{thisPlatform}`. For `{a.Platform.Name}`, it also needs `--target`. `emit-c` writes the C code for another compiler"
         | ("run" | "build" | "check" | "emit-c"), [ file ] ->
             let target = if a.HasTests then Modules.TestsAt(file, a.TestedLibrary) else Modules.ProgramAt file
+            let a = if command = "build" && not a.Options.IsRelease then { a with HasLines = true } else a
             compile command programArgs file target a.Output (linking a []) a.Libraries a.Options
         | "link", file :: parts when File.Exists file ->
             match Seq.tryHead (File.ReadLines file) with
