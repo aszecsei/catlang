@@ -108,9 +108,12 @@ let private textOfFloat t (n: float) =
 
             let rec shortest count =
                 let above, below = unitAt (top - count + 1)
-                let rounded = divideRounded (exact * below) above
+                let nearest = divideRounded (exact * below) above
+                let isAboveLow = nearest * above > low * below || (fraction.IsEven && nearest * above = low * below)
+                // Below a power of two, the nearest number can be too far away while the next larger one is not.
+                let rounded = if isAboveLow then nearest else nearest + 1I
                 let n = rounded * above
-                let isSame = (n > low * below && n < high * below) || (fraction.IsEven && (n = low * below || n = high * below))
+                let isSame = n < high * below || (fraction.IsEven && n = high * below)
                 if count = 17 || isSame then rounded.ToString(), count else shortest (count + 1)
 
             let digits, count = shortest 1
