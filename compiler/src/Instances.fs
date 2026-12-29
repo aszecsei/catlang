@@ -454,7 +454,7 @@ type Instances(rules: Rules) =
             result.Add f
             if f.IsShared then addShared id
 
-            if id < 0 && fst makers[-1 - id] |> List.exists (fun t -> depthOf t > 64) then
+            if id < 0 && fst makers[-1 - id] |> List.exists (fun t -> isHuge t || depthOf t > 64) then
                 endless <- Some { Pos = f.Pos; Message = $"`{f.Name}` calls itself with ever larger type arguments, so it would need copies without end" }
 
             next <- next + 1
