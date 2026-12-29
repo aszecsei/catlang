@@ -90,31 +90,31 @@ struct Handle<T: maybe_owned> { private index: u32, private uses: u32 }
 
 `Option`, `Result`, and tuples already behave like the first row. The declaration has to say it, because the fields cannot: a `[]T` is copyable, and only the author of `List` knows that the list owns what the slice refers to.
 
-A `maybe_owned struct` needs at least one type parameter with `maybe_owned`. One with `owned` is an error, because the struct would always be owned and needs `owned struct`.
+A `maybe_owned struct` is owned in two cases: if the argument of a `maybe_owned` type parameter is owned, or if one of its fields is. The second case matters only for [member types](#member-types), because every other field that can be owned depends on a type parameter.
+
+A `maybe_owned struct` therefore needs at least one type parameter with `maybe_owned`, or a field whose type can be owned because of a member type. A type parameter with `owned` is an error, because the struct would always be owned and needs `owned struct`.
 
 The compiler also checks that no field is owned while the struct is copyable:
 
 | Type of a field | Declaration that it needs |
 | --- | --- |
 | always copyable, such as `u32`, `[]T`, or `Handle<T>` | any |
-| owned only if a `maybe_owned` type parameter of the struct is, such as `T`, `?T`, or `List<T>` | `maybe_owned struct` or `owned struct` |
-| any other type that can be owned, such as `Sound`, or a member type with `maybe_owned` | `owned struct` |
+| owned only if a `maybe_owned` type parameter of the struct or a member type with `maybe_owned` is, such as `T`, `?T`, `List<T>`, or `C.Element` | `maybe_owned struct` or `owned struct` |
+| always owned, such as `Sound` | `owned struct` |
 
-The last row includes [member types](#member-types), because a copyable type can have an owned one:
+The type arguments alone do not decide this for a member type, because a copyable type can have an owned one. The compiler looks at the field then:
 
 ```catlang
 struct SoundView { items: []Sound }  // copyable
 implement IndexConst<usize> for SoundView { type Element = Sound ... }
 
-maybe_owned struct Holder<C: maybe_owned + IndexConst<usize>> {
-    item: C.Element  // error: with `SoundView`, `Holder` would be copyable, but `item` would be owned
-}
-maybe_owned struct Holder<T: maybe_owned, C: IndexConst<usize, Element = T>> {
-    item: C.Element  // allowed: it is `T`
-}
+struct Holder<C: IndexConst<usize>> { item: C.Element }              // error: `item` can be owned
+maybe_owned struct Holder<C: IndexConst<usize>> { item: C.Element }  // allowed
 ```
 
-Inside generic code, a `List<T>` with `T: maybe_owned` follows the rules for owned values, like `T` itself. A function such as `free(self)` therefore has to take the list apart, or pass it on.
+`Holder<SoundView>` is owned, although `SoundView` is copyable. `Holder<List<i32>>` is copyable.
+
+Inside generic code, a `List<T>` with `T: maybe_owned` follows the rules for owned values, like `T` itself. So does a `Holder<C>`, for every `C` that is a type parameter, unless a requirement states a copyable type for `C.Element`. A function such as `free(self)` therefore has to take the list apart, or pass it on.
 
 An enum cannot be declared with `maybe_owned` or `owned`. A type parameter of an enum can have the requirement, but a variant cannot hold a value that can be owned. `Option` and `Result` stay the only exceptions.
 
@@ -157,7 +157,7 @@ implement<T: maybe_owned + Free> Free for Cache<T>  // allowed: `List<T>` implem
 
 These rules make it precise:
 
-- The compiler tries both cases for each type parameter and each member type with `maybe_owned` that the type contains, such as `C.Element` in `List<C.Element>`.
+- The compiler tries both cases for each type parameter and each member type with `maybe_owned` that the type contains, such as `C.Element` in `List<C.Element>`. A `maybe_owned struct` also contains the member types that can make one of its fields owned, such as `C.Element` in `Holder<C>`.
 - In each case, exactly one implementation must be the most specific one. A tie in one case is an error, as anywhere else.
 - If the interface has member types, all of the implementations must give them the same meaning.
 - This applies only to interfaces with a name. Two anonymous blocks declare two different interfaces, so generic code with `T: maybe_owned` cannot call a method that is declared separately for each case.
@@ -221,6 +221,18 @@ fn first<T, C: Index<usize, Element = T>>(items: *C) -> T { (*items)[0] }  // al
 ```
 
 `Lookup`, `Store`, and `Iterator` do not change. `Lookup` copies the element, and `Store` loses the old one. An `Iterator` with owned items is a [possible later addition](#alternatives).
+
+[RFC 0001](0001-member-type-parameters.md) proposes type parameters for member types. They can have the same requirements as other type parameters, so one family of containers can hold both kinds of elements:
+
+```catlang
+interface Storage { type Of<T: maybe_owned>: maybe_owned + Bag<T> }
+implement Storage for Lists { type Of<T: maybe_owned> = List<T> }
+
+maybe_owned struct World<S: Storage> { names: S.Of<string>, health: S.Of<i32> }
+maybe_owned struct Jukebox<S: Storage> { sounds: S.Of<Sound> }
+```
+
+`Bag` needs `T: maybe_owned` here too. `World<Lists>` is copyable, because `List<string>` and `List<i32>` are. `Jukebox<Lists>` is owned. This part applies only if both RFCs are implemented.
 
 ### Options and results
 
@@ -345,6 +357,7 @@ RFC 0006 has to be implemented first. This RFC can then be built in three steps,
 
 ## Costs
 
+- **The type arguments do not always show whether a struct is owned.** `Holder<SoundView>` is owned because of a member type of `SoundView`. The message for a copy has to name the field.
 - **There are more kinds of type parameters.** The author of a generic function has to decide whether it accepts owned types. A program that uses no owned types never sees the difference.
 - **`maybe_owned` spreads.** A function that calls another one with its `T` can accept owned types only if the other one does. A library without `maybe_owned` cannot be used with owned types until its author adds it.
 - **Containers are harder to write.** `self.storage[i] = value` becomes `move_in(&self.storage[i], value)`, and a mistake with these functions loses a value or ends it twice. The compiler checks the code around a container, but not the container.
@@ -359,7 +372,8 @@ RFC 0006 has to be implemented first. This RFC can then be built in three steps,
 - **Changing nothing.** Lists of pointers and pools of handles work, but owned structs then help only with values that have a variable or a field of their own.
 - **Accepting owned types everywhere, and marking code that copies, as in Rust.** New generic code would work with owned types by default. But almost all generic code today copies its values, so it would need a new requirement, and every author would have to learn the rules for owned values first.
 - **A struct is owned whenever a type argument is.** `maybe_owned struct` would not be necessary. But `Handle<Sound>` could then not be copied, and neither could an iterator over pointers, which a `for` loop copies.
-- **A struct is owned if a field could be.** This is right for a pair, but wrong for `List`, whose `[]T` is copyable. `List<Sound>` could be copied without a message.
+- **A struct is owned if a field could be.** This is right for a pair, but wrong for `List`, whose `[]T` is copyable. `List<Sound>` could be copied without a message. This RFC uses the fields only in addition to the type parameters.
+- **Requiring `owned struct` for a field with a `maybe_owned` member type.** The type arguments alone would then decide whether a `maybe_owned struct` is owned. But a `World<Lists>` that holds only strings and numbers would always be owned.
 - **Declaring `List` as an `owned struct`.** Every list would be checked, also a `List<i32>`. But every program with a list would have to change, and lists in an arena would need `forget`.
 - **A separate type `OwnedList<T>`.** `List` would stay simple, but maps and pools would need a second version too, and all of them would still need most of this RFC.
 - **A function `is_owned<T>()` instead of the requirement `owned`.** `free` could be written once, with a condition. But inside the condition, the compiler would have to know that `T` implements `Free`, and `List<Texture>` would implement `Free` although its elements cannot be freed.

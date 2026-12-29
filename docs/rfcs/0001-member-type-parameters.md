@@ -132,19 +132,36 @@ interface Storage {
     type Of<T>: Bag<T>
 }
 
-interface Lookup {
+interface Tables {
     type Table<K: Hash + Equal, V>
 }
 ```
 
-What the member type itself has to implement, here `Bag<T>`, can mention its parameters. The parameters are only known in this declaration.
+What the member type itself has to implement, here `Bag<T>`, can mention its parameters. The parameters are only known in this declaration, and cannot have the name of a type parameter of the interface.
+
+The requirements of a parameter can mention `Self`, the type parameters of the interface, the other parameters, and the other member types. They cannot mention the member type that they belong to, as in `type Of<T: Bag<Self.Of<T>>>`.
+
+One member type can mention another one. A storage whose bags work in a `for` loop needs this:
+
+```catlang
+interface Storage {
+    type Iter<T>: Iterator<Item = T>
+    type Of<T>: Bag<T> + Iterable<Iter = Self.Iter<T>>
+}
+```
 
 Requirements on the parameters are a part of the first version. Without them, no member type could be a `HashMap`, and adding a requirement to a published interface later would break the code that uses it.
 
-In the grammar, `member-type` gets the `type-params` that other declarations have:
+In the [grammar](../grammar.md), `member-type` gets the `type-params` that other declarations have. The [use](#use) of a member type and a [requirement](#requirements-for-one-use) that states one change too:
 
 ```text
 member-type = 'type' NAME type-params? requirements? ('=' type)?
+type-primary = function-type
+             / '(' (type (',' type)* ','?)? ')'
+             / 'Self' member-name*
+             / path type-args? member-name*
+member-name = '.' NAME type-args?
+type-arg = NAME type-args? '=' type / type
 ```
 
 ### Implementation
@@ -155,16 +172,25 @@ An implementation states the type for all arguments at once:
 implement Storage for Lists { type Of<T> = List<T> }
 
 struct Maps {}
-implement Lookup for Maps { type Table<K: Hash + Equal, V> = HashMap<K, V> }
+implement Tables for Maps { type Table<K: Hash + Equal, V> = HashMap<K, V> }
 ```
 
 - The number of parameters must be the same as in the interface. Their names can be different.
 - A parameter cannot have the name of a parameter of the block, as for functions today: `there are two type parameters 'T'`.
 - A parameter cannot require more than it does in the interface, which is also the rule for functions.
+- A parameter without a requirement has none. It does not take the one of the interface, so `type Table<K, V> = HashMap<K, V>` is an error, because `HashMap` needs a `K` that implements `Hash` and `Equal`. This is the rule for functions too.
+- A parameter can require less than in the interface. A use must still meet the requirements of the interface, even if the implementation is known.
+- The type can mention other member types of the same implementation, as in `type Elem<T> = ?T` and `type Of<T> = List<Self.Elem<T>>`. Only a [circle](#types-without-end) is an error.
 - The type must implement what the interface requires for every possible argument, not only for the ones that the program uses. The compiler checks this once, at the implementation.
 - The type does not have to mention every parameter. `type Of<T> = Empty` is allowed if `Empty` implements what is required.
 
 The type can fix some of the arguments of a generic type, as in `type Of<T> = HashMap<string, T>`.
+
+An interface can have overloads that differ only in the arguments of a member type, such as `f(self, x: Self.Of<i32>)` and `f(self, x: Self.Of<string>)`. With `type Of<T> = Empty`, both would need the same function, so this implementation is an error. The interface is allowed, because other implementations keep the overloads apart:
+
+```text
+error: two functions `f` of `Storage` have the same parameters here, because `Self.Of<i32>` and `Self.Of<string>` are both Empty
+```
 
 ### Use
 
@@ -176,16 +202,48 @@ fn move_all<S: Storage, T>(from: *S.Of<T>, to: *S.Of<T>) { ... }
 
 - All arguments must be written. `S.Of` alone is a compile error, because it is not a type. For the same reason it cannot be a type argument.
 - An argument must meet the requirements of its parameter.
+- An argument cannot have a name, as in `S.Of<T = i32>`, and cannot be `const`. Both are the rules for other type arguments.
+- The owner can be any type, also a known one: `Lists.Of<i32>` is `List<i32>`, and `Tagged<i32>.Of<T>` works too. This also applies to member types without parameters, for which `Numbers.Out` is refused today.
+- A member type can follow another one, as in `S.Of<i32>.Iter`, if the first one is known to implement an interface that has the second one.
+- If `S` requires two interfaces that both have a member type `Of`, `S.Of<i32>` is an error, even if only one of them has a single parameter.
+- A [type alias](../spec.md#type-aliases) accepts what its meaning accepts, as today. `type AnyTable<L: Tables, K, V> = L.Table<K, V>` is allowed, and each use of it must meet the requirements of `Table`.
+
+[`Never`](../spec.md#never) can stand for every type parameter, so it can also stand for `S`. `Never.Of<T>` is `Never`, for every `T` and every interface. `World<Never>` therefore has no values, and `S.Of<i32>.empty()` stops the program. As an argument, `Never` meets every requirement, and `Lists.Of<Never>` is `List<Never>`.
 
 ### Calling functions on a member type
 
 `S.Of<i32>.empty()` calls a function of an interface that the member type is known to implement, as `T.empty()` does for a type parameter `T: Bag<i32>`. For member types without parameters, this works already, as in `M.Out.default()`.
 
-The syntax needs no new rule. A `<` in an expression starts a list of type arguments if a `.` follows the `>` (see [Generics](../spec.md#generics)), so the parser already reads `S.Of<i32>.empty()` in this way.
+The syntax needs no new rule. A `<` in an expression starts a list of type arguments if a `.` follows the `>` (see [Generics](../spec.md#generics)), so the parser already reads `S.Of<i32>.empty()` in this way. `S.Of<i32>.empty` without a call is allowed where `T.empty` is.
+
+### Requirements for one use
+
+`type Of<T>: Bag<T>` can only promise what is true for every `T`. A container is often comparable only if its elements are, and generic code may need `S.Of<i32>` to implement `Equal` without demanding it for every storage and every `T`.
+
+A requirement can therefore state the member type for certain arguments, and give it a name. This extends what works for ordinary member types, as in `S: Storage<Of = B>, B: Equal`:
+
+```catlang
+implement<S: Storage<Of<string> = N, Of<i32> = H>, N: Equal, H: Equal> Equal for World<S> {
+    fn equal(self: *const Self, other: *const Self) -> bool {
+        self.names == other.names && self.health == other.health
+    }
+}
+```
+
+`World<Lists>` implements `Equal` if `List<string>` and `List<i32>` do. The additional type parameters belong only to the block. `World` keeps its one parameter, and so does every function that names it.
+
+- Inside the block, `S.Of<i32>` and `H` are the same type. `S.Of<bool>` is not affected.
+- The arguments can be type parameters, as in `implement<S: Storage<Of<T> = B>, T, B: Equal> Equal for Pair<S, T>`.
+- The type after `=` can be any type, as in `Of<i32> = List<i32>`.
+- The same member type can be stated several times with different arguments. Stating it twice with the same arguments is an error.
+- If `S` and the arguments are known, the requirement decides `H`. It never decides `S`.
+- Stating a member type for some arguments does not make the interface usable with [`dyn`](#other-features), which would have to know it for all of them.
 
 ### When two types are the same
 
 If `S` is a type parameter, `S.Of<A>` and `S.Of<B>` are known to be the same type only if `A` and `B` are the same type. Otherwise they are *not known to be the same*, which is less than being different: an implementation with `type Of<T> = Empty` makes them equal. The compiler therefore accepts neither code that needs them to be the same nor code that needs them to be different.
+
+The compiler compares the types as they are written, after it has replaced every member type whose meaning is known. It does not search for other reasons why two types are always equal. With `implement<T> Tag for T { type Out = i32 }`, a `T.Out` in generic code is therefore not known to be `i32`, as today. Two member types with parameters are the same "for all arguments" if their meanings are the same type when both use the same new type parameters.
 
 If the type is known, the member type is replaced by its meaning. For `S = Lists`, `S.Of<i32>` is `List<i32>`, in messages too.
 
@@ -204,6 +262,8 @@ An `implement` block for `S.Of<T>` could never be used. From a value of type `Li
 error: `S` appears only in the member type `S.Of<T>`, so a use could not tell what it is
 ```
 
+The arguments of a member type are hidden in the same way. `implement<S: Storage, T> Convert<S.Of<T>> for S` is an error because of `T`, although `S` is known: with `type Of<T> = Empty`, nothing could tell what `T` is. `implement<S: Storage> Convert<S.Of<i32>> for S` is allowed.
+
 ### Inference
 
 A member type never decides the type that it belongs to, for the same reason. If something else decides `S`, the member type is replaced first, and its arguments are then inferred as usual:
@@ -215,6 +275,8 @@ total(Lists {}, &scores)    // S is Lists, so `S.Of<T>` is `List<T>`, and T is i
 ```
 
 This follows the rule for [interfaces with type parameters](../spec.md#generics): what a member type depends on has to be known first.
+
+The order of the arguments does not matter, so `total(&scores, Lists {})` would work too if the parameters were declared in this order. Whenever the compiler has found a type parameter, it replaces it in the types of all parameters, in the expected result, and in the requirements, and learns from them again. It stops when nothing new follows. `S` can therefore decide `T`, and `T` another type parameter. Literals and closures, whose types depend on the context, still come last.
 
 If nothing decides `S`, the call has to state it. This will be the most common mistake with this feature, so the message has to explain it. The one for ordinary member types today suggests `size_of_bag<i32>`, which cannot be right:
 
@@ -229,13 +291,13 @@ error: the type `S` of `size_of_bag` is not known here, because `S.Of<i32>` does
        Write the type arguments, as in `size_of_bag<Lists>`
 ```
 
-The example in the message uses a type that implements `Storage` and fits the arguments. If there is none, the message says so instead.
+The message names a type only if there is exactly one that the code could write here: it has no type parameters, its name is known in this module, it implements `Storage`, and its `Of<i32>` is the type of the argument. The compiler does not consider other requirements for this. Otherwise, the message leaves out `, as in ...`.
 
 A function that needs only the bag does not need `S` at all, and has no such problem: `fn size_of_bag<B: Bag<i32>>(items: *const B)`.
 
 ### Types without end
 
-There are two cases, and the compiler finds them in different places.
+There are three cases, and the compiler finds them in different places.
 
 **A member type that mentions itself** is an error at the implementation, even if nothing uses it. This is so today:
 
@@ -246,6 +308,8 @@ implement Storage for Lists { type Of<T> = Self.Of<?T> }
 ```text
 error: a member type depends on itself
 ```
+
+The same applies to a circle through several member types, also of different implementations, such as `A.Of<T>` that means `B.Of<T>`, which means `A.Of<T>`. The compiler follows each member type on its own. Today it treats all member types of an implementation as one, and [refuses](https://github.com/aszecsei/catlang/issues/181) `type B = List<Self.A>` next to `type A = ?i32`.
 
 **A member type that reaches itself through its parameters** looks harmless in the implementation, and only some arguments cause the problem:
 
@@ -260,13 +324,53 @@ fn none<F: Apply>() -> ?F.To<F> { .None }
 none<Itself>()    // Itself.To<Itself> is Itself.To<Itself>, and so on
 ```
 
-The compiler follows at most 64 member types to find the meaning of one, which is also the limit for the depth of type arguments in endless calls. After that, the use is an error:
-
 ```text
 error: the member type `Itself.To<Itself>` has no end, because its meaning always leads to another member type
 ```
 
-The same limit covers types that grow with each step, such as `F.To<Wrap<F>>`. It has to be checked while types are replaced, before any code is generated. The search for an implementation has its own limit already: with `implement<F: App<F>> App<F> for W`, a use that needs `W` to implement `App<W>` is an error, because the answer depends on itself.
+**A struct or an enum that contains itself through a member type** has no size, although each member type has a meaning after one step:
+
+```catlang
+interface Wrapper { type Of<T> }
+
+struct Id {}
+implement Wrapper for Id { type Of<T> = T }
+struct Pointers {}
+implement Wrapper for Pointers { type Of<T> = ?*T }
+
+struct Node<W: Wrapper, T> { head: T, tail: W.Of<Node<W, ?T>> }
+```
+
+`Node<Pointers, i32>` is fine. `Node<Id, i32>` contains a `Node<Id, ?i32>`, which contains a `Node<Id, ??i32>`, and so on. The declaration of `Node` is therefore correct, and the use is the error:
+
+```text
+error: `Node<Id, i32>` contains itself, so it would have no fixed size. Store a pointer to it instead
+```
+
+Member types without parameters can [cause this today](https://github.com/aszecsei/catlang/issues/178).
+
+#### Limits
+
+The compiler cannot decide in general whether a type ends, so it has limits. A limit for the depth alone is not enough: `type To<F: Apply> = (F.To<F>, F.To<F>)` doubles the work with each step, and `type To<F: Apply, T> = F.To<F, (T, T)>` doubles the type.
+
+| What | Limit |
+| --- | --- |
+| member types that lead to each other, to find the meaning of one | 64 |
+| member types that are replaced in total, to find the meaning of one | 10000 |
+| parts of a type, for a meaning and for the type arguments of a copy | 10000 |
+| depth of the type arguments of a copy, as today | 64 |
+| versions of one struct or enum with different type arguments that contain each other without a pointer | 64 |
+| types that are visited in total, to find the size of one | 10000 |
+
+The number of parts is the limit that the search for an implementation already has. That search keeps its own rules: with `implement<F: App<F>> App<F> for W`, a use that needs `W` to implement `App<W>` is an error, because the answer depends on itself.
+
+#### Where the error appears
+
+If all types are written in code without type parameters, the compiler reports the error there, also in a function that nothing calls.
+
+If the type arguments of a generic function cause it, the error appears at the call outside of the generic code that leads to it. The compiler finds it when it makes the copy, or the table for a [shared copy](#shared-copies). It does so before it generates any code, also for a type that occurs only in the body of a `@shared` function.
+
+The compiler makes copies only for code that the program can reach. A call of `none<Itself>` in a function that nothing calls is therefore accepted if the type occurs only in the body of `none`. This is an exception to the rule that [unused code](../spec.md#unused-code) is checked, and the specification has to name it. It exists today for functions that call themselves with ever larger types.
 
 ### Shared copies
 
@@ -280,7 +384,7 @@ The number of tables is therefore finite unless the function calls itself with e
 error: `grow` calls itself with ever larger type arguments, so it would need copies without end
 ```
 
-If `Of<T>` is `Empty` for every `T`, the types stop growing, and the same function compiles. The error depends on the implementation, so it appears where the program uses the function with it.
+If `Of<T>` is `Empty` for every `T`, the types stop growing, and the same function compiles. The error depends on the implementation, so it appears [where the program uses the function with it](#where-the-error-appears). Today it [appears at the definition](https://github.com/aszecsei/catlang/issues/183) of `grow`.
 
 ### Owned types
 
@@ -288,16 +392,19 @@ An owned type can be neither an argument nor the meaning of a member type. The f
 
 This limits the example of this RFC. `List` and `HashMap` can be a storage, because they are ordinary structs that the program frees by hand. A container that is declared as an `owned struct`, so that the compiler checks that it is freed, cannot. `World` then cannot rely on this check either, and has to call `release` itself.
 
-Allowing it would need `maybe_owned` in the declaration of a member type, because generic code must then follow the rules for owned values. Today, only the language itself can use [`maybe_owned`](../spec.md#owned-type-arguments). If programs can use it one day, `type Of<T>: maybe_owned + Bag<T>` would be the natural form. That is a separate proposal.
+Allowing it would need `maybe_owned` in the declaration of a member type, because generic code must then follow the rules for owned values. Today, only the language itself can use [`maybe_owned`](../spec.md#owned-type-arguments). [RFC 0007](0007-owned-type-arguments.md#member-types) proposes it for programs. Both RFCs together allow `type Of<T: maybe_owned>: maybe_owned + Bag<T>`, and a `World` that is owned only if one of its fields is. Neither RFC needs the other one.
 
 ### Other features
 
 | Feature | Rule |
 | --- | --- |
 | [`dyn`](../spec.md#interface-values) | an interface with such a member type cannot be used with `dyn`. A `dyn` type must state every member type, and this one stands for any number of types |
+| [Required interfaces](../spec.md#required-interfaces) | the rule of today applies to an interface that requires `Storage`. It can be used with `dyn` only if `Storage` has a function that cannot be called through a `dyn` value. The `dyn` type then does not implement `Storage`, so nothing needs the member type |
 | [Specialization](../spec.md#specialization) | the specific implementation must have the same member type as the general one, for all arguments |
-| [Type joins](../spec.md#type-joins) | a join implements the interface only if the member type is the same for all of its types, for all arguments |
-| `via` | uses the member type of the embedded field |
+| [Type joins](../spec.md#type-joins) | a join implements the interface only if the member type is the same for all of its types, for all arguments. As today, every function of the interface must also be one that can be called through a `dyn` value. This is a condition for the functions, so it does not matter that the interface has no `dyn` type |
+| `via` | uses the member type of the embedded field. A function whose parameters or result mention `Self` in the arguments of a member type, such as `Self.Of<Self>`, cannot be passed on, because `Self` is another type for the field |
+
+For `via`, this has to include functions with type parameters, for which the compiler [does not check `Self`](https://github.com/aszecsei/catlang/issues/182) today.
 
 Existing programs keep their meaning. The declaration `type Of<T>` is a syntax error today, and the use `S.Of<i32>` is refused as a type that the compiler does not support yet.
 
@@ -311,7 +418,14 @@ Existing programs keep their meaning. The declaration `type Of<T>` is a syntax e
 
 ### In the compiler
 
-`MemberOf` in `Typed.fs` contains a type, an interface, and a name. It gets a list of type arguments, and everything that substitutes, compares, or prints types has to include it. The code that `catc` generates does not change, because every member type is known at that point.
+`MemberOf` in `Typed.fs` contains a type, an interface, and a name. It gets a list of type arguments, and everything that substitutes, compares, or prints types has to include it. The code that `catc` generates does not change, because every member type is known at that point. For a `@shared` function, `EmitC.fs` replaces the types of a table itself today. This has to happen before, so that an error is still a normal message.
+
+Other parts change too:
+
+- **Syntax and names.** `PathType` and `SelfType` contain only names, and need type arguments after each one. `Modules.fs` has to look into them, and has to know the parameters of a member type in its declaration.
+- **`Self.Of<T>` in a block.** The checker stores the meaning of `Self.Item` as a finished type. For a member type with parameters, it needs the parameters and the meaning.
+- **Expressions.** `TypeNamed` and `TypePath` have to accept type arguments after a member type, as in `S.Of<i32>.empty()`.
+- **Inference.** `Solve` learns from each argument once. It has to [repeat this](#inference).
 
 The meaning of a member type in an implementation depends on two sets of parameters: the ones of the block, and the ones of the member type. Both have to be replaced in one step, because the arguments can contain the parameters of the block itself. Doing this in two steps caused [#87](https://github.com/aszecsei/catlang/issues/87) and [#89](https://github.com/aszecsei/catlang/issues/89). The tests therefore need at least these cases:
 
@@ -325,6 +439,7 @@ The meaning of a member type in an implementation depends on two sets of paramet
 - **Types without values.** `Lists` exists only to name a family. It is an empty struct that no program stores.
 - **More type arguments to write.** Inference does not go from `List<i32>` back to `Lists`.
 - **Some errors appear late.** Whether a type has no end can depend on the arguments, so a library can be correct on its own, and fail for one use.
+- **Requirements for one use can be long.** A block that needs `Equal` for five element types names five member types.
 
 ## Alternatives
 
@@ -346,6 +461,11 @@ But every type parameter would then have a kind: a type, or a generic type with 
 
 `S.(Storage<i32>).Of` would say which of several member types is meant, so that one type parameter could have several requirements. The signature would still list every use, and a function could still not use the storage for its own type parameters freely.
 
+### Other ways to require something for one use
+
+- **A list of requirements after the parameters**, such as `S.Of<i32>: Equal`, needs no names. But such a list does not exist in CatLang yet, and would be useful for much more than this. It can be added later.
+- **Leaving it out of the first version.** A function that needs only one container can take it as `B: Bag<i32> + Equal`, without `S`. But `World` could then not implement `Equal`, `Hash`, or `Display`.
+
 ### Other languages
 
 **Rust** has this feature since version 1.65, as [generic associated types](https://blog.rust-lang.org/2022/10/28/gats-stabilization/). Their parameters can have requirements, and a trait with one cannot be used with `dyn`, as proposed here. Most of the limits that Rust announced with the feature concern lifetimes, which CatLang does not have. One important use of the feature in Rust, an iterator that lends its items for a limited time, does not exist in CatLang for the same reason. What remains is the family of types.
@@ -354,25 +474,8 @@ But every type parameter would then have a kind: a type, or a generic type with 
 
 ## Open questions
 
-### Requirements for one use
-
-`type Of<T>: Bag<T>` can only promise what is true for every `T`. A container is often comparable only if its elements are, and generic code may need `S.Of<i32>` to implement `Equal` without demanding it for every storage and every `T`.
-
-For an ordinary member type, this is possible today by naming it with a type parameter:
-
-```
-fn same<S: Storage<i32, Of = B>, B: Equal>(storage: S, a: B, b: B) -> bool { a == b }
-```
-
-The options are:
-
-1. **The same for one application:** `S: Storage<Of<i32> = B>, B: Equal`. It adds no new idea, and also allows a fixed type, as in `Of<i32> = List<i32>`. It gives a name to every member type that needs a requirement.
-2. **A requirement on the member type itself**, such as `S.Of<i32>: Equal`, in a list after the parameters. It is direct, but such a list does not exist in CatLang yet, and would be useful for much more than this.
-3. **A condition in the interface**, such as "`Of<T>` implements `Equal` if `T` does". Only this one covers every `T`, and it is the largest addition.
-4. **Nothing in the first version.** A function that needs only one container can take it as `B: Bag<i32> + Equal`, without `S`. A struct such as `World` has no such way out.
-
-Options 1 and 2 can be added later without changing the meaning of a program.
+None.
 
 ## Later additions
 
-**Stating a member type for one application**, as in `S: Storage<Of<i32> = List<i32>>`, is not a part of this RFC. To state only a fixed type is of little use, because it covers one argument at a time, and programs may want it for all of them. If option 1 above is chosen, it comes with it.
+**A condition in the interface**, such as "`Of<T>` implements `Equal` if `T` does", would cover every `T` at once. [Requirements for one use](#requirements-for-one-use) cover one application each. It is a large addition, and does not change the meaning of a program.
