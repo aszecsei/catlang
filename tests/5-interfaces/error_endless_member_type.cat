@@ -1,0 +1,6 @@
+interface Make { type Out }
+struct Loop {}
+struct Wrap<F: Make> { inner: F.Out }
+implement Make for Loop { type Out = Wrap<Loop> }   // error: `Wrap<Loop>` contains itself
+
+fn main() { let x: ?Wrap<Loop> = .None }

@@ -61,24 +61,6 @@ let private joinBounds (bounds: Bound list) : Bound list =
         |> List.groupBy _.Interface
         |> List.map (fun (id, group) -> { Interface = id; Members = group |> List.collect _.Members |> List.distinct |> List.sortBy fst })
 
-/// Whether a type has 10000 parts or more. The rest is not counted, because a type can double with each step.
-let private isHuge t =
-    let rec count left t =
-        if left <= 0 then 0
-        else
-            let all = List.fold count (left - 1)
-
-            match t with
-            | TupleOf types | JoinOf types -> all types
-            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> count (left - 1) t
-            | NamedStruct id | NamedEnum id -> all id.Args
-            | MemberOf(t, id, _) -> all (t :: id.Args)
-            | DynOf(bound, _) -> all (bound.Interface.Args @ List.map snd bound.Members)
-            | CFunction(parameters, result) -> all (result :: parameters)
-            | _ -> left - 1
-
-    count 10000 t = 0
-
 /// The type inside the options and results that a value can convert to. A literal takes this type.
 let rec private innermost t =
     match t with
@@ -537,6 +519,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let requiredOf = Dictionary<Type, Bound list>()
     /// The types with type arguments that are written before all declarations are known.
     let uses = ResizeArray<TypeUse>()
+    /// The types that are written while their contents can still depend on an unfinished declaration.
+    let unmeasured = Queue<Pos * Type>()
     /// The place that uses an alias whose meaning is being resolved, and the name of the alias.
     let mutable usedAlias: (Pos * string) option = None
     /// The type parameters of the alias whose declaration is being checked. They can still stand for any type.
@@ -1096,7 +1080,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
               Meaning = fun pos id typeArgs args -> this.Meaning pos id typeArgs args
               CallValue = fun callee args result -> this.MeaningOfValue callee args result
               Table = fun bound t -> this.TableFor bound t
-              Known = fun condition -> this.ConditionValue condition }
+              Known = fun condition -> this.ConditionValue condition
+              RequireEnd = fun pos t -> this.RequireEnd pos t }
 
     let evaluator =
         lazy
@@ -1255,6 +1240,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match types[id.Name] with
             | StructDeclaration(declared, _, _) | EnumDeclaration(declared, _, _) -> this.Use pos id.Name declared.Args id.Args
 
+            this.RequireEndOfWritten pos t
             t
         | Some t -> t
         | None ->
@@ -1300,6 +1286,21 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let pos, alias = match usedAlias with Some(pos, alias) -> pos, Some alias | None -> pos, None
             let typeUse = { Pos = pos; Name = name; Declared = declared; Args = args; Alias = alias }
             if knowsImplementations then this.CheckUse typeUse else uses.Add typeUse
+
+    /// Reports a type that has no size, because its type arguments make it contain itself.
+    member private _.RequireEnd pos t =
+        // Whether this happens in generic code can depend on the type arguments.
+        if not (dependsOnParameter t) then
+            match findEndless layouts None t with
+            | Some(ContainsItself endless) ->
+                fail pos $"`{typeName endless}` contains itself, so it would have no fixed size. Store a pointer to it instead"
+            | Some HasTooManyTypes -> fail pos $"{typeName t} contains more than 10000 other types, so the compiler does not compute its size"
+            | None -> ()
+
+    /// The same for a type that the program writes. It waits until the member types are known that the type can need.
+    member private this.RequireEndOfWritten pos t =
+        let pos = match usedAlias with Some(pos, _) -> pos | None -> pos
+        if knowsImplementations && unfinished.Count = 0 then this.RequireEnd pos t else unmeasured.Enqueue((pos, t))
 
     /// The type parameters of a declaration, and their names.
     member private this.DeclareTypeParams (outer: Map<string, Type>) (parameters: TypeParam list) =
@@ -2103,7 +2104,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             |> List.tryFind (fun (other, _) -> other.Text = name.Text)
             |> Option.iter (fun (declared, _) -> symbols.Use name.Pos (symbol MemberTypeSymbol declared))
 
-            this.MemberType t id name.Text
+            let t = this.MemberType t id name.Text
+            this.RequireEndOfWritten name.Pos t
+            t
         | [] -> fail name.Pos $"{typeName t} has no member type `{name.Text}`"
         | _ -> fail name.Pos $"{typeName t} has several member types `{name.Text}`, because it implements several interfaces with one"
 
@@ -2881,6 +2884,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | _ -> ()
 
     member private this.Infer (scope: Scope) (expected: Type option) (e: Expr) : TypedExpr =
+        let value = this.InferKind scope expected e
+        // The arguments of a generic function can decide a type that the program does not write.
+        if knowsImplementations then this.RequireEnd e.Pos value.Type
+        value
+
+    member private this.InferKind (scope: Scope) (expected: Type option) (e: Expr) : TypedExpr =
         if symbols.HasCursor then this.AtCursor scope expected e
 
         let expected = Option.map withoutConst expected
@@ -7357,27 +7366,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// A type that contains itself would have no end.
     member private _.CheckSize(name: string, pos) =
-        let rec contains (target: TypeId) seen t =
-            match t with
-            | TupleOf parts -> parts |> List.exists (contains target seen)
-            | ArrayOf(t, _) | Const t -> contains target seen t
-            // With other type arguments, a type can contain itself endlessly without repeating a type.
-            | NamedStruct id | NamedEnum id when id.Id <> target.Id && List.contains id seen -> false
-            | JoinOf types -> types |> List.exists (contains target seen)
-            | NamedStruct id -> id.Id = target.Id || anyContains target (id :: seen) (layouts.Struct id)
-            | NamedEnum id ->
-                id.Id = target.Id || (layouts.Enum id) |> List.exists (fun v -> anyContains target (id :: seen) v.Fields)
-            | _ -> false
-
-        and anyContains target seen (fields: FieldLayout list) = fields |> List.exists (fun f -> contains target seen f.Type)
-
-        let containsItself =
+        let id, t =
             match types[name] with
-            | StructDeclaration(id, _, _) -> anyContains id [] (layouts.Struct id)
-            | EnumDeclaration(id, _, _) -> (layouts.Enum id) |> List.exists (fun v -> anyContains id [] v.Fields)
+            | StructDeclaration(id, _, _) -> id, NamedStruct id
+            | EnumDeclaration(id, _, _) -> id, NamedEnum id
 
-        if containsItself then
-            fail pos $"`{name}` contains itself, so it would have no fixed size. Store a pointer to it instead"
+        match findEndless layouts (Some id.Id) t with
+        | Some(ContainsItself _) -> fail pos $"`{name}` contains itself, so it would have no fixed size. Store a pointer to it instead"
+        // The place that uses the types reports this.
+        | Some HasTooManyTypes | None -> ()
 
     /// Default values are checked even if nothing uses them.
     member private this.CheckDefaults declared =
@@ -7559,6 +7556,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let before = errors.Count
             forEach items action
             hasCircle <- hasCircle || errors.Count > before
+
+        /// Checks the types that are waiting. Checking one can add others.
+        let measure () =
+            while unmeasured.Count > 0 do
+                forEachWithoutCircle [ unmeasured.Dequeue() ] (fun (pos, t) -> this.RequireEnd pos t)
+
         /// These are reported together with the ones in signatures, so that they do not hide them.
         let aliasMistakes = ResizeArray<exn>()
         let mainName = defaultArg program.Main ""
@@ -7604,6 +7607,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | _ -> None)
 
             forEachWithoutCircle named this.CheckSize
+            if isClean () then measure ()
 
             if isClean () then
                 forEach types.Values (function
@@ -7662,6 +7666,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             if isClean () && aliasMistakes.Count = 0 then forEach uses this.CheckUse
             if isClean () then forEach all this.CheckImplementation
+            if isClean () then measure ()
 
         if isClean () then
             forEach items (fun item ->

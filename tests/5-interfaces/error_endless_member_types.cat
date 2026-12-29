@@ -1,0 +1,22 @@
+interface Grow<T> { type Out }
+struct Id {}
+struct Twice {}
+struct Node<T, W: Grow<T>> { head: T, tail: W.Out }
+implement<T> Grow<T> for Id { type Out = Node<?T, Id> }
+implement<T> Grow<T> for Twice { type Out = (i32, Node<(T, T), Twice>) }
+
+type Chain<T> = Node<T, Id>
+struct Other { chain: ?Chain<bool> }                  // error: `Node<bool, Id>` contains itself
+struct Holder { items: [2]Node<i64, Id> }             // error: `Node<i64, Id>` contains itself
+enum Choice { Empty, Full(Node<i64, Twice>) }         // error: `Node<i64, Twice>` contains itself
+
+// Each type contains two others, and none of them contains itself.
+struct Zero {}
+struct Next<N> { n: ?*N }
+struct Tree<P, N: Grow<P>> { inner: N.Out }
+implement<P> Grow<P> for Zero { type Out = P }
+implement<P, N: Grow<(P, i32)> + Grow<(i32, P)>> Grow<P> for Next<N> { type Out = (Tree<(P, i32), N>, Tree<(i32, P), N>) }
+type Add4<N> = Next<Next<Next<Next<N>>>>
+struct Large { tree: Tree<bool, Add4<Add4<Add4<Add4<Zero>>>>> }   // error: contains more than 10000 other types
+
+fn main() {}

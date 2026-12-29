@@ -278,6 +278,8 @@ type Layouts(load: int -> unit, substitute: Map<int, Type> -> Type -> Type) =
     member val Packs = Dictionary<int, int64>()
     /// The structs that are declared with `owned`.
     member val Owned = HashSet<int>()
+    /// The types that `findEndless` has found to have an end.
+    member val Finite = HashSet<TypeId>()
     member _.IsKnown id = structs.ContainsKey id || enums.ContainsKey id
     /// `parameters` are the ids of the type parameters.
     member _.SetStruct(id, parameters, fields) = structs[id] <- (parameters, fields)
@@ -407,6 +409,69 @@ let rec dependsOnParameter t =
     | CFunction(parameters, result) -> List.exists dependsOnParameter (result :: parameters)
     | DynOf(bound, _) -> bound.Interface.Args @ List.map snd bound.Members |> List.exists dependsOnParameter
     | _ -> false
+
+/// The number of parts of a type. It stops at 10000, because a type can double with each step.
+let countParts t =
+    let rec count left t =
+        if left <= 0 then 0
+        else
+            let all = List.fold count (left - 1)
+
+            match t with
+            | TupleOf types | JoinOf types -> all types
+            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> count (left - 1) t
+            | NamedStruct id | NamedEnum id -> all id.Args
+            | MemberOf(t, id, _) -> all (t :: id.Args)
+            | DynOf(bound, _) -> all (bound.Interface.Args @ List.map snd bound.Members)
+            | CFunction(parameters, result) -> all (result :: parameters)
+            | _ -> left - 1
+
+    10000 - count 10000 t
+
+let isHuge t = countParts t = 10000
+
+type Endless =
+    | ContainsItself of Type
+    | HasTooManyTypes
+
+/// Finds a struct or an enum in a type that contains itself without a pointer, so that it has no size. With other type
+/// arguments, it can do so without repeating a type, so there are limits.
+/// `wanted` is the id of the only one to look for, whatever its type arguments are.
+let findEndless (layouts: Layouts) (wanted: int option) t : Endless option =
+    let finished = if wanted.IsNone then layouts.Finite else HashSet()
+    let mutable visited = 0
+
+    /// `path` has the types around this one with their numbers of parts. The innermost one comes first.
+    let rec visit path t =
+        match t with
+        | TupleOf types | JoinOf types -> types |> List.tryPick (visit path)
+        | ArrayOf(t, _) | Const t -> visit path t
+        | NamedStruct id | NamedEnum id when not (finished.Contains id) ->
+            let parts = countParts t
+            // A type such as `???i32` also contains other versions of `Option`, but they become smaller.
+            let versions = path |> List.filter (fun (other: TypeId, _, otherParts) -> other.Id = id.Id && otherParts <= parts)
+            let isRepeated = versions |> List.exists (fun (other, _, _) -> other = id)
+            visited <- visited + 1
+
+            if wanted = Some id.Id && not path.IsEmpty then Some(ContainsItself t)
+            elif isRepeated || versions.Length >= 64 || parts = 10000 && not versions.IsEmpty then
+                if wanted.IsSome then None
+                else
+                    let _, first, _ = List.last versions
+                    Some(ContainsItself(if isRepeated then t else first))
+            elif visited > 10000 then Some HasTooManyTypes
+            else
+                let contents =
+                    match t with
+                    | NamedStruct _ -> layouts.Struct id
+                    | _ -> layouts.Enum id |> List.collect _.Fields
+
+                let found = contents |> List.tryPick (fun f -> visit ((id, t, parts) :: path) f.Type)
+                if found.IsNone then finished.Add id |> ignore
+                found
+        | _ -> None
+
+    visit [] t
 
 /// Whether the layout of a type can depend on a type parameter. The size of an address does not depend on what is there.
 let rec hasUnknownLayout t =

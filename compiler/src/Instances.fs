@@ -31,7 +31,9 @@ type Rules =
       /// The functions in the table of a `dyn` type for a type of value.
       Table: Bound -> Type -> (unit -> TypedFunction) list
       /// The value of a condition that is made only of constants.
-      Known: TypedExpr -> bool option }
+      Known: TypedExpr -> bool option
+      /// Reports a type that has no size, because it contains itself.
+      RequireEnd: Pos -> Type -> unit }
 
 type private Replacer =
     { Type: Type -> Type
@@ -226,6 +228,8 @@ type Instances(rules: Rules) =
     /// The same with places, and with the functions in the tables that each function uses.
     let uses = HashSet<struct (int * Pos * int)>()
     let mutable caller = 0
+    /// Where code without type parameters leads to each copy, which is the place of a mistake in its types.
+    let places = Dictionary<int, Pos>()
     /// The functions that the program needs, in the order in which they are found.
     let needed = ResizeArray<int>()
     let isNeeded = HashSet<int>()
@@ -234,9 +238,15 @@ type Instances(rules: Rules) =
         if isForProgram && isNeeded.Add id then needed.Add id
         id
 
-    let add typeArgs make =
+    let placeOf pos =
+        match places.TryGetValue caller with
+        | true, place -> place
+        | _ -> pos
+
+    let add pos typeArgs make =
         // The ids of the checker are positive.
         makers.Add((typeArgs, make))
+        places[-makers.Count] <- placeOf pos
         need -makers.Count
 
     /// The function with the types of a copy. `args` are the type arguments.
@@ -244,15 +254,21 @@ type Instances(rules: Rules) =
         { f with
             Id = id
             TypeParameters = []
-            Parameters = f.Parameters |> List.map (fun p -> { p with Type = rules.Substitute args p.Type })
-            Result = rules.Substitute args f.Result
-            Body = f.Body |> Option.map (replace (replacer args)) }
+            Parameters = f.Parameters |> List.map (fun p -> { p with Type = typeIn f.Pos args p.Type })
+            Result = typeIn f.Pos args f.Result
+            Body = f.Body |> Option.map (replace (replacer f.Pos args)) }
 
-    and copyOf id typeArgs make =
+    /// A type of a copy. `pos` is only for a function that is not a copy.
+    and typeIn pos args t =
+        let t = rules.Substitute args t
+        rules.RequireEnd (placeOf pos) t
+        t
+
+    and copyOf pos id typeArgs make =
         match ids.TryGetValue((id, typeArgs)) with
         | true, copy -> need copy
         | _ ->
-            let number = add typeArgs make
+            let number = add pos typeArgs make
             ids.Add((id, typeArgs), number)
             number
 
@@ -273,12 +289,12 @@ type Instances(rules: Rules) =
         | Ordinary args when typeArgs.IsEmpty -> Choice1Of2(need id, args)
         | Ordinary args ->
             let make () = rules.Find id |> Option.map (fun f -> copy 0 (List.zip f.TypeParameters typeArgs |> Map.ofList) f)
-            let number = copyOf id typeArgs make
+            let number = copyOf pos id typeArgs make
             origins[number] <- (id, typeArgs)
             Choice1Of2(number, args)
         | Other(id, typeArgs, args) -> call pos id typeArgs args
         | Instead e -> Choice2Of2 e
-        | Written make -> Choice1Of2(copyOf id typeArgs (fun () -> Some(copy 0 Map.empty (make ()))), args)
+        | Written make -> Choice1Of2(copyOf pos id typeArgs (fun () -> Some(copy 0 Map.empty (make ()))), args)
 
     and table pos bound target =
         let number =
@@ -288,7 +304,7 @@ type Instances(rules: Rules) =
                 let number = tables.Count
                 tables.Add((bound, target), number)
                 let slots = rules.Table bound target
-                tableContents.Add((target, slots |> List.map (fun make -> add [ target ] (fun () -> Some(copy 0 Map.empty (make ()))))))
+                tableContents.Add((target, slots |> List.map (fun make -> add pos [ target ] (fun () -> Some(copy 0 Map.empty (make ()))))))
                 number
 
         if isForProgram then
@@ -305,8 +321,8 @@ type Instances(rules: Rules) =
         finally
             isForProgram <- outer
 
-    and replacer args =
-        { Type = rules.Substitute args
+    and replacer pos args =
+        { Type = typeIn pos args
           Call = call
           CallValue = rules.CallValue
           Table = table
@@ -353,7 +369,7 @@ type Instances(rules: Rules) =
                 | FromJoin value -> FromJoinSlot(value, number)
                 | _ -> CallSlot(number, operands))
 
-        let body = f.Body |> Option.map (replace { replacer Map.empty with Slot = slot })
+        let body = f.Body |> Option.map (replace { replacer f.Pos Map.empty with Slot = slot })
         { f with Body = body }, slots, ResizeArray()
 
     /// Adds the copy with this id to the shared function that it belongs to.
@@ -372,7 +388,7 @@ type Instances(rules: Rules) =
 
             match f.Body.Value.Kind with
             | CallFunction(called, _, values) when (values |> List.map _.Kind) = (f.Parameters |> List.map Read) -> called
-            | _ -> add typeArgs (fun () -> Some f)
+            | _ -> add slot.Pos typeArgs (fun () -> Some f)
 
         copies.Add
             { Copy = number
@@ -382,7 +398,7 @@ type Instances(rules: Rules) =
         caller <- outer
 
     /// An expression whose calls refer to copies.
-    member _.Expr(e: TypedExpr) = replace (replacer Map.empty) e
+    member _.Expr(e: TypedExpr) = replace (replacer e.Pos Map.empty) e
 
     member _.Table number = snd tableContents[number]
 
@@ -396,10 +412,12 @@ type Instances(rules: Rules) =
             caller <- id
 
             let f =
-                if id < 0 then (snd makers[-1 - id]) () |> Option.map (fun f -> { f with Id = id })
-                else rules.Find id |> Option.map (copy id Map.empty)
+                try
+                    if id < 0 then (snd makers[-1 - id]) () |> Option.map (fun f -> { f with Id = id })
+                    else rules.Find id |> Option.map (copy id Map.empty)
+                finally
+                    caller <- outer
 
-            caller <- outer
             made[id] <- f
             f
 
