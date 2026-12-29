@@ -403,6 +403,8 @@ let speed = 1.5        // f32
 let exact: f64 = 0.1   // f64, with the full precision of an f64
 ```
 
+In an array literal and in the branches of an `if` or a `match`, the other elements or branches can [decide the type](#types-from-other-elements) of a literal.
+
 #### Indexes and Lengths
 
 Indexes and lengths have the type `usize`, an unsigned integer with the size of a memory address. It has at least 32 bits, so `u8`, `u16`, and `u32` convert to `usize` automatically on every platform. A `usize` converts to a `u64` automatically. Every other conversion to or from `usize` must be written explicitly, even if it could not lose information on a particular platform:
@@ -706,6 +708,34 @@ let grid: [64]u8 = load_grid()
 let part: []const u8 = grid[0..8]
 for i in 0..grid.len() { print(grid[i]) }
 ```
+
+If the context does not expect a type, there must be one element of an array literal whose type all of the others convert to. That is the type of the elements, so `[u8(1), u64(2)]` is a `[2]u64`.
+
+#### Types From Other Elements
+
+If the context does not expect a type, the elements that have a type of their own decide the type of an array literal. Number literals, short forms of variants, and other values that depend on their context are then checked as if this type had been written. The order of the elements does not matter:
+
+```
+for side in [Side.White, .Black] { ... }
+let sizes = [1, u64(2)]  // a [2]u64
+let bytes = [u8(1), 300] // error: 300 does not fit in u8
+```
+
+A tuple depends on its context if one of its parts does. If every element is such a tuple, each position is decided by itself:
+
+```
+for (letter, count) in [('a', u64(1)), ('b', 2)] { ... }  // count is a u64
+let moves = [(1, Side.White), (u64(2), .Black)]           // a [2](u64, Side)
+```
+
+If no element decides, literals have their usual type, and the short form of a variant is an error:
+
+```
+let primes = [2, 3]           // a [2]i32
+let sides = [.White, .Black]  // error: the type of .White is not known
+```
+
+The branches of an `if` and the arms of a `match` follow the same rules (see [Conversion of Branches](#conversion-of-branches)).
 
 `a..b` is a range that starts at `a` and does not include `b`. `a..=b` is a range that starts at `a` and includes `b`:
 
@@ -2757,7 +2787,12 @@ fn finish(cat: ?Cat) -> Result<Level, LevelError> {
 }
 ```
 
-If the context does not expect a type, there must be one branch whose type all of the others convert to, and that is the type of the expression.
+If the context does not expect a type, there must be one branch whose type all of the others convert to, and that is the type of the expression. As for the [elements of an array](#types-from-other-elements), literals and short forms of variants take the type that the other branches decide. A branch that leaves the expression, for example with `return`, decides nothing:
+
+```
+let count = if is_empty { 0 } else { items.len() }       // a usize
+let side = if is_first { Side.White } else { .Black }
+```
 
 ### If
 

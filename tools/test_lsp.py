@@ -313,6 +313,8 @@ def test_offers():
         check("methods of a type as functions", names("let f: dyn const fn(Pet) -> i32 = Pet.|"), ["grow", "make", "next_age"])
         check("variants", [name for name in ("North", "South") if name in names("let d: Direction = .|")], ["North", "South"])
         check("variants of an argument", names("go(.|)"), ["North", "South"])
+        check("variants of an array", names("_ = [.|, Direction.North]"), ["North", "South"])
+        check("variants of a branch", names("_ = if true { Direction.North } else { .| }"), ["North", "South"])
         check("variants in a pattern", names("match Direction.North {\n        case .|\n    }"), ["North", "South"])
         limits = PETS.replace("fn main()", "let LIMIT = 3\nglobal var changing = 1\n\nfn main()")
         in_match = lambda arm: names(limits.replace("HERE", "let hidden = 1\n    match 5 {\n        " + arm + "\n    }"), True)

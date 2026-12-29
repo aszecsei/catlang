@@ -1,0 +1,24 @@
+enum Side { White, Black }
+
+fn main() {
+    let byte: u8 = 1
+    let long: i64 = 1
+    let c = byte == 1
+
+    _ = [.White, .Black]                    // error: the type of `.White` is not known here
+    _ = [Side.White, .Green]                // error: `Side` has no variant `Green`
+    _ = [Side.White, 1]                     // error: this element is i32, but another one is Side
+    _ = [byte, 300]                         // error: 300 does not fit in u8
+    _ = if c { byte } else { -1 }           // error: -1 does not fit in u8
+    _ = [long, 1.5]                         // error: this element is f32, but another one is i64
+    _ = [1, 2.5]                            // error: this element is f32, but another one is i32
+
+    _ = [(1, 'a'), (2, 'b', 3)]             // error: this element is (i32, char, i32), but another one is (i32, char)
+    _ = [(1, 'a'), (2, "b")]                // error: this part is string, but another one is char
+    _ = [('a', .White), ('b', .Black)]      // error: the type of `.White` is not known here
+
+    // Only literals and short variants depend on the other elements. A tuple with a type of its own does not convert.
+    _ = [('a', byte), ('b', long)]          // error: this element is (char, i64), but another one is (char, u8)
+    _ = if c { .White } else { .Black }     // error: the type of `.White` is not known here
+    _ = match byte { case 1 => { let x = missing; .White }; default => Side.Black }  // error: there is no variable `missing`
+}
