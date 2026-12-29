@@ -1,0 +1,91 @@
+import std.{print}
+
+enum Side { White, Black }
+enum Shape { Circle(f64), Square { size: u8 } }
+struct Pair<T> { first: T, second: T }
+
+fn kind(x: i32) -> string { "i32" }
+fn kind(x: u64) -> string { "u64" }
+fn kind(x: u8) -> string { "u8" }
+fn kind(x: f32) -> string { "f32" }
+fn kind(x: f64) -> string { "f64" }
+
+fn name(side: Side) -> string {
+    match side { case .White => "white"; case .Black => "black" }
+}
+
+// The type of the result follows from the body.
+fn inferred(is_big: bool) { if is_big { u64(5_000_000_000) } else { 1 } }
+
+fn early(n: i32) -> string {
+    let x = match n {
+        case 0 => 7
+        case 1 => { return "early" }
+        case 2 => panic("two")
+        default => u64(8)
+    }
+    kind(x)
+}
+
+fn main() {
+    for side in [Side.White, .Black] { print(name(side)) }  //> white
+                                                            //> black
+    for n in [u64(1), 2] { print(kind(n)) }                 //> u64
+                                                            //> u64
+    for (letter, count) in [('a', u64(1)), ('b', 2)] { print(f"{letter} {count} {kind(count)}") }  //> a 1 u64
+                                                                                                   //> b 2 u64
+
+    // Every element can decide, not only the first one.
+    print(kind([1, u64(2)][0]))                             //> u64
+    print(name([.Black, Side.White][0]))                    //> black
+    print(kind([1, -2, f64(2.5)][1]))                       //> f64
+    let byte: u8 = 200
+    print(kind([byte, 1 + 2][1]))                           //> u8
+    print(kind([u8(1), 2, u64(3)][1]))                      //> u64
+
+    // If none does, literals have their usual type.
+    print(kind([1, 2][0]))                                  //> i32
+    print(kind([(1, 'a'), (2, 'b')][0].0))                  //> i32
+
+    // The parts of tuples decide by themselves.
+    let mixed = [(1, Side.White, (2, 'a')), (u64(3), .Black, (byte, 'b')), (4, .White, (5, 'c'))]
+    print(kind(mixed[0].0))                                 //> u64
+    print(name(mixed[1].1))                                 //> black
+    print(kind(mixed[2].2.0))                               //> u8
+    let stored = (byte, 'x')
+    print(kind([(1, 'y'), stored][0].0))                    //> u8
+
+    // Variants with contents, options, arrays, and structs.
+    for shape in [Shape.Circle(1), .Square { size: 3 }, .Circle(2)] {
+        match shape { case .Circle(r) => print(r); case .Square { size } => print(size) }  //> 1.0
+                                                                                           //> 3
+                                                                                           //> 2.0
+    }
+    let some: ?u64 = 5
+    for n in [some, .None, 7] { print(n ?? 0) }             //> 5
+                                                            //> 0
+                                                            //> 7
+    print(kind([[1, 2], [u64(3), 4]][0][1]))                //> u64
+    print(kind([Pair { first: 1, second: 2 }, Pair<f64> { first: 3, second: 4 }][0].first))  //> f64
+
+    // Branches follow the same rule.
+    let c = byte == 200
+    print(kind(if c { 1 } else { u64(2) }))                 //> u64
+    print(name(if !c { Side.White } else { .Black }))       //> black
+    print(kind(if c { 1 } else if byte == 3 { 2 } else { byte }))  //> u8
+    print(kind(if let n = some { n } else { 0 }))           //> u64
+    print(name(match byte { case 1 => Side.White; default => .Black }))  //> black
+    print(kind(if c { let n = 4; print(n); 1 } else { let m = byte; m }))  //> 4
+                                                                           //> u8
+    print(kind((if c { (1, byte) } else { (u64(2), 3) }).0))  //> u64
+    print(kind([if c { 1 } else { 2 }, u64(3)][0]))         //> u64
+    print(kind(unchecked { if c { 1 } else { u64(3) } }))   //> u64
+    print(kind(inferred(false)))                            //> u64
+    print(early(0))                                         //> u64
+    print(early(1))                                         //> early
+
+    // A branch that leaves decides nothing.
+    let left = if c { 1 } else { return }
+    print(kind(left))                                       //> i32
+    print(kind([if c { 1 } else { return }, u64(3)][0]))    //> u64
+}

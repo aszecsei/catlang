@@ -448,6 +448,12 @@ and private Captures =
       /// The name, the variable inside the closure, and its starting value outside.
       Captured: ResizeArray<string * Variable * TypedExpr> }
 
+/// A branch of an expression, or an element of an array.
+type private Part =
+    | Settled of TypedExpr
+    /// The expression depends on the types of the other parts. The function finishes the part with a check of the expression.
+    | Waiting of Scope * Expr * ((unit -> TypedExpr) -> TypedExpr)
+
 /// The value of some sequences is also the value of the function. Their `errdefer` statements depend on that value.
 let rec private markFunctionValue (e: TypedExpr) : TypedExpr =
     match e.Kind with
@@ -3181,7 +3187,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Some(SliceOf _) -> fail pos "an array literal becomes a slice only as an argument or as the starting value of a variable. Write `const` before it to keep the array until the program ends"
         | _ when values.IsEmpty -> fail pos "the type of an empty array is not known here"
         | _ ->
-            let values, t = values |> List.map (this.Infer scope None) |> this.Join "element" None pos
+            let values, t = values |> List.map (this.Part scope None) |> this.Combined "element" None pos
             this.RefuseOwned pos "an array" t
             typed (BuildArray values) (ArrayOf(t, values.Length)) pos
 
@@ -3668,22 +3674,116 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         branches |> List.map (fun b -> convert b target), target
 
+    /// Whether an expression leaves its type to the context, at least in a part of a tuple. An expression with several
+    /// values does so if none of them has a type of its own.
+    member private this.IsOpen scope (e: Expr) : bool =
+        let rec leaves (e: Expr) =
+            match e.Kind with
+            | Return _ | Break _ | Continue _ -> true
+            | Call({ Kind = Name "panic" }, _) -> not (hasVariable scope "panic")
+            | BlockValue block | Unchecked block -> last block |> Option.exists leaves
+            | _ -> false
+
+        and last (block: Block) =
+            match List.tryLast block.Statements with
+            | Some { Kind = ExprStatement e } -> Some e
+            | _ -> None
+
+        let areOpen branches =
+            match branches |> List.filter (Option.exists leaves >> not) with
+            | [] -> false
+            | rest -> rest |> List.forall (Option.exists (this.IsOpen scope))
+
+        match e.Kind with
+        | Tuple parts -> List.exists (this.IsOpen scope) parts
+        | Array values -> List.forall (this.IsOpen scope) values
+        | BlockValue block | Unchecked block -> areOpen [ last block ]
+        | If(_, body, Some otherwise) -> areOpen [ last body; Some otherwise ]
+        | Match(_, arms) -> arms |> List.map (fun arm -> Some arm.Body) |> areOpen
+        | _ -> this.IsFlexible scope e || this.NeedsContext scope e && not (this.IsFunctionValue scope e)
+
+    /// Checks a branch or an element, unless the others can still decide its type.
+    member private this.Part scope expected (e: Expr) : Part =
+        match expected, e.Kind with
+        | Some _, _ -> Settled(this.Infer scope expected e)
+        | None, BlockValue block -> this.BlockPart scope None block
+        | None, Unchecked block -> this.BlockPart { scope with Unchecked = true } None block
+        // A mistake that this finds is reported when the expression is checked.
+        | None, _ when succeeds (fun () -> this.IsOpen scope e) -> Waiting(scope, e, (fun check -> check ()))
+        | None, _ -> Settled(this.Infer scope None e)
+
+    member private this.BlockPart scope expected (block: Block) : Part =
+        match expected with
+        | Some _ -> Settled(this.Block scope expected block)
+        | None ->
+            let scope, last, finish = this.StatementsBefore scope block.Statements block.End
+
+            match last with
+            | Some e when succeeds (fun () -> this.IsOpen scope e) -> Waiting(scope, e, finish)
+            | Some e -> Settled(finish (fun () -> this.Infer scope None e))
+            | None -> Settled(finish (fun () -> unitAt block.End))
+
+    /// The type that tuples decide together, each position by itself.
+    member private this.TypeOfTuples pos (values: (Scope * Expr) list) : Type option =
+        let tuples = values |> List.choose (fun (scope, e) -> match e.Kind with Tuple parts -> Some(parts |> List.map (fun part -> scope, part)) | _ -> None)
+
+        match tuples with
+        | first :: _ :: _ when tuples |> List.forall (fun parts -> parts.Length = first.Length) ->
+            Some(TupleOf(tuples |> List.transpose |> List.map (this.TypeOfColumn pos)))
+        | _ -> None
+
+    /// The type of the parts at one position of several tuples.
+    member private this.TypeOfColumn pos (parts: (Scope * Expr) list) : Type =
+        let infer (scope, e) =
+            let count = errors.Count
+            let value = this.Infer scope None e
+            // A mistake must be reported again if this attempt is given up.
+            if errors.Count = count then this.Remember scope e value
+            value
+
+        let waiting, own = parts |> List.partition (fun (scope, e) -> this.IsOpen scope e)
+        let own = own |> List.map infer
+
+        if own |> List.exists (fun value -> value.Type <> NeverType) then
+            this.Join "part" None pos own |> snd
+        else
+            match this.TypeOfTuples pos waiting with
+            | Some t -> t
+            | None -> own @ List.map infer waiting |> this.Join "part" None pos |> snd
+
+    /// Checks the branches or elements that waited, and converts all of them to one type. The ones with a type of their own
+    /// decide what the others are checked against.
+    member private this.Combined what expected pos (parts: Part list) : TypedExpr list * Type =
+        let own = parts |> List.choose (function Settled value -> Some value | Waiting _ -> None)
+        let waiting = parts |> List.choose (function Waiting(scope, e, _) -> Some(scope, e) | Settled _ -> None)
+
+        let target =
+            if waiting.IsEmpty then None
+            elif own |> List.exists (fun value -> value.Type <> NeverType) then Some(this.Join what None pos own |> snd)
+            else this.TypeOfTuples pos waiting
+
+        parts
+        |> List.map (function
+            | Settled value -> value
+            | Waiting(scope, e, finish) -> finish (fun () -> this.Infer scope target e))
+        |> this.Join what expected pos
+
     member private this.If scope expected pos condition body otherwise =
         let body scope =
             match otherwise with
-            | None -> this.UnitBlock scope body
-            | Some _ -> this.Block scope expected body
+            | None -> Settled(this.UnitBlock scope body)
+            | Some _ -> this.BlockPart scope expected body
 
         let otherwise () =
             match otherwise with
-            | None -> unitAt pos
-            | Some otherwise -> this.Infer scope expected otherwise
+            | None -> Settled(unitAt pos)
+            | Some otherwise -> this.Part scope expected otherwise
 
         match condition with
         | Test condition ->
             let condition = this.Expect scope BoolType condition
 
-            match this.Join "branch" expected pos [ body scope; otherwise () ] with
+            match this.Combined "branch" expected pos [ body scope; otherwise () ] with
             | [ first; second ], t -> typed (Choose(condition, first, second)) t pos
             | _ -> failwith "two branches stay two branches"
         | LetTest(pattern, value) ->
@@ -3692,7 +3792,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let arm, inner, shape = this.Arm scope subject pattern
                 this.RequireFailing pattern subject.Type shape "if"
 
-                match this.Join "branch" expected pos [ body inner; otherwise () ] with
+                match this.Combined "branch" expected pos [ body inner; otherwise () ] with
                 | [ first; second ], t ->
                     let last = { Test = None; Bindings = []; Apart = []; Guard = None; Body = second }
                     typed (Select [ { arm with Body = first }; last ]) t pos
@@ -4129,7 +4229,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                       let guard = arm.Guard |> Option.map (this.Expect inner BoolType)
                       if guard.IsNone then earlier <- shape :: earlier
-                      { typedArm with Guard = guard; Body = this.Infer inner expected arm.Body } ]
+                      { typedArm with Guard = guard }, this.Part inner expected arm.Body ]
 
             if subject.Type <> NeverType then
                 match Coverage.uncovered layouts subject.Type (List.rev earlier) with
@@ -4174,8 +4274,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     fail pos $"this `match` does not handle every value, for example `{Coverage.describe layouts subject.Type example}`{hint}"
                 | None -> ()
 
-            let bodies, t = this.Join "branch" expected pos (arms |> List.map _.Body)
-            typed (Select(List.map2 (fun arm body -> { arm with Body = body }) arms bodies)) t pos)
+            let bodies, t = this.Combined "branch" expected pos (List.map snd arms)
+            typed (Select(List.map2 (fun (arm, _) body -> { arm with Body = body }) arms bodies)) t pos)
 
     // --- Structs and enums ---
 
@@ -5729,12 +5829,21 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     // --- Blocks ---
 
-    /// Checks the statements of a block, and gives its last expression separately if it has one.
+    /// Checks the statements of a block, with its last expression if it has one.
     member private this.Statements (scope: Scope) (statements: Statement list) (checkLast: Scope -> Expr -> TypedExpr) endPos =
+        let scope, last, finish = this.StatementsBefore scope statements endPos
+        finish (fun () -> match last with Some e -> checkLast scope e | None -> unitAt endPos)
+
+    /// Checks the statements of a block, except for its last expression. Gives this expression with its scope, and a function
+    /// that makes the block when the expression can be checked.
+    member private this.StatementsBefore (scope: Scope) (statements: Statement list) endPos : Scope * Expr option * ((unit -> TypedExpr) -> TypedExpr) =
         let result = ResizeArray<TypedStatement>()
         let mutable scope = scope
-        let mutable value = None
-        let last = statements.Length - 1
+
+        let before, last =
+            match List.tryLast statements with
+            | Some { Kind = ExprStatement e } -> List.take (statements.Length - 1) statements, Some e
+            | _ -> statements, None
 
         // The functions of a block are visible in all of it.
         let local =
@@ -5762,11 +5871,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 with Failed _ | AlreadyReported as mistake ->
                     report mistake
 
-        statements
-        |> List.iteri (fun i statement ->
+        for statement in before do
             try
                 match statement.Kind with
-                | ExprStatement e when i = last -> value <- Some(checkLast scope e)
                 | ExprStatement e -> result.Add(Evaluate(this.Unused scope e))
                 | Local(isVar, binding, t, start) ->
                     let t = t |> Option.map (this.ResolveIn scope)
@@ -5811,11 +5918,19 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                     for name in names binding do
                         scope <- bind scope (declareVariable VariableSymbol name NeverType true)
-                | ExprStatement _ when i = last -> value <- Some(typed UnitValue NeverType statement.Pos)
-                | _ -> ())
+                | _ -> ()
 
-        let value = value |> Option.defaultWith (fun () -> unitAt endPos)
-        typed (Sequence(List.ofSeq result, value)) value.Type value.Pos
+        let finish check =
+            let value: TypedExpr =
+                try
+                    check ()
+                with Failed _ | AlreadyReported as mistake ->
+                    report mistake
+                    typed UnitValue NeverType (match last with Some e -> e.Pos | None -> endPos)
+
+            typed (Sequence(List.ofSeq result, value)) value.Type value.Pos
+
+        scope, last, finish
 
     member private this.Block scope expected (block: Block) =
         let last scope e =
