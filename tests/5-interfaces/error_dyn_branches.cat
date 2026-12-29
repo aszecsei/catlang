@@ -1,0 +1,16 @@
+interface Shape {}
+struct Ball {}
+struct Box {}
+struct Stone {}
+implement Shape for Ball {}
+implement Shape for Box {}
+
+fn main() {
+    let (ball, stone) = (Ball {}, Stone {})
+    let c = 3
+    // The value of a branch has no storage of its own.
+    let a: dyn const Shape = if c == 3 { Ball {} } else { Box {} }   // error: this branch is Box, but another one is Ball
+    let b: dyn const Shape = if c == 3 { &ball } else { &stone }     // error: this branch is *const Stone, but another one is *const Ball
+    _ = a
+    _ = b
+}
