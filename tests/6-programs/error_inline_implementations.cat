@@ -1,0 +1,7 @@
+interface Walk { fn walk(self: *const Self, steps: i32) -> i32 }
+struct Cat { speed: i32 }
+implement Walk for Cat {
+    @inline
+    fn walk(self: *const Self, steps: i32) -> i32 { if steps == 0 { 0 } else { self.speed + self.walk(steps - 1) } }  // error: `walk` calls itself, so its calls cannot all be inlined
+}
+fn main() { _ = Cat { speed: 2 }.walk(3) }

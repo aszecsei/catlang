@@ -2270,6 +2270,8 @@ struct Vertex { ... }
 
 An annotation is a requirement. If the compiler cannot do what it asks, the program does not compile. For example, `@inline` on a function that calls itself is an error.
 
+`@inline` covers the calls whose function is known during compilation. A call through a [`dyn` value](#interface-values) or a C function pointer, or from a [`@shared`](#generics) function that looks the function up, is not inlined. The annotation therefore does not limit how a function can be used.
+
 The name in `@section` has no meaning for the language. The script for the linker says where the section belongs, for example in faster memory. A function with `@section` is not inlined, and cannot have `@inline` or `@shared`. A global variable with `@section` stays in the program even if nothing uses it. A function stays only if the program uses it or if it is `extern "C"`, which a function that only assembly code or the script refers to has to be. The object files of macOS name a section together with its segment, as in `__DATA,maps`.
 
 A function has at most one of `@inline`, `@noinline`, and `@shared`. `@shared` on a function without type parameters is a compile error. The type parameters of the block or the interface around a function count too.
