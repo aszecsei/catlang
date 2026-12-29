@@ -14,6 +14,7 @@ An RFC (request for comments) proposes a change to CatLang before anybody builds
 | [0008: SIMD](0008-simd.md) | Draft |
 | [0009: Scoped Variables](0009-scoped-variables.md) | Draft |
 | [0010: Thread Variables](0010-thread-variables.md) | Draft |
+| [0011: Big and Fixed-Point Numbers](0011-big-and-fixed-point-numbers.md) | Draft |
 
 ## Status
 
