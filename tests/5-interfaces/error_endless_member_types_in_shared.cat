@@ -1,0 +1,15 @@
+interface Grow<T> { type Out }
+struct Id {}
+struct Pointers {}
+struct Node<T, W: Grow<T>> { head: T, tail: W.Out }
+implement<T> Grow<T> for Id { type Out = Node<?T, Id> }
+implement<T> Grow<T> for Pointers { type Out = ?*Node<T, Pointers> }
+
+@shared
+fn inside<T, W: Grow<T>>(w: W, head: T) { let x: ?Node<T, W> = .None }
+fn outside<T, W: Grow<T>>(w: W, head: T) { inside(w, head) }
+
+fn main() {
+    outside(Pointers {}, 1)
+    outside(Id {}, 1)          // error: `Node<i32, Id>` contains itself
+}

@@ -347,7 +347,7 @@ struct Node<W: Wrapper, T> { head: T, tail: W.Of<Node<W, ?T>> }
 error: `Node<Id, i32>` contains itself, so it would have no fixed size. Store a pointer to it instead
 ```
 
-Member types without parameters can [cause this today](https://github.com/aszecsei/catlang/issues/178).
+The compiler already reports this for member types [without parameters](https://github.com/aszecsei/catlang/issues/178).
 
 #### Limits
 
@@ -359,7 +359,7 @@ The compiler cannot decide in general whether a type ends, so it has limits. A l
 | member types that are replaced in total, to find the meaning of one | 10000 |
 | parts of a type, for a meaning and for the type arguments of a copy | 10000 |
 | depth of the type arguments of a copy, as today | 64 |
-| versions of one struct or enum with different type arguments that contain each other without a pointer | 64 |
+| versions of one struct or enum with different type arguments that contain each other without a pointer, and do not become smaller | 64 |
 | types that are visited in total, to find the size of one | 10000 |
 
 The number of parts is the limit that the search for an implementation already has. That search keeps its own rules: with `implement<F: App<F>> App<F> for W`, a use that needs `W` to implement `App<W>` is an error, because the answer depends on itself.

@@ -1,0 +1,29 @@
+import std.{print}
+
+interface Grow<T> { type Out }
+struct Node<T, W: Grow<T>> { head: T, tail: W.Out }
+
+struct Pointers {}
+implement<T> Grow<T> for Pointers { type Out = ?*Node<T, Pointers> }
+
+// This becomes larger, but it ends.
+struct End {}
+struct Then<W> { rest: W }
+implement<T> Grow<T> for End { type Out = () }
+implement<T, W: Grow<?T>> Grow<T> for Then<W> { type Out = Node<?T, W> }
+
+fn count<T, W: Grow<T>>(node: Node<T, W>) -> usize { size_of<Node<T, W>>() }
+
+fn main() {
+    var last = Node<i32, Pointers> { head: 2, tail: .None }
+    let first = Node<i32, Pointers> { head: 1, tail: .Some(&last) }
+    if let .Some(next) = first.tail { print(next.head) }   //> 2
+
+    let short = Node<i32, Then<End>> { head: 1, tail: Node { head: .Some(5), tail: () } }
+    print(short.tail.head ?? 0)                            //> 5
+    print(count(short))                                    //> 12
+
+    // The versions of `Option` become smaller from the outside to the inside.
+    let deep: ??????????????????????????????????????????????????????????????????????i32 = .None
+    if let .Some(_) = deep { print("some") } else { print("none") }   //> none
+}

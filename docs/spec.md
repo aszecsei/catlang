@@ -143,7 +143,7 @@ A module cannot import a name that it also declares, or import two different dec
 
 The program that the compiler produces contains only what it needs: `main`, the functions that C can call (see [Callbacks](#callbacks)), and everything that these use, directly or through others. A library that `@link` names is needed only if the program uses a function of the `extern` block.
 
-The compiler still checks all the code of a program, so unused code can cause a compile error.
+The compiler still checks all the code of a program, so unused code can cause a compile error. The exceptions are mistakes that only certain type arguments of a generic function cause: a type that [contains itself](#structs), and a function that calls itself with ever larger types. The compiler finds them only in calls that the program needs.
 
 ### Platform-Specific Code
 
@@ -537,6 +537,8 @@ If a variable has the same name as the field, the value can be left out: `Enemy 
 The default value of a field is evaluated each time a struct value is created without that field. The values that are written are evaluated first, in the order in which they are written, and then the default values, in the order in which the fields are declared.
 
 A struct or an enum cannot contain itself, directly or through other types, because it would have no fixed size. It can contain a pointer to a value of its own type.
+
+If only some type arguments make a type contain itself, for example through a [member type](#member-types), the declaration is correct, and the use with these type arguments is an error. If the type arguments of a generic function cause this, the error is at the call outside of generic code that leads to it, and only if the program needs the function.
 
 #### Embedding
 

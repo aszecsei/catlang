@@ -1,0 +1,13 @@
+interface Grow<T> { type Out }
+struct Id {}
+struct Node<T, W: Grow<T>> { head: T, tail: W.Out }
+implement<T> Grow<T> for Id { type Out = Node<?T, Id> }
+
+fn none<T, W: Grow<T>>(w: W, head: T) -> ?Node<T, W> { .None }
+
+// Nothing calls these functions.
+fn written() { let x: ?Node<i32, Id> = .None }        // error: `Node<i32, Id>` contains itself
+fn inferred() { let x = none(Id {}, true) }           // error: `Node<bool, Id>` contains itself
+fn measured() -> usize { size_of<Node<char, Id>>() }  // error: `Node<char, Id>` contains itself
+
+fn main() {}
