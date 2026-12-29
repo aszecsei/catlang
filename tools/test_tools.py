@@ -425,6 +425,45 @@ void cat_platform_free(void *memory, size_t size) { free(memory); }
         check(f"the name of a C function for {target}", b"\0" + name + b"\0" in (folder / "names.o").read_bytes(), True)
 
 
+def test_vectorized(folder):
+    """Checks that Clang vectorizes loops that write to a slice from a parameter. x64 Windows passes every slice as the address of a copy."""
+    (folder / "loops.cat").write_text("""struct Scaled { items: []f32, factor: f32 }
+struct Large { items: []f32, a: f64, b: f64, c: f64, d: f64, e: f64, factor: f32 }
+
+@noinline
+fn add_scaled(a: f32, x: []const f32, y: []f32) { for i in 0..x.len() { y[i] = a * x[i] + y[i] } }
+@noinline
+fn copy_text(text: string, to: []u8) { for i in 0..text.bytes().len() { to[i] = text.bytes()[i] } }
+@noinline
+fn scale(s: Scaled) { for i in 0..s.items.len() { s.items[i] = s.items[i] * s.factor } }
+@noinline
+fn scale_large(s: Large) { for i in 0..s.items.len() { s.items[i] = s.items[i] * s.factor } }
+
+global var x: [100]f32 = uninit
+global var y: [100]f32 = uninit
+global var bytes: [100]u8 = uninit
+
+fn main() {
+    add_scaled(0.5, x[..], y[..])
+    copy_text("meow", bytes[..])
+    scale(Scaled { items: y[..], factor: 2.0 })
+    scale_large(Large { items: y[..], a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, factor: 2.0 })
+}
+""", encoding="utf-8")
+    target = "x86_64-pc-windows-msvc"
+    code, _, err = catc("emit-c", "loops.cat", "--platform", "toy", "--no-system", "--target", target, "--release", "-o", "loops.c", folder=folder)
+    check("C code of loops", (code, err), (0, ""))
+    done = subprocess.run(["clang", "-w", "-ffreestanding", "-O2", "-ffp-contract=off", "-fno-strict-aliasing", "-Rpass=loop-vectorize",
+                           f"--target={target}", "-c", "loops.c", "-o", "loops.o"], cwd=folder, capture_output=True, text=True, check=True)
+
+    lines, found = (folder / "loops.c").read_text(encoding="utf-8").splitlines(), set()
+    for number in re.findall(r"^loops\.c:(\d+):\d+: remark: vectorized loop", done.stderr, re.M):
+        # The function that contains this line.
+        start = next(line for line in reversed(lines[:int(number)]) if line.endswith(") {") and not line.startswith(" "))
+        found.update(re.findall(r" f\d+_loops(\w+)\(", start))
+    check("vectorized loops", sorted(found), ["add_scaled", "copy_text", "scale", "scale_large"])
+
+
 def test_tests(folder):
     """What a program of tests says, and its exit codes. Tools that run tests depend on both."""
     (folder / "caves.cat").write_text("""
@@ -613,12 +652,13 @@ def stand_ins(folder):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="catlang-tools-", ignore_cleanup_errors=True) as temporary:
-        first, second, third, fourth, fifth, sixth, seventh, eighth, ninth = (Path(temporary).resolve() / name for name in "abcdefghi")
-        for folder in (first, second, third, fourth, fifth, sixth, seventh, eighth, ninth):
+        first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth = (Path(temporary).resolve() / name for name in "abcdefghij")
+        for folder in (first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth):
             folder.mkdir()
         with stand_ins(second), ThreadPoolExecutor() as pool:
             jobs = [pool.submit(test_command_line, first), pool.submit(test_readme, third), pool.submit(test_tests, fourth), pool.submit(test_libraries, fifth),
                     pool.submit(test_platforms, sixth), pool.submit(test_without_system, seventh), pool.submit(test_no_console, eighth), pool.submit(test_debug, ninth),
+                    pool.submit(test_vectorized, tenth),
                     pool.submit(test_install, second, "--all" in sys.argv)]
             for job in jobs:
                 if problem := job.exception():

@@ -115,6 +115,13 @@ let private cName prefix id (name: string) =
     $"{prefix}{id}_{readable}"
 
 let private variableName (v: Variable) = cName "v" v.Id v.Name
+/// The C name of a parameter that the function copies to the variable with the usual name.
+let private argumentName (v: Variable) = cName "a" v.Id v.Name
+
+/// The size in bytes of the largest parameter that a function copies, which is that of a `Mat4f`. The copy of a larger array costs more
+/// than reading one element of it.
+let private largestCopy = 64L
+
 let private functionName (f: TypedFunction) =
     if f.Body.IsNone && f.Linkage = OnlyHere then $"cat_{f.Name}"
     // The copies of generic functions have negative ids.
@@ -505,11 +512,25 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
     let failIf condition pos message = line $"if ({condition}) cat_fail({locationOf pos}, \"{Modules.readable message}\");"
 
+    /// Whether a function copies a parameter to a variable at its start. Many calling conventions pass a struct as the address of a
+    /// copy, and Clang assumes that every write through a pointer can change it. It would read the address and the length of a slice
+    /// again for each element, and could not vectorize a loop that writes to the slice.
+    let isCopied (p: Variable) =
+        match plain p.Type with
+        | OptionalPointer _ -> false
+        | NamedStruct id when program.Layouts.IsBits id.Id -> false
+        | StringType | DynOf _ | TupleOf _ | SliceOf _ | ArrayOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ ->
+            fst (sizeAndAlignment program.Layouts p.Type) <= largestCopy
+        | _ -> false
+
+    /// The C name of a parameter in the signature of its function.
+    let parameterName p = if isCopied p then argumentName p else variableName p
+
     let signature (f: TypedFunction) =
         let parameters =
             f.Parameters
             |> List.filter (fun p -> hasValue p.Type)
-            |> List.map (fun p -> $"{cType p.Type} {variableName p}")
+            |> List.map (fun p -> $"{cType p.Type} {parameterName p}")
 
         let parameters =
             match f.Linkage, parameters with
@@ -1393,7 +1414,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
         let values =
             f.Parameters
-            |> List.map (fun p -> if hasValue p.Type then $", (char *)&{variableName p}" else ", &cat_nothing")
+            |> List.map (fun p -> if hasValue p.Type then $", (char *)&{parameterName p}" else ", &cat_nothing")
             |> String.concat ""
 
         line $"""{cName "shared" definition.Id definition.Name}(&dictionary{-f.Id}, {result}{values});"""
@@ -1448,6 +1469,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                 match sharedBy.TryGetValue f.Id with
                 | true, definition -> this.CallShared(f, definition)
                 | _ ->
+                    for p in f.Parameters do
+                        if isCopied p then line $"{cType p.Type} {variableName p} = {argumentName p};"
+
                     keepLine f.Pos
                     let value = this.Expr f.Body.Value
                     if value <> "" && hasValue f.Result then line $"return {value};")
