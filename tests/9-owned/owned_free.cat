@@ -1,0 +1,92 @@
+// `Free` for owned values, and for `Owned`.
+import std.{print, List, Owned}
+
+owned struct Sound { id: i32 }
+implement Free for Sound {
+    fn free(self) {
+        let Sound { id } = self
+        print(f"free {id}")
+    }
+}
+
+owned struct Level { name: string, music: Sound, boss: ?Sound, pair: (Sound, i32), list: List<i32> }
+implement Free for Level
+
+owned struct Cache<T> { music: Sound, extra: ?T }
+implement<T: Free> Free for Cache<T>
+
+interface Widget: Free { fn draw(self: *const Self) }
+owned struct Button { click: Sound }
+implement Free for Button
+implement Widget for Button { fn draw(self: *const Self) { print(f"draw {self.click.id}") } }
+interface Panel: Widget {}
+implement Panel for Button {}
+
+struct Menu { names: List<i32>, theme: dyn const Widget }
+implement Free for Menu  // ignores the theme
+
+fn show(button: *const Button) {
+    let widget: dyn const Widget = button
+    widget.draw()
+    let panel: dyn const Panel = button
+    panel.draw()
+}
+
+fn load(id: i32) -> Result<Sound, string> {
+    if id < 0 { return .Err("missing") }
+    Sound { id }
+}
+
+fn preview(id: i32) -> Result<(), string> {
+    let first = load(1)?
+    defer first.free()
+    let second = load(id)?
+    defer second.free()
+    print("play")
+}
+
+fn numbers() -> Owned<List<i32>> {
+    var list = List<i32>.init()
+    list.push(1)
+    Owned<List<i32>>.init(list)
+}
+
+fn main() {
+    var list = List<i32>.init()
+    list.push(1)
+    let level = Level { name: "one", music: Sound { id: 1 }, boss: Sound { id: 2 }, pair: (Sound { id: 3 }, 4), list }
+    level.free()
+    //> free 3
+    //> free 2
+    //> free 1
+
+    let missing: ?Sound = .None
+    missing.free()
+    let some: ?Sound = Sound { id: 5 }
+    some.free()                             //> free 5
+    let pair = (Sound { id: 6 }, "x")
+    pair.free()                             //> free 6
+
+    let cache = Cache { music: Sound { id: 7 }, extra: (List<i32>.init(), 1) }
+    cache.free()                            //> free 7
+
+    let button = Button { click: Sound { id: 8 } }
+    show(&button)
+    //> draw 8
+    //> draw 8
+    let menu = Menu { names: List.init(), theme: &button }
+    menu.free()
+    button.free()                           //> free 8
+
+    if let .Err(e) = preview(2) { print(e) }
+    //> play
+    //> free 2
+    //> free 1
+    if let .Err(e) = preview(-1) { print(e) }
+    //> free 1
+    //> missing
+
+    let checked = numbers()
+    defer checked.free()
+    print(checked.get().len())                //> 1
+}

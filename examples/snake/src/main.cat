@@ -27,6 +27,7 @@ struct Game {
     rng: Random
 }
 
+implement Free for Game
 implement Game {
     fn init() -> Game {
         var game = Game {
@@ -38,8 +39,6 @@ implement Game {
         game.place_food()
         game
     }
-
-    fn free(self) { self.snake.free() }
 
     fn steer(self: *Self, x: i32, y: i32) {
         // The snake cannot turn back into itself.

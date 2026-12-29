@@ -1,0 +1,8 @@
+import a
+import std.{List}
+
+implement Free for a.Texture        // error: `gpu_id` is private to the module `a`
+struct Uses { list: List<i32> }     // the private fields of `List` do not matter
+implement Free for Uses
+
+fn main() {}

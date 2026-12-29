@@ -38,7 +38,8 @@ Windows, graphics, sound, and input are left to other libraries, because they ch
 
 ## Conventions
 
-- A type that allocates takes an allocator when it is created, stores it, and has a function `free`. The allocator parameter defaults to `default()`.
+- A type that allocates takes an allocator when it is created, stores it, and implements [`Free`](../spec.md#freeing-values). The allocator parameter defaults to `default()`.
+- An `Arena`, a `Thread`, and a `Terminal` do not implement `Free`, because they must stay where they are, or can be used again. Each has a function of its own.
 - `free` takes `self` and not a pointer, because the value cannot be used afterwards. These types are not [owned](../spec.md#owned-structs), so the compiler does not check this. [`Owned`](memory.md#owned) adds that check.
 - A function that returns allocated memory takes an allocator, and its caller frees the memory.
 - A failure that a caller can handle is a `Result`. A bug, such as an index out of bounds, stops the program.

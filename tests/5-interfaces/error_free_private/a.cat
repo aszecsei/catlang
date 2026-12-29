@@ -1,0 +1,2 @@
+import std.{List}
+struct Texture { names: List<i32>, private gpu_id: u32 }

@@ -32,9 +32,9 @@ A key needs `Hash` and `Equal`. For a struct or an enum, the compiler can [write
 ```
 struct HashMap<K: Hash + Equal, V> { ... }
 
+implement<K: Hash + Equal, V> Free for HashMap<K, V>
 implement<K: Hash + Equal, V> HashMap<K, V> {
     fn init(a: dyn Allocator = default()) -> HashMap<K, V>
-    fn free(self)
 
     fn len(self: *const Self) -> usize
     fn contains(self: *const Self, key: K) -> bool
@@ -90,9 +90,9 @@ for (name, score) in scores.entries() { *score += 10 }
 ```
 struct HashSet<T: Hash + Equal> { ... }
 
+implement<T: Hash + Equal> Free for HashSet<T>
 implement<T: Hash + Equal> HashSet<T> {
     fn init(a: dyn Allocator = default()) -> HashSet<T>
-    fn free(self)
 
     fn len(self: *const Self) -> usize
     fn contains(self: *const Self, value: T) -> bool

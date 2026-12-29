@@ -282,6 +282,19 @@ fn main() {
     for x in 0..3 { _ = x }
 }
 ''')
+    find("an automatic implementation of `Free`", '''struct Sound { id: i32 }
+implement Free for Sound { fn «¦free»(self) {} }
+struct Other { id: i32 }
+implement Free for Other { fn free(self) {} }
+struct Level { name: string, sound: ?Sound, pair: (i32, Sound) }
+implement «Free» for Level
+struct Menu { name: string, other: Other }
+implement Free for Menu
+fn main() {
+    Level { name: "one", sound: .None, pair: (1, Sound { id: 1 }) }.free()
+    Menu { name: "two", other: Other { id: 1 } }.free()
+}
+''')
     find("the hole of a formatted literal", '''import std.{print}
 struct Cat { name: string }
 implement Display for Cat { fn «¦display»(self: *const Self, writer: dyn Writer) { writer.write(self.name) } }

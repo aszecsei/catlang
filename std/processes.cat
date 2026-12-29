@@ -23,7 +23,7 @@ struct ProcessOutput {
     private allocator: dyn Allocator
 }
 
-implement ProcessOutput {
+implement Free for ProcessOutput {
     fn free(self) {
         self.allocator.free_slice(self.output)
         self.allocator.free_slice(self.errors)

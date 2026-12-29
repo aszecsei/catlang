@@ -11,7 +11,6 @@ implement<T> List<T> {
     fn init(a: dyn Allocator = default()) -> List<T> {
         List { storage: a.create_slice_uninit<T>(0), count: 0, allocator: a }
     }
-    fn free(self) { self.allocator.free_slice(self.storage) }
 
     fn len(self: *const Self) -> usize { self.count }
     fn items(self: *Self) -> []T { self.storage[..self.count] }
@@ -72,6 +71,7 @@ implement<T> List<T> {
     }
 }
 
+implement<T> Free for List<T> { fn free(self) { self.allocator.free_slice(self.storage) } }
 implement<T> Index<usize> for List<T> {
     type Element = T
     fn index(self: *Self, key: usize) -> *T { &self.items()[key] }

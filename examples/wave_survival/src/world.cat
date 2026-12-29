@@ -19,6 +19,7 @@ struct World {
     private rng: Random
 }
 
+implement Free for World
 implement World {
     /// The world owns `waves` from here on, and frees them.
     fn init(waves: List<Wave>, rng: Random) -> World {
@@ -30,13 +31,6 @@ implement World {
             waves
             rng
         }
-    }
-
-    fn free(self) {
-        self.enemies.free()
-        self.missiles.free()
-        self.kills.free()
-        self.waves.free()
     }
 
     fn is_over(self: *const Self) -> bool {
