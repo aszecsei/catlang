@@ -1,4 +1,4 @@
-/* The processor cannot divide, and calculates with 32 bits at once. Clang calls these functions for the rest, and
+/* The processor cannot divide or count bits, and calculates with 32 bits at once. Clang calls these functions for the rest, and
    numbers.s contains the ones that give two results. The ones for `f32` and `f64` are not here. They are a part of
    compiler-rt: https://compiler-rt.llvm.org */
 #include <stdint.h>
@@ -57,6 +57,15 @@ int64_t gba_divide_wide_signed(int64_t a, int64_t b, int64_t *rest) {
 
 uint32_t __aeabi_uidiv(uint32_t a, uint32_t b) { uint32_t rest; return gba_divide(a, b, &rest); }
 int32_t __aeabi_idiv(int32_t a, int32_t b) { int32_t rest; return gba_divide_signed(a, b, &rest); }
+
+/* The number of 0 bits above the highest 1. */
+int __clzsi2(uint32_t a) {
+    int count = 32;
+    for (int half = 16; half > 0; half /= 2) {
+        if (a >> half) a >>= half, count -= half;
+    }
+    return count - (int)a;
+}
 
 uint64_t __aeabi_lmul(uint64_t a, uint64_t b) {
     wide x = {a}, y = {b}, result;

@@ -35,14 +35,14 @@ implement Random {
 
 implement RandomSource for Random {
     fn next_bits(self: *Self) -> u64 {
-        let result = rotate(self.state[1] *% 5, 7) *% 9
+        let result = (self.state[1] *% 5).rotate_left(7) *% 9
         let t = self.state[1] << 17
         self.state[2] = self.state[2] ^ self.state[0]
         self.state[3] = self.state[3] ^ self.state[1]
         self.state[1] = self.state[1] ^ self.state[2]
         self.state[0] = self.state[0] ^ self.state[3]
         self.state[2] = self.state[2] ^ t
-        self.state[3] = rotate(self.state[3], 45)
+        self.state[3] = self.state[3].rotate_left(45)
         result
     }
 }
@@ -93,7 +93,6 @@ private fn offset_between<R: RandomSource>(rng: *R, low: u64, high: u64, include
     low +% below(rng, high -% low +% if includes_end { 1 } else { 0 })
 }
 
-private fn rotate(x: u64, count: i32) -> u64 { x << count | x >> 64 - count }
 private fn check_range<T: Comparable>(low: T, high: T, includes_end: bool) {
     if high < low || high <= low && !includes_end { panic("this range has no numbers") }
 }

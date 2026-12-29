@@ -3,6 +3,7 @@
 module CatLang.Evaluate
 
 open System.Collections.Generic
+open System.Numerics
 open CatLang.Syntax
 open CatLang.Typed
 
@@ -842,6 +843,11 @@ type Evaluator(source: Source, maxSteps: int64) =
         match f.Body, f.Name, values with
         | Some _, ("std.output\u0001print" | "std.output\u0001print_part" | "std.output\u0001print_error"), _ -> impossible pos "it prints"
         | None, "core_char", [ IntegerResult code ] -> CharResult(int code)
+        | None, "core_count_ones", [ IntegerResult bits ] -> IntegerResult(bigint (BitOperations.PopCount(uint64 bits)))
+        | None, "core_leading_zeros", [ IntegerResult bits ] -> IntegerResult(bigint (BitOperations.LeadingZeroCount(uint64 bits)))
+        | None, "core_trailing_zeros", [ IntegerResult bits ] -> IntegerResult(bigint (BitOperations.TrailingZeroCount(uint64 bits)))
+        | None, "core_swap_bytes", [ IntegerResult bits ] ->
+            IntegerResult(bigint (System.Buffers.Binary.BinaryPrimitives.ReverseEndianness(uint64 bits)))
         | None, _, _ when f.Linkage <> OnlyHere -> impossible pos $"it calls the C function `{f.Name}`"
         | None, ("core_heap_alloc" | "core_heap_free" | "core_address"), _ -> impossible pos "it uses the heap"
         | None, name, _ when name.StartsWith "core_atomic" -> impossible pos "it uses an atomic operation"

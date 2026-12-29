@@ -1,0 +1,84 @@
+import std.{print}
+
+fn show(name: string, ones: u32, leading: u32, trailing: u32) { print(f"{name}: {ones} {leading} {trailing}") }
+
+// The same results, from one bit after the other.
+fn slow_ones(value: u64) -> u32 {
+    var count: u32 = 0
+    for i in 0..64 { if value >> i & 1 == 1 { count += 1 } }
+    count
+}
+fn slow_leading(value: u64) -> u32 {
+    for i in 0..64 { if value << i >> 63 == 1 { return i as! u32 } }
+    64
+}
+fn slow_trailing(value: u64) -> u32 {
+    for i in 0..64 { if value >> i & 1 == 1 { return i as! u32 } }
+    64
+}
+fn slow_swap(value: u64) -> u64 {
+    var result: u64 = 0
+    for i in 0..8 { result = result << 8 | value >> i * 8 & 0xFF }
+    result
+}
+
+fn is_right(value: u64) -> bool {
+    let small = u16.wrap(value)
+    let negative = i32.wrap(value)
+    value.count_ones() == slow_ones(value) && value.leading_zeros() == slow_leading(value)
+        && value.trailing_zeros() == slow_trailing(value) && value.swap_bytes() == slow_swap(value)
+        && small.count_ones() == slow_ones(small) && small.leading_zeros() == slow_leading(small) - 48
+        && u64(small.swap_bytes()) == slow_swap(small) >> 48
+        && negative.count_ones() == slow_ones(u32.wrap(value))
+        && negative.leading_zeros() == slow_leading(u32.wrap(value)) - 32
+        && negative.swap_bytes() == i32.wrap(slow_swap(u32.wrap(value)) >> 32)
+        && negative.rotate_left(9).rotate_right(9) == negative && value.rotate_left(20) == value.rotate_right(44)
+}
+
+fn all_right() -> bool {
+    var value: u64 = 1
+    for i in 0..200 {
+        if !is_right(value) || !is_right(value >> i % 64) || !is_right(1 << i % 64) { return false }
+        value = value *% 0xBF58476D1CE4E5B9 +% 0x9E3779B97F4A7C15
+    }
+    is_right(0)
+}
+
+let ALL_RIGHT = all_right()
+let ONES: [u64(0xFF00FF).count_ones() as! usize]u8 = default()
+let SWAPPED = u32(0x12345678).swap_bytes()
+
+fn main() {
+    print(all_right())      //> true
+    print(ALL_RIGHT)        //> true
+    print(ONES.len())       //> 16
+    print(f"{SWAPPED:x}")   //> 78563412
+
+    show("i8", i8(-1).count_ones(), i8(-1).leading_zeros(), i8(-1).trailing_zeros())  //> i8: 8 0 0
+    show("i8", i8(0).count_ones(), i8(0).leading_zeros(), i8(0).trailing_zeros())     //> i8: 0 8 8
+    show("i8", i8.MIN.count_ones(), i8.MIN.leading_zeros(), i8.MIN.trailing_zeros())  //> i8: 1 0 7
+    show("u8", u8(4).count_ones(), u8(4).leading_zeros(), u8(4).trailing_zeros())     //> u8: 1 5 2
+    show("i16", i16(0).count_ones(), i16(1).leading_zeros(), i16(0).trailing_zeros()) //> i16: 0 15 16
+    show("u16", u16.MAX.count_ones(), u16(0).leading_zeros(), u16(0).trailing_zeros()) //> u16: 16 16 16
+    show("i32", (-2).count_ones(), 1.leading_zeros(), 0.trailing_zeros())             //> i32: 31 31 32
+    show("u32", u32.MAX.count_ones(), u32(0).leading_zeros(), u32(0).trailing_zeros()) //> u32: 32 32 32
+    show("i64", i64(-1).count_ones(), i64(0).leading_zeros(), i64.MIN.trailing_zeros()) //> i64: 64 64 63
+    show("u64", u64.MAX.count_ones(), u64(0).leading_zeros(), u64(0).trailing_zeros()) //> u64: 64 64 64
+    let bits = size_of<usize>() * 8
+    print(usize.MAX.count_ones() == bits && usize(0).leading_zeros() == bits && usize(1).leading_zeros() == bits - 1)  //> true
+    print(isize(-1).count_ones() == bits && isize(0).trailing_zeros() == bits)  //> true
+
+    print(u8(0x12).swap_bytes())            //> 18
+    print(i16(0x00FF).swap_bytes())         //> -256
+    print(usize(1).swap_bytes() == 1 << bits - 8)  //> true
+
+    print(u8(0b1000_0001).rotate_left(1))   //> 3
+    print(u8(0b1000_0001).rotate_right(1))  //> 192
+    print(i8(-127).rotate_left(1))          //> 3
+    print(u8(5).rotate_left(0))             //> 5
+    print(u8(5).rotate_right(8))            //> 5
+    print(u8(5).rotate_left(17))            //> 10
+    print(u32(1).rotate_right(u32.MAX))     //> 2
+    print(u64(1).rotate_right(1) == 1 << 63)  //> true
+    print(i64(-5).rotate_left(64))          //> -5
+}

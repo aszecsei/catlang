@@ -441,6 +441,35 @@ let next = i as! isize + step  // i is a usize
 items[next as! usize]          // stops the program if next is negative
 ```
 
+#### Bits of Integers
+
+Every integer type has methods for its bits:
+
+| Method | Result |
+| --- | --- |
+| `x.count_ones()` | the number of bits that are 1 |
+| `x.leading_zeros()` | the number of 0 bits above the highest 1 |
+| `x.trailing_zeros()` | the number of 0 bits below the lowest 1 |
+| `x.swap_bytes()` | the number with its bytes in the opposite order |
+| `x.rotate_left(count)` | the bits moved to the left. The ones that leave the number come back on the right |
+| `x.rotate_right(count)` | the same in the other direction |
+
+The first three give a `u32`, and the others give the type of `x`. For 0, `leading_zeros` and `trailing_zeros` give the number of bits of the type. A negative number has the bits of its two's complement, so `i8(-1).count_ones()` is 8.
+
+`count` is a `u32`. A rotation by the number of bits of the type changes nothing, so only the remainder of a larger `count` matters.
+
+```
+let squares: u64 = 0x8100
+squares.count_ones()             // 2
+squares.trailing_zeros()         // 8
+u16(0x1234).swap_bytes()         // 0x3412
+u8(0b1000_0001).rotate_left(1)   // 0b0000_0011
+```
+
+A [`bits` type](#bits) does not have these methods, but its integer does, as in `u32(flags).count_ones()`.
+
+A more specific method of the same name [is used instead](#method-selection), such as one from a block `implement u64`.
+
 ### Tuples
 
 A tuple groups a fixed number of values, which can have different types. Its type is written as the types of its elements in parentheses:
