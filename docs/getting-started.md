@@ -67,7 +67,7 @@ catc run hello.cat
 | --- | --- |
 | `catc run hello.cat` | compiles the program and runs it |
 | `catc check hello.cat` | only reports mistakes |
-| `catc build hello.cat` | makes a program with extra checks for mistakes with memory |
+| `catc build hello.cat` | makes a program with extra checks for mistakes with memory, and with its lines for a debugger |
 | `catc build hello.cat --release` | makes an optimized program |
 
 ## A project

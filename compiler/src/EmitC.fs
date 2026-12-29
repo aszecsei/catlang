@@ -148,7 +148,13 @@ let private operatorText op =
     | And -> "&&"
     | Or -> "||"
 
-type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, locationOf: Pos -> string, isRelease: bool, hasSystem: bool) =
+/// The position of code that is not in any file. `Derive` gives it to the code that it writes.
+let private noPosition = -1
+
+/// What a debugger shows as the file of such code.
+let private noFile = "<generated>"
+
+type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, locationOf: Pos -> string, lineOf: (Pos -> string * int) option, isRelease: bool, hasSystem: bool) =
     let out = StringBuilder()
     let mutable depth = 0
     let mutable temporaries = 0
@@ -161,7 +167,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
     let numbers = List<Number>()
     let numberPositions = Dictionary<Number, int>()
     /// The storage for its values of unknown size.
-    let storage = StringBuilder()
+    let storage = List<string>()
     let mutable isShared = false
 
     let number n =
@@ -431,11 +437,43 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
     let mutable lastLine = ""
 
+    /// The position that the next line of C belongs to.
+    let mutable current = noPosition
+    /// The file and the line that Clang would give to the next line of C.
+    let mutable expected = "", 0
+
+    /// Runs `body`, whose C code belongs to a position.
+    let at (pos: Pos) body =
+        let before = current
+        if pos <> noPosition then current <- pos
+        let result = body ()
+        current <- before
+        result
+
+    /// Tells Clang which line the next line of C belongs to, unless it knows that already.
+    let writeDirective () =
+        match lineOf with
+        | None -> ()
+        | Some lineOf ->
+            let file, number =
+                if current <> noPosition then lineOf current
+                elif fst expected = noFile then expected
+                else noFile, 1
+
+            if fst expected <> file then out.Append($"#line {number} \"{stringLiteral file}\"\n") |> ignore
+            elif snd expected <> number then out.Append($"#line {number}\n") |> ignore
+
+            expected <- file, number + 1
+
+    /// Without debug information, a debugger steps over a function that has no lines to show.
+    let hidden = if lineOf.IsSome then "__attribute__((nodebug)) " else ""
+
     /// The functions that have an adapter.
     let adapters = HashSet<int>()
 
     let line (text: string) =
         lastLine <- text
+        if text = "" then expected <- fst expected, snd expected + 1 else writeDirective ()
         out.Append(' ', depth * 4).Append(text).Append('\n') |> ignore
 
     let nested body =
@@ -452,7 +490,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
     let newStorage t =
         let name = newTemporary ()
         let t = plain t
-        storage.Append($"    char *{name} = cat_storage({number (SizeNumber t)}, {number (AlignmentNumber t)});\n") |> ignore
+        storage.Add $"char *{name} = cat_storage({number (SizeNumber t)}, {number (AlignmentNumber t)});"
         name
 
     let copyValue t target (value: string) = line $"memcpy({target}, {value}, {number (SizeNumber(plain t))});"
@@ -555,7 +593,8 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             | None -> ""
 
         let section = match f.Section with Some name -> $" __attribute__((section(\"{name}\")))" | None -> ""
-        $"{attribute}{signature f}{name}{section};\n"
+        let hidden = if f.Pos = noPosition then hidden else ""
+        $"{hidden}{attribute}{signature f}{name}{section};\n"
 
     let zero t =
         match t with
@@ -690,7 +729,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
     /// Writes the statements that compute an expression, and gives a C expression for its value. The C expression has no
     /// effects, and its value cannot change later.
-    member private this.Expr(e: TypedExpr) : string =
+    member private this.Expr(e: TypedExpr) : string = at e.Pos (fun () -> this.ExprHere e)
+
+    member private this.ExprHere(e: TypedExpr) : string =
         match e.Kind with
         | IntValue value ->
             match e.Type with
@@ -1045,7 +1086,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             let branch (value: TypedExpr) =
                 nested (fun () ->
                     let v = this.Expr value
-                    if result <> "" then line $"{result} = {v};")
+                    if result <> "" then at value.Pos (fun () -> line $"{result} = {v};"))
 
             line $"if ({condition}) {{"
             branch first
@@ -1072,8 +1113,10 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
                     let body () =
                         let value = this.Expr arm.Body
-                        if result <> "" then line $"{result} = {value};"
-                        line $"goto matched_{id};"
+
+                        at arm.Body.Pos (fun () ->
+                            if result <> "" then line $"{result} = {value};"
+                            line $"goto matched_{id};")
 
                     match arm.Guard with
                     | Some guard ->
@@ -1206,7 +1249,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | _ -> v
 
     /// Writes the statements that find a place, and gives the C expression for it, which can be assigned to.
-    member private this.Place(e: TypedExpr) : string =
+    member private this.Place(e: TypedExpr) : string = at e.Pos (fun () -> this.PlaceHere e)
+
+    member private this.PlaceHere(e: TypedExpr) : string =
         match e.Kind with
         | Read v -> variableName v
         | Part({ Type = NamedStruct id }, _) when program.Layouts.IsBits id.Id ->
@@ -1268,6 +1313,10 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | _ -> this.Expr e
 
     member private this.Statement(statement: TypedStatement) =
+        let pos = match statement with Evaluate e | Declare(_, e) | Store(e, _) -> e.Pos | Deferred _ -> noPosition
+        at pos (fun () -> this.StatementHere statement)
+
+    member private this.StatementHere(statement: TypedStatement) =
         match statement with
         | Evaluate e -> this.Expr e |> ignore
         | Declare(v, start) ->
@@ -1320,12 +1369,15 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         isShared <- true
         numbers.Clear()
         numberPositions.Clear()
-        storage.Clear() |> ignore
+        storage.Clear()
         waiting <- []
+        current <- f.Pos
 
         line ""
         line $"{signature} {{"
         let start = out.Length
+        // The storage is written here later, so nothing is known about the line after it.
+        expected <- "", 0
 
         nested (fun () ->
             for i, p in List.indexed f.Parameters do
@@ -1334,10 +1386,18 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
             keepLine f.Pos
             let value = this.Expr f.Body.Value
-            if value <> "" && hasValue f.Result then storeAt f.Result "result" value)
+            if value <> "" && hasValue f.Result then at f.Body.Value.Pos (fun () -> storeAt f.Result "result" value))
 
-        out.Insert(start, storage.ToString()) |> ignore
-        line "}"
+        at f.Body.Value.Pos (fun () -> line "}")
+
+        let directive =
+            match lineOf with
+            | Some lineOf when f.Pos <> noPosition ->
+                let file, number = lineOf f.Pos
+                $"#line {number} \"{stringLiteral file}\"\n"
+            | _ -> ""
+
+        out.Insert(start, storage |> Seq.map (fun text -> $"{directive}    {text}\n") |> String.concat "") |> ignore
         lastLine <- ""
         isShared <- false
 
@@ -1404,7 +1464,8 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
 
             let call = $"{functionName f}({values});"
             let call = if hasValue f.Result then $"""{placeAt f.Result "result"} = {call}""" else call
-            line $"static void {name}(const cat_dictionary *dictionary, char *result{parameters}) {{ {call} }}"
+            let hidden = if f.Pos = noPosition then hidden else ""
+            at f.Pos (fun () -> line $"{hidden}static void {name}(const cat_dictionary *dictionary, char *result{parameters}) {{ {call} }}")
 
         name
 
@@ -1460,29 +1521,34 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             prototypes.Append($"static const cat_function table{number}[] = {{ {names} }};\n") |> ignore
 
         for f in program.Functions |> List.filter _.Body.IsSome do
+            current <- f.Pos
             line ""
             line $"{signature f} {{"
 
             waiting <- []
 
-            nested (fun () ->
-                match sharedBy.TryGetValue f.Id with
-                | true, definition -> this.CallShared(f, definition)
-                | _ ->
+            match sharedBy.TryGetValue f.Id with
+            | true, definition ->
+                nested (fun () -> this.CallShared(f, definition))
+                line "}"
+            | _ ->
+                nested (fun () ->
                     for p in f.Parameters do
                         if isCopied p then line $"{cType p.Type} {variableName p} = {argumentName p};"
 
                     keepLine f.Pos
                     let value = this.Expr f.Body.Value
-                    if value <> "" && hasValue f.Result then line $"return {value};")
+                    if value <> "" && hasValue f.Result then at f.Body.Value.Pos (fun () -> line $"return {value};"))
 
-            line "}"
+                // A function without a value returns here.
+                at f.Body.Value.Pos (fun () -> line "}")
 
         for s in program.Shared do this.Shared s
 
+        current <- noPosition
         line ""
         // The code that starts a computer without an operating system has no arguments to pass on.
-        line (if hasSystem then "int main(int argument_count, char **arguments) {" else "int main(void) {")
+        line (hidden + if hasSystem then "int main(int argument_count, char **arguments) {" else "int main(void) {")
 
         nested (fun () ->
             line (if hasSystem then "cat_start(argument_count, arguments);" else "cat_start(0, NULL);")
@@ -1544,7 +1610,8 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         $"{declarations}{definitions}{prototypes}{announced}{constants}{started}{out}"
 
 /// `locationOf` gives the file and the line of a position as a C expression, for the messages of runtime checks.
-let emit (locationOf: Pos -> string) (platform: Platforms.Platform) (runtime: string) (isRelease: bool) (program: TypedProgram) globals : string =
+/// With `lineOf`, which gives the full path of the file and the line, the C code tells a debugger what it was made from.
+let emit (locationOf: Pos -> string) (lineOf: (Pos -> string * int) option) (platform: Platforms.Platform) (runtime: string) (isRelease: bool) (program: TypedProgram) globals : string =
     let settings = (if isRelease then "" else "#define CAT_DEBUG 1\n") + (if platform.HasSystem then "" else "#define CAT_NO_SYSTEM 1\n")
 
     // The compiler used these sizes, also in values that it has computed.
@@ -1554,4 +1621,12 @@ let emit (locationOf: Pos -> string) (platform: Platforms.Platform) (runtime: st
         "struct cat_wide { char c; uint64_t n; };\n"
         + $"_Static_assert(sizeof(void *) == {sizes.Address / 8} && sizeof(size_t) == {sizes.Address / 8} && sizeof(long) == {sizes.Long / 8}"
         + $" && offsetof(struct cat_wide, n) == {sizes.Wide / 8}, \"catc has other sizes for this platform\");\n"
-    $"{settings}{runtime}\n{check}{Emitter(program, globals, locationOf, isRelease, platform.HasSystem).Run()}"
+
+    // A debugger steps over the functions of the runtime, whose C code is in no file that it could show.
+    let runtime =
+        if lineOf.IsNone then runtime
+        else
+            "#pragma clang attribute push(__attribute__((nodebug)), apply_to = hasType(functionType))\n"
+            + $"{runtime}\n#pragma clang attribute pop"
+
+    $"{settings}{runtime}\n{check}{Emitter(program, globals, locationOf, lineOf, isRelease, platform.HasSystem).Run()}"

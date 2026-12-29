@@ -107,6 +107,12 @@ let linkerOptions (platform: Platform) (tools: Tools) : string list =
       if not platform.HasSystem then yield! [ "-nostdlib"; "-static"; "-Wl,--gc-sections" ]
       for path in Option.toList tools.Script do yield! [ "-T"; path ] ]
 
+/// The options of Clang for a program that a debugger can show the lines of.
+let lineOptions (platform: Platform) : string list =
+    [ "-g"
+      // The linker of Visual Studio would otherwise keep all functions that nothing uses.
+      if platform.HasSystem && platform.Is "windows" && not (platform.Target |> Option.exists isMinGW) then "-Wl,/OPT:REF" ]
+
 /// The options of Clang for a program that opens no console window. Only Windows opens one, so other platforms need none.
 let noConsoleOptions (platform: Platform) : string list =
     if not (platform.HasSystem && platform.Is "windows") then []

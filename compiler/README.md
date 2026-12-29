@@ -41,6 +41,27 @@ The first line of the C code names the libraries to link. `--platform` takes any
 
 A debug build, which is the default, detects memory that is used after it was freed, and memory that is never freed. Its messages name the lines that allocated and freed the memory. `--release` leaves these checks out.
 
+### Debuggers
+
+`build` without `--release` makes a program for a debugger such as LLDB, with breakpoints, steps, and stack traces in the lines of the `.cat` files:
+
+```text
+catc build game.cat
+lldb game.exe
+(lldb) breakpoint set --file game.cat --line 9
+(lldb) run
+```
+
+The names and values are those of the C code. A variable `x` is called something like `v12_x`, and a function `add` in `game.cat` something like `f34_gameadd`.
+
+The option `-g` controls this. `build --release -g` makes an optimized program with lines, for a profiler. `run` does not take the option, because it deletes the program afterwards. If the program is built in two steps, both need it: `emit-c -g` writes `#line` directives, and `link -g` keeps the lines in the program. `purr` does this for debug builds.
+
+The directives contain the full paths of the files, because a debugger has to find them. The output of `emit-c` without `-g` contains no directives, and does not depend on the folder of the program.
+
+The files of `std` and `core.cat` have lines too. The functions of the runtime, the C function `main`, and the automatic implementations have none, so a debugger steps over them.
+
+With the directives, Clang reports a mistake in the generated C with a line of the `.cat` file. To see the line of the C code, use `emit-c` and `link` without `-g`.
+
 `catc --help` lists its other commands and options, and `catc --version` shows its version with the commit that it was built from. Projects and packages are not its job: the separate program [`purr`](../docs/packages.md) handles them. It is in the folder `purr`, and calls `catc`, so `catc` gets everything on its command line. The environment variable `CATC_CLANG` selects a different Clang.
 
 ### Platforms without an operating system
