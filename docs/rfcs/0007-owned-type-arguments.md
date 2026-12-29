@@ -5,14 +5,15 @@
 Generic code can accept owned types, so that a list, a map, or a pool can hold them. A list of owned values is owned itself, and the compiler checks that it is freed:
 
 ```catlang
-scoped var sounds = List<Sound>.init()
+var sounds = List<Sound>.init()
+defer sounds.free()
 sounds.push(Sound.load("jump.wav")?)
 sounds.push(Sound.load("land.wav")?)
 for &s in sounds { s.play(1.0) }
 // both sounds and the list are freed here, also if the second sound cannot be loaded
 ```
 
-This RFC builds on [RFC 0006](0006-free.md), which describes `Free` and `scoped`. An owned value has the same meaning as in the [specification](../spec.md#owned-structs), and a type that is not owned is called copyable.
+This RFC builds on [RFC 0006](0006-free.md), which describes `Free`. An owned value has the same meaning as in the [specification](../spec.md#owned-structs), and a type that is not owned is called copyable.
 
 ## Problem
 
