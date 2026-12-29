@@ -1,0 +1,38 @@
+import std.{print}
+
+struct Counted<T> { count: usize, value: T }
+enum Entry<T> { Full(usize, T), Empty }
+
+implement<T> Counted<T> {
+    fn with_count<U>(self, count: usize, other: U) -> usize { count }
+}
+
+fn id<T>(count: usize, value: T) -> usize { count }
+fn same<T>(value: T) -> T { value }
+fn pair<T>(numbers: (usize, usize), value: T) -> usize { numbers.0 }
+
+fn main() {
+    // A parameter without an open type parameter gives its type to the literals in its argument.
+    let n: usize = 3
+    print(id(if n == 0 { 64 } else { n * 4 }, true))            //> 12
+    print(id(if n == 3 { 64 } else { n * 4 }, true))            //> 64
+    print(id(match n { case 3 => 5; default => n }, "x"))       //> 5
+    print(pair((if n == 3 { 7 } else { n }, 1), true))          //> 7
+
+    // So does a parameter whose type parameters are written.
+    print(same<usize>(if n == 3 { 8 } else { n }))              //> 8
+
+    // The same goes for methods, structs, and variants.
+    let counted = Counted { count: if n == 3 { 9 } else { n }, value: 'a' }
+    print(counted.count)                                        //> 9
+    print(counted.with_count(if n == 3 { 10 } else { n }, 1.5)) //> 10
+    match Entry.Full(if n == 3 { 11 } else { n }, true) {
+        case .Full(count, _) => print(count)                    //> 11
+        case .Empty => {}
+    }
+
+    let a: dyn Allocator = default()
+    let zeros = a.create_slice(if n == 3 { 12 } else { n }, 0)
+    defer a.free_slice(zeros)
+    print(zeros.len())                                           //> 12
+}

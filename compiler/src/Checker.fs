@@ -5254,7 +5254,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             this.LearnFromRequirements outer ids found
 
-        let infer pairs = pairs |> List.map (fun (pattern, arg) -> pattern, this.InferArgument scope arg)
+        /// Checks the arguments that can still decide a type parameter. The others wait, because they can depend on the type
+        /// of their parameter.
+        let infer pairs =
+            let missing = ids |> Set.filter (found.ContainsKey >> not)
+
+            pairs
+            |> List.filter (fst >> this.Mentions missing)
+            |> List.map (fun (pattern, arg) -> pattern, this.InferArgument scope arg)
+
         let solved () = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
 
         /// The function type that a parameter needs.
