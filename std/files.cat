@@ -122,11 +122,13 @@ struct FolderEntry {
 }
 struct FolderEntries { private entries: List<FolderEntry>, private allocator: dyn Allocator }
 
-implement FolderEntries {
+implement Free for FolderEntries {
     fn free(self) {
         for entry in self.entries { self.allocator.free_slice(entry.name.bytes()) }
         self.entries.free()
     }
+}
+implement FolderEntries {
     fn items(self: *const Self) -> []const FolderEntry { self.entries.items() }
 }
 

@@ -39,9 +39,9 @@ struct List<T> {
     private allocator: dyn Allocator
 }
 
+implement<T> Free for List<T>
 implement<T> List<T> {
     fn init(a: dyn Allocator = default()) -> List<T>
-    fn free(self)
 
     fn len(self: *const Self) -> usize
     fn items(self: *Self) -> []T

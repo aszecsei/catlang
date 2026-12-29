@@ -86,9 +86,9 @@ A `Pool<T>` holds objects of one type that are added and removed often, such as 
 struct Pool<T> { ... }
 struct Handle<T> { ... }
 
+implement<T> Free for Pool<T>
 implement<T> Pool<T> {
     fn init(a: dyn Allocator = default()) -> Pool<T>
-    fn free(self)
 
     fn len(self: *const Self) -> usize
     fn contains(self: *const Self, handle: Handle<T>) -> bool
@@ -150,7 +150,7 @@ A pool does not detect a handle that belongs to another pool of the same type.
 
 ## Owned
 
-An `Owned<T>` holds a value that somebody has to give back, such as a list or a slice. It is an [owned struct](../spec.md#owned-structs), so the compiler checks that the program calls `take` exactly once:
+An `Owned<T>` holds a value that somebody has to give back, such as a list or a slice. It is an [owned struct](../spec.md#owned-structs), so the compiler checks that the program ends it exactly once, with `take` or `free`:
 
 ```
 owned struct Owned<T> { ... }
@@ -161,6 +161,7 @@ implement<T> Owned<T> {
     fn get(self: *const Self) -> *const T
     fn take(self) -> T
 }
+implement<T: Free> Free for Owned<T>
 ```
 
 A function that returns an `Owned` shows in its signature that the caller is responsible for the value:
@@ -177,5 +178,8 @@ defer a.free_slice(bytes.take())
 | `Owned.init(value)` | adds an owner to a value |
 | `get()` | a pointer for using the value |
 | `take()` | ends the `Owned`, and gives the value |
+| `free()` | ends the `Owned`, and frees the value, if `T` implements [`Free`](../spec.md#freeing-values) |
+
+An `Owned<List<Enemy>>` can be freed directly. An `Owned<[]u8>` cannot, because a slice does not know its allocator, so `take` is the way to end it.
 
 After `take`, the value is an ordinary one, and nothing checks what happens to it. `T` cannot be an owned type, because that needs no second owner. It can be a pointer to one.

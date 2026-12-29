@@ -76,7 +76,7 @@ Every function except `init` accepts a [`MemoryOrder`](spec.md#atomic-operations
 
 ## Interfaces for values
 
-For the first five, the compiler can [write the implementation](spec.md#automatic-implementations).
+For the first six, the compiler can [write the implementation](spec.md#automatic-implementations).
 
 ```
 interface Equal { fn equal(self: *const Self, other: *const Self) -> bool }
@@ -84,6 +84,7 @@ interface Comparable { fn compare(self: *const Self, other: *const Self) -> Orde
 interface Hash { fn hash(self: *const Self, hasher: dyn Hasher) }
 interface Display { fn display(self: *const Self, out: dyn Writer) }
 interface Default { fn default() -> Self }
+interface Free { fn free(self) }
 
 interface Hasher { fn write_bytes(self: *Self, bytes: []const u8) }
 interface Writer { fn write(self: *Self, text: string) }
@@ -96,6 +97,7 @@ interface Writer { fn write(self: *Self, text: string) }
 | `Hash` | being a key in a hash map |
 | `Display` | being printed, and being used in `f"{x}"` |
 | `Default` | `default()` |
+| `Free` | [being given back](spec.md#freeing-values), as a list does with its memory |
 | `Hasher` | receiving the bytes that are hashed |
 | `Writer` | receiving text, as a file or a `StringBuilder` does |
 

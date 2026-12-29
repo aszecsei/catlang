@@ -89,8 +89,8 @@ struct FolderEntry {
 }
 struct FolderEntries { ... }
 
+implement Free for FolderEntries
 implement FolderEntries {
-    fn free(self)
     fn items(self: *const Self) -> []const FolderEntry
 }
 

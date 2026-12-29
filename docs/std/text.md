@@ -59,9 +59,9 @@ A `string` refers to text that is stored somewhere else. A `StringBuilder` owns 
 ```
 struct StringBuilder { ... }
 
+implement Free for StringBuilder
 implement StringBuilder {
     fn init(a: dyn Allocator = default()) -> StringBuilder
-    fn free(self)
 
     fn len(self: *const Self) -> usize
     fn text(self: *const Self) -> string

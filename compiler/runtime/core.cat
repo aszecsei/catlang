@@ -17,10 +17,12 @@ interface Comparable { fn compare(self: *const Self, other: *const Self) -> Orde
 interface Hasher { fn write_bytes(self: *Self, bytes: []const u8) }
 interface Hash { fn hash(self: *const Self, hasher: dyn Hasher) }
 interface Default { fn default() -> Self }
+interface Free { fn free(self) }
 
 implement<T: maybe_owned + Equal> Equal for Option<T>
 implement<T: maybe_owned + Hash> Hash for Option<T>
 implement<T: maybe_owned + Display> Display for Option<T>
+implement<T: maybe_owned + Free> Free for Option<T>
 implement<T> Default for Option<T> { fn default() -> Self { .None } }
 
 implement<T: maybe_owned + Equal, E: maybe_owned + Equal> Equal for Result<T, E>

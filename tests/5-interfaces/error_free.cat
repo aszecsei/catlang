@@ -1,0 +1,53 @@
+import std.{List, Owned, Arena}
+
+owned struct Sound { id: i32 }
+implement Free for Sound                    // error: Sound has no field that implements `Free`. Write the body of `free`
+owned struct Voice { id: i32 }
+implement Free for Voice { fn free(self) { forget(self) } }
+
+enum Empty { A, B(i32) }
+implement Free for Empty                    // error: Empty has no field that implements `Free`
+
+bits Flags: u8 { a: bool at 0 }
+implement Free for Flags                    // error: `Free` cannot be automatic for a `bits` type
+extern union Number { a: i32, b: f32 }
+implement Free for Number                   // error: nothing records which field of a union has a value
+implement Free for (i32, i32)               // error: an implementation without a body is for a struct or an enum
+
+owned struct Silent { voice: Voice }
+owned struct HoldsOwned { silent: Silent, list: List<i32> }
+implement Free for HoldsOwned               // error: `silent` (Silent) may have to be freed, but does not implement `Free`
+
+owned struct Cache<T> { music: Voice, extra: ?T }
+implement<T> Free for Cache<T>              // error: `extra` (?T) may have to be freed, but does not implement `Free`
+struct Items<I: Iterator> { list: List<i32>, item: I.Item }
+implement<I: Iterator> Free for Items<I>    // error: `item` (I.Item) may have to be freed
+
+struct Box<T> { names: List<string>, value: T }
+implement<T: Free> Free for Box<T>
+struct Game { box: Box<i32>, waves: List<i32> }
+implement Free for Game                     // error: `box` (Box<i32>) may have to be freed. `Free` is implemented for some types `Box<T>`, but not for this one
+struct Generic<T> { box: Box<T> }
+implement<T> Free for Generic<T>            // error: `box` (Box<T>) may have to be freed
+
+struct Loaded { list: List<i32>, result: Result<List<i32>, string> }
+implement Free for Loaded                   // error: `result` (Result<List<i32>, string>) may have to be freed
+struct Mixed { list: List<i32>, pairs: [2](List<i32>, Box<i32>) }
+implement Free for Mixed                    // error: `pairs` ([2](List<i32>, Box<i32>)) may have to be freed
+struct Joined { list: List<i32>, join: List<i32> | i32 }
+implement Free for Joined                   // error: `join` (i32 | List<i32>) may have to be freed
+owned struct Places { list: List<i32>, arena: Owned<Arena> }
+implement Free for Places                   // error: `arena` (Owned<Arena>) may have to be freed
+
+owned struct Names { embed list: List<i32>, voice: Voice }
+implement Free for Names via list           // error: a function of `Free` takes `self`, and `via` would pass only a part of the value
+
+implement Free for (Voice, i32) { fn free(self) { forget(self) } }               // error: already implements `Free`
+interface Widget: Free {}
+interface Other {}
+implement Free for dyn Widget { fn free(self) {} }      // error: dyn Widget cannot implement `Free`
+implement Free for dyn const Other { fn free(self) {} } // error: dyn const Other cannot implement `Free`
+struct Unfreed { n: i32 }
+implement Widget for Unfreed {}             // error: `Widget` requires `Free`, but Unfreed does not implement it
+
+fn main() {}

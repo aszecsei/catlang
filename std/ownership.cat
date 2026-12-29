@@ -10,3 +10,4 @@ implement<T> Owned<T> {
         value
     }
 }
+implement<T: Free> Free for Owned<T> { fn free(self) { self.take().free() } }

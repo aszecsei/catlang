@@ -365,6 +365,14 @@ type private Reason =
     /// The type is a `dyn` of the interface itself.
     | IsDynamic
 
+/// What an automatic implementation of `Free` does with a field.
+type private Freeing =
+    /// Its type implements `Free`.
+    | IsFreed
+    /// It may contain something that has to be freed, but its type does not implement `Free`.
+    | MayNeedFree
+    | IsIgnored
+
 /// An interface that a type implements.
 type private Match =
     { /// The type arguments of the interface.
@@ -1039,6 +1047,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                Derive.Writer = dynamic "Writer"
                Derive.Hasher = dynamic "Hasher"
                Derive.Defaults = fun id variant -> this.DefaultValues id variant
+               Derive.IsFreed = fun t -> this.FreeingOf t = IsFreed
                Derive.NewId = newId })
 
     let instances =
@@ -1760,6 +1769,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         let known =
             match t with
+            | TupleOf types when isNamed "Free" -> is (this.FreeingOfParts types = IsFreed)
+            | ArrayOf(element, _) when isNamed "Free" -> is (implementsIt (withoutConst element))
             | Parameter _ | MemberOf _ ->
                 this.RequiredOf t
                 |> List.filter (fun bound -> bound.Interface.Id = interfaceId)
@@ -1786,7 +1797,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | JoinOf types when interfaceId <> functionInterface ->
                 let i = interfacesById[interfaceId]
 
-                if isNamed "Equal" then
+                if isAny [ "Equal"; "Free" ] then
                     is (List.forall implementsIt types)
                 elif not (this.IsWholeDynamic i false) then
                     []
@@ -1930,6 +1941,40 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             |> this.MostSpecific
             |> List.exists (fun m -> bound.Members |> List.forall (fun (name, wanted) -> m.Member name = Some wanted)))
 
+    /// What an automatic implementation of `Free` does with a field of a type.
+    member private this.FreeingOf t : Freeing =
+        match withoutConst t with
+        | NeverType -> IsIgnored
+        | t when isBuiltIn "Free" t -> IsFreed
+        | Parameter _ | MemberOf _ -> MayNeedFree
+        | ArrayOf(element, _) -> this.FreeingOfContents [ element ]
+        | TupleOf types | JoinOf types -> this.FreeingOfContents types
+        | NamedEnum id when id.Id = optionId || id.Id = resultId -> this.FreeingOfContents id.Args
+        | t when isOwned t || this.IsFreedForOthers t -> MayNeedFree
+        | _ -> IsIgnored
+
+    /// The same for a type that does not implement `Free` itself, but contains others.
+    member private this.FreeingOfContents types =
+        if types |> List.forall (fun t -> this.FreeingOf t = IsIgnored) then IsIgnored else MayNeedFree
+
+    /// What an automatic implementation does for all of its fields together.
+    member private this.FreeingOfParts types =
+        let all = types |> List.map this.FreeingOf
+        if List.contains MayNeedFree all then MayNeedFree
+        elif List.contains IsFreed all then IsFreed
+        else IsIgnored
+
+    /// Whether a struct or an enum implements `Free` for some other type arguments.
+    member private this.IsFreedForOthers t =
+        match t with
+        | NamedStruct id | NamedEnum id when not id.Args.IsEmpty ->
+            implementations[interfaces["Free"].Id.Id]
+            |> Seq.exists (fun implementation ->
+                match this.Target implementation.Block with
+                | (NamedStruct other | NamedEnum other), _, _ -> other.Id = id.Id
+                | _ -> false)
+        | _ -> false
+
     /// Whether type arguments implement what the type parameters require.
     /// `args` can also give the type parameters of an enclosing block, which are not in `ids`.
     member private this.MeetsRequirements(ids: Set<int>, args: Map<int, Type>) =
@@ -2027,8 +2072,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.InterfaceFunctions (i: InterfaceInfo) name : FunctionInfo list =
         i.Functions |> List.filter (fun f -> f.Name.Text = name) |> List.collect (this.Signatures(InInterface i))
 
-    /// Whether a function of an interface can be called through a `dyn` value, or a `dyn const` value.
-    member private _.IsDynamic (info: FunctionInfo) isConst =
+    member private _.IsFree(info: FunctionInfo) = info.Owner = Some interfaces["Free"].Self
+
+    /// Whether a function of an interface can be called through a `dyn` value, or a `dyn const` value. `free` cannot, because
+    /// such a value refers to something that something else owns.
+    member private this.IsDynamic (info: FunctionInfo) isConst =
         let self = idOf info.Owner.Value
 
         /// Another value of the type `Self` would have an unknown type. A member type is known.
@@ -2043,6 +2091,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ -> false
 
         info.IsMethod
+        && not (this.IsFree info)
         && info.OwnTypeParameters = 0
         && not (info.Parameters.Tail |> List.exists (snd >> mentionsSelf))
         && not (mentionsSelf (this.ResultOf info.Name.Pos info))
@@ -2165,16 +2214,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     typed (AddressOf(typed (Temporary args.Head) self pos)) (PointerTo(self, isConst)) pos :: args.Tail
                 | _ -> args
 
-            match self with
-            | DynOf(bound, _) when this.IsNamedBy bound i ->
-                if this.IsDynamic info false then
-                    let value = throughPointer args.Head
-                    let wanted = typeArgs.Tail |> List.take i.Id.Args.Length
-                    let slot = this.TableFunctions self bound |> List.findIndex (fun (owner, other) -> other.Id = id && owner.Args = wanted)
-                    Instead(typed (CallTable(value, slot, args.Tail)) result pos)
-                else
-                    Ordinary(withPointer ())
-            | _ ->
+            /// The function of the implementation that the type uses.
+            let implemented (args: TypedExpr list) =
                 match this.Find { i.Id with Args = typeArgs.Tail |> List.take i.Id.Args.Length } self |> this.MostSpecific with
                 // `Never` has no values, so only a function without a receiver could run.
                 | [] when self = NeverType ->
@@ -2215,6 +2256,20 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | [ _ ] -> failwith "the types of a copy are known"
                 | _ ->
                     fail pos $"several implementations of `{i.Name.Text}` apply to {typeName self}, and none is more specific than the others"
+
+            match self with
+            | DynOf(bound, _) when this.IsNamedBy bound i ->
+                if this.IsDynamic info false then
+                    let value = throughPointer args.Head
+                    let wanted = typeArgs.Tail |> List.take i.Id.Args.Length
+                    let slot = this.TableFunctions self bound |> List.findIndex (fun (owner, other) -> other.Id = id && owner.Args = wanted)
+                    Instead(typed (CallTable(value, slot, args.Tail)) result pos)
+                elif info.Body.IsMissing then
+                    // A block for many types can implement it for the `dyn` type.
+                    implemented (withPointer ())
+                else
+                    Ordinary(withPointer ())
+            | _ -> implemented args
 
     member private _.MeaningOfValue (callee: TypedExpr) (args: TypedExpr list) result : TypedKind =
         match callee.Type with
@@ -2374,6 +2429,31 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         if reaches i then fail i.Name.Pos $"`{i.Name.Text}` requires itself"
 
+    /// `fields` are all fields of the type, or of all of its variants.
+    member private this.CheckAutomaticFree target (fields: FieldLayout list) pos =
+        match target with
+        | NamedStruct id ->
+            // Otherwise, another module could end a value in a way that its own module does not intend.
+            for n, f in List.indexed fields do
+                if not (this.CanUseField id n pos) then
+                    fail pos $"`Free` cannot be automatic here, because `{f.Name}` is private to the module `{Modules.moduleOf id.Name}`"
+        | _ -> ()
+
+        for f in fields do
+            if this.FreeingOf f.Type = MayNeedFree then
+                match withoutConst f.Type with
+                | NamedStruct id | NamedEnum id as t when id.Id <> optionId && id.Id <> resultId && this.IsFreedForOthers t ->
+                    let declared =
+                        match types[id.Name] with
+                        | StructDeclaration(declared, _, _) -> NamedStruct declared
+                        | EnumDeclaration(declared, _, _) -> NamedEnum declared
+
+                    fail pos $"`{f.Name}` ({typeName t}) may have to be freed. `Free` is implemented for some types `{typeName declared}`, but not for this one"
+                | t -> fail pos $"`{f.Name}` ({typeName t}) may have to be freed, but does not implement `Free`"
+
+        if fields |> List.forall (fun f -> this.FreeingOf f.Type <> IsFreed) then
+            fail pos $"{typeName target} has no field that implements `Free`. Write the body of `free`"
+
     /// Checks the declaration of an implementation.
     member private this.CheckImplementation(implementation: Implementation) =
         let bound = this.BoundOf implementation
@@ -2384,8 +2464,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let ids = parameters |> List.map idOf |> set
 
         match implementation.Body with
-        | Via field when isOwned target && this.TakesValue target bound ->
+        | Via field when isOwned target && (i.Name.Text = "Free" || this.TakesValue target bound) ->
             fail field.Pos $"a function of `{i.Name.Text}` takes `self`, and `via` would pass only a part of the value. {typeName target} is owned, so the rest would be lost"
+        | _ -> ()
+
+        match target with
+        | DynOf _ when i.Name.Text = "Free" -> fail pos $"{typeName target} cannot implement `Free`, because it refers to a value that belongs to something else"
         | _ -> ()
 
         for p in parameters do
@@ -2457,14 +2541,18 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | t -> fail pos $"an implementation without a body is for a struct or an enum, but this is {typeName t}"
 
         match implementation.Body with
-        | Automatic when not (List.contains i.Name.Text [ "Equal"; "Comparable"; "Hash"; "Display"; "Default" ]) ->
+        | Automatic when not (List.contains i.Name.Text [ "Equal"; "Comparable"; "Hash"; "Display"; "Default"; "Free" ]) ->
             fail pos $"the compiler cannot write an implementation of `{i.Name.Text}`. Add a block with its functions"
         | Automatic when (match target with NamedStruct id -> layouts.Unions.Contains id.Id | _ -> false) ->
             fail pos $"`{i.Name.Text}` cannot be automatic here, because nothing records which field of a union has a value"
         | Automatic when (match target with NamedStruct id -> layouts.IsBits id.Id && i.Name.Text <> "Display" | _ -> false) ->
+            if i.Name.Text = "Free" then
+                fail pos "`Free` cannot be automatic for a `bits` type, because its fields are only parts of an integer. Add a block with its function"
+
             // The others use the integer, so the fields do not matter.
             if i.Name.Text = "Comparable" then
                 fail pos "`Comparable` cannot be automatic for a `bits` type, because the order of its bits rarely means anything. Add a block with its functions"
+        | Automatic when i.Name.Text = "Free" -> this.CheckAutomaticFree target (fields () |> List.map fst) pos
         | Automatic ->
             let isMissing (f: FieldLayout, value: Expr option) =
                 not (i.Name.Text = "Default" && value.IsSome) && not (this.Meets bound (withoutConst f.Type))
@@ -2480,7 +2568,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 fail field.Pos $"the type of `{field.Text}` ({typeName inner}) does not implement `{boundName bound}`"
 
             for info in i.Functions |> List.collect (this.Signatures(InInterface i)) do
-                let isPassedOn = this.IsDynamic info false || (info.IsMethod && info.OwnTypeParameters > 0)
+                let isPassedOn = this.IsDynamic info false || this.IsFree info || (info.IsMethod && info.OwnTypeParameters > 0)
 
                 if not isPassedOn then
                     fail field.Pos $"`{info.Name.Text}` cannot be passed on to `{field.Text}`, because it has another `Self` or no `self`"
@@ -5158,6 +5246,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             if found.IsEmpty then
                 match t with
+                | DynOf(bound, _) when name.Text = "free" && this.IsNamedBy bound interfaces["Free"] ->
+                    fail name.Pos "`free` cannot be called through a `dyn` value, because the value belongs to something else"
                 | DynOf(bound, _) when interfacesById.ContainsKey bound.Interface.Id
                                        && not (this.InterfaceFunctions interfacesById[bound.Interface.Id] name.Text).IsEmpty ->
                     fail name.Pos $"`{name.Text}` cannot be called through a `dyn` value, because it has another `Self`, no `self`, or type parameters"
@@ -7127,6 +7217,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         | ArrayOf(t, _) | SliceOf(t, _) -> [ t ]
                         | NamedStruct id | NamedEnum id -> id.Args
                         | _ -> []
+                        |> List.filter (fun t -> i.Name.Text <> "Free" || this.FreeingOf t = IsFreed)
 
                     (Some [], parts)
                     ||> List.fold (fun found t ->
@@ -7185,6 +7276,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         | NamedStruct id, _, _ -> layouts.Struct id |> List.map _.Type
                         | NamedEnum id, _, _ -> layouts.Enum id |> List.collect (fun v -> v.Fields |> List.map _.Type)
                         | _ -> []
+                        |> List.filter (fun t -> i.Name.Text <> "Free" || this.FreeingOf t = IsFreed)
 
                     for f in i.Functions |> List.filter _.Body.IsNone do
                         for info in this.InterfaceFunctions i f.Name.Text |> List.truncate 1 do

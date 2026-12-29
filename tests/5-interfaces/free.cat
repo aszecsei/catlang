@@ -1,0 +1,156 @@
+// `Free`: implementations by hand, automatic ones, and the ones of options, tuples, arrays, and joins.
+import std.{print, List, HashMap, HashSet, Pool, StringBuilder}
+
+struct Noisy { name: string }
+implement Free for Noisy { fn free(self) { print(f"free {self.name}") } }
+fn noisy(name: string) -> Noisy { Noisy { name } }
+
+// The last field is freed first, and fields without anything to free are ignored.
+struct World { title: string, first: Noisy, number: i32, second: Noisy, target: *Noisy, slice: []const Noisy, missing: ?i32 }
+implement Free for World
+
+enum Thing {
+    Empty
+    Number(i32)
+    One(Noisy)
+    Named { a: Noisy, n: i32, b: Noisy }
+}
+implement Free for Thing
+
+struct Cache<T> { music: Noisy, extra: ?T }
+implement<T: Free> Free for Cache<T>
+
+// The automatic implementation is more specific than the one for every `T`.
+struct Box<T> { names: Noisy, value: T }
+implement<T> Free for Box<T> {
+    fn free(self) {
+        print("only the names")
+        self.names.free()
+    }
+}
+implement<T: Free> Free for Box<T>
+struct Boxes { a: Box<i32>, b: Box<Noisy> }
+implement Free for Boxes
+
+struct Constant { pair: (const Noisy, i32), fixed: const Noisy, list: [2]const Noisy }
+implement Free for Constant
+
+// A struct that does not implement `Free` is not looked into.
+struct Hud { inner: Noisy }
+struct Screen { hud: Hud, own: Noisy }
+implement Free for Screen
+
+// The program can add implementations for types that have none.
+implement Free for () { fn free(self) { print("free unit") } }
+implement Free for Result<Noisy, string> {
+    fn free(self) { if let .Ok(value) = self { value.free() } }
+}
+struct Added { unit: (), result: Result<Noisy, string> }
+implement Free for Added
+
+struct Wrapper { embed inner: Noisy }
+implement Free for Wrapper via inner
+
+fn end<T: Free>(value: T) { value.free() }
+
+interface Resource { fn id(self: *const Self) -> i32 }
+implement<T: Resource> Free for T { fn free(self) { print(f"free resource {self.id()}") } }
+struct Texture { number: i32 }
+implement Resource for Texture { fn id(self: *const Self) -> i32 { self.number } }
+struct Holder { texture: Texture, any: dyn const Resource }
+implement Free for Holder
+
+// The block for every resource also covers the `dyn` type of an interface that requires both.
+interface Asset: Resource + Free {}
+implement Asset for Texture {}
+
+struct Collections { list: List<i32>, map: HashMap<i32, i32>, set: HashSet<i32>, pool: Pool<i32>, text: StringBuilder }
+implement Free for Collections
+
+fn evaluated() -> i32 {
+    let numbers: [3]Counted = [Counted {}, Counted {}, Counted {}]
+    numbers.free()
+    numbers.len() as! i32
+}
+struct Counted {}
+implement Free for Counted { fn free(self) {} }
+let COUNT = evaluated()
+
+fn main() {
+    print(COUNT)                                                        //> 3
+    let nothing: [0]Noisy = []
+    nothing.free()
+
+    var target = noisy("never")
+    let world = World { title: "w", first: noisy("a"), number: 1, second: noisy("b"), target: &target, slice: [], missing: 3 }
+    world.free()
+    //> free b
+    //> free a
+
+    Thing.Empty.free()
+    Thing.Number(3).free()
+    Thing.One(noisy("one")).free()                                      //> free one
+    Thing.Named { a: noisy("x"), n: 1, b: noisy("y") }.free()
+    //> free y
+    //> free x
+
+    let some: ?Noisy = noisy("some")
+    some.free()                                                         //> free some
+    let none: ?Noisy = .None
+    none.free()
+
+    (noisy("t1"), 5, noisy("t2")).free()
+    //> free t2
+    //> free t1
+    let array = [noisy("0"), noisy("1"), noisy("2")]
+    array.free()
+    //> free 2
+    //> free 1
+    //> free 0
+    let nested: [2](?Noisy, i32) = [(noisy("n0"), 0), (.None, 1)]
+    nested.free()                                                       //> free n0
+
+    let join: Noisy | Thing = Thing.One(noisy("joined"))
+    join.free()                                                         //> free joined
+
+    Cache { music: noisy("music"), extra: noisy("extra") }.free()
+    //> free extra
+    //> free music
+    Boxes { a: Box { names: noisy("names a"), value: 1 }, b: Box { names: noisy("names b"), value: noisy("value b") } }.free()
+    //> free value b
+    //> free names b
+    //> only the names
+    //> free names a
+
+    Constant { pair: (noisy("pair"), 1), fixed: noisy("fixed"), list: [noisy("l0"), noisy("l1")] }.free()
+    //> free l1
+    //> free l0
+    //> free fixed
+    //> free pair
+    Screen { hud: Hud { inner: noisy("hud") }, own: noisy("own") }.free()   //> free own
+    Added { unit: (), result: .Ok(noisy("ok")) }.free()
+    //> free ok
+    //> free unit
+    Wrapper { inner: noisy("inner") }.free()                            //> free inner
+
+    end(noisy("generic"))                                               //> free generic
+    end((1, noisy("generic tuple")))                                    //> free generic tuple
+    Free.free(noisy("qualified"))                                       //> free qualified
+    Noisy.free(noisy("by type"))                                        //> free by type
+
+    let texture = Texture { number: 7 }
+    Holder { texture, any: &texture }.free()
+    //> free resource 7
+    //> free resource 7
+    let asset: dyn const Asset = &texture
+    asset.free()                                                        //> free resource 7
+
+    // Debug builds report memory that is never freed.
+    var all = Collections { list: List.init(), map: HashMap.init(), set: HashSet.init(), pool: Pool.init(), text: StringBuilder.init() }
+    all.list.push(1)
+    all.map.set(1, 2)
+    all.set.add(3)
+    _ = all.pool.add(4)
+    all.text.write("text")
+    all.free()
+}

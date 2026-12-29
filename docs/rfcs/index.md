@@ -9,7 +9,7 @@ An RFC (request for comments) proposes a change to CatLang before anybody builds
 | [0003: Const Expressions](0003-const-expressions.md) | Implemented |
 | [0004: Bits](0004-bits.md) | Implemented |
 | [0005: Constants in Patterns](0005-constants-in-patterns.md) | Implemented |
-| [0006: Free](0006-free.md) | Draft |
+| [0006: Free](0006-free.md) | Implemented |
 | [0007: Owned Type Arguments](0007-owned-type-arguments.md) | Draft |
 | [0008: SIMD](0008-simd.md) | Draft |
 | [0009: Scoped Variables](0009-scoped-variables.md) | Draft |

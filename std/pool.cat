@@ -17,13 +17,16 @@ struct Handle<T> { private index: u32, private uses: u32 }
 implement<T> Equal for Handle<T>
 implement<T> Hash for Handle<T>
 
-implement<T> Pool<T> {
-    fn init(a: dyn Allocator = default()) -> Pool<T> {
-        Pool { blocks: List<[]PoolSlot<T>>.init(a), count: 0, free_slot: NO_SLOT, allocator: a }
-    }
+implement<T> Free for Pool<T> {
     fn free(self) {
         for block in self.blocks { self.allocator.free_slice(block) }
         self.blocks.free()
+    }
+}
+
+implement<T> Pool<T> {
+    fn init(a: dyn Allocator = default()) -> Pool<T> {
+        Pool { blocks: List<[]PoolSlot<T>>.init(a), count: 0, free_slot: NO_SLOT, allocator: a }
     }
 
     fn len(self: *const Self) -> usize { self.count }

@@ -437,7 +437,7 @@ let (low, high) = min_max(scores)
 
 Parentheses around one type or value only group it, so `(f32)` is the same type as `f32`. There is no tuple with one element.
 
-A tuple implements `Equal`, `Comparable`, `Hash`, `Display`, or `Default` if all of its elements do.
+A tuple implements `Equal`, `Comparable`, `Hash`, `Display`, or `Default` if all of its elements do. [`Free`](#freeing-values) has a rule of its own.
 
 ### Unit
 
@@ -1349,8 +1349,9 @@ implement Equal for Entity {  // written by hand
 | `Hash` | hashing | combines the hashes of every field |
 | `Display` | conversion to text | the name of the type and every field; for an enum, the name of the variant and its contents, if it has any |
 | `Default` | `default()` | the default value of each field, or the `Default` of its type if the field has none |
+| `Free` | giving a value back | frees the fields, as described in [Freeing Values](#freeing-values) |
 
-The type of every field must implement the interface, except that `Default` does not require this of a field that has a default value. Otherwise the request is a compile error. For an enum, the automatic `Default` is the first variant that is declared. If that variant carries data, the type of each value in it must implement `Default`, or have a default value if it is a named field. For an enum, two values are equal if they hold the same variant and its contents are equal. A variant that is declared earlier is ordered before one that is declared later, unless the enum has [numbers](#enums-with-numbers). Then the numbers decide the order.
+`Free` has rules of its own. For the other interfaces, the type of every field must implement the interface, except that `Default` does not require this of a field that has a default value. Otherwise the request is a compile error. For an enum, the automatic `Default` is the first variant that is declared. If that variant carries data, the type of each value in it must implement `Default`, or have a default value if it is a named field. For an enum, two values are equal if they hold the same variant and its contents are equal. A variant that is declared earlier is ordered before one that is declared later, unless the enum has [numbers](#enums-with-numbers). Then the numbers decide the order.
 
 For a [`bits` type](#bits), most automatic implementations use the integer and not the fields, so the types of the fields do not have to implement the interface:
 
@@ -1358,6 +1359,7 @@ For a [`bits` type](#bits), most automatic implementations use the integer and n
 - `Default` is a value whose bits are all 0, even if the `Default` of a field's type is another one.
 - `Display` writes every field, whose type must implement `Display`. If an unnamed bit is 1, the unnamed bits follow, as in `InitFlags { audio: true, video: false, _: 0x100 }`.
 - `Comparable` has no automatic implementation, because the order of the bits rarely means anything.
+- `Free` has none either, because the fields are only parts of an integer.
 
 `Display` and `Hash` pass their result on piece by piece, so an implementation does not allocate memory:
 
@@ -1429,7 +1431,8 @@ The compiler provides some implementations for types that have no declaration of
 
 - Functions and closures implement the [function type](#function-types) that matches them.
 - A [tuple](#tuples) implements the interfaces listed there, if all of its elements do.
-- A [type join](#type-joins) implements an interface if all of its types do, and if every function of the interface can be called through a `dyn` value. A call uses the implementation of the type that the value holds.
+- Options, tuples, and arrays implement `Free` as described in [Freeing Values](#freeing-values-with-parts).
+- A [type join](#type-joins) implements an interface if all of its types do, and if every function of the interface can be called through a `dyn` value. For `Equal` and `Free`, the first condition is enough. A call uses the implementation of the type that the value holds.
 - A [`dyn` value](#interface-values) implements its own interface under the condition given there.
 
 Every other implementation must be declared.
@@ -1500,7 +1503,7 @@ The `&` shows that the function receives a reference. A value that is not a poin
 
 `dyn const Widget` is an interface value that cannot change its underlying value. A `*const T` converts to `dyn const Widget` but not to `dyn Widget`, and a `dyn Widget` converts to `dyn const Widget`. Only functions that do not need a writable `self` can be called through it.
 
-A function that takes another `Self` or returns one, such as `Comparable.compare`, cannot be called through a `dyn` value, because the type of the other value is not known during compilation. The other functions of the interface can still be called.
+A function that takes another `Self` or returns one, such as `Comparable.compare`, cannot be called through a `dyn` value, because the type of the other value is not known during compilation. [`Free.free`](#freeing-values) cannot either, because a `dyn` value refers to something that something else owns. The other functions of the interface can still be called.
 
 `dyn Widget` implements `Widget` if every function of `Widget` can be called through a `dyn` value. It can then be used as the type argument of generic code that requires `Widget`.
 
@@ -1718,6 +1721,8 @@ owned struct Sound { private id: u32 }
 implement Sound {
     fn load(path: string) -> Result<Sound, IoError> { ... }
     fn play(self: *Self, volume: f32) { ... }
+}
+implement Free for Sound {
     fn free(self) {
         let Sound { id } = self  // takes the sound apart, so there is no sound any more
         mixer.release(id)
@@ -1996,7 +2001,7 @@ A type parameter stands only for types that can be copied, unless it is declared
 
 `maybe_owned` is not an interface. Other requirements limit which types are accepted, but this one accepts more. In return, the body must follow the rules for owned values in every use of `T`. This is also correct for a type that can be copied.
 
-The implementations of `Equal`, `Hash`, and `Display` for `Option` and `Result` use it as well, because they only look at the value.
+The implementations of `Equal`, `Hash`, and `Display` for `Option` and `Result` use it as well, because they only look at the value. The one of `Free` for `Option` uses it too, and moves the value out.
 
 For now, only the language itself uses `maybe_owned`, and a program cannot write it. Allowing it everywhere is a possible later addition, which would make `List<Sound>` and the methods of `Option` possible. Containers would then also need two operations that are not checked: one that moves a value into memory that is `uninit`, and one that moves a value out of memory and leaves it `uninit`.
 
@@ -2013,7 +2018,7 @@ There are three limits:
 
 - A provided function can be written for values that can be copied. If its body does not follow the rules for an owned `Self`, for example because it contains `let copy = *self`, calling it is a compile error. The implementation then needs its own version.
 - An implementation with `via` cannot forward a function that takes `self`, because it would pass on only one field and lose the others.
-- A pointer to the struct does not convert to a `dyn` type of an interface with a function that takes `self`. The call would move the value from behind the pointer, and could be repeated.
+- A pointer to the struct does not convert to a `dyn` type of an interface with a function that takes `self`. The call would move the value from behind the pointer, and could be repeated. This does not apply to [`Free`](#freeing-values), because `free` cannot be called through a `dyn` value.
 
 #### Owning Any Value
 
@@ -2031,6 +2036,7 @@ implement<T> Owned<T> {
         value
     }
 }
+implement<T: Free> Free for Owned<T> { fn free(self) { self.take().free() } }
 ```
 
 A function that returns an `Owned<[]u8>` shows in its signature that the caller has to free the bytes, and the compiler checks that the caller does not forget them:
@@ -2049,6 +2055,84 @@ The compiler checks that an owned value in a local variable ends exactly once. I
 - An owned value in a global variable or on the heap can be left there.
 
 The programmer remains responsible for these, as described in [Memory Management](#memory-management). Debug builds detect the same mistakes with heap memory as they do elsewhere.
+
+### Freeing Values
+
+`Free` is the interface of values that have to be given back. Any type can implement it, [owned](#owned-structs) or not:
+
+```
+interface Free { fn free(self) }
+```
+
+`free` has no result and no other parameters. A type that needs an argument to be freed, or that can fail to be freed, has a function of its own instead.
+
+The compiler never calls `free` unless the program asks for it, with a call or with an automatic implementation.
+
+#### Freeing Every Field
+
+`implement Free for World`, without a body, is an [automatic implementation](#automatic-implementations). It is possible for a struct and for an enum:
+
+```
+struct World {
+    player: Player
+    enemies: Pool<Enemy>
+    waves: List<Wave>
+}
+implement Free for World  // frees waves, then enemies
+```
+
+The fields are freed in reverse order of their declaration, so a later field can refer to an earlier one. For an enum, the contents of the variant that the value holds are freed.
+
+The type of each field decides what happens to it:
+
+| Type of the field | Effect |
+| --- | --- |
+| implements `Free`, such as `List<i32>` or `?Sound` | the field is freed |
+| does not implement `Free`, but contains something that may have to be freed | compile error |
+| any other type, such as `string`, `u32`, `*Enemy`, or `[]T` | the field is ignored |
+
+The second row applies to these types:
+
+- an owned type
+- a type parameter or a member type, unless it requires `Free`, because it can stand for a `List`
+- a struct or an enum with type arguments, if a block for this struct or enum implements `Free` for other type arguments, but none does for these. A block for every type, such as `implement<T: Resource> Free for T`, does not count
+- an option, a result, a tuple, an array, or a type join with a part that implements `Free`, or to which this row applies
+
+`const` makes no difference to a field.
+
+The compiler does not look into any other struct or enum. If `Hud` contains a `List` but does not implement `Free`, a field `hud: Hud` is ignored, and the list leaks. A field `[]T` is ignored as well, so a type that allocates a slice needs an implementation by hand. A field `List<List<i32>>` is freed, but the inner lists are not.
+
+The request is a compile error in these cases:
+
+- No field would be freed. For an enum, one variant with such a field is enough.
+- A field of the struct is private to another module. The types of the fields can have private fields of their own.
+- The type is a [`bits` type](#bits) or an `extern union`.
+
+#### Freeing Values With Parts
+
+| Type | Implements `Free` if | Effect |
+| --- | --- | --- |
+| `?T` | `T` does | frees the value, if there is one |
+| a tuple | a struct with the same fields could have an automatic implementation | frees the last part first |
+| an array | its elements do | frees the last element first |
+| a type join | all of its types do | frees the value that it holds |
+
+`Result` does not implement `Free`, because a program that frees the result of `Sound.load(path)` has probably forgotten a `?`.
+
+#### Freeing and Interface Values
+
+`free` cannot be called through a [`dyn` value](#interface-values), because such a value refers to something that something else owns. The other functions of an interface that requires `Free` can still be called:
+
+```
+interface Widget: Free { fn draw(self: *const Self) }
+
+fn show(widget: dyn const Widget) {
+    widget.draw()
+    widget.free()  // error: free cannot be called through a dyn value
+}
+```
+
+`dyn Free` therefore does not implement `Free`, and `dyn Widget` implements neither `Free` nor `Widget`. A declaration that implements `Free` for a `dyn` type is a compile error.
 
 ### Temporary Storage
 
@@ -3467,7 +3551,7 @@ Use the dot form, as in `player.heal(10)`, unless the qualified form reads bette
 
 ### Functions that free
 
-A function that ends a value, such as `free`, takes `self` and not a pointer. This shows that the value cannot be used afterwards, and lets an owned struct have the same function. Take a pointer only if the value must stay where it is, as a lock does, or if it can be used again.
+A type that has to be given back implements [`Free`](#freeing-values), so that generic code and automatic implementations can free it. Any other function that ends a value also takes `self` and not a pointer. This shows that the value cannot be used afterwards, and lets an owned struct have the same function. Take a pointer only if the value must stay where it is, as a lock does, or if it can be used again.
 
 ### Operators
 
@@ -3737,6 +3821,10 @@ Most programs never need a weaker order, so it is an optional argument, and leav
 If every type had `==` automatically, the result would be wrong without warning for types where some fields should not count, such as a cached value. If every implementation were written by hand, it would be repetitive, and a new field would be easy to forget. A request takes one line, and it records the decision that comparing every field is correct for the type.
 
 The automatic `Comparable` and `Default` of an enum depend on the order of its variants, unless it has numbers, which then decide `Comparable`. The cost is that moving a variant can change what a program does.
+
+### Freed fields
+
+An automatic `Free` ignores fields that have nothing to free, because most fields of most structs are like that, and naming each of them would hide the few that matter. If a field may contain something to free, but the compiler does not know how, the request is an error. The cost is that some leaks have no message, such as a field with a slice, or with a struct that does not implement `Free`. An error for those would depend on private fields of other modules, so a change in a library could stop the programs that use it.
 
 ### Compile-time evaluation without a marker
 

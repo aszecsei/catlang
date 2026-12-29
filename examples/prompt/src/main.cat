@@ -37,12 +37,8 @@ fn main() -> Result<(), TerminalError<IoError>> {
     })?
 }
 
+implement Free for Prompt
 implement Prompt {
-    fn free(self) {
-        self.line.free()
-        self.last.free()
-    }
-
     fn insert(self: *Self, c: char) {
         // Pasted text can contain codes that would change the terminal.
         let is_control = c < ' ' || c >= '\u{7F}' && c < '\u{A0}'

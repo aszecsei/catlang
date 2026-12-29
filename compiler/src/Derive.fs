@@ -20,6 +20,8 @@ type Core =
       Hasher: Type
       /// The default values that are written for the fields of a struct or a variant.
       Defaults: TypeId -> int -> TypedExpr option list
+      /// Whether a type implements `Free`.
+      IsFreed: Type -> bool
       NewId: unit -> int }
 
 let private usize = IntegerType USize
@@ -255,6 +257,23 @@ let private defaultOf core t =
         sequence [ Declare(array, at Uninitialized t); Evaluate loop ] (at (Read array) t)
     | _ -> failwith $"{typeName t} has no default value"
 
+/// Frees the last part first, because it can refer to an earlier one. The parts that do not implement `Free` are ignored.
+let private free core (place: TypedExpr) =
+    let free (part: TypedExpr) = Evaluate(at (CallFunction(core.Member "Free" "free", [ part.Type ], [ part ])) UnitType)
+    let freed parts = parts |> List.filter (fun (part: TypedExpr) -> core.IsFreed part.Type) |> List.rev
+    let all parts = sequence (List.map free parts) unit
+
+    match place.Type, contents core place with
+    | ArrayOf(element, length), _ ->
+        let index = { Id = core.NewId(); Name = "i"; Type = usize; CanChange = true; IsGlobal = false }
+        let number (n: int) = at (IntValue(bigint n)) usize
+        let last = at (Arithmetic(Sub, number (length - 1), at (Read index) usize, Wraps, false)) usize
+        let body = sequence [ free (at (Element(place, last, false)) (withoutConst element)) ] unit
+        at (RangeLoop(core.NewId(), index, number 0, number length, false, body)) UnitType
+    | _, OfParts parts -> all (parts |> List.map snd |> freed)
+    | _, OfVariants variants -> byVariant place (fieldsOf variants |> List.map freed) all unit
+    | t, _ -> failwith $"{typeName t} has nothing to free"
+
 /// The function of an interface for a type. `signature` is its declaration in the interface, whose first type parameter
 /// stands for the type.
 let write (core: Core) interfaceName (signature: TypedFunction) (typeArgs: Type list) : TypedFunction =
@@ -275,6 +294,8 @@ let write (core: Core) interfaceName (signature: TypedFunction) (typeArgs: Type 
         | "Hash", _ -> hash core values[0] values[1]
         | "Display", _ -> display core values[0] values[1]
         | "Default", _ -> defaultOf core t
+        // A join passes the call on to the type that it holds, like for any other interface.
+        | "Free", t when not t.IsJoinOf -> free core values[0]
         | _, ArrayOf _ ->
             let isConst = (match values[0].Type with PointerTo(_, isConst) -> isConst | _ -> true)
             let slice = wholeSlice (follow values[0]) isConst

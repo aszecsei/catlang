@@ -38,7 +38,7 @@ struct ProcessOutput {
     errors: []u8
     ...
 }
-implement ProcessOutput { fn free(self) }
+implement Free for ProcessOutput
 
 fn run_process(program: string, arguments: []const string, folder: string = "") -> Result<i32, IoError>
 fn read_process(

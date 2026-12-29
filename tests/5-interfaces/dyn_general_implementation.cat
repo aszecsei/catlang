@@ -1,0 +1,21 @@
+// A block for many types can implement an interface for a `dyn` type, whose own table cannot have the function.
+import std.{print}
+
+interface Named { fn id(self: *const Self) -> i32 }
+implement<T: Named> Equal for T { fn equal(self: *const Self, other: *const Self) -> bool { self.id() == other.id() } }
+interface Both: Named + Equal {}
+
+struct Item { n: i32 }
+implement Named for Item { fn id(self: *const Self) -> i32 { self.n } }
+implement Both for Item {}
+
+fn main() {
+    let one = Item { n: 1 }
+    let same = Item { n: 1 }
+    let other = Item { n: 2 }
+    let a: dyn const Both = &one
+    let b: dyn const Both = &same
+    let c: dyn const Both = &other
+    print(a == b)       //> true
+    print(a.equal(&c))  //> false
+}

@@ -253,7 +253,7 @@ A closure copies the variables that it uses. To change one, list it as in [`[&to
 
 ## Memory
 
-Nothing is freed automatically. A type that needs memory has a function `free`, and `defer` runs it when the block ends:
+Nothing is freed automatically. A type that needs memory implements [`Free`](spec.md#freeing-values). `defer` runs its function `free` when the block ends:
 
 ```
 import std.{GrowingArena, List, print}

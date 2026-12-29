@@ -1,0 +1,26 @@
+import std.{List, Owned}
+
+struct Names { embed list: List<i32> }
+interface Widget: Free { fn draw(self: *const Self) }
+interface Panel: Widget {}
+struct Button { list: List<i32> }
+implement Free for Button
+implement Widget for Button { fn draw(self: *const Self) {} }
+
+fn end<T: Free>(value: T) { value.free() }
+
+fn show(widget: dyn const Widget, other: dyn Free, panel: dyn Panel) {
+    widget.free()               // error: `free` cannot be called through a `dyn` value
+    other.free()                // error: `free` cannot be called through a `dyn` value
+    panel.free()                // error: `free` cannot be called through a `dyn` value
+}
+fn qualified(widget: dyn Widget) { Free.free(widget) }  // error: dyn Widget does not
+fn pass_free(value: dyn Free) { end(value) }            // error: `Free`
+fn pass_panel(value: dyn Panel) { end(value) }          // error: `Free`
+fn numbers(pair: (i32, i32)) { pair.free() }            // error: has no method `free`
+fn unit() { ().free() }                                 // error: has no method `free`
+fn result(r: Result<List<i32>, string>) { r.free() }    // error: has no method `free`
+fn slice(bytes: Owned<[]u8>) { bytes.free() }           // error: has no method `free`
+fn embedded(names: Names) { names.free() }              // error: has no method `free`
+
+fn main() {}
