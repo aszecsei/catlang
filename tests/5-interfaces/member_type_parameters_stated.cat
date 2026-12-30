@@ -1,0 +1,22 @@
+import std.{print}
+
+// A requirement that states a member type also says that its arguments fit. The call checks this.
+interface For<S> {}
+interface Family { type Of<T: For<Self>> }
+struct Good {}
+implement For<Good> for i32 {}
+implement Family for Good { type Of<T> = bool }
+
+fn same<S: Family<Of<i32> = bool>>(x: S.Of<i32>) -> bool { x }
+fn named<S: Family<Of<T> = B>, T, B>(x: S.Of<T>, y: B) -> S.Of<T> { y }
+struct Holds<S: Family<Of<i32> = B>, B> { x: S.Of<i32> }
+
+interface Part: Family<Of<i32> = bool> { fn part(self: *const Self) -> Self.Of<i32> }
+implement Part for Good { fn part(self: *const Self) -> bool { true } }
+
+fn main() {
+    print(same<Good>(true))                     //> true
+    print(named<Good, i32, bool>(false, true))  //> true
+    print(Holds<Good, bool> { x: true }.x)      //> true
+    print(Good {}.part())                       //> true
+}

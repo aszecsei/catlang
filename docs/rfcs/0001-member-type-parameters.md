@@ -1,6 +1,6 @@
 # RFC 0001: Member Type Parameters
 
-**Status:** Accepted
+**Status:** Implemented
 
 A [member type](../spec.md#member-types) of an interface can have type parameters of its own. An implementation can then choose a whole family of types, such as `List<T>` for every `T`, instead of a single type:
 
@@ -361,6 +361,7 @@ The compiler cannot decide in general whether a type ends, so it has limits. A l
 | depth of the type arguments of a copy, as today | 64 |
 | versions of one struct or enum with different type arguments that contain each other without a pointer, and do not become smaller | 64 |
 | types that are visited in total, to find the size of one | 10000 |
+| versions of one struct or enum that point to each other and do not become smaller, to find member types without an end behind pointers | 8 |
 
 The number of parts is the limit that the search for an implementation already has. That search keeps its own rules: with `implement<F: App<F>> App<F> for W`, a use that needs `W` to implement `App<W>` is an error, because the answer depends on itself.
 
@@ -402,7 +403,7 @@ Allowing it would need `maybe_owned` in the declaration of a member type, becaus
 | [Required interfaces](../spec.md#required-interfaces) | the rule of today applies to an interface that requires `Storage`. It can be used with `dyn` only if `Storage` has a function that cannot be called through a `dyn` value. The `dyn` type then does not implement `Storage`, so nothing needs the member type |
 | [Specialization](../spec.md#specialization) | the specific implementation must have the same member type as the general one, for all arguments |
 | [Type joins](../spec.md#type-joins) | a join implements the interface only if the member type is the same for all of its types, for all arguments. As today, every function of the interface must also be one that can be called through a `dyn` value. This is a condition for the functions, so it does not matter that the interface has no `dyn` type |
-| `via` | uses the member type of the embedded field. A function whose parameters or result mention `Self` in the arguments of a member type, such as `Self.Of<Self>`, cannot be passed on, because `Self` is another type for the field |
+| `via` | uses the member type of the embedded field. A function whose parameters or result mention `Self` in the arguments of a member type, such as `Self.Of<Self>`, cannot be passed on, because `Self` is another type for the field. For the same reason, everything that the interface requires with `Self`, of a member type or of its type parameters, must be true for both types |
 
 For `via`, this includes functions with type parameters, as [today](https://github.com/aszecsei/catlang/issues/182).
 

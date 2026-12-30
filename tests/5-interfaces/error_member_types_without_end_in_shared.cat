@@ -1,0 +1,14 @@
+interface Apply { type To<F: Apply> }
+struct Itself {}
+implement Apply for Itself { type To<F: Apply> = F.To<F> }
+struct Ends {}
+implement Apply for Ends { type To<F: Apply> = i32 }
+
+@shared
+fn inside<F: Apply>() { let x: ?*F.To<F> = .None }
+fn outside<F: Apply>() { inside<F>() }
+
+fn main() {
+    outside<Ends>()
+    outside<Itself>()     // error: the member type `Itself.To<Itself>` has no end
+}

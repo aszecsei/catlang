@@ -143,7 +143,7 @@ A module cannot import a name that it also declares, or import two different dec
 
 The program that the compiler produces contains only what it needs: `main`, the functions that C can call (see [Callbacks](#callbacks)), and everything that these use, directly or through others. A library that `@link` names is needed only if the program uses a function of the `extern` block.
 
-The compiler still checks all the code of a program, so unused code can cause a compile error. The exceptions are mistakes that only certain type arguments of a generic function cause: a type that [contains itself](#structs), and a function that calls itself with ever larger types. The compiler finds them only in calls that the program needs.
+The compiler still checks all the code of a program, so unused code can cause a compile error. The exceptions are mistakes that only certain type arguments of a generic function cause: a type that [contains itself](#structs), a [member type without an end](#member-types-with-type-parameters), and a function that calls itself with ever larger types. The compiler finds them only in calls that the program needs.
 
 ### Platform-Specific Code
 
@@ -538,7 +538,7 @@ The default value of a field is evaluated each time a struct value is created wi
 
 A struct or an enum cannot contain itself, directly or through other types, because it would have no fixed size. It can contain a pointer to a value of its own type, also with other type arguments: a `struct Nested<T>` can have a field of type `?*Nested<?T>`.
 
-If only some type arguments make a type contain itself, for example through a [member type](#member-types), the declaration is correct, and the use with these type arguments is an error. If the type arguments of a generic function cause this, the error is at the call outside of generic code that leads to it, and only if the program needs the function.
+If only some type arguments make a type contain itself, for example through a [member type](#member-types), the declaration is correct, and the use with these type arguments is an error. The same is true for a [member type without an end](#member-types-with-type-parameters). If the type arguments of a generic function cause this, the error is at the call outside of generic code that leads to it, and only if the program needs the function.
 
 #### Embedding
 
@@ -1174,6 +1174,17 @@ largest(names.iter())   // T is string, the `Item` of the iterator
 half(velocity)          // O is Vec2f, the `Result` of Mul<f32> for Vec2f
 ```
 
+A member type never decides the type that it belongs to. If something else decides that type, the compiler replaces the member type, and it can then decide other type parameters, as if its meaning were written there. The order of the parameters does not matter:
+
+```
+interface Storage { type Of<T> }
+fn total<S: Storage, T>(storage: S, items: *const S.Of<T>) -> usize { ... }
+fn count<S: Storage>(items: *const S.Of<i32>) -> usize { ... }
+
+total(Lists {}, &scores)  // S is Lists, so S.Of<T> is List<T>, and T is i32
+count<Lists>(&scores)     // S must be stated, because S.Of<i32> does not decide it
+```
+
 If a type parameter is the whole type of several parameters, it becomes the type that all of their arguments convert to, as for the [branches](#conversion-of-branches) of an `if`. With an `i32` in `a` and an `i64` in `b`, both `max(a, b)` and `max(b, a)` use `i64`.
 
 A type argument cannot be `const`, so `List<const i32>` is a compile error. A generic definition can write `const T` itself, as in `[]const T`.
@@ -1366,12 +1377,67 @@ fn settings<L: Loader>() -> L.Settings { L.Settings.default() }
 
 These rules follow for other features:
 
-- If a type parameter requires two interfaces that both have a member type `Item`, `T.Item` is a compile error.
+- If a type parameter requires two interfaces that both have a member type `Item`, `T.Item` is a compile error. So is `A.Item` if a block such as `implement<T> Family<T> for A` gives `A` the interface for many types.
 - A more [specific implementation](#specialization) must use the same member types as the general one that it replaces, so that code that uses the general one stays correct.
 - A `dyn` type must state every member type, as in `dyn Iterator<Item = Enemy>`.
-- A [type join](#type-joins) implements an interface with member types only if they are the same for all of its types.
+- A [type join](#type-joins) implements an interface with member types only if they are the same for all of its types. In generic code, they must be known to be the same.
 - An implementation with `via` uses the member types of the embedded field.
+- With `via` and in a type join, `Self` is another type than for the field or for the types of the join. If the interface requires something with `Self`, as in `type Item: Partner<Self>`, it must be true for both.
 - A member type does not tell which type it belongs to, because many types can have the same one. `implement<I: Iterator> Display for I.Item` is therefore a compile error: from an `i32`, the compiler could not find `I`.
+
+In front of a member type, a known type can stand as well: `Countdown.Item` is `i32`.
+
+#### Member Types with Type Parameters
+
+A member type can have type parameters of its own. An implementation then chooses a whole family of types, and one type parameter is enough to pass it on:
+
+```
+interface Bag<T> {
+    fn empty() -> Self
+    fn add(self: *Self, value: T)
+}
+
+interface Storage { type Of<T>: Bag<T> }
+
+struct Lists {}
+implement Storage for Lists { type Of<T> = List<T> }
+
+struct World<S: Storage> { names: S.Of<string>, health: S.Of<i32> }
+
+fn new_world<S: Storage>() -> World<S> {
+    World { names: S.Of<string>.empty(), health: S.Of<i32>.empty() }
+}
+```
+
+`World<Lists>` keeps everything in lists. The type parameters can have requirements, as in `type Table<K: Hash + Equal, V>`. These can mention `Self`, the type parameters of the interface, and other member types, but not the member type itself. What a member type requires cannot depend on itself either, as in `type Of<T>: Iterator<Item = Self.Of<T>.Item>`.
+
+An implementation follows these rules:
+
+- It has the same number of type parameters. Their names can be different, but not the ones of the type parameters of the block.
+- A type parameter cannot require more than in the interface. It has only the requirements that are written, so a `HashMap<K, V>` needs `type Table<K: Hash + Equal, V>` here too.
+- The type must implement what the interface requires for every possible argument, not only for the ones that the program uses.
+- If two functions of the interface differ only in the arguments of a member type, as in `Self.Of<i32>` and `Self.Of<string>`, the implementation must keep them different.
+
+A use states all type arguments, and they must meet the requirements of the interface. `S.Of` alone is not a type. In generic code, `S.Of<A>` and `S.Of<B>` are known to be the same type only if `A` and `B` are. The compiler also does not assume that they are different, because an implementation can make them equal.
+
+A requirement can state the member type for certain arguments, and give it a name. The arguments must meet what the interface requires. If that mentions `Self`, the compiler checks it where it knows the type. The generic code itself can rely on it, so `S.Of<i32>` is allowed there. Here, `World<S>` can be compared if both of its containers can:
+
+```
+implement<S: Storage<Of<string> = N, Of<i32> = H>, N: Equal, H: Equal> Equal for World<S> {
+    fn equal(self: *const Self, other: *const Self) -> bool {
+        self.names == other.names && self.health == other.health
+    }
+}
+```
+
+The rules for other member types apply here too, with these additions:
+
+- An interface with such a member type cannot be used with `dyn`.
+- A more specific implementation, and every type of a type join, must have the same member type for all arguments.
+- `via` cannot pass on a function that mentions `Self` in the arguments of a member type, as in `Self.Of<Self>`.
+- Neither an argument nor the type itself can be [owned](#owned-structs).
+
+The meaning of a member type can lead to another one. With `type To<F: Apply> = F.To<F>` for a type `Itself`, `Itself.To<Itself>` always leads to itself, so it is a compile error. The compiler gives up after 64 member types that lead to each other, after 10000 in total, or if the type has more than 10000 parts. The error is at the same place as for a type that [contains itself](#structs). It does not matter whether the member type is behind a pointer, also in a field of another type. If a type points to larger and larger versions of itself, the compiler looks at 8 of them.
 
 #### Extending Types
 

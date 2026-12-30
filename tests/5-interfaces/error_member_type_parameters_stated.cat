@@ -1,0 +1,12 @@
+interface Family { type Of<T> }
+interface Tables { type Table<K: Hash + Equal, V> }
+struct Lists {}
+implement Family for Lists { type Of<T> = []const T }
+
+fn twice<S: Family<Of<i32> = A, Of<i32> = B>, A, B>(s: S) {}   // error: the member type `Of<i32>` is stated twice
+fn missing<S: Tables<Table<f32, i32> = i32>>(s: S) {}          // error: `Table` needs a type that implements `Hash`, but f32 does not
+fn numbers<S: Family<Of<i32> = i32>>(s: S) {}
+
+fn main() {
+    numbers(Lists {})   // error: `numbers` needs a type that implements `Family<Of<i32> = i32>`, but Lists does not
+}

@@ -386,6 +386,19 @@ implement Box for One { type «¦Item» = i32
 fn open<B: Box>(b: *const B) -> B.«Item» { b.get() }
 fn main() { let one = One { x: 1 }; _ = open(&one) }
 ''')
+    find("a member type with type parameters", '''import std.{List}
+interface Storage { type «Of»<T> }
+struct Lists {}
+implement Storage for Lists { type «Of»<A> = List<A> }
+struct World<S: Storage> { names: S.«¦Of»<string>, ages: S.«Of»<i32> }
+fn open<H, S: Storage<«Of»<i32> = H>>(world: World<S>) -> H { world.ages }
+fn main() { let ages: Lists.«Of»<i32> = Lists.«Of»<i32>.init(); _ = open(World<Lists> { names: List.init(), ages }) }
+''')
+    find("a type parameter of a member type", '''interface Pairs { type Of<T> }
+struct One<T> { x: T }
+implement<T> Pairs for One<T> { type Of<«¦A»> = (T, «A», ?«A») }
+fn main() { let x: One<i32>.Of<bool> = (1, true, .None); _ = x }
+''')
     find("a type parameter", '''fn first<«¦T»>(a: «T», b: «T») -> «T» { _ = b; a }
 fn other<T>(a: T) -> T { a }
 fn main() { _ = other(first(1, 2)) }

@@ -1,0 +1,29 @@
+interface Family { type Of<T> }
+interface Second { type Of<A, B> }
+interface Tables { type Table<K: Hash + Equal, V> }
+interface Plain { type Out }
+struct Lists {}
+implement Family for Lists { type Of<T> = ?T }
+struct Maps {}
+implement Tables for Maps { type Table<K, V> = (K, V) }
+owned struct Sound { id: i32 }
+type AnyTable<L: Tables, K, V> = L.Table<K, V>
+type FloatTable<L: Tables> = L.Table<f32, i32>                 // error: `Table` needs a type that implements `Hash`, but f32 does not
+
+fn none<S: Family>(x: ?S.Of) {}                                // error: `Of` needs 1 type argument, but this has 0
+fn many<S: Family>(x: S.Of<i32, i32>) {}                       // error: `Of` needs 1 type argument, but this has 2
+fn plain<S: Plain>(x: S.Out<i32>) {}                           // error: `Out` has no type parameters
+fn named<S: Family>(x: S.Of<T = i32>) {}                       // error: `Item = T` is only allowed in what a type parameter requires
+fn fixed<S: Family>(x: S.Of<const i32>) {}                     // error: a type argument cannot be `const`
+fn both<S: Family + Second>(x: S.Of<i32>) {}                   // error: S has several member types `Of`
+fn floats(x: Maps.Table<f32, i32>) {}                          // error: `Table` needs a type that implements `Hash`, but f32 does not
+fn generic<L: Tables, K>(x: L.Table<K, i32>) {}                // error: `Table` needs a type that implements `Hash`, but K does not
+fn alias(x: AnyTable<Maps, f32, i32>) {}                       // error: but f32 does not
+fn sound(x: Lists.Of<Sound>) {}                                // error: `Of` needs a type that can be copied, but Sound is owned
+fn dynamic(x: dyn Family) {}                                   // error: `Family` cannot be used with `dyn`, because its member type `Of` has type parameters
+fn stated(x: dyn Family<Of<i32> = i32>) {}                     // error: `Family` cannot be used with `dyn`
+
+interface Needs: Family { fn run(self: *const Self) }
+fn required(x: dyn Needs) {}                                   // error: `Needs` requires `Family`, whose member type `Of` has type parameters
+
+fn main() {}

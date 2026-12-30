@@ -1,0 +1,46 @@
+import std.{print}
+
+// Generic code can pass on a member type that no requirement states.
+interface Storage { type Of<T> }
+interface Boxed { type Item }
+struct Pairs {}
+implement Storage for Pairs { type Of<T> = (T, T) }
+implement Boxed for Pairs { type Item = i16 }
+
+fn storage<S: Storage<Of<i32> = H>, H>(s: S) -> usize { size_of<H>() }
+fn boxed<B: Boxed<Item = T>, T>(b: B) -> usize { size_of<T>() }
+
+fn pass<S: Storage + Boxed>(s: S) -> usize { storage<S, S.Of<i32>>(s) + boxed<S, S.Item>(s) }
+fn infer<S: Storage + Boxed>(s: S) -> usize { storage(s) + boxed(s) }
+
+// The arguments of an interface can decide type parameters of a block with the help of what others require.
+interface Convert<A> {
+    type Out
+    fn size(self: *const Self, x: A) -> usize
+    fn out(self: *const Self, x: A) -> ?Self.Out
+}
+implement<S: Storage<Of<T> = H>, T, H> Convert<T> for S {
+    type Out = H
+    fn size(self: *const Self, x: T) -> usize { size_of<H>() }
+    fn out(self: *const Self, x: T) -> ?H { .None }
+}
+fn convert<C: Convert<i32>>(c: C) -> usize { c.size(1) }
+fn out<C: Convert<i64, Out = O>, O>(c: C) -> usize { size_of<O>() }
+
+// The parameters that follow can have requirements of their own.
+interface Total<A> { fn total(self: *const Self, x: A) -> usize }
+implement<S: Storage<Of<T> = H>, T: Marks<H>, H> Total<T> for S { fn total(self: *const Self, x: T) -> usize { size_of<H>() } }
+interface Marks<A> {}
+implement Marks<(u8, u8)> for u8 {}
+
+fn main() {
+    print(pass(Pairs {}))                               //> 10
+    print(infer(Pairs {}))                              //> 10
+    let small: i16 = 1
+    print(Pairs {}.size(small))                         //> 4
+    print(convert(Pairs {}))                            //> 8
+    print(out(Pairs {}))                                //> 16
+    print(Pairs {}.out(small) == .None)                 //> true
+    let byte: u8 = 1
+    print(Pairs {}.total(byte))                         //> 2
+}

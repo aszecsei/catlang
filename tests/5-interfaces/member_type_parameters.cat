@@ -1,0 +1,139 @@
+// One type parameter chooses a whole family of types.
+import std.{List, HashMap, print}
+
+interface Bag<T> {
+    fn empty() -> Self
+    fn add(self: *Self, value: T)
+    fn size(self: *const Self) -> usize
+    fn release(self: *Self)
+}
+implement<T> Bag<T> for List<T> {
+    fn empty() -> List<T> { List.init() }
+    fn add(self: *Self, value: T) { self.push(value) }
+    fn size(self: *const Self) -> usize { self.len() }
+    fn release(self: *Self) { self.free() }
+}
+
+// Keeps only the number of values.
+struct Counter { count: usize }
+implement<T> Bag<T> for Counter {
+    fn empty() -> Counter { Counter { count: 0 } }
+    fn add(self: *Self, value: T) { self.count += 1 }
+    fn size(self: *const Self) -> usize { self.count * 100 }
+    fn release(self: *Self) {}
+}
+
+interface Storage { type Of<T>: Bag<T> }
+struct Lists {}
+implement Storage for Lists { type Of<T> = List<T> }
+struct Counters {}
+implement Storage for Counters { type Of<T> = Counter }
+
+struct World<S: Storage> { names: S.Of<string>, health: S.Of<i32> }
+implement<S: Storage> World<S> {
+    fn init() -> World<S> { World { names: S.Of<string>.empty(), health: S.Of<i32>.empty() } }
+    fn spawn(self: *Self, name: string, health: i32) {
+        self.names.add(name)
+        self.health.add(health)
+    }
+    fn free(self: *Self) {
+        self.names.release()
+        self.health.release()
+    }
+}
+
+fn sizes<S: Storage>() -> (usize, usize) {
+    var world = World<S>.init()
+    defer world.free()
+    world.spawn("Tom", 9)
+    world.spawn("Mia", 7)
+    (world.names.size(), world.health.size())
+}
+
+// A function can use the family for a type parameter of its own.
+fn move_all<S: Storage, T>(from: *S.Of<T>, to: *S.Of<T>) { *to = *from }
+
+fn wrapped<S: Storage, T>(value: T) -> S.Of<?T> {
+    var all = S.Of<?T>.empty()
+    all.add(.Some(value))
+    all
+}
+
+@shared
+fn shared<S: Storage, T>(value: T) -> usize {
+    var all = S.Of<T>.empty()
+    defer all.release()
+    all.add(value)
+    all.size() + size_of<S.Of<T>>() * 1000
+}
+
+// Parameters can have requirements, and a member type can fix some of the arguments.
+interface Tables {
+    type Table<K: Hash + Equal, V>
+    fn first<K: Hash + Equal, V>(value: V) -> Self.Table<K, V>
+}
+struct Maps {}
+implement Tables for Maps {
+    type Table<Key: Hash + Equal, Value> = HashMap<Key, Value>
+    fn first<K: Hash + Equal, V>(value: V) -> Self.Table<K, V> { HashMap.init() }
+}
+struct Plain {}
+implement Tables for Plain {
+    type Table<K, V> = [2]V
+    fn first<K: Hash + Equal, V>(value: V) -> [2]V { [value, value] }
+}
+type AnyTable<L: Tables, K, V> = L.Table<K, V>
+
+struct Named {}
+interface Family { type Of<T> }
+implement Family for Named { type Of<T> = HashMap<string, T> }
+
+// The other member types of the implementation can be in the meaning, also later ones.
+struct Options {}
+interface Parts {
+    type Of<T>
+    type Elem<T>
+    fn one<T>(x: T) -> Self.Elem<T>
+    fn all<T>(x: Self.Elem<T>) -> Self.Of<T>
+}
+implement Parts for Options {
+    type Of<T> = (Self.Elem<T>, Self.Elem<bool>)
+    type Elem<T> = ?T
+    fn one<T>(x: T) -> Self.Elem<T> { .Some(x) }
+    fn all<T>(x: Self.Elem<T>) -> Self.Of<T> {
+        let same: Self.Of<T> = (x, .Some(true))
+        same
+    }
+}
+
+fn main() {
+    let (names, health) = sizes<Lists>()
+    print(names + health)                                   //> 4
+    print(sizes<Counters>().0)                              //> 200
+
+    var a = List<i32>.init()
+    a.push(5)
+    var b = List<i32>.init()
+    move_all<Lists, i32>(&a, &b)
+    print(b[0])                                             //> 5
+    b.free()
+
+    var all: Lists.Of<?i32> = wrapped<Lists, i32>(3)
+    print(all[0]!)                                          //> 3
+    all.free()
+
+    print(shared<Lists, i32>(1) % 1000)                     //> 1
+    print(shared<Counters, bool>(true))                     //> 8100
+
+    var table: AnyTable<Maps, string, i32> = Maps.first(1)
+    table.free()
+    let plain = Plain.first<string, i32>(4)
+    let same: Plain.Table<string, i32> = plain
+    print(same[1])                                          //> 4
+
+    var ages = Named.Of<i32>.init()
+    ages.free()
+
+    let (x, y) = Options.all(Options.one(8))
+    print(x! + if y! { 1 } else { 0 })                      //> 9
+}

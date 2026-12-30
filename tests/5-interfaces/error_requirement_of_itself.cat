@@ -1,0 +1,6 @@
+interface Storage { type Of<T> }
+
+fn same<I: Iterator<Item = I.Item>>(i: I) {}                 // error: what `I` requires depends on itself
+fn family<S: Storage<Of<S.Of<i32>> = N>, N>(s: S, n: N) {}   // error: what `S` requires depends on itself
+
+fn main() {}

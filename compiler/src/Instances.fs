@@ -54,7 +54,7 @@ let rec private isConflict a b =
     | (PointerTo(a, _), PointerTo(b, _)) | (SliceOf(a, _), SliceOf(b, _)) | (ArrayOf(a, _), ArrayOf(b, _)) -> isConflict a b
     | (NamedStruct a, NamedStruct b) | (NamedEnum a, NamedEnum b) -> any a.Args b.Args
     | CFunction(a, r), CFunction(b, s) -> any (r :: a) (s :: b)
-    | DynOf(a, _), DynOf(b, _) -> any (a.Interface.Args @ List.map snd a.Members) (b.Interface.Args @ List.map snd b.Members)
+    | DynOf(a, _), DynOf(b, _) -> any (typesIn a) (typesIn b)
     | _ -> false
 
 /// Evaluates something and then stops the program, where a value of the type `t` is expected.
@@ -348,7 +348,7 @@ let rec private depthOf t =
     | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> 1 + depthOf t
     | NamedStruct id | NamedEnum id -> deepest id.Args
     | CFunction(parameters, result) -> deepest (result :: parameters)
-    | DynOf(bound, _) -> deepest (bound.Interface.Args @ List.map snd bound.Members)
+    | DynOf(bound, _) -> deepest (typesIn bound)
     | _ -> 0
 
 type Instances(rules: Rules) =

@@ -1,0 +1,18 @@
+interface Apply { type To<F: Apply> }
+struct Itself {}
+implement Apply for Itself { type To<F: Apply> = F.To<F> }
+struct Ends {}
+implement Apply for Ends { type To<F: Apply> = i32 }
+
+struct Field<F: Apply> { next: ?*F.To<F> }
+// Larger and larger versions are allowed behind a pointer.
+struct Larger<T, F: Apply> { x: ?T, next: ?*Larger<?T, F>, field: ?*Field<F> }
+struct Grows<T> { x: ?T, a: ?*Grows<?T>, b: ?*Grows<(T, T)> }
+
+fn larger<F: Apply>() { let x: ?*Larger<i32, F> = .None }
+
+fn main() {
+    larger<Ends>()
+    let grows: ?*Grows<i32> = .None
+    larger<Itself>()    // error: the member type `Itself.To<Itself>` has no end
+}

@@ -1,0 +1,6 @@
+module storage {
+    struct Lists {}
+}
+fn f(x: storage<i32>.Lists) {}      // error: `storage` is a module, so it has no type arguments
+
+fn main() {}

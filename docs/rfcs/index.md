@@ -4,7 +4,7 @@ An RFC (request for comments) proposes a change to CatLang before anybody builds
 
 | RFC | Status |
 | --- | --- |
-| [0001: Member Type Parameters](0001-member-type-parameters.md) | Accepted |
+| [0001: Member Type Parameters](0001-member-type-parameters.md) | Implemented |
 | [0002: Platforms](0002-platforms.md) | Implemented |
 | [0003: Const Expressions](0003-const-expressions.md) | Implemented |
 | [0004: Bits](0004-bits.md) | Implemented |

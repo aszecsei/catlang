@@ -1,0 +1,9 @@
+// `Self` in what an interface requires of a member type: a use in a type.
+interface For<S> {}
+interface Family { type Of<T: For<Self>> }
+struct Other {}
+implement Family for Other { type Of<T> = ?T }
+struct Stated<S: Family<Of<i32> = ?i32>> { s: S }
+fn uses(x: Stated<Other>) {}      // error: because `Of<i32>` needs a type that implements `For<Other>`, but i32 does not
+
+fn main() {}

@@ -1,0 +1,16 @@
+import std.{List}
+
+interface Storage { type Of<T> }
+struct Lists {}
+implement Storage for Lists { type Of<T> = List<T> }
+struct Empty {}
+struct Empties {}
+implement Storage for Empties { type Of<T> = Empty }
+
+@shared
+fn grow<S: Storage, T>(n: i32) -> i32 { if n == 0 { 0 } else { grow<S, S.Of<T>>(n - 1) } }
+
+fn main() {
+    _ = grow<Empties, i32>(3)
+    _ = grow<Lists, i32>(3)     // error: `grow` calls itself with ever larger type arguments, so it would need copies without end
+}

@@ -98,7 +98,7 @@ type-alias = 'type' NAME type-params? '=' type
 interface = 'interface' NAME type-params? requirements? functions
 functions = '{' seps? (member (seps member)*)? seps? '}'
 member = annotation* 'private'? function / member-type
-member-type = 'type' NAME requirements? ('=' type)?
+member-type = 'type' NAME type-params? requirements? ('=' type)?
 
 implement = 'implement' type-params? type-unary 'for' type-unary (functions / 'via' NAME)?
           / 'implement' type-params? type-unary functions
@@ -121,11 +121,12 @@ type-unary = ('*' / 'const' / 'dyn' / '?' / '??') type-unary
            / type-primary
 type-primary = function-type
              / '(' (type (',' type)* ','?)? ')'
-             / 'Self' ('.' NAME)*
-             / path type-args?
+             / 'Self' member-name*
+             / path type-args? member-name*
+member-name = '.' NAME type-args?
 function-type = ('extern' STRING)? 'fn' '(' (type (',' type)* ','?)? ')' ('->' type)?
 type-args = '<' type-arg (',' type-arg)* ','? '>'
-type-arg = NAME '=' type / type
+type-arg = NAME type-args? '=' type / type
 ```
 
 `??` in a type is two `?` operators. A `type-arg` with a name is allowed only for an interface.

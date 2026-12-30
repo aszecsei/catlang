@@ -1,0 +1,7 @@
+// A requirement that states a member type says nothing about other arguments.
+interface For<S> {}
+interface Family { type Of<T: For<Self>> }
+
+fn f<S: Family<Of<i32> = bool>>(x: S.Of<i32>, y: S.Of<u8>) {}   // error: `Of` needs a type that implements `For<S>`, but u8 does not
+
+fn main() {}

@@ -1,0 +1,14 @@
+// A join of type parameters has a member type only if it is known to be the same for all of them.
+interface Storage { type Of<T> }
+interface Boxed { type Item }
+
+fn storage<S: Storage>(s: S) -> usize { size_of<S.Of<i32>>() }
+fn boxed<B: Boxed>(b: B) -> usize { size_of<B.Item>() }
+
+fn families<X: Storage, Y: Storage>(x: X | Y) -> usize { storage(x) }   // error: `storage` needs a type that implements `Storage`, but X | Y does not
+fn items<X: Boxed, Y: Boxed>(x: X | Y) -> usize { boxed(x) }            // error: `boxed` needs a type that implements `Boxed`, but X | Y does not
+
+// One known argument says nothing about the others.
+fn one<X: Storage<Of<i32> = i32>, Y: Storage<Of<i32> = i32>>(x: X | Y) -> usize { storage(x) }  // error: `storage` needs a type that implements `Storage`
+
+fn main() {}

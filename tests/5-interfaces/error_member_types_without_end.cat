@@ -1,0 +1,33 @@
+interface Apply { type To<F: Apply> }
+struct Itself {}
+implement Apply for Itself { type To<F: Apply> = F.To<F> }
+struct Twice {}
+implement Apply for Twice { type To<F: Apply> = (F.To<F>, F.To<F>) }
+struct Ends {}
+implement Apply for Ends { type To<F: Apply> = i32 }
+
+interface Grow { type To<F: Grow, T> }
+struct Larger {}
+implement Grow for Larger { type To<F: Grow, T> = F.To<F, (T, T)> }
+
+fn none<F: Apply>() -> ?F.To<F> { .None }
+fn inside<F: Apply>() { let x: ?*F.To<F> = .None }
+fn outside<F: Apply>() { inside<F>() }
+@shared
+fn shared<F: Apply>() { let x: ?F.To<F> = .None }
+
+struct Field<F: Apply> { next: ?*F.To<F> }
+
+// Nothing calls this function.
+fn unused() {
+    _ = none<Ends>()
+    _ = none<Itself>()                                // error: the member type `Itself.To<Itself>` has no end, because its meaning always leads to another member type
+    let x: ?Twice.To<Twice> = .None                   // error: the member type `Twice.To<Twice>` has no end
+    let y: ?Larger.To<Larger, i32> = .None            // error: the member type `Larger.To<Larger, i32>` has no end
+    let z: ?Field<Itself> = .None                     // error: the member type `Itself.To<Itself>` has no end
+    let end: Itself.To<Ends> = 3
+    // Only a copy of the function would have the type.
+    inside<Itself>()
+}
+
+fn main() {}
