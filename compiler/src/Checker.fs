@@ -798,6 +798,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let valuePacks = HashSet<int>()
     /// The expansions that a call passes to a value pack.
     let packArguments = HashSet<Expr>(HashIdentity.Reference)
+    /// The arguments that stand for one element of an expansion, with its number and the pack that repeats it further, if any.
+    let elementArguments = Dictionary<Expr, int * int option>(HashIdentity.Reference)
     let returnTypes = ResizeArray<Returned>()
     /// The functions whose return types are being inferred. The last one comes first.
     let inferring = Stack<FunctionInfo>()
@@ -1455,7 +1457,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// `...T`: one type for each element that is known here, and an `ExpansionOf` for the others.
     member private this.RepeatType pos (repeated: TypeExpr) : Type list =
-        this.Repeat pos None [] (fun () -> this.Resolve repeated)
+        this.Repeat pos None (fun _ -> []) (fun () -> this.Resolve repeated)
         |> List.map (fun (t, pack) ->
             // Generic code could neither move the elements one by one nor end them.
             this.RefuseOwned pos "an expansion" t
@@ -1471,9 +1473,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | None, Some(PackOf types) -> Some types
             | _ -> None)
 
-    /// The packs that decide how often an expression is repeated.
-    member private this.DecidingPacks scope e : int list =
-        this.PacksNamed scope e |> List.choose (List.tryLast >> Option.bind packIn) |> List.distinct
+    /// The packs that decide how often an element of an expansion is repeated. The elements before the last one can be known.
+    member private this.DecidingPacks scope e index : int list =
+        this.PacksNamed scope e
+        |> List.choose (fun types -> List.tryItem (min index (types.Length - 1)) types |> Option.bind packIn)
+        |> List.distinct
 
     /// Checks something with one element of each pack that it names. `deciding` are the packs that decide the number of elements.
     member private _.WithElement<'a> (index: int) (within: Captures option) (deciding: int list) (check: unit -> 'a) : 'a * Expanding =
@@ -1500,13 +1504,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// Checks what an expansion repeats, once for each element of its packs. In a definition, one check stands for all of the
     /// elements, and the result has the pack that decides their number.
-    member private this.Repeat<'a> (pos: Pos) (within: Captures option) (deciding: int list) (check: unit -> 'a) : ('a * int option) list =
+    member private this.Repeat<'a> (pos: Pos) (within: Captures option) (deciding: int -> int list) (check: unit -> 'a) : ('a * int option) list =
         match expansion with
         | Some outer when not outer.IsRequirement -> fail pos "an expansion cannot contain another expansion"
         | _ -> ()
 
         let rec from index =
-            match (try Some(this.WithElement index within deciding check) with NoElements -> None) with
+            match (try Some(this.WithElement index within (deciding index) check) with NoElements -> None) with
             | None -> []
             | Some(value, found) ->
                 match found.Mentioned |> Seq.distinctBy (fun (_, pack, _) -> pack) |> Seq.toList with
@@ -3970,14 +3974,16 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | _ -> value)
             with NoElements -> []
 
-        values
-        |> List.map (fun (value, pack) ->
-            if isOwned value.Type then
-                fail pos $"a copy in an expansion cannot give an owned value, but {typeName value.Type} is owned. The values before it would be lost if a later copy fails"
+        values |> List.map (this.RepeatedValue pos)
 
-            match pack with
-            | Some pack -> typed (Spread(value, pack)) value.Type pos
-            | None -> value)
+    /// The value of one copy in an expansion. `pack` decides how often it is repeated, if that is not known here.
+    member private _.RepeatedValue pos (value: TypedExpr, pack: int option) : TypedExpr =
+        if isOwned value.Type then
+            fail pos $"a copy in an expansion cannot give an owned value, but {typeName value.Type} is owned. The values before it would be lost if a later copy fails"
+
+        match pack with
+        | Some pack -> typed (Spread(value, pack)) value.Type pos
+        | None -> value
 
     /// The text of an expression that is made only of names.
     member private _.PathOf(e: Expr) : string option =
@@ -3993,17 +3999,42 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// `...x` as an argument for a value pack.
     member private this.Spread scope (e: Expr) (check: Scope -> Expr -> TypedExpr) : TypedExpr =
-        match e.Kind with
-        | Expansion repeated ->
+        match e.Kind, elementArguments.TryGetValue e with
+        | Expansion repeated, (true, (index, pack)) ->
+            // What was found for another element is not true for this one.
+            let inside = { scope with Loops = scope.Loops }
+            let value, _ = this.WithElement index scope.Closure (this.DecidingPacks scope repeated index) (fun () -> check inside repeated)
+            this.RepeatedValue e.Pos (value, pack)
+        | Expansion repeated, _ ->
             match this.RepeatValue scope e.Pos repeated (fun scope -> check scope repeated) with
             | [ value ] when value.Kind.IsSpread -> value
-            | _ -> fail e.Pos "an expansion in a default value can only make a tuple"
+            | _ -> failwith "the elements of this expansion are arguments of their own"
         | _ -> failwith "this is not an expansion"
+
+    /// The arguments of a call. The default value of a field is checked again for the actual types, so an expansion can have
+    /// known elements there. Then each of them is an argument of its own. The number tells how many come from an expansion.
+    member private this.ElementsAsArguments scope (args: Expr list) : Expr list * int =
+        match List.tryLast args with
+        | Some({ Kind = Expansion repeated } as last) ->
+            match this.PacksNamed scope repeated |> List.tryHead with
+            | None | Some [ ExpansionOf _ ] -> args, 1
+            | Some types ->
+                let elements =
+                    types |> List.mapi (fun i t ->
+                        let element = { last with Kind = Expansion repeated }
+                        packArguments.Add element |> ignore
+                        elementArguments[element] <- (i, packIn t)
+                        element)
+
+                List.take (args.Length - 1) args @ elements, elements.Length
+        | _ -> args, 0
 
     /// Asks something about an argument, where the name of a pack stands for one element.
     member private this.AboutArgument scope (e: Expr) (ask: Expr -> bool) : bool =
         match e.Kind with
-        | Expansion repeated -> (try this.WithElement 0 scope.Closure (this.DecidingPacks scope repeated) (fun () -> ask repeated) |> fst with NoElements -> false)
+        | Expansion repeated ->
+            let index = (match elementArguments.TryGetValue e with | true, (index, _) -> index | _ -> 0)
+            (try this.WithElement index scope.Closure (this.DecidingPacks scope repeated index) (fun () -> ask repeated) |> fst with NoElements -> false)
         | _ -> ask e
 
     /// A tuple whose last element is an expansion.
@@ -6863,6 +6894,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         args
         |> List.collect (fun arg ->
             match arg.Kind with
+            | Expansion _ when elementArguments.ContainsKey arg ->
+                [ (match snd elementArguments[arg] with Some pack -> ExpansionOf(UnitType, pack) | None -> UnitType) ]
             | Expansion repeated ->
                 match this.PacksNamed scope repeated |> List.tryHead with
                 | Some types -> types |> List.map (fun t -> match t with ExpansionOf(_, pack) -> ExpansionOf(UnitType, pack) | _ -> UnitType)
@@ -6932,7 +6965,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 packArguments.Add arg |> ignore
 
         if symbols.HasCursor then this.CursorArgument scope candidates args
-        let hasExpansion = args |> List.exists _.Kind.IsExpansion
+        let expanded = args |> List.tryFind _.Kind.IsExpansion
+        let hasExpansion = expanded.IsSome
+        let args, repeatedCount = this.ElementsAsArguments scope args
 
         /// The parameters that the written arguments belong to.
         let rest (c: Candidate) =
@@ -6945,7 +6980,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             [ if c.Info.TakesPack then
                   let count = args.Length - (parameters.Length - 1)
 
-                  if count > 0 || count = 0 && not hasExpansion then
+                  // All of an expansion belongs to the value pack.
+                  if count >= repeatedCount then
                       let pack = packOf c.Info
                       let like = this.LikeArguments scope (List.skip (parameters.Length - 1) args)
                       let c = this.WithElements c pack like
@@ -7062,7 +7098,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         match candidates |> List.map forms |> List.filter (fun forms -> not forms.IsEmpty) with
         | [] when hasExpansion ->
-            let arg = List.last args
+            let arg = expanded.Value
             let least = candidates |> List.map (fun c -> (rest c).Length) |> List.min
 
             if candidates |> List.exists _.Info.IsVariadic then

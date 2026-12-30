@@ -714,8 +714,9 @@ type Instances(rules: Rules) =
             for i in needed.Count - 1 .. -1 .. found do waiting.Push needed[i]
             found <- needed.Count
 
-        /// Whether a function has called itself 64 times on the way to a copy, each time with a longer pack. Generic code
-        /// cannot make a pack shorter, so this would not end. The types do not become deeper, so their depth does not show it.
+        /// Whether the longest pack of a function has grown 64 times on the way to a copy. Generic code cannot make a pack
+        /// shorter, so this would not end. The types do not become deeper, so their depth does not show it. The longest pack
+        /// does not have to grow with each call, because a function can have several packs that take turns.
         let hasGrowingPack id =
             let original id = (match origins.TryGetValue id with | true, (original, _) -> Some original | _ -> None)
             let lengthOf id = longestPack (fst makers[-1 - id])
@@ -725,7 +726,7 @@ type Instances(rules: Rules) =
                 || (match parents.TryGetValue from with
                     | true, parent when parent < 0 && original parent = original id ->
                         let own = lengthOf parent
-                        own < length && grows (count + 1) own parent
+                        if own < length then grows (count + 1) own parent else grows count length parent
                     | true, parent -> grows count length parent
                     | _ -> false)
 
