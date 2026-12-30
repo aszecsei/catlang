@@ -142,7 +142,8 @@ type private Replacer =
       Elements: int -> Replacer list
       /// The number of the element, in one of these copies.
       Index: int
-      /// The new ids of the variables and the loops that such a copy declares. The other copies have their own.
+      /// The new ids of the variables and the loops that such a copy and the ones around it declare. The other copies have
+      /// their own.
       NewIds: Dictionary<int, int> option
       /// What a shared function does instead of an operation that depends on its type arguments. Its operands are not
       /// replaced yet.
@@ -185,11 +186,16 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
     let declared (v: Variable) = { v with Id = declaredId v.Id; Type = t v.Type }
     let fit = fit r.Rules
 
+    /// Code in such a copy can also use what the code around it has declared, which can be a copy itself.
+    let elements pack =
+        r.Elements pack |> List.map (fun inner ->
+            { inner with NewIds = Some(match r.NewIds with Some ids -> Dictionary ids | None -> Dictionary()) })
+
     let parts (parts: (int * TypedExpr) list) =
         parts
         |> List.collect (fun (i, e) ->
             match e.Kind with
-            | Spread(repeated, pack) -> r.Elements pack |> List.mapi (fun k r -> i + k, replace r repeated)
+            | Spread(repeated, pack) -> elements pack |> List.mapi (fun k r -> i + k, replace r repeated)
             | _ -> [ i, inside e ])
 
     /// Whether a tuple with an expansion has one element in this copy. The element is the whole value then.
@@ -581,7 +587,7 @@ type Instances(rules: Rules) =
     and elements pos args pack =
         match Map.tryFind (wholePack pack) args with
         | Some(PackOf types) ->
-            types |> List.mapi (fun i _ -> { replacer pos (argumentsAt i args) with Index = i; NewIds = Some(Dictionary()) })
+            types |> List.mapi (fun i _ -> { replacer pos (argumentsAt i args) with Index = i })
         | _ -> failwith "a copy knows the elements of each pack"
 
     /// The one body of a shared function. What depends on the type arguments moves to functions of its own.

@@ -1,0 +1,56 @@
+// An expansion can take a tuple apart, also one with other packs, which can have another number of elements.
+import std.{print}
+struct Group<...Ts> { values: (...Ts) }
+struct Row<...Ts> { values: (i32, ...Ts) }
+
+fn test<...Ts, ...Us: Display>(group: Group<...Ts>, row: Row<...Ts>, xs: ...Us) -> (...Us) {
+    (...{
+        var n = 0
+        let (...ys) = group.values
+        for i in 0..3 {
+            let (first, ...zs) = row.values
+            if i == 1 { continue }
+            n += first + i
+        }
+        let keep = [&n]() => { let (one, ...zs) = row.values; n += one; xs }
+        let x = keep()
+        print(f"{x} {n}")
+        x
+    })
+}
+// The inner packs have the same elements as the expansion.
+fn same<...Ts: Display>(group: Group<...Ts>, xs: ...Ts) -> (...(Ts, Ts)) {
+    (...{
+        let copy = group
+        let (...ys) = copy.values
+        print(f"{xs} {ys}")
+        (xs, ys)
+    })
+}
+fn main() {
+    let g: Group<i32, bool> = Group { values: (1, true) }
+    let r = test(g, Row { values: (10, 1, true) }, 1, "two")
+    print(f"{r.0} {r.1}")
+    //> 1 32
+    //> two 32
+    //> 1 two
+    let one: Group<i32> = Group { values: 4 }
+    let q = test(one, Row { values: (5, 1) }, 1, 2, 3)
+    print(f"{q.0} {q.1} {q.2}")
+    //> 1 17
+    //> 2 17
+    //> 3 17
+    //> 1 2 3
+    let none: Group<> = Group { values: () }
+    let e = test(none, Row { values: 6 }, 1, 2)
+    print(f"{e.0} {e.1}")
+    //> 1 20
+    //> 2 20
+    //> 1 2
+    test(g, Row { values: (10, 1, true) })
+    let s = same(g, 8, false)
+    print(f"{s.0.1} {s.1.0}")
+    //> 8 1
+    //> false true
+    //> 1 false
+}

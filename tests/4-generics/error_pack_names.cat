@@ -1,0 +1,9 @@
+// A name is declared once in a pattern, also if the pattern ends with a pack.
+struct Point { x: i32, y: i32 }
+fn repeated<...Ts>(xs: ...Ts) {
+    let (a, a, ...ys) = (0, 1, ...xs)  // error: this pattern declares `a` more than once
+    let (x, ...x) = (0, ...xs)  // error: this pattern declares `x` more than once
+    var ((b, c), Point { x: b, y }, ...zs) = ((0, 1), Point { x: 1, y: 2 }, ...xs)  // error: this pattern declares `b` more than once
+    let (_, _, ...rest) = (0, 1, ...xs)
+}
+fn main() {}

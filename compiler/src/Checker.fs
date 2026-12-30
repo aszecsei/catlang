@@ -872,8 +872,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
           Elements =
             fun isNeeded pack like ->
                 let members = packs[pack] |> Seq.filter (fun p -> match p with Parameter(id, _) -> isNeeded (wholePack id) | _ -> false)
-                let all, elements = this.NewElements Map.empty (List.ofSeq members) like
-                all, elements |> List.map (function Parameter(id, _) -> id | _ -> failwith "this is not a type parameter") }
+                let all = ref Map.empty
+                let elements = this.NewElements all (List.ofSeq members) like
+                all.Value, elements |> List.map (function Parameter(id, _) -> id | _ -> failwith "this is not a type parameter") }
 
     let newId () =
         nextId <- nextId + 1
@@ -1789,26 +1790,25 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 fail p.Name.Pos $"{what} can have only one pack, as its last type parameter, because its type arguments are written in a single list"
 
     /// New type parameters for the elements of packs that belong together. There are as many as in `like`, which can end with
-    /// an expansion. `known` is the meaning of the others that their requirements mention. The result includes it.
-    member private this.NewElements (known: Map<int, Type>) (members: Type list) (like: Type list) : Map<int, Type> * Type list =
+    /// an expansion. `all` is the meaning of the others that their requirements mention. This adds the new ones to it. The
+    /// caller can add more until something needs the requirements.
+    member private this.NewElements (all: Map<int, Type> ref) (members: Type list) (like: Type list) : Type list =
         let copies =
             members |> List.map (fun p ->
                 match p with
                 | Parameter(id, name) -> p, id, like |> List.map (fun t -> Parameter(newId (), name), t)
                 | _ -> failwith "this is not a type parameter")
 
-        let all =
-            copies
-            |> List.fold (fun all (_, id, elements) ->
-                let types = elements |> List.map (fun (p, t) -> match t with ExpansionOf(_, pack) -> ExpansionOf(p, pack) | _ -> p)
-                Map.add (wholePack id) (PackOf types) all) known
+        for _, id, elements in copies do
+            let types = elements |> List.map (fun (p, t) -> match t with ExpansionOf(_, pack) -> ExpansionOf(p, pack) | _ -> p)
+            all.Value <- all.Value.Add(wholePack id, PackOf types)
 
         for p, _, elements in copies do
             elements |> List.iteri (fun i (copy, _) ->
                 packElements.Add(idOf copy) |> ignore
-                requirements.Add(idOf copy, lazy (this.StatedFor p |> List.map (substituteBound (argumentsAt i all)))))
+                requirements.Add(idOf copy, lazy (this.StatedFor p |> List.map (substituteBound (argumentsAt i all.Value)))))
 
-        all, copies |> List.collect (fun (_, _, elements) -> List.map fst elements)
+        copies |> List.collect (fun (_, _, elements) -> List.map fst elements)
 
     /// The elements of a pack that belongs together with this one, if they are known.
     member private _.LinkedElements (known: Map<int, Type>) pack : Type list option =
@@ -1824,10 +1824,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match p with
             | PackOf [ ExpansionOf(own, pack) ] ->
                 match this.LinkedElements known pack with
-                | Some like ->
-                    let result, elements = this.NewElements known [ own ] like
-                    all.Value <- all.Value.Add(idOf p, result[idOf p])
-                    made.AddRange elements
+                | Some like -> made.AddRange(this.NewElements all [ own ] like)
                 | None ->
                     let copy = this.CopyOf own (fun () -> argumentsAt 0 all.Value)
 
@@ -2371,15 +2368,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             missing |> List.partition (fun p -> match p with PackOf [ ExpansionOf(_, pack) ] -> (this.LinkedElements args pack).IsSome | _ -> false)
 
         let standIns = others |> List.map (this.StandIn block)
-        let all = List.fold2 (fun all p t -> Map.add (idOf p) t all) args others standIns
+        let all = ref (List.fold2 (fun all p t -> Map.add (idOf p) t all) args others standIns)
 
-        ((all, standIns), linked)
-        ||> List.fold (fun (all, unknown) p ->
-            match p with
-            | PackOf [ ExpansionOf(own, pack) ] ->
-                let all, elements = this.NewElements all [ own ] (this.LinkedElements args pack).Value
-                all, unknown @ elements
-            | _ -> all, unknown)
+        let elements =
+            linked |> List.collect (fun p ->
+                match p with
+                | PackOf [ ExpansionOf(own, pack) ] -> this.NewElements all [ own ] (this.LinkedElements args pack).Value
+                | _ -> [])
+
+        all.Value, standIns @ elements
 
     /// Every way in which a type implements an interface, with any type arguments of the interface.
     member private this.Matches (interfaceId: int) (t: Type) : Match list =
@@ -6791,7 +6788,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match this.ElementsIn c t with
         | [ ExpansionOf(_, pack) ] when isOpen pack ->
             let members = c.Open |> List.filter (fun p -> match p with PackOf [ ExpansionOf(_, own) ] -> own = pack | _ -> false)
-            let all, _ = this.NewElements Map.empty (List.map oneOf members) like
+            let made = ref Map.empty
+            this.NewElements made (List.map oneOf members) like |> ignore
+            let all = made.Value
 
             let opened =
                 c.Open
@@ -7426,6 +7425,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// `let (id, ...values) = row`, which makes a value pack from the end of a tuple.
     member private this.LocalWithPack isVar binding (start: TypedExpr) : (Variable * TypedExpr) list =
+        match binding with
+        | TupleBinding parts when (List.last parts).IsPackBinding ->
+            // The parts are declared one at a time.
+            for _, group in boundNames binding |> List.groupBy _.Text do
+                if group.Length > 1 then fail group[1].Pos $"this pattern declares `{group[1].Text}` more than once"
+        | _ -> ()
+
         match binding, start.Type with
         | TupleBinding parts, NeverType when (List.last parts).IsPackBinding ->
             let whole = newVariable { Text = "_"; Pos = start.Pos } NeverType false
