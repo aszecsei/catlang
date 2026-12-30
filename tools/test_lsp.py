@@ -216,6 +216,9 @@ def test_answers():
 
         client.change(main, "")
         check("an empty file", (client.mistakes(main), client.about("documentSymbol", main)), ([], []))
+        for end in ("'", "'a", "'\\", "'\\u{"):
+            client.change(main, "fn main() { let c = " + end)
+            check(f"a file that ends with {end}", "a character literal holds exactly one character" in [d["message"] for d in client.mistakes(main)], True)
         client.change(main, 'let text = "\U0001F431" // \U0001F431\nlet n: i32 = "\U0001F431"\nfn main() {}\n')
         check("a wide character", client.mistakes(main)[0]["range"]["end"], {"line": 1, "character": 17})
         client.close(main)
