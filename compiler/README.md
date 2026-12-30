@@ -147,7 +147,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Parser.fs` | tokens to the syntax tree, with the rules of [grammar.md](../docs/grammar.md) |
 | `Modules.fs` | finds the files of a program, and replaces every name with the full name of what it refers to |
 | `Typed.fs` | the checked program |
-| `Instances.fs` | copies generic functions for the type arguments that a program uses, and finds the implementation that each call of an interface needs. For a `@shared` function, it lists what depends on the type arguments |
+| `Instances.fs` | copies generic functions for the type arguments that a program uses, and finds the implementation that each call of an interface needs. For a `@shared` function, it lists what depends on the type arguments. At the end, it checks that no unknown types are left, which would be a mistake in the compiler |
 | `Derive.fs` | writes the automatic implementations, and those of the built-in types |
 | `Coverage.fs` | whether the arms of a `match` cover every value, which the checker uses |
 | `Evaluate.fs` | runs parts of the checked program to compute global variables, and the lengths of arrays for the checker |

@@ -854,6 +854,33 @@ let private partsOf (e: TypedExpr) : TypedExpr list =
     | Select arms ->
         arms |> List.collect (fun arm -> Option.toList arm.Test @ List.map snd arm.Bindings @ Option.toList arm.Guard @ [ arm.Body ])
 
+/// The types that an expression mentions, without the ones of the expressions that it is made of.
+let typesOf (e: TypedExpr) : Type list =
+    let rec inStatement s =
+        match s with
+        | Declare(v, _) -> [ v.Type ]
+        | Store _ | Evaluate _ -> []
+        | Deferred(s, _) -> inStatement s
+
+    let inKind =
+        match e.Kind with
+        | Read v | RangeLoop(_, v, _, _, _, _) -> [ v.Type ]
+        | HoldsType(_, t) | Fits(_, t) | PointsTo(_, t) | RefersTo(_, t) | SizeOf t | AlignmentOf t -> [ t ]
+        | IntoField(_, id, _) -> id.Args
+        | FunctionPointer(_, typeArgs) | CallFunction(_, typeArgs, _) -> typeArgs
+        | Sequence(statements, _) -> List.collect inStatement statements
+        | Select arms -> arms |> List.collect (fun arm -> arm.Bindings |> List.map (fun (v, _) -> v.Type))
+        // Every kind is listed, so that a new one cannot be forgotten here.
+        | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | CStringValue _ | Utf16StringValue _ | UnitValue
+        | Uninitialized | Part _ | Contents _ | HoldsVariant _ | VariantNumber _ | IntoJoin _ | FromJoin _ | Follow _ | Constant _
+        | Element _ | AddressOf _ | Temporary _ | TakeSlice _ | Length _ | FirstElement _ | BytesOf _ | CallPointer _ | BuildArray _
+        | Build _ | BuildVariant _ | NegateValue _ | NotValue _ | BitNotValue _ | Arithmetic _ | Compare _ | ShortCircuit _
+        | Convert _ | CastAddress _ | Offset _ | SliceFrom _ | SameBits _ | Wrap _ | CheckedCast _ | CallValue _ | IntoDyn _
+        | FromDyn _ | BuildDyn _ | HasTable _ | CallTable _ | CallSlot _ | FromJoinSlot _ | Panic _ | DisplayPanic _ | Choose _
+        | WhileLoop _ | ReturnValue _ | BreakLoop _ | ContinueLoop _ -> []
+
+    e.Type :: inKind
+
 /// Does something for an expression and for everything inside it. The functions of closures are not a part of it.
 let rec visit (action: TypedExpr -> unit) (e: TypedExpr) =
     action e

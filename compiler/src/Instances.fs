@@ -351,6 +351,19 @@ let rec private depthOf t =
     | DynOf(bound, _) -> deepest (typesIn bound)
     | _ -> 0
 
+/// The first type in an expression that contains a type parameter or a member type of an unknown type, and its place.
+let private unknownIn (e: TypedExpr) : (Type * Pos) option =
+    let mutable found = None
+
+    e |> visit (fun e ->
+        if found.IsNone then
+            found <- typesOf e |> List.tryFind dependsOnParameter |> Option.map (fun t -> t, e.Pos))
+
+    found
+
+/// The types in the signature of a function.
+let private signatureOf (f: TypedFunction) = f.Result :: (f.Parameters |> List.map _.Type)
+
 type Instances(rules: Rules) =
     /// The ids of copies, by the id of the original and its type arguments.
     let ids = Dictionary<int * Type list, int>()
@@ -683,7 +696,7 @@ type Instances(rules: Rules) =
                           | FromC(_, other) when other = block -> name, f.Id
                           | _ -> () ]
 
-            Ok
+            let program =
                 { Functions = List.ofSeq result
                   Shared = [ for definition, _, copies in shared.Values -> { Definition = definition; Copies = List.ofSeq copies } ]
                   Globals = globals
@@ -696,3 +709,58 @@ type Instances(rules: Rules) =
                   Avoidable = avoidable
                   Main = main
                   Tests = tests }
+
+            match this.FindUnknown program with
+            | Some mistake -> Error mistake
+            | None -> Ok program
+
+    /// Finds a type in the program that is not known, although `EmitC` needs it. The checker should have refused such a
+    /// program, so this is a mistake in the compiler. Without this check, Clang would report it in the C code.
+    member private _.FindUnknown(program: TypedProgram) : Diagnostic option =
+        /// Places in core.cat are negative, and so is a missing one. The first one in the program itself is the most helpful.
+        let mistake name places (t, pos) =
+            { Pos = pos :: places |> List.tryFind (fun pos -> pos >= 0) |> Option.defaultValue 0
+              Message = $"this is a mistake in the compiler: it does not know the type `{typeName t}` in {name}" }
+
+        let inFunction (f: TypedFunction) =
+            let typeArgs = if f.Id < 0 then fst makers[-1 - f.Id] else []
+            let use' = match places.TryGetValue f.Id with | true, place -> [ place ] | _ -> []
+
+            signatureOf f
+            |> List.tryFind dependsOnParameter
+            |> Option.map (fun t -> t, f.Pos)
+            |> Option.orElseWith (fun () -> f.Body |> Option.bind unknownIn)
+            |> Option.map (mistake $"`{memberName (f.Name, typeArgs)}`" (f.Pos :: use'))
+
+        /// The one body of a shared function keeps its type parameters, but the numbers in the dictionary of each copy are
+        /// the ones of actual types.
+        let inShared (s: SharedFunction) =
+            let types = HashSet<Type>(signatureOf s.Definition)
+            s.Definition.Body |> Option.iter (visit (fun e -> types.UnionWith(typesOf e)))
+            let types = types |> Seq.filter dependsOnParameter |> Seq.toList
+
+            s.Copies |> List.tryPick (fun copy ->
+                types
+                |> List.map copy.Resolve
+                |> List.tryFind dependsOnParameter
+                |> Option.map (fun t ->
+                    mistake $"`{memberName (s.Definition.Name, fst makers[-1 - copy.Copy])}`" [ places[copy.Copy] ] (t, s.Definition.Pos)))
+
+        let inGlobal (g: TypedGlobal) =
+            (if dependsOnParameter g.Variable.Type then Some(g.Variable.Type, g.Start.Pos) else unknownIn g.Start)
+            |> Option.map (mistake $"the value of `{g.Variable.Name}`" [ g.Start.Pos ])
+
+        let inStart (e: TypedExpr) = unknownIn e |> Option.map (mistake "the start of the program" [ e.Pos ])
+
+        let inTest (test: TypedTest) =
+            [ for frame in test.Frames do
+                  for _, e in Option.toList frame.Setup @ Option.toList frame.Teardown do e
+              test.Run ]
+            |> List.tryPick inStart
+
+        program.Functions
+        |> List.tryPick inFunction
+        |> Option.orElseWith (fun () -> program.Shared |> List.tryPick inShared)
+        |> Option.orElseWith (fun () -> program.Globals |> List.tryPick inGlobal)
+        |> Option.orElseWith (fun () -> inStart program.Main)
+        |> Option.orElseWith (fun () -> program.Tests |> Option.bind (List.tryPick inTest))
