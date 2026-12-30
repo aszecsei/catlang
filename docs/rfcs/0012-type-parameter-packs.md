@@ -335,7 +335,22 @@ show(1, 2)    // the second one, because the third one accepts everything that i
 show(1, "a")  // the third one
 ```
 
-In generic code, a call with an expansion can select only a function with a value pack in that place, because the number of arguments is not known. A function therefore cannot take a pack apart by calling an overload with one argument less, as in C++.
+A function for exactly one argument of any type is also more specific than one with a pack:
+
+```catlang
+fn put<T>(self: *const Self, element: T) { ... }
+fn put<...Ts>(self: *const Self, elements: ...Ts) { ... }
+
+world.put(1)       // the first one
+world.put(1, "a")  // the second one, as for a call without arguments
+```
+
+This needs a pack that accepts everything that `T` accepts. With `...Ts: Display` in the second function, neither would be more specific, and `world.put(1)` would be an error.
+
+In generic code, a call with an expansion can select only a function with a value pack in that place, because the number of arguments is not known. This has two consequences:
+
+- `world.put(...values)` uses the second function, even if `values` has one element. `world.put(1)` uses the first one, so two such functions should give the same result for one argument.
+- A function cannot take a pack apart by calling an overload with one argument less, as in C++.
 
 ### Other features
 
