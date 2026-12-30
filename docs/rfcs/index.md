@@ -4,7 +4,7 @@ An RFC (request for comments) proposes a change to CatLang before anybody builds
 
 | RFC | Status |
 | --- | --- |
-| [0001: Member Type Parameters](0001-member-type-parameters.md) | Draft |
+| [0001: Member Type Parameters](0001-member-type-parameters.md) | Accepted |
 | [0002: Platforms](0002-platforms.md) | Implemented |
 | [0003: Const Expressions](0003-const-expressions.md) | Implemented |
 | [0004: Bits](0004-bits.md) | Implemented |
@@ -13,7 +13,7 @@ An RFC (request for comments) proposes a change to CatLang before anybody builds
 | [0007: Owned Type Arguments](0007-owned-type-arguments.md) | Draft |
 | [0008: SIMD](0008-simd.md) | Draft |
 | [0009: Scoped Variables](0009-scoped-variables.md) | Draft |
-| [0010: Thread Variables](0010-thread-variables.md) | Draft |
+| [0010: Thread Variables](0010-thread-variables.md) | Accepted |
 | [0011: Big and Fixed-Point Numbers](0011-big-and-fixed-point-numbers.md) | Draft |
 | [0012: Type Parameter Packs](0012-type-parameter-packs.md) | Accepted |
 

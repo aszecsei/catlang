@@ -1,6 +1,6 @@
 # RFC 0001: Member Type Parameters
 
-**Status:** Draft
+**Status:** Accepted
 
 A [member type](../spec.md#member-types) of an interface can have type parameters of its own. An implementation can then choose a whole family of types, such as `List<T>` for every `T`, instead of a single type:
 
@@ -404,7 +404,7 @@ Allowing it would need `maybe_owned` in the declaration of a member type, becaus
 | [Type joins](../spec.md#type-joins) | a join implements the interface only if the member type is the same for all of its types, for all arguments. As today, every function of the interface must also be one that can be called through a `dyn` value. This is a condition for the functions, so it does not matter that the interface has no `dyn` type |
 | `via` | uses the member type of the embedded field. A function whose parameters or result mention `Self` in the arguments of a member type, such as `Self.Of<Self>`, cannot be passed on, because `Self` is another type for the field |
 
-For `via`, this has to include functions with type parameters, for which the compiler [does not check `Self`](https://github.com/aszecsei/catlang/issues/182) today.
+For `via`, this includes functions with type parameters, as [today](https://github.com/aszecsei/catlang/issues/182).
 
 Existing programs keep their meaning. The declaration `type Of<T>` is a syntax error today, and the use `S.Of<i32>` is refused as a type that the compiler does not support yet.
 
