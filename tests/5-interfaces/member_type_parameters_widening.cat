@@ -1,0 +1,50 @@
+import std.{print}
+
+// An argument that can convert decides a type parameter only if no other type contains it, also inside of a member type.
+interface Family { type Of<T> }
+struct Arrays {}
+implement Family for Arrays { type Of<T> = [2]T }
+struct Same {}
+implement Family for Same { type Of<T> = T }
+
+fn pick<S: Family, T>(s: S, x: S.Of<T>, y: T) -> T { y }
+fn last<S: Family, T>(y: T, x: S.Of<T>, s: S) -> T { y }
+
+// Something that follows from the type parameter changes with it.
+interface Named { type Name }
+implement Named for i32 { type Name = u8 }
+implement Named for i64 { type Name = u16 }
+fn name<S: Family, T: Named<Name = N>, N>(s: S, x: S.Of<T>, y: T) -> usize { size_of<N>() }
+
+// Only the expected type decides the owner.
+struct Tagged<S, T> { x: ?S, y: T }
+fn tagged<S: Family, T>(x: S.Of<T>, y: T) -> Tagged<S, T> { Tagged { x: .None, y } }
+
+// The result of a closure decides it.
+fn made<S: Family, T, F: fn() -> S>(x: S.Of<T>, y: T, make: F) -> usize { size_of<T>() }
+
+// The owner is the member type of another one.
+interface Leads { type To }
+struct Start {}
+implement Leads for Start { type To = Arrays }
+fn led<L: Leads<To = S>, S: Family, T>(l: L, x: S.Of<T>, y: T) -> usize { size_of<T>() }
+
+fn main() {
+    let x: [2]i64 = [1, 2]
+    let y: i32 = 7
+    let big: i64 = 9
+    let small: [2]i32 = [1, 2]
+    print(size_of_value(pick(Arrays {}, x, y)))     //> 8
+    print(size_of_value(last(y, x, Arrays {})))     //> 8
+    print(size_of_value(pick(Arrays {}, small, y))) //> 4
+    print(size_of_value(pick(Arrays {}, x, 7)))     //> 8
+    print(size_of_value(pick(Same {}, big, y)))     //> 8
+    print(size_of_value(pick(Same {}, y, big)))     //> 8
+    print(name(Arrays {}, x, y))                    //> 2
+    let t: Tagged<Arrays, i64> = tagged(x, y)
+    print(t.y)                                      //> 7
+    print(made(x, y, () => Arrays {}))              //> 8
+    print(led(Start {}, x, y))                      //> 8
+}
+
+fn size_of_value<T>(x: T) -> usize { size_of<T>() }

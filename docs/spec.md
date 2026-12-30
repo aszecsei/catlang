@@ -1174,7 +1174,7 @@ largest(names.iter())   // T is string, the `Item` of the iterator
 half(velocity)          // O is Vec2f, the `Result` of Mul<f32> for Vec2f
 ```
 
-A member type never decides the type that it belongs to. If something else decides that type, the compiler replaces the member type, and it can then decide other type parameters. The order of the parameters does not matter:
+A member type never decides the type that it belongs to. If something else decides that type, the compiler replaces the member type, and it can then decide other type parameters, as if its meaning were written there. The order of the parameters does not matter:
 
 ```
 interface Storage { type Of<T> }
@@ -1409,7 +1409,7 @@ fn new_world<S: Storage>() -> World<S> {
 }
 ```
 
-`World<Lists>` keeps everything in lists. The type parameters can have requirements, as in `type Table<K: Hash + Equal, V>`. These can mention `Self`, the type parameters of the interface, and other member types, but not the member type itself.
+`World<Lists>` keeps everything in lists. The type parameters can have requirements, as in `type Table<K: Hash + Equal, V>`. These can mention `Self`, the type parameters of the interface, and other member types, but not the member type itself. What a member type requires cannot depend on itself either, as in `type Of<T>: Iterator<Item = Self.Of<T>.Item>`.
 
 An implementation follows these rules:
 

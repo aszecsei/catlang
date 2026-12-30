@@ -1,0 +1,22 @@
+// What a member type requires cannot depend on the requirements of the same member type.
+interface Has { type Item }
+interface Family {
+    type Of<T>: Has<Item = Self.Of<T>.Item>     // error: what `Of` requires depends on itself
+}
+interface Plain {
+    type Of: Has<Item = Self.Of.Item>           // error: what `Of` requires depends on itself
+}
+interface Two {
+    type A: Has<Item = Self.B.Item>             // error: what `A` requires depends on itself
+    type B: Has<Item = Self.A.Item>             // error: what `B` requires depends on itself
+}
+
+// These depend only on something else.
+interface Fine {
+    type Item
+    type First: Has<Item = Self.Item>
+    type Second: Has<Item = Self.First.Item>
+    type Next: Fine
+}
+
+fn main() {}
