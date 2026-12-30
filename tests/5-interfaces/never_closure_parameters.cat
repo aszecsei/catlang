@@ -1,0 +1,71 @@
+import std.{print}
+
+fn when<R, F: fn() -> R>(is_ready: bool, make: F) -> ?R { if is_ready { make() } else { .None } }
+
+// In these functions, `v` is an `i32`, but the iterators expect a function that takes an `I.Item`, which can be `Never`.
+fn total<I: Iterator<Item = i32>>(scores: ?I, bonus: i32) -> i32 {
+    var sum = 0
+    if let .Some(it) = scores {
+        for x in it.map(v => v + bonus).filter(v => v > 0) { sum += x }
+    }
+    sum
+}
+fn with_index<I: Iterator<Item = i32>>(scores: ?I) -> i32 {
+    var sum = 0
+    if let .Some(it) = scores {
+        for x in it.enumerate().map(pair => pair.0 as! i32 * pair.1) { sum += x }
+    }
+    sum
+}
+fn double(n: i32) -> i32 { n * 2 }
+fn doubled<I: Iterator<Item = i32>>(scores: ?I) -> i32 {
+    var sum = 0
+    if let .Some(it) = scores {
+        for x in it.map(double) { sum += x }
+    }
+    sum
+}
+
+// The parameter can have a value, although it contains `Never`.
+struct Labels<I: Iterator, F: fn(?I.Item) -> string> { source: ?I, label: F }
+interface Labeled { fn first(self) -> string }
+implement<I: Iterator, F: fn(?I.Item) -> string> Labeled for Labels<I, F> {
+    fn first(self) -> string { (self.label)(.None) }
+}
+fn label<I: Iterator<Item = i32>>(scores: ?I) -> string {
+    Labels { source: scores, label: (score: ?i32) => if let .Some(_) = score { "some" } else { "none" } }.first()
+}
+
+// The result can differ too, because nothing can call the function.
+struct Steps<I: Iterator, F: fn(I.Item) -> I.Item> { source: ?I, step: F }
+interface Counted { fn count(self) -> i32 }
+implement<I: Iterator, F: fn(I.Item) -> I.Item> Counted for Steps<I, F> {
+    fn count(self) -> i32 {
+        var steps = 0
+        if let .Some(it) = self.source { for x in it { _ = (self.step)(x); steps += 1 } }
+        steps
+    }
+}
+fn steps<I: Iterator<Item = i32>>(scores: ?I) -> i32 { Steps { source: scores, step: (n: i32) => n + 1 }.count() }
+
+fn main() {
+    let numbers = [10, 20]
+    let saved = numbers[..]
+    let ready = when(true, () => saved.iter().map(n => n * 1))
+    print(total(ready, 1))        //> 32
+    print(with_index(ready))      //> 20
+    print(doubled(ready))         //> 60
+    print(label(ready))           //> none
+    print(steps(ready))           //> 2
+
+    let missing = when(false, () => panic("not written yet"))
+    print(total(missing, 1))      //> 0
+    print(with_index(missing))    //> 0
+    print(doubled(missing))       //> 0
+    print(label(missing))         //> none
+    print(steps(missing))         //> 0
+
+    let any: dyn fn(Never) -> i32 = &double
+    _ = any
+    print(total(when(true, () => panic("still not written")), 1))  // stops: still not written
+}
