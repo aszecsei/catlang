@@ -1342,7 +1342,7 @@ implement Iterator for Countdown {
 
 A member type is decided by the implementation, while a type parameter is chosen by the code that uses the interface. A type can therefore implement `Mul<f32>` and `Mul<Vec2>`, but can implement `Iterator` only once, with one `Item`.
 
-Inside the interface, a member type is written `Self.Item`. In generic code, it is written with the name of the type parameter. A requirement can state what the member type must be, or what it must implement:
+Inside the interface and its implementations, a member type is written `Self.Item`. A member type of an implementation can mention others of the same implementation, in any order, but cannot depend on itself. In generic code, it is written with the name of the type parameter. A requirement can state what the member type must be, or what it must implement:
 
 ```
 fn first<I: Iterator>(it: *I) -> ?I.Item { it.next() }

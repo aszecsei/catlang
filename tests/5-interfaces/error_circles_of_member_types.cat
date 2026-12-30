@@ -1,0 +1,33 @@
+import std.{List}
+
+interface One { type Out }
+interface Two {
+    type A
+    type B
+}
+
+struct Itself {}
+implement One for Itself { type Out = List<Self.Out> }      // error: a member type depends on itself
+
+struct Each {}
+implement Two for Each {                                    // error: a member type depends on itself
+    type A = ?Self.B
+    type B = List<Self.A>
+}
+
+type OutOf<T: One> = T.Out
+type SameOutOf<T: One> = T.Out
+
+struct Left {}
+struct Right {}
+implement One for Left { type Out = ?OutOf<Right> }         // error: a member type depends on itself
+implement One for Right { type Out = ?SameOutOf<Left> }      // error: a member type depends on itself
+
+// The other member type of `Half` is correct.
+struct Half {}
+implement Two for Half {                                    // error: a member type depends on itself
+    type A = i32
+    type B = (Self.A, Self.B)
+}
+
+fn main() {}

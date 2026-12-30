@@ -342,7 +342,6 @@ type private Implementation =
       Interface: TypeExpr
       Body: ImplementBody
       mutable Bound: Bound option
-      mutable MemberTypes: Map<string, Type> option
       /// Its functions, by the id of the function of the interface.
       mutable Functions: Map<int, FunctionInfo> option }
 
@@ -504,7 +503,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let interfaceOf = Dictionary<int, InterfaceInfo>()
     /// By the id of the interface.
     let implementations = Dictionary<int, ResizeArray<Implementation>>()
-    let unfinished = HashSet<Implementation>()
+    /// The member types that implementations state, with their meanings. Each one is resolved when it is first needed,
+    /// because it can mention others of the same implementation.
+    let memberTypes = Dictionary<TypeExpr, Type>(HashIdentity.Reference)
+    let unfinishedMemberTypes = HashSet<TypeExpr>(HashIdentity.Reference)
     /// The searches for an implementation that are going on: the block, the interface with its arguments if they decide
     /// something, and the type or the type arguments of the block. One of them can depend on itself.
     let searches = HashSet<ImplementBlock * TypeId option * Type list>()
@@ -1314,7 +1316,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// The same for a type that the program writes. It waits until the member types are known that the type can need.
     member private this.RequireEndOfWritten pos t =
         let pos = match usedAlias with Some(pos, _) -> pos | None -> pos
-        if knowsImplementations && unfinished.Count = 0 then this.RequireEnd pos t else unmeasured.Enqueue((pos, t))
+        if knowsImplementations && unfinishedMemberTypes.Count = 0 then this.RequireEnd pos t else unmeasured.Enqueue((pos, t))
 
     /// The type parameters of a declaration, and their names.
     member private this.DeclareTypeParams (outer: Map<string, Type>) (parameters: TypeParam list) =
@@ -1751,30 +1753,33 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             implementation.Bound <- Some bound
             bound
 
-    /// The member types that a written implementation states.
-    member private this.MemberTypes(implementation: Implementation) : Map<string, Type> =
-        match implementation.MemberTypes, implementation.Body with
-        | Some types, _ -> types
-        | None, Members members ->
+    /// The member types that a written implementation states, as they are written.
+    member private _.StatedMemberTypes(implementation: Implementation) : (Name * TypeExpr) list =
+        match implementation.Body with
+        | Members members -> members |> List.choose (function TypeMember(name, _, Some t) -> Some(name, t) | _ -> None)
+        | _ -> []
+
+    /// The meaning of a member type that a written implementation states.
+    member private this.StatedMemberType (implementation: Implementation) (name: Name, t: TypeExpr) : Type =
+        match memberTypes.TryGetValue t with
+        | true, meaning -> meaning
+        | _ ->
             let target, _, names = this.Target implementation.Block
-            if not (unfinished.Add implementation) then fail implementation.Block.Target.Pos "a member type depends on itself"
+            if not (unfinishedMemberTypes.Add t) then fail implementation.Block.Target.Pos "a member type depends on itself"
 
             try
-                let types =
-                    members
-                    |> List.choose (function
-                        | TypeMember(name, _, Some t) ->
-                            let meaning = withTypeNames names (Some target) (fun () -> this.ResolveVariable t)
-                            this.RefuseOwnedArgument t.Pos name.Text meaning
-                            Some(name.Text, meaning)
-                        | _ -> None)
-                    |> Map.ofList
-
-                implementation.MemberTypes <- Some types
-                types
+                let meaning = withTypeNames names (Some target) (fun () -> this.ResolveVariable t)
+                this.RefuseOwnedArgument t.Pos name.Text meaning
+                memberTypes[t] <- meaning
+                meaning
             finally
-                unfinished.Remove implementation |> ignore
-        | None, _ -> Map.empty
+                unfinishedMemberTypes.Remove t |> ignore
+
+    /// The meanings of all member types that a written implementation states.
+    member private this.MemberTypes(implementation: Implementation) : Map<string, Type> =
+        this.StatedMemberTypes implementation
+        |> List.map (fun (name, t) -> name.Text, this.StatedMemberType implementation (name, t))
+        |> Map.ofList
 
     /// The embedded field that an implementation with `via` uses: its number and its type.
     member private this.FieldOf (implementation: Implementation) (field: Name) =
@@ -1914,7 +1919,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Via field ->
             let _, inner = this.FieldOf implementation field
             Some(this.MemberType (substitute args inner) (substituteBound args (this.BoundOf implementation)).Interface name)
-        | _ -> (this.MemberTypes implementation).TryFind name |> Option.map (substitute args)
+        | _ ->
+            this.StatedMemberTypes implementation
+            |> List.tryFindBack (fun (stated, _) -> stated.Text = name)
+            |> Option.map (this.StatedMemberType implementation >> substitute args)
 
     /// All type arguments of a block, if `wanted` is what it implements. `args` are the ones that the type decides.
     member private this.ArgumentsFor (implementation: Implementation) (args: Map<int, Type>) (wanted: TypeId) : Map<int, Type> option =
@@ -7632,7 +7640,6 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       Interface = written
                       Body = body
                       Bound = None
-                      MemberTypes = None
                       Functions = None }
 
                 match written.Kind with
