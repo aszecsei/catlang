@@ -1,0 +1,60 @@
+import std.{List, print}
+
+interface Two {
+    type A
+    type B
+    fn both(self: *const Self, a: Self.A) -> Self.B
+}
+
+struct S {}
+implement Two for S {
+    type A = ?i32
+    type B = List<Self.A>
+    fn both(self: *const Self, a: Self.A) -> Self.B {
+        var all: Self.B = List<Self.A>.init()
+        all.push(a)
+        all.push(.None)
+        all
+    }
+}
+
+// The order does not matter, also with type parameters.
+struct Pair<T> { value: T }
+implement<T> Two for Pair<T> {
+    type B = (Self.A, T)
+    type A = [2]T
+    fn both(self: *const Self, a: Self.A) -> Self.B { (a, self.value) }
+}
+
+type AOf<T: Two> = T.A
+
+// A circle of implementations is not a circle of member types.
+struct Left {}
+struct Right {}
+implement Two for Left {
+    type A = i32
+    type B = (AOf<Right>, AOf<Right>)
+    fn both(self: *const Self, a: i32) -> Self.B { (a > 0, a > 1) }
+}
+implement Two for Right {
+    type A = bool
+    type B = (AOf<Left>, AOf<Left>)
+    fn both(self: *const Self, a: bool) -> Self.B { if a { (1, 2) } else { (3, 4) } }
+}
+
+fn use_both<T: Two>(value: *const T, a: T.A) -> T.B { value.both(a) }
+
+fn main() {
+    var all = use_both(&S {}, 3)
+    defer all.free()
+    print(all.len())                                //> 2
+    print(all[0]!)                                  //> 3
+    print(all[1] == .None)                          //> true
+
+    let (values, last) = use_both(&Pair { value: 7 }, [5, 6])
+    print(values[1] * 10 + last)                    //> 67
+
+    let (positive, large) = use_both(&Left {}, 1)
+    print(f"{positive} {large}")                    //> true false
+    print(use_both(&Right {}, true).1)              //> 2
+}

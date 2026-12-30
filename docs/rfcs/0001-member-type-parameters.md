@@ -309,7 +309,7 @@ implement Storage for Lists { type Of<T> = Self.Of<?T> }
 error: a member type depends on itself
 ```
 
-The same applies to a circle through several member types, also of different implementations, such as `A.Of<T>` that means `B.Of<T>`, which means `A.Of<T>`. The compiler follows each member type on its own. Today it treats all member types of an implementation as one, and [refuses](https://github.com/aszecsei/catlang/issues/181) `type B = List<Self.A>` next to `type A = ?i32`.
+The same applies to a circle through several member types, also of different implementations, such as `A.Of<T>` that means `B.Of<T>`, which means `A.Of<T>`. The compiler follows each member type on its own. `type B = List<Self.A>` next to `type A = ?i32` is therefore correct.
 
 **A member type that reaches itself through its parameters** looks harmless in the implementation, and only some arguments cause the problem:
 
