@@ -1,0 +1,12 @@
+owned struct Sound { id: i32 }
+implement Sound {
+    fn free(self) { forget(self) }
+    fn load<T>(value: T) -> ?Sound { .None }
+}
+fn results<...Ts>(values: ...Ts) {
+    _ = (...Sound.load(values)!)       // error: a copy in an expansion cannot give an owned value, but Sound is owned
+}
+fn pack<...Ts>(values: ...Ts) -> (...Ts) { (...values) }
+fn main() {
+    let sound = pack(Sound { id: 1 })  // error: needs a type that can be copied, but Sound is owned
+}

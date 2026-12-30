@@ -56,9 +56,11 @@ and TypeKind =
     | TupleType of TypeExpr list
     | FunctionType of abi: string option * parameters: TypeExpr list * result: TypeExpr option
     | JoinType of TypeExpr list
+    /// `...T`, only as the last element of a tuple type or of type arguments, and as the type of a value pack.
+    | ExpansionType of TypeExpr
 
-/// A name in a type, with the type arguments after it.
-and PathPart = { Part: Name; Args: TypeArg list }
+/// A name in a type, with the type arguments after it. `HasArgs` tells `Group<>` from `Group`.
+and PathPart = { Part: Name; Args: TypeArg list; HasArgs: bool }
 
 /// `T`, or `Item = T` or `Of<i32> = T` as a requirement on a member type.
 and TypeArg = { Member: PathPart option; Type: TypeExpr }
@@ -83,6 +85,8 @@ and ExprKind =
     /// `(x.f)(y)` has a tuple of one around `x.f`, so that it differs from `x.f(y)`.
     | Tuple of Expr list
     | Array of Expr list
+    /// `...x`, in the elements of a tuple or an array, and in arguments
+    | Expansion of Expr
     | Unary of UnaryOp * Expr
     | Binary of BinaryOp * Expr * Expr
     | Range of start: Expr option * stop: Expr option * inclusive: bool
@@ -147,6 +151,8 @@ and Payload =
 and Binding =
     | NameBinding of Name
     | TupleBinding of Binding list
+    /// `...xs`, the last part of the outermost tuple
+    | PackBinding of Name
     | StructBinding of Name list * (Name * Binding option) list
 
 and Block = { Statements: Statement list; Pos: Pos; End: Pos }
@@ -165,11 +171,13 @@ and StatementKind =
 /// `Options` are the arguments with a name, as in `pack: 1`.
 and Annotation = { Name: Name; Args: string list; Options: (Name * string) list; Conditions: Expr list }
 
-and TypeParam = { Name: Name; Requires: TypeExpr list }
+/// `T: Display`, or `...Ts: Display` if it is a pack.
+and TypeParam = { Name: Name; Requires: TypeExpr list; IsPack: bool }
 
 and Parameter =
     | Ellipsis
     | SelfParameter of Name * TypeExpr option
+    /// The type of a value pack is an `ExpansionType`.
     | Parameter of Name * isParams: bool * TypeExpr * defaultValue: Expr option
 
 and Function =
@@ -230,7 +238,7 @@ and ImplementBody =
 let rec boundNames binding : Name list =
     match binding with
     | NameBinding { Text = "_" } -> []
-    | NameBinding name -> [ name ]
+    | NameBinding name | PackBinding name -> [ name ]
     | TupleBinding parts -> List.collect boundNames parts
     | StructBinding(_, fields) ->
         fields |> List.collect (fun (name, inner) -> inner |> Option.defaultValue (NameBinding name) |> boundNames)
@@ -254,7 +262,7 @@ let private partsOf (e: Expr) : Expr list =
     | Break _ | Continue _ | Elided | Closure _ | Unary(Const, _) -> []
     | FString parts -> parts |> List.choose (function Hole(e, _) -> Some e | Text _ -> None)
     | Tuple parts | Array parts -> parts
-    | Unary(_, e) | Cast(e, _, _) | Access(e, _) | TupleAccess(e, _) | TypeArgs(e, _) | Propagate e | Force e -> [ e ]
+    | Unary(_, e) | Expansion e | Cast(e, _, _) | Access(e, _) | TupleAccess(e, _) | TypeArgs(e, _) | Propagate e | Force e -> [ e ]
     | Binary(_, a, b) | Fallback(a, b) | Index(a, b) -> [ a; b ]
     | Range(start, stop, _) -> Option.toList start @ Option.toList stop
     | StructValue(owner, fields) -> owner :: List.choose snd fields

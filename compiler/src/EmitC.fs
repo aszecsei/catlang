@@ -874,7 +874,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             else
                 line $"{call};"
                 ""
-        | CallValue _ | IntoDyn _ | RefersTo _ -> failwith "`Instances` replaces these"
+        | CallValue _ | IntoDyn _ | RefersTo _ | PackElement _ | Spread _ -> failwith "`Instances` replaces these"
         | HoldsType(value, t) ->
             let place = this.Place value
 

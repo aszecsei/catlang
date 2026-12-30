@@ -1,0 +1,44 @@
+// An expansion can use an owned variable from outside, and it can create owned values that end in the same copy.
+import std.{print}
+
+owned struct Sound { id: i32 }
+implement Sound { fn end<T: Display>(self, why: T) { print(f"{why} {self.id}"); forget(self) } }
+
+fn play<T: Display>(sound: *Sound, value: T) {
+    sound.id += 1
+    print(f"{sound.id} {value}")
+}
+fn use_up<T: Display>(sound: Sound, value: T) { sound.end(value) }
+fn make(id: i32) -> Sound { Sound { id } }
+
+fn play_all<...Ts: Display>(sound: Sound, values: ...Ts) {
+    var sound = sound
+    _ = (...play(&sound, values))
+    sound.end("end of")
+}
+
+fn each<...Ts: Display>(values: ...Ts) { _ = (...use_up(make(7), values)) }
+
+// The variables of a block in an expansion belong to one copy.
+fn in_blocks<...Ts: Display>(values: ...Ts) {
+    _ = (...{
+        let sound = make(8)
+        sound.end(f"block {values}")
+    })
+}
+
+fn main() {
+    play_all(make(1), "a", 2)
+    //> 2 a
+    //> 3 2
+    //> end of 3
+    play_all(make(1))
+    //> end of 1
+    each("x", 5)
+    //> x 7
+    //> 5 7
+    each()
+    in_blocks(1, 2)
+    //> block 1 8
+    //> block 2 8
+}

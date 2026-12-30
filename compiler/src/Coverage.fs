@@ -75,6 +75,7 @@ let private constructors (layouts: Layouts) countsNever (t, limits) (used: Const
     | TupleOf _ | NamedStruct _ | UnitType -> [ Whole ]
     | NeverType -> if countsNever then (used |> List.distinct) @ [ Unnamed ] else []
     | Const _ -> failwith "`const` was removed before"
+    | PackOf _ | ExpansionOf _ -> failwith "this is not the type of a value"
 
 let private includes outer inner =
     match outer, inner with

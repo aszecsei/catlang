@@ -124,7 +124,21 @@ and private typeUnary c p : Reply<TypeExpr> =
         c
         p
 
-and private typeList c p : Reply<TypeExpr list> = between "(" ")" (sepBy comma typeExpr) c p
+/// The parameters of a function type. An expansion is a mistake here, which the checker reports.
+and private typeList c p : Reply<TypeExpr list> = between "(" ")" (sepBy comma elementType) c p
+
+/// A type, or `...T`. In a documentation sample, `...` can also stand for omitted types.
+and private elementType c p : Reply<TypeExpr> =
+    choice
+        [ parser {
+              let! pos = position
+              do! symbol "..."
+              let! inner = typeExpr
+              return ({ Kind = ExpansionType inner; Pos = pos }: TypeExpr)
+          }
+          typeExpr ]
+        c
+        p
 
 and private typePrimary c p : Reply<TypeExpr> =
     let kind =
@@ -143,7 +157,11 @@ and private typePrimary c p : Reply<TypeExpr> =
                   let! result = resultType
                   return FunctionType(abi, parameters, result)
               }
-              typeList |> map (function [ one ] -> one.Kind | types -> TupleType types)
+              between "(" ")" (sepBy comma elementType)
+              |> map (function
+                  | [ { Kind = ExpansionType _ } ] as types -> TupleType types
+                  | [ one ] -> one.Kind
+                  | types -> TupleType types)
               parser {
                   do! keyword "Self"
 
@@ -169,7 +187,7 @@ and private pathPart c p : Reply<PathPart> =
     (parser {
         let! name = name
         let! args = optional typeArgs
-        return { Part = name; Args = defaultArg args [] }
+        return { Part = name; Args = defaultArg args []; HasArgs = args.IsSome }
     })
         c
         p
@@ -197,7 +215,7 @@ and private typeArgs c p : Reply<TypeArg list> =
     // otherwise double the work.
     let arg: Parser<TypeArg> =
         fun c p ->
-            match typeExpr c p with
+            match elementType c p with
             | Success({ Kind = PathType [ part ] }, next) when isAt c next "=" && not (isAt c p "(") ->
                 parser {
                     do! symbol "="
@@ -208,7 +226,7 @@ and private typeArgs c p : Reply<TypeArg list> =
             | Success(t, next) -> Success({ Member = None; Type = t }, next)
             | Failure -> Failure
 
-    between "<" ">" (sepBy1 comma arg) c p
+    between "<" ">" (sepBy comma arg) c p
 
 and private requirements c p : Reply<TypeExpr list> =
     optional
@@ -378,13 +396,29 @@ and private binding c p : Reply<Binding> =
         }
 
     choice
-        [ between "(" ")" (sepBy1 comma binding) |> map (function [ one ] -> one | parts -> TupleBinding parts)
+        [ between "(" ")" (sepBy1 comma bindingPart)
+          |> map (function
+              | [ PackBinding _ ] as parts -> TupleBinding parts
+              | [ one ] -> one
+              | parts -> TupleBinding parts)
           parser {
               let! names = path
               let! fields = braced field
               return StructBinding(names, fields)
           }
           name |> map NameBinding ]
+        c
+        p
+
+/// A part of a tuple in a declaration. The checker says where `...xs` is possible.
+and private bindingPart c p : Reply<Binding> =
+    choice
+        [ parser {
+              do! symbol "..."
+              let! name = name
+              return PackBinding name
+          }
+          binding ]
         c
         p
 
@@ -602,7 +636,17 @@ and private canFollowTypeArgs (t: Token) =
     | Symbol, ("==" | "!=" | "|" | "^" | "&&" | "||" | "&") -> true
     | _ -> false
 
-and private argumentList c p : Reply<Expr list> = outsideHead (sepBy comma expr) c p
+and private argumentList c p : Reply<Expr list> =
+    // In a documentation sample, `...` without an expression after it is omitted code.
+    let expansion =
+        parser {
+            let! pos = position
+            do! symbol "..."
+            let! inner = expr
+            return ({ Kind = Expansion inner; Pos = pos }: Expr)
+        }
+
+    outsideHead (sepBy comma (choice [ expansion; expr ])) c p
 
 and private structFields c p : Reply<(Name * Expr option) list> =
     let field =
@@ -724,7 +768,11 @@ and private primary c p : Reply<Expr> =
         | Symbol, "{" -> block |> map BlockValue
         | Symbol, "(" ->
             // `(a)` is `a`, and `(a,)` is not a tuple either.
-            between "(" ")" argumentList |> map (function [ one ] -> one.Kind | parts -> Tuple parts)
+            between "(" ")" argumentList
+            |> map (function
+                | [ { Kind = Expansion _ } ] as parts -> Tuple parts
+                | [ one ] -> one.Kind
+                | parts -> Tuple parts)
         | Symbol, "[" -> between "[" "]" argumentList |> map Array
         | Symbol, "." ->
             parser {
@@ -1025,9 +1073,10 @@ and private annotation c p : Reply<Annotation> =
 and private typeParams c p : Reply<TypeParam list> =
     let typeParam =
         parser {
+            let! isPack = isPresent (symbol "...")
             let! name = name
             let! requires = requirements
-            return ({ Name = name; Requires = requires }: TypeParam)
+            return ({ Name = name; Requires = requires; IsPack = isPack }: TypeParam)
         }
 
     optional (between "<" ">" (sepBy1 comma typeParam)) c p
@@ -1056,7 +1105,7 @@ and private parameter c p : Reply<Parameter> =
               let! name = name
               do! symbol ":"
               let! isParams = isPresent (keyword "params")
-              let! t = typeExpr
+              let! t = elementType
               let! value = defaultValue
               return Parameter(name, isParams, t, value)
           } ]

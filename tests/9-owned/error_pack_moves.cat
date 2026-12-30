@@ -1,0 +1,20 @@
+owned struct Sound { id: i32 }
+implement Sound {
+    fn free(self) { forget(self) }
+}
+fn consume<T>(sound: Sound, value: T) { sound.free() }
+fn play_for<T>(sound: *Sound, value: T) {}
+
+fn example<...Ts>(sound: Sound, values: ...Ts) {
+    var sound = sound
+    _ = (...play_for(&sound, values))
+    _ = (...consume(sound, values))    // error: the expansion moves `sound`, which is from outside the expansion, so the next copy would find it empty
+    sound.free()
+}
+fn lost<...Ts>(values: ...Ts) {
+    _ = (...{
+        let sound = Sound { id: 1 }    // error: `sound`
+        values
+    })
+}
+fn main() {}

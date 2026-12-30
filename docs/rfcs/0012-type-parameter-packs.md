@@ -1,6 +1,6 @@
 # RFC 0012: Type Parameter Packs
 
-**Status:** Accepted
+**Status:** Implemented
 
 A type parameter with `...` before its name is a pack: it stands for any number of types. A function can then take any number of arguments, keep the type of each one, and build a tuple from them:
 

@@ -4,6 +4,7 @@
 module CatLang.Checker
 
 open System.Collections.Generic
+open Microsoft.FSharp.Reflection
 open System.Text.RegularExpressions
 open CatLang.Syntax
 open CatLang.Symbols
@@ -233,6 +234,20 @@ let rec private withoutConstants (chosen: Set<Pos>) (p: Pattern) : Pattern =
 
     { p with Kind = kind }
 
+/// Every text in a part of the syntax tree, which includes the names.
+let rec private namesIn (part: obj) : string seq =
+    match part with
+    | null -> Seq.empty
+    | :? string as text -> Seq.singleton text
+    | :? System.Collections.IEnumerable as parts -> parts |> Seq.cast<obj> |> Seq.collect namesIn
+    | part ->
+        let t = part.GetType()
+
+        if FSharpType.IsUnion t then FSharpValue.GetUnionFields(part, t) |> snd |> Seq.collect namesIn
+        elif FSharpType.IsRecord t then FSharpValue.GetRecordFields part |> Seq.collect namesIn
+        elif FSharpType.IsTuple t then FSharpValue.GetTupleFields part |> Seq.collect namesIn
+        else Seq.empty
+
 let private quantity count what = if count = 1 then $"1 {what}" else $"{count} {what}s"
 
 /// Explains a mistake that is easy to make: a block that ends with a variant on a line of its own.
@@ -272,6 +287,8 @@ and private FunctionInfo =
       Locals: Map<string, LocalFunctions>
       /// Whether the last parameter has `params`.
       IsVariadic: bool
+      /// Whether the last parameter is a value pack. Its type is a tuple that ends with an expansion.
+      TakesPack: bool
       Body: FunctionBody
       /// Known from the start if it is written, and otherwise after the body has been checked.
       mutable Result: Type option
@@ -289,6 +306,12 @@ and [<ReferenceEquality>] private LocalFunctions =
       Self: Type option
       /// They can call each other, so this includes the functions themselves.
       mutable Visible: Map<string, LocalFunctions> }
+
+/// The types of the arguments that belong to the value pack of a function.
+let private packOf (info: FunctionInfo) =
+    match List.tryLast info.Parameters with
+    | Some(_, TupleOf types) when info.TakesPack -> PackOf types
+    | _ -> failwith "this function has no value pack"
 
 type private GlobalInfo =
     { Name: Name
@@ -439,7 +462,9 @@ type private Candidate =
       /// Type parameters that are known already.
       Bound: Map<int, Type>
       /// Type parameters of an `implement` block that `Bound` contains, and that the arguments decide.
-      Open: Type list }
+      Open: Type list
+      /// The packs that have no elements in this call.
+      Empty: Type list }
 
 /// A candidate for the arguments of one call.
 type private Form =
@@ -447,7 +472,9 @@ type private Form =
       /// The types of the parameters that the written arguments belong to.
       Wanted: Type list
       /// How many arguments become the elements of the slice of a `params` parameter.
-      Packed: int option }
+      Packed: int option
+      /// How many arguments belong to a value pack.
+      InPack: int option }
 
 type private Loop = { Id: LoopId; Label: string option }
 
@@ -468,6 +495,20 @@ and private Captures =
       ByReference: string list
       /// The name, the variable inside the closure, and its starting value outside.
       Captured: ResizeArray<string * Variable * TypedExpr> }
+
+/// An expansion that is being checked. In it, the name of a pack stands for one element.
+type private Expanding =
+    { /// Which element, if the elements are known. In a definition, the first one stands for all of them.
+      Index: int
+      /// The closure that contains the whole expansion.
+      Within: Captures option
+      /// The packs that it mentions so far, with their names: which pack decides the number of elements, and the elements.
+      Mentioned: ResizeArray<string * int option * Type list>
+      /// Whether this is the requirement of a pack instead, which can contain expansions.
+      IsRequirement: bool }
+
+/// The expansion mentions a pack without elements.
+exception private NoElements
 
 /// A branch of an expression, or an element of an array.
 type private Part =
@@ -650,6 +691,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let mutable typeNames: Map<string, Type> = Map.empty
     /// The type parameters of the function whose body is being checked.
     let mutable enclosing: Type list = []
+    /// The expansion that is being checked.
+    let mutable expansion: Expanding option = None
+    /// The type parameters of packs, by the id of the pack that decides the number of elements. All packs of one entry always
+    /// have the same number of elements.
+    let packs = Dictionary<int, ResizeArray<Type>>()
+    /// The type parameters that stand for single elements of a pack in a call.
+    let packElements = HashSet<int>()
+    /// The variables that are value packs.
+    let valuePacks = HashSet<int>()
+    /// The expansions that a call passes to a value pack.
+    let packArguments = HashSet<Expr>(HashIdentity.Reference)
     let returnTypes = ResizeArray<Returned>()
     /// The functions whose return types are being inferred. The last one comes first.
     let inferring = Stack<FunctionInfo>()
@@ -720,7 +772,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 match this.Matches id t |> this.MostSpecific with
                 | [ m ] when m.Open.IsEmpty -> Some { Args = m.Args; Member = m.Member }
                 | _ -> None
-          CommonType = commonType }
+          CommonType = commonType
+          Elements =
+            fun isNeeded pack like ->
+                let members = packs[pack] |> Seq.filter (fun p -> match p with Parameter(id, _) -> isNeeded (wholePack id) | _ -> false)
+                let all, elements = this.NewElements Map.empty (List.ofSeq members) like
+                all, elements |> List.map (function Parameter(id, _) -> id | _ -> failwith "this is not a type parameter") }
 
     let newId () =
         nextId <- nextId + 1
@@ -771,15 +828,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// Does something while other type parameters and another `Self` are in scope.
     let withTypeNames names self (action: unit -> 'a) : 'a =
-        let outerNames, outerSelf = typeNames, selfType
+        let outerNames, outerSelf, outerExpansion = typeNames, selfType, expansion
         typeNames <- names
         selfType <- self
+        expansion <- None
 
         try
             action ()
         finally
             typeNames <- outerNames
             selfType <- outerSelf
+            expansion <- outerExpansion
 
     let unitAt pos = typed UnitValue UnitType pos
 
@@ -795,6 +854,16 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         localSymbols[v.Id] <- symbol
         if name.Text <> "_" then symbols.Use name.Pos symbol
         v
+
+    /// Makes a value pack of a variable, whose type is a tuple that ends with an expansion.
+    let declareValuePack (name: Name) (v: Variable) =
+        valuePacks.Add v.Id |> ignore
+
+        match v.Type with
+        | TupleOf [ ExpansionOf _ as repeated ] ->
+            localSymbols[v.Id] <- { localSymbols[v.Id] with Type = lazy (typeName repeated) }
+            if name.Text <> "_" then symbols.Use name.Pos localSymbols[v.Id]
+        | _ -> ()
 
     let useLocal pos id =
         match localSymbols.TryGetValue id with
@@ -873,6 +942,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         if e.Type = target then
             e
+        elif e.Kind.IsSpread then
+            match e.Kind with
+            | Spread(repeated, pack) -> typed (Spread(convert repeated target, pack)) target e.Pos
+            | _ -> e
         elif convertsTo e.Type target then
             match e.Type, target with
             | NeverType, _ -> typed (Convert e) target e.Pos
@@ -952,7 +1025,20 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
           Unchecked = false
           Closed = None }
 
-    let idOf t = (match t with Parameter(id, _) -> id | _ -> failwith "this is not a type parameter")
+    let idOf t =
+        match t with
+        | Parameter(id, _) -> id
+        | PackOf [ ExpansionOf(Parameter(id, _), _) ] -> wholePack id
+        | _ -> failwith "this is not a type parameter"
+
+    /// The type parameter that stands for one element, if this one is a pack.
+    let oneOf p =
+        match p with
+        | PackOf [ ExpansionOf(p, _) ] -> p
+        | _ -> p
+
+    /// The packs among type parameters.
+    let packsIn (parameters: Type list) = parameters |> List.filter _.IsPackOf
 
     /// Finds type parameters. `outer` gives the meaning of others.
     let solverFor (outer: Map<int, Type>) (wanted: Type list) = Solver(facts, outer, wanted |> List.map idOf |> set, [])
@@ -1162,10 +1248,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         match t.Kind with
         | PathType(first :: members) ->
-            let owner = this.NamedType t.Pos first.Part.Text (this.PathArguments first)
+            let args = this.PathArguments first |> this.GroupArguments t.Pos first.Part.Text first.HasArgs
+            let owner = this.NamedType t.Pos first.Part.Text args
             members |> List.fold this.MemberNamed owner
         | TupleType [] -> UnitType
+        | TupleType parts when parts |> List.exists _.Kind.IsExpansionType -> tupleOf (this.ResolveList parts)
         | TupleType parts -> TupleOf(List.map this.Resolve parts)
+        | ExpansionType _ ->
+            fail t.Pos "an expansion is only allowed as the last element of a tuple type, or of the type arguments of a type with a pack"
         | PointerType inner -> PointerTo(target inner)
         | SliceType inner -> SliceOf(target inner)
         | ArrayType(length, element) ->
@@ -1217,6 +1307,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | Const _ -> fail inner.Pos "a type argument cannot be `const`. A copy of the value can change anyway"
             | t -> optionOf t
         | FunctionType(Some "C", parameters, result) ->
+            this.RefuseExpansions parameters
+
             let pointer =
                 CFunction(
                     List.map this.ResolveVariable parameters,
@@ -1226,7 +1318,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             this.CheckForC t.Pos pointer
             pointer
         | FunctionType(Some abi, _, _) -> fail t.Pos $"the only language after `extern` is \"C\", but this is \"{abi}\""
-        | FunctionType(None, _, _) ->
+        | FunctionType(None, parameters, _) ->
+            this.RefuseExpansions parameters
             fail t.Pos "a function type is an interface, not the type of a value. Write `dyn fn(...)`, or use a type parameter that requires it"
         | JoinType parts ->
             let types = List.map this.Resolve parts
@@ -1234,21 +1327,117 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             joinOf types
         | PathType [] -> failwith "a path has a name"
 
+    member private _.RefuseExpansions(parameters: TypeExpr list) =
+        for t in parameters do
+            if t.Kind.IsExpansionType then fail t.Pos "an expansion cannot be the parameters of a function type"
+
     /// The type arguments after a name.
     member private this.PathArguments(part: PathPart) : Type list =
-        part.Args
-        |> List.map (fun arg ->
+        for arg in part.Args do
             if arg.Member.IsSome then fail part.Part.Pos "`Item = T` is only allowed in what a type parameter requires"
 
-            match this.Resolve arg.Type with
-            | Const _ -> fail arg.Type.Pos "a type argument cannot be `const`. Put `const` where the type is used, as in `[]const T`"
-            | t -> t)
+        part.Args
+        |> List.map _.Type
+        |> this.ResolveList
+        |> List.map (fun t ->
+            match elementOf t with
+            | Const _ -> fail part.Args.Head.Type.Pos "a type argument cannot be `const`. Put `const` where the type is used, as in `[]const T`"
+            | _ -> t)
+
+    /// Types that can end with an expansion.
+    member private this.ResolveList(parts: TypeExpr list) : Type list =
+        parts
+        |> List.mapi (fun i t ->
+            match t.Kind with
+            | ExpansionType _ when i <> parts.Length - 1 -> fail t.Pos "an expansion must be the last element of its list"
+            | ExpansionType repeated -> this.RepeatType t.Pos repeated
+            | _ -> [ this.Resolve t ])
+        |> List.concat
+
+    /// `...T`: one type for each element that is known here, and an `ExpansionOf` for the others.
+    member private this.RepeatType pos (repeated: TypeExpr) : Type list =
+        this.Repeat pos None (fun () -> this.Resolve repeated)
+        |> List.map (fun (t, pack) -> match pack with Some pack -> ExpansionOf(t, pack) | None -> t)
+
+    /// Checks something with one element of each pack that it names.
+    member private _.WithElement<'a> (index: int) (within: Captures option) (check: unit -> 'a) : 'a * Expanding =
+        let outerExpansion, outerEnclosing = expansion, enclosing
+        let current = { Index = index; Within = within; Mentioned = ResizeArray(); IsRequirement = false }
+        expansion <- Some current
+        // What is copied for each element, such as a closure, depends on the types of the element.
+        enclosing <- enclosing @ (packsIn enclosing |> List.map oneOf |> List.filter (fun p -> not (List.contains p enclosing)))
+
+        try
+            check (), current
+        finally
+            expansion <- outerExpansion
+            enclosing <- outerEnclosing
+
+    /// Checks what an expansion repeats, once for each element of its packs. In a definition, one check stands for all of the
+    /// elements, and the result has the pack that decides their number.
+    member private this.Repeat<'a> (pos: Pos) (within: Captures option) (check: unit -> 'a) : ('a * int option) list =
+        match expansion with
+        | Some outer when not outer.IsRequirement -> fail pos "an expansion cannot contain another expansion"
+        | _ -> ()
+
+        let rec from index =
+            match (try Some(this.WithElement index within check) with NoElements -> None) with
+            | None -> []
+            | Some(value, found) ->
+                match found.Mentioned |> Seq.distinctBy (fun (_, pack, _) -> pack) |> Seq.toList with
+                | [] -> fail pos "this expansion mentions no pack"
+                | [ _, _, types ] ->
+                    let pack = (match types[index] with ExpansionOf(_, pack) -> Some pack | _ -> None)
+                    (value, pack) :: (if index + 1 < types.Length then from (index + 1) else [])
+                | (first, _, _) :: (second, _, _) :: _ -> fail pos $"`{first}` and `{second}` can have different numbers of elements"
+
+        from 0
+
+    /// The meaning of the name of a pack, which is one element in an expansion.
+    member private _.ElementNamed pos name (types: Type list) : Type =
+        let pack = (match List.tryLast types with Some(ExpansionOf(_, pack)) -> Some pack | _ -> None)
+
+        match expansion with
+        | None ->
+            fail pos $"`{name}` is a pack, so it is not a type. Use it in an expansion, such as `(...{name})`"
+        | Some { IsRequirement = true } -> elementOf types.Head
+        | Some current ->
+            current.Mentioned.Add((name, pack, types))
+            if types.IsEmpty then raise NoElements
+            // Packs with different numbers of elements are reported afterwards.
+            types[min current.Index (types.Length - 1)] |> elementOf
+
+    /// Puts the type arguments for a pack together. `hasArgs` tells whether the program writes `<...>`.
+    member private _.GroupArguments pos name hasArgs (args: Type list) : Type list =
+        let parameters =
+            match typeNames.ContainsKey name, types.TryGetValue name, aliases.TryGetValue name with
+            | false, (true, (StructDeclaration(id, _, _) | EnumDeclaration(id, _, _))), _ -> id.Args
+            | false, _, (true, (_, declared, _)) -> declared
+            | _ -> []
+
+        match List.tryLast parameters with
+        | Some(PackOf _) ->
+            let count = parameters.Length - 1
+
+            if not hasArgs then
+                let example = List.replicate count "i32" |> String.concat ", "
+                fail pos $"`{name}` needs type arguments. With an empty pack, it is `{name}<{example}>`"
+
+            if args.Length < count || hasExpansion (List.truncate count args) then
+                if hasExpansion args then fail pos $"an expansion can only be in the place of the pack of `{name}`"
+                fail pos ($"`{name}` needs at least " + quantity count "type argument" + $", but this has {args.Length}")
+
+            List.take count args @ [ PackOf(List.skip count args) ]
+        | _ ->
+            if hasExpansion args then fail pos $"`{name}` has no pack, so an expansion cannot give its type arguments"
+            args
 
     member private this.NamedType pos name (args: Type list) =
         this.UseType pos name
 
         let declared, count =
             match typeNames.TryFind name, numberType name, name with
+            | Some(PackOf types), _, _ -> Some(this.ElementNamed pos name types), 0
             | Some t, _, _ -> Some t, 0
             | _, Some t, _ -> Some t, 0
             | _, _, "bool" -> Some BoolType, 0
@@ -1301,7 +1490,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         if isOwned t then fail pos $"{holder} cannot hold an owned value, but {typeName t} is owned"
 
     /// Generic code can copy its values.
-    member private _.RefuseOwnedArgument pos what t =
+    member private this.RefuseOwnedArgument pos what t =
+        (match t with PackOf types -> List.iter (this.RefuseOwnedArgument pos what) types | _ -> ())
         if isOwned t then fail pos $"`{what}` needs a type that can be copied, but {typeName t} is owned"
 
     /// Whether an interface has a function that takes `self`, and not a pointer to it.
@@ -1311,7 +1501,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     member private _.UseType pos name =
         match typeNames.TryFind name with
-        | Some(Parameter(id, _)) -> useLocal pos id
+        | Some(Parameter(id, _) | PackOf [ ExpansionOf(Parameter(id, _), _) ]) -> useLocal pos id
         | Some _ -> ()
         | None -> symbols.Global name |> Option.iter (symbols.Use pos)
 
@@ -1372,10 +1562,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             |> List.map (fun p ->
                 if outer.ContainsKey p.Name.Text then fail p.Name.Pos $"there are two type parameters `{p.Name.Text}`"
                 Parameter(newId (), p.Name.Text))
+            |> this.LinkPacks outer parameters
 
         for p, t in List.zip parameters declared do
             let symbol = symbol TypeParameterSymbol p.Name
-            localSymbols[idOf t] <- symbol
+            localSymbols[idOf (oneOf t)] <- symbol
             symbols.Use p.Name.Pos symbol
 
         let names = List.fold2 (fun names (p: TypeParam) t -> Map.add p.Name.Text t names) outer parameters declared
@@ -1393,17 +1584,143 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     maybeOwned.Add(idOf t) |> ignore
                     requires
 
+            let isPack = t.IsPackOf
+            let t = oneOf t
+
             let resolve () =
                 unfinishedRequirements.Add(idOf t) |> ignore
 
                 try
-                    withTypeNames names self (fun () -> List.map this.ResolveBound requires)
+                    withTypeNames names self (fun () ->
+                        // The name of another pack stands for the element at the same position.
+                        if isPack then expansion <- Some { Index = 0; Within = None; Mentioned = ResizeArray(); IsRequirement = true }
+                        List.map this.ResolveBound requires)
                 finally
                     unfinishedRequirements.Remove(idOf t) |> ignore
 
             requirements.Add(idOf t, lazy (resolve ()))
 
         declared, names
+
+    /// Makes packs of the type parameters that are declared with `...`. Packs belong together if the requirement of one mentions
+    /// the other.
+    member private _.LinkPacks (outer: Map<string, Type>) (parameters: TypeParam list) (declared: Type list) : Type list =
+        if parameters |> List.forall (fun p -> not p.IsPack) then
+            declared
+        else
+
+        /// The names in a type, except for the ones in an expansion, which stand for whole packs.
+        let rec namesIn (t: TypeExpr) =
+            let inPart (part: PathPart) = part.Args |> List.collect inArgument
+
+            match t.Kind with
+            | PathType(first :: rest) -> first.Part :: List.collect inPart (first :: rest)
+            | SelfType parts -> List.collect inPart parts
+            | PointerType t | ConstType t | DynType t | OptionType t | SliceType t | ArrayType(_, t) -> namesIn t
+            | TupleType types | JoinType types -> List.collect namesIn types
+            | FunctionType(_, parameters, result) -> List.collect namesIn (parameters @ Option.toList result)
+            | PathType [] | ExpansionType _ -> []
+
+        and inArgument (arg: TypeArg) = (match arg.Member with Some part -> List.collect inArgument part.Args | None -> []) @ namesIn arg.Type
+
+        /// The pack that decides the number of elements, by the name of each pack.
+        let mutable deciding =
+            [ for KeyValue(name, t) in outer do
+                  match t with
+                  | PackOf [ ExpansionOf(_, pack) ] -> name, pack
+                  | _ -> ()
+              for p, t in List.zip parameters declared do
+                  if p.IsPack then p.Name.Text, idOf t ]
+            |> Map.ofList
+
+        for p in parameters do
+            if p.IsPack then
+                for name in List.collect namesIn p.Requires do
+                    match deciding[p.Name.Text], deciding.TryFind name.Text with
+                    | a, Some b when a <> b ->
+                        match packs.ContainsKey a, packs.ContainsKey b with
+                        | true, true ->
+                            let first = deciding |> Map.findKey (fun other pack -> pack = a && outer.ContainsKey other)
+                            fail name.Pos $"`{first}` and `{name.Text}` can have different numbers of elements"
+                        | isOuter, isOtherOuter ->
+                            let kept, replaced = if isOuter || not isOtherOuter && a < b then a, b else b, a
+                            deciding <- deciding |> Map.map (fun _ pack -> if pack = replaced then kept else pack)
+                    | _ -> ()
+
+        List.zip parameters declared
+        |> List.map (fun (p, t) ->
+            if p.IsPack then
+                let pack = deciding[p.Name.Text]
+                if not (packs.ContainsKey pack) then packs.Add(pack, ResizeArray())
+                packs[pack].Add t
+                packWith (idOf t) p.Name.Text pack
+            else
+                t)
+
+    /// Only functions and `implement` blocks can have any packs.
+    member private _.CheckPacks isType what (parameters: TypeParam list) =
+        for i, p in List.indexed parameters do
+            if p.IsPack && not isType then fail p.Name.Pos $"{what} cannot have a pack"
+            if p.IsPack && i <> parameters.Length - 1 then
+                fail p.Name.Pos $"{what} can have only one pack, as its last type parameter, because its type arguments are written in a single list"
+
+    /// New type parameters for the elements of packs that belong together. There are as many as in `like`, which can end with
+    /// an expansion. `known` is the meaning of the others that their requirements mention. The result includes it.
+    member private this.NewElements (known: Map<int, Type>) (members: Type list) (like: Type list) : Map<int, Type> * Type list =
+        let copies =
+            members |> List.map (fun p ->
+                match p with
+                | Parameter(id, name) -> p, id, like |> List.map (fun t -> Parameter(newId (), name), t)
+                | _ -> failwith "this is not a type parameter")
+
+        let all =
+            copies
+            |> List.fold (fun all (_, id, elements) ->
+                let types = elements |> List.map (fun (p, t) -> match t with ExpansionOf(_, pack) -> ExpansionOf(p, pack) | _ -> p)
+                Map.add (wholePack id) (PackOf types) all) known
+
+        for p, _, elements in copies do
+            elements |> List.iteri (fun i (copy, _) ->
+                packElements.Add(idOf copy) |> ignore
+                requirements.Add(idOf copy, lazy (this.StatedFor p |> List.map (substituteBound (argumentsAt i all)))))
+
+        all, copies |> List.collect (fun (_, _, elements) -> List.map fst elements)
+
+    /// The elements of a pack that belongs together with this one, if they are known.
+    member private _.LinkedElements (known: Map<int, Type>) pack : Type list option =
+        packs[pack] |> Seq.tryPick (fun p -> match known.TryFind(wholePack (idOf p)) with Some(PackOf types) -> Some types | _ -> None)
+
+    /// New type parameters with the same requirements. `known` is the meaning of others, and the result includes it.
+    member private this.CopiesOf (parameters: Type list) (known: Map<int, Type>) : Map<int, Type> * Type list =
+        let all = ref known
+        let made = ResizeArray<Type>()
+        let newPacks = Dictionary<int, int>()
+
+        for p in parameters do
+            match p with
+            | PackOf [ ExpansionOf(own, pack) ] ->
+                match this.LinkedElements known pack with
+                | Some like ->
+                    let result, elements = this.NewElements known [ own ] like
+                    all.Value <- all.Value.Add(idOf p, result[idOf p])
+                    made.AddRange elements
+                | None ->
+                    let copy = this.CopyOf own (fun () -> argumentsAt 0 all.Value)
+
+                    if not (newPacks.ContainsKey pack) then
+                        newPacks.Add(pack, idOf copy)
+                        packs.Add(idOf copy, ResizeArray())
+
+                    packs[newPacks[pack]].Add copy
+                    let whole = packWith (idOf copy) (typeName own) newPacks[pack]
+                    all.Value <- all.Value.Add(idOf p, whole)
+                    made.Add whole
+            | _ ->
+                let copy = this.CopyOf p (fun () -> all.Value)
+                all.Value <- all.Value.Add(idOf p, copy)
+                made.Add copy
+
+        all.Value, List.ofSeq made
 
     /// The type parameters of a type whose arguments are not written, as in `Pair { first: 1, second: 2 }`.
     member private _.OpenParameters t =
@@ -1560,18 +1877,21 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if typeNames.ContainsKey name || types.ContainsKey name || aliases.ContainsKey name then this.UseType e.Pos name
 
             match types.TryGetValue name with
-            | _ when typeNames.ContainsKey name -> Some typeNames[name]
+            | _ when typeNames.ContainsKey name ->
+                match typeNames[name] with
+                | PackOf types -> Some(this.ElementNamed e.Pos name types)
+                | t -> Some t
             // The type arguments are found from the context.
             | true, StructDeclaration(id, _, _) -> Some(NamedStruct id)
             | true, EnumDeclaration(id, _, _) -> Some(NamedEnum id)
             | _ when aliases.ContainsKey name || (numberType name).IsSome || List.contains name [ "bool"; "char"; "string" ] ->
-                Some(this.NamedType e.Pos name [])
+                Some(this.NamedType e.Pos name (this.GroupArguments e.Pos name false []))
             | _ -> None
         | TypeArgs({ Kind = Name name }, args) when types.ContainsKey name || aliases.ContainsKey name ->
-            Some(this.Resolve { Kind = PathType [ { Part = { Text = name; Pos = e.Pos }; Args = args } ]; Pos = e.Pos })
+            Some(this.Resolve { Kind = PathType [ { Part = { Text = name; Pos = e.Pos }; Args = args; HasArgs = true } ]; Pos = e.Pos })
         | SelfTypeValue -> selfType
-        | Access(owner, name) -> this.MemberTypeNamed scope owner { Part = name; Args = [] }
-        | TypeArgs({ Kind = Access(owner, name) }, args) -> this.MemberTypeNamed scope owner { Part = name; Args = args }
+        | Access(owner, name) -> this.MemberTypeNamed scope owner { Part = name; Args = []; HasArgs = false }
+        | TypeArgs({ Kind = Access(owner, name) }, args) -> this.MemberTypeNamed scope owner { Part = name; Args = args; HasArgs = true }
         | _ -> None
 
     /// `T.Item` or `T.Of<i32>` in an expression, if `T` is a type and has this member type.
@@ -1710,6 +2030,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             { Interface = id; Members = stated |> List.map snd |> List.sortBy fst }
         | FunctionType(None, parameters, result) ->
+            this.RefuseExpansions parameters
             let result = result |> Option.map this.ResolveVariable |> Option.defaultValue UnitType
             functionBound (List.map this.ResolveVariable parameters) result
         | PathType [ { Part = name } ] when types.ContainsKey name.Text || aliases.ContainsKey name.Text || (numberType name.Text).IsSome ->
@@ -1796,8 +2117,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let rec find t =
             match t with
             | MemberOf _ when this.Mentions ids t -> Some t
-            | TupleOf types | JoinOf types -> List.tryPick find types
-            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> find t
+            | TupleOf types | JoinOf types | PackOf types -> List.tryPick find types
+            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t | ExpansionOf(t, _) -> find t
             | NamedStruct id | NamedEnum id -> List.tryPick find id.Args
             | DynOf(bound, _) -> List.tryPick find (typesIn bound)
             | CFunction(parameters, result) -> List.tryPick find (parameters @ [ result ])
@@ -1839,6 +2160,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             try
                 // This happens only once, even if the type has a mistake.
                 if not (memberParameters.ContainsKey t) then
+                    this.CheckPacks false "a member type" stated.TypeParams
                     memberParameters[t] <- withTypeNames names (Some target) (fun () -> this.DeclareTypeParams names stated.TypeParams)
 
                 let parameters, names = memberParameters[t]
@@ -1901,13 +2223,39 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match standIns.TryGetValue(idOf p) with
         | true, standIn -> standIn
         | _ ->
-            let standIn =
-                this.CopyOf p (fun () ->
-                    let _, parameters, _ = this.Target block
-                    parameters |> List.map (fun p -> idOf p, this.StandIn block p) |> Map.ofList)
+            let all () =
+                let _, parameters, _ = this.Target block
+                parameters |> List.map (fun p -> idOf p, this.StandIn block p) |> Map.ofList |> argumentsAt 0
 
-            standIns[idOf p] <- standIn
-            standIn
+            match p with
+            | PackOf [ ExpansionOf(_, pack) ] ->
+                // All packs that belong together need their stand-ins at once.
+                let copies = packs[pack] |> Seq.map (fun own -> own, this.CopyOf own all) |> Seq.toList
+                let newPack = idOf (snd copies.Head)
+                packs.Add(newPack, ResizeArray(List.map snd copies))
+                for own, copy in copies do standIns[wholePack (idOf own)] <- packWith (idOf copy) (typeName own) newPack
+                standIns[idOf p]
+            | _ ->
+                let standIn = this.CopyOf p all
+                standIns[idOf p] <- standIn
+                standIn
+
+    /// Stand-ins for the type parameters of a block that are not decided yet. A pack has as many elements as the known packs that
+    /// belong together with it. The first result gives the meaning of all type parameters.
+    member private this.StandInsFor (block: ImplementBlock) (args: Map<int, Type>) (missing: Type list) : Map<int, Type> * Type list =
+        let linked, others =
+            missing |> List.partition (fun p -> match p with PackOf [ ExpansionOf(_, pack) ] -> (this.LinkedElements args pack).IsSome | _ -> false)
+
+        let standIns = others |> List.map (this.StandIn block)
+        let all = List.fold2 (fun all p t -> Map.add (idOf p) t all) args others standIns
+
+        ((all, standIns), linked)
+        ||> List.fold (fun (all, unknown) p ->
+            match p with
+            | PackOf [ ExpansionOf(own, pack) ] ->
+                let all, elements = this.NewElements all [ own ] (this.LinkedElements args pack).Value
+                all, unknown @ elements
+            | _ -> all, unknown)
 
     /// Every way in which a type implements an interface, with any type arguments of the interface.
     member private this.Matches (interfaceId: int) (t: Type) : Match list =
@@ -1939,7 +2287,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | StringType -> is (isAny forParts)
             | PointerTo _ | CFunction _ -> is (isAny [ "Equal"; "Hash" ])
             | UnitType -> is (isAny forParts)
-            | TupleOf types -> is (isAny forParts && List.forall (withoutConst >> implementsIt) types)
+            | TupleOf types -> is (isAny forParts && List.forall (elementOf >> withoutConst >> implementsIt) types)
             | ArrayOf(element, _) when isAny [ "Iterable"; "IterableRef"; "IterableConstRef" ] ->
                 match element with
                 | Const _ when isNamed "IterableRef" -> []
@@ -2005,10 +2353,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       | Some args ->
                           let _, parameters, _ = this.Target implementation.Block
                           let isOpen p = not (args.ContainsKey(idOf p))
-                          let all = parameters |> List.filter isOpen |> List.fold (fun all p -> Map.add (idOf p) (this.StandIn implementation.Block p) all) args
+                          let all, standIns = this.StandInsFor implementation.Block args (List.filter isOpen parameters)
 
                           { Args = (this.BoundOf implementation).Interface.Args |> List.map (substitute all)
-                            Open = parameters |> List.filter isOpen |> List.map (fun p -> all[idOf p])
+                            Open = standIns
                             Member = this.DeclaredMember implementation all
                             Reason = Declared(implementation, args) }
                       | None -> () ]
@@ -2042,22 +2390,21 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let _, parameters, _ = this.Target implementation.Block
         let known, missing = parameters |> List.partition (fun p -> args.ContainsKey(idOf p))
         // The types in `args` and `wanted` can contain the type parameters of the block themselves.
-        let unknown = missing |> List.map (this.StandIn implementation.Block)
+        let inUse, unknown = this.StandInsFor implementation.Block args missing
         // What the stand-ins require mentions the other stand-ins.
         let outer = known |> List.map (fun p -> idOf (this.StandIn implementation.Block p), args[idOf p]) |> Map.ofList
         let solver = solverFor outer unknown
-        let inUse = List.fold2 (fun all p t -> Map.add (idOf p) t all) args missing unknown
         let pattern = (this.BoundOf implementation).Interface.Args |> List.map (substitute inUse)
         // The requirements can decide what neither the type nor the interface mentions.
         solver.Learn(List.map2 (fun p t -> Same(p, t)) pattern wanted.Args)
 
         if pattern |> List.map solver.Now <> wanted.Args then None
         else
-            let found = solver.Found
-
             let all =
-                List.zip missing unknown
-                |> List.fold (fun all (p, t) -> match found.TryFind(idOf t) with Some t -> Map.add (idOf p) t all | None -> all) args
+                missing
+                |> List.fold (fun all p ->
+                    let t = solver.Now inUse[idOf p]
+                    if solver.IsOpen t then all else Map.add (idOf p) t all) args
 
             this.Search (implementation.Block, Some wanted, List.ofSeq all.Values) (fun () ->
                 if this.MeetsRequirements solver then Some all else None)
@@ -2265,6 +2612,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Parameter _ | MemberOf _ -> MayNeedFree
         | ArrayOf(element, _) -> this.FreeingOfContents [ element ]
         | TupleOf types | JoinOf types -> this.FreeingOfContents types
+        // The number of elements is not known, and one element would be freed itself, and not as a part of a tuple.
+        | ExpansionOf(t, _) -> if this.FreeingOf t = IsIgnored then IsIgnored else MayNeedFree
         | NamedEnum id when id.Id = optionId || id.Id = resultId -> this.FreeingOfContents id.Args
         | t when isOwned t || this.IsFreedForOthers t -> MayNeedFree
         | _ -> IsIgnored
@@ -2442,8 +2791,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match t with
             | MemberOf(Parameter(id, _), interfaceId, _, args) when id = self -> List.exists mentionsSelf (interfaceId.Args @ args)
             | Parameter(id, _) -> id = self
-            | TupleOf types | JoinOf types -> List.exists mentionsSelf types
-            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> mentionsSelf t
+            | TupleOf types | JoinOf types | PackOf types -> List.exists mentionsSelf types
+            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t | ExpansionOf(t, _) -> mentionsSelf t
             | MemberOf(t, interfaceId, _, args) -> mentionsSelf t || List.exists mentionsSelf (interfaceId.Args @ args)
             | NamedStruct id | NamedEnum id -> List.exists mentionsSelf id.Args
             | DynOf(bound, _) -> boundMentionsSelf bound
@@ -2496,7 +2845,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       if b.Interface.Id = i.Id.Id then
                           for info in this.InterfaceFunctions i name do
                               if this.IsDynamic info false then
-                                  { Info = info; Given = []; Bound = bind b.Interface.Args; Open = [] } ]
+                                  { Info = info; Given = []; Bound = bind b.Interface.Args; Open = []; Empty = [] } ]
             | _ -> []
 
         let found =
@@ -2514,7 +2863,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                   for info in this.InterfaceFunctions i name do
                       if not (throughDyn |> List.exists (fun c -> c.Info.Id = info.Id)) then
-                          { Info = info; Given = []; Bound = known |> List.fold (fun all (id, t) -> Map.add id t all) (bind m.Args); Open = m.Open } ]
+                          { Info = info; Given = []; Bound = known |> List.fold (fun all (id, t) -> Map.add id t all) (bind m.Args); Open = m.Open; Empty = [] } ]
 
         throughDyn @ found
 
@@ -2742,6 +3091,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                               |> List.filter (fun d ->
                                   d.OwnTypeParameters = info.OwnTypeParameters
                                   && d.IsMethod = info.IsMethod
+                                  && d.TakesPack = info.TakesPack
+                                  && List.forall2 (fun (a: Type) (b: Type) -> a.IsPackOf = b.IsPackOf) (ownOf d) (ownOf info)
                                   && snd (expected d) = List.map snd info.Parameters)
 
                           match matching, declared with
@@ -2759,13 +3110,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                               // The implementation cannot require more than the interface says.
                               // The copies require what the interface says, for the type arguments of this implementation.
-                              let known = ref args
-                              for p in ownOf d do
-                                  known.Value <- known.Value.Add(idOf p, this.CopyOf p (fun () -> known.Value))
+                              let known, _ = this.CopiesOf (ownOf d) args
+                              let copies = List.zip (ownOf info) (ownOf d) |> List.map (fun (own, p) -> idOf own, known[idOf p]) |> Map.ofList |> argumentsAt 0
 
-                              let copies = List.zip (ownOf info) (ownOf d) |> List.map (fun (own, p) -> idOf own, known.Value[idOf p]) |> Map.ofList
-
-                              for own in ownOf info do
+                              for own in ownOf info |> List.map oneOf do
                                   for bound in this.RequiredOf own do
                                       if not (this.Meets (substituteBound copies bound) copies[idOf own]) then
                                           fail f.Name.Pos $"`{typeName own}` requires `{boundName bound}` here, but not in `{i.Name.Text}`"
@@ -2859,13 +3207,19 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 fail pos $"{place}`{typeName p}` appears only in the member type `{typeName inner}`, so a use could not tell what it is"
             | None -> ()
 
-            let isGiven = target :: bound.Interface.Args |> List.exists (this.Mentions(set [ idOf p ]))
+            let isGiven =
+                // A tuple does not decide a pack.
+                if p.IsPackOf then target :: bound.Interface.Args |> List.exists (isVisible (idOf p))
+                else target :: bound.Interface.Args |> List.exists (this.Mentions(set [ idOf p ]))
 
             if hidden.IsSome || not isGiven then
                 let solver = solverFor Map.empty parameters
                 solver.Learn [ for t in target :: bound.Interface.Args -> Expected(t, t) ]
 
-                if solver.Missing.Contains(idOf p) then
+                if not (solver.Found.ContainsKey(idOf p)) then
+                    if p.IsPackOf then
+                        fail pos $"nothing decides the pack `{typeName (oneOf p)}` in {typeName target}. A tuple does not, because its one element could be a tuple as well. Use a struct with the pack"
+
                     match hidden with
                     | Some inner -> fail pos $"`{typeName p}` appears only in the member type `{typeName inner}`, so a use could not tell what it is"
                     | None -> ()
@@ -3012,7 +3366,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match a, b with
             | a, b when a = b -> None
             | (PointerTo(a, _), PointerTo(b, _)) | (SliceOf(a, _), SliceOf(b, _)) | (ArrayOf(a, _), ArrayOf(b, _)) | (Const a, Const b) -> difference a b
-            | (TupleOf a, TupleOf b) -> inside a b
+            | (TupleOf a, TupleOf b) | (PackOf a, PackOf b) -> inside a b
+            | (ExpansionOf(a, _), ExpansionOf(b, _)) -> difference a b
             | (NamedStruct a, NamedStruct b) | (NamedEnum a, NamedEnum b) when a.Id = b.Id -> inside a.Args b.Args
             | (MemberOf _, _) | (_, MemberOf _) -> Some(a, b)
             | _ -> None
@@ -3046,7 +3401,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if typeUse.Owner.IsSome || typeUse.Name <> "Option" && typeUse.Name <> "Result" && types.ContainsKey typeUse.Name then
                 this.RefuseOwnedArgument typeUse.Pos typeUse.Name t
 
-            if not typeUse.IsGuaranteed && (unknown.IsEmpty || not (this.Mentions unknown t)) then
+            /// What the type parameter means, or each element if it is a pack.
+            let uses =
+                match p, t with
+                | PackOf [ ExpansionOf(p, _) ], PackOf types -> types |> List.mapi (fun i t -> p, elementOf t, argumentsAt i meaning)
+                | _ -> [ p, t, meaning ]
+
+            for p, t, meaning in uses do
+              if not typeUse.IsGuaranteed && (unknown.IsEmpty || not (this.Mentions unknown t)) then
                 for bound in this.StatedFor p do
                     let bound = substituteBound meaning bound
                     let isKnown = unknown.IsEmpty || not (typesIn bound |> List.exists (this.Mentions unknown))
@@ -3169,7 +3531,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             |> List.distinct
             |> List.collect (fun f ->
                 this.InterfaceFunctions interfaces[name] f
-                |> List.map (fun info -> { Info = info; Given = []; Bound = Map.empty; Open = [] })
+                |> List.map (fun info -> { Info = info; Given = []; Bound = Map.empty; Open = []; Empty = [] })
                 |> this.OfferFunctions expected)
         | _ -> []
 
@@ -3189,7 +3551,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             |> Seq.toList
             |> List.collect (fun name ->
                 (this.FunctionsIn scope name).Value
-                |> List.map (fun info -> { Info = info; Given = []; Bound = Map.empty; Open = [] })
+                |> List.map (fun info -> { Info = info; Given = []; Bound = Map.empty; Open = []; Empty = [] })
                 |> this.OfferFunctions expected)
 
         variables scope @ functions
@@ -3259,6 +3621,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                 let t =
                     match List.tryItem i parameters, List.tryLast parameters with
+                    | _ when c.Info.TakesPack && i >= parameters.Length - 1 ->
+                        let elements = this.ElementsIn c (packOf c.Info)
+                        let own = i - (parameters.Length - 1)
+                        List.tryItem own elements |> Option.orElse (List.tryLast elements |> Option.filter _.IsExpansionOf) |> Option.map elementOf
                     | Some(SliceOf(t, _)), _ when c.Info.IsVariadic && i = parameters.Length - 1 -> Some t
                     | None, Some(SliceOf(t, _)) when c.Info.IsVariadic -> Some t
                     | t, _ -> t
@@ -3366,6 +3732,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             fail e.Pos "`Self` is a type, not a value"
         | Variant name -> this.ShortVariant scope expected e.Pos name None
         | Match(value, arms) -> this.Match scope expected e.Pos value arms
+        | Tuple parts when parts |> List.exists _.Kind.IsExpansion -> this.TupleWithExpansion scope expected e.Pos parts
+        | Expansion _ when packArguments.Contains e -> this.Spread scope e (fun scope repeated -> this.Infer scope expected repeated)
+        | Expansion _ ->
+            fail e.Pos "an expansion is only allowed as the last element of a tuple, or as the last argument of a call in the place of a value pack"
         | Tuple parts ->
             let parts =
                 match expected with
@@ -3383,6 +3753,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let value = this.Infer scope None value |> throughPointer
 
             match value.Type with
+            | TupleOf parts when hasExpansion parts && index >= parts.Length - 1 ->
+                fail e.Pos $"only the elements before the expansion have a position in {typeName value.Type}. Take it apart with a declaration, as in `let (...values) = row`"
             | TupleOf parts when index < parts.Length -> placeOf (Part(value, index)) parts[index] e.Pos
             | NeverType -> value
             | t -> fail e.Pos $"{typeName t} has no element {index}"
@@ -3453,6 +3825,106 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             this.Closure scope types result id e captures parameters body
         | Elided -> fail e.Pos "`...` is only allowed in documentation"
+
+    /// An expression that an expansion repeats, for each element that is known here, and a `Spread` for the others.
+    member private this.RepeatValue (scope: Scope) pos (repeated: Expr) (check: Scope -> TypedExpr) : TypedExpr list =
+        let isFirst = ref true
+
+        let values =
+            try
+                this.Repeat pos scope.Closure (fun () ->
+                    // What was found for another element is not true for this one.
+                    let inside = if isFirst.Value then scope else { scope with Loops = scope.Loops }
+                    isFirst.Value <- false
+                    let value = check inside
+
+                    match value.Type, expansion with
+                    | TupleOf types, Some current when current.Mentioned.Count = 0 && hasExpansion types ->
+                        match this.PathOf repeated with
+                        | Some path ->
+                            let name = path.Substring(path.LastIndexOf '.' + 1)
+                            let name = if System.Char.IsDigit name[0] then "values" else name
+                            fail pos $"this expansion mentions no pack. `{path}` is a tuple, so write `let (...{name}) = {path}` first"
+                        | None -> fail pos "this expansion mentions no pack. This is a tuple, so declare a pack with `let (...values) = ...` first"
+                    | _ -> value)
+            with NoElements -> []
+
+        values
+        |> List.map (fun (value, pack) ->
+            if isOwned value.Type then
+                fail pos $"a copy in an expansion cannot give an owned value, but {typeName value.Type} is owned. The values before it would be lost if a later copy fails"
+
+            match pack with
+            | Some pack -> typed (Spread(value, pack)) value.Type pos
+            | None -> value)
+
+    /// The text of an expression that is made only of names.
+    member private _.PathOf(e: Expr) : string option =
+        let rec path (e: Expr) =
+            match e.Kind with
+            | Name name -> Some name
+            | SelfValue -> Some "self"
+            | Access(owner, name) -> path owner |> Option.map (fun owner -> $"{owner}.{name.Text}")
+            | TupleAccess(owner, i) -> path owner |> Option.map (fun owner -> $"{owner}.{i}")
+            | _ -> None
+
+        path e
+
+    /// `...x` as an argument for a value pack.
+    member private this.Spread scope (e: Expr) (check: Scope -> Expr -> TypedExpr) : TypedExpr =
+        match e.Kind with
+        | Expansion repeated ->
+            match this.RepeatValue scope e.Pos repeated (fun scope -> check scope repeated) with
+            | [ value ] when value.Kind.IsSpread -> value
+            | _ -> fail e.Pos "an expansion in a default value can only make a tuple"
+        | _ -> failwith "this is not an expansion"
+
+    /// Asks something about an argument, where the name of a pack stands for one element.
+    member private this.AboutArgument scope (e: Expr) (ask: Expr -> bool) : bool =
+        match e.Kind with
+        | Expansion repeated -> (try this.WithElement 0 scope.Closure (fun () -> ask repeated) |> fst with NoElements -> false)
+        | _ -> ask e
+
+    /// A tuple whose last element is an expansion.
+    member private this.TupleWithExpansion scope expected pos (parts: Expr list) : TypedExpr =
+        for part in List.take (parts.Length - 1) parts do
+            if part.Kind.IsExpansion then fail part.Pos "an expansion must be the last element of its list"
+
+        let last = List.last parts
+
+        let types =
+            match expected with
+            | Some(TupleOf types) when hasExpansion types && types.Length = parts.Length -> types |> List.map (elementOf >> Some)
+            | _ -> parts |> List.map (fun _ -> None)
+
+        let check scope t part =
+            match t with
+            | Some t -> this.Expect scope t part
+            | None -> this.Infer scope None part
+
+        let values =
+            List.map2 (fun t (part: Expr) ->
+                match part.Kind with
+                | Expansion repeated -> this.RepeatValue scope part.Pos repeated (fun scope -> check scope t repeated)
+                | _ -> [ check scope t part ]) types parts
+            |> List.concat
+
+        let elements = values |> List.map (fun value -> match value.Kind with Spread(_, pack) -> ExpansionOf(value.Type, pack) | _ -> value.Type)
+
+        let elements =
+            match expected with
+            | Some(TupleOf types) when types.Length = elements.Length
+                                       && List.forall2 (fun t own -> withoutConst (elementOf t) = elementOf own && t.IsExpansionOf = own.IsExpansionOf) types elements -> types
+            | _ -> elements
+
+        this.TupleValue pos elements values
+
+    /// The tuple with these elements, which can also be `()` or a single value.
+    member private _.TupleValue pos (types: Type list) (values: TypedExpr list) : TypedExpr =
+        match tupleOf types, values with
+        | _, [] -> unitAt pos
+        | t, [ value ] when not value.Kind.IsSpread -> { value with Type = t }
+        | t, _ -> typed (Build(List.indexed values)) t pos
 
     /// Looks at an option or a result: the value itself, its error if it is a result, whether it has a value, and that value.
     member private this.WithValue scope value operator make =
@@ -3556,6 +4028,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// Checks an argument, or the starting value of a variable. Only there does an array literal with elements become a slice.
     member private this.ExpectStart scope target (e: Expr) : TypedExpr =
         match e.Kind, innermost target with
+        | Expansion _, _ when packArguments.Contains e && (this.Known scope e).IsNone ->
+            this.Spread scope e (fun scope repeated -> this.ExpectStart scope target repeated)
         | _ when (match this.Known scope e with Some value -> value.Type = withoutConst target | None -> false) ->
             (this.Known scope e).Value
         | Unary(UnaryOp.Const, operand), _ -> convert (this.Constant scope (Some target) true e.Pos operand) target
@@ -3583,6 +4057,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match e.Kind with
         | StructValue(owner, fields) -> this.StructValue scope true expected e.Pos owner fields
         | Unary(UnaryOp.AddressOf, operand) -> this.Address scope true expected e.Pos operand
+        | Expansion _ when packArguments.Contains e -> this.Spread scope e (fun scope repeated -> this.InferStart scope expected repeated)
         | _ -> this.Infer scope expected e
 
     /// `&operand`. An argument and a starting value can use temporary storage, if the operand has no address of its own.
@@ -3616,6 +4091,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     member private this.ArrayValue scope expected pos (values: Expr list) becomesSlice =
         let check = if becomesSlice then this.ExpectStart else this.Expect
+
+        match values |> List.tryFind _.Kind.IsExpansion with
+        | Some e -> fail e.Pos "an expansion cannot be in an array, because its elements can have different types. Make a tuple, as in `(...values)`"
+        | None -> ()
 
         match expected with
         | Some(ArrayOf(t, length)) ->
@@ -3715,6 +4194,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | t -> placeOf (Read v) t pos
 
         match scope.Variables.TryFind name, scope.Closure with
+        | Some v, _ when valuePacks.Contains v.Id ->
+            useLocal pos v.Id
+            Some(this.ElementOfPack scope pos name v)
+        // The declaration has a mistake, so nothing is known about the pack that it could be.
+        | Some v, _ when v.Type = NeverType && expansion.IsSome && errors.Count > 0 -> raise AlreadyReported
         | Some v, _ ->
             useLocal pos v.Id
             Some(read v)
@@ -3738,6 +4222,23 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     symbols.TryFind pos |> Option.iter (fun symbol -> localSymbols[v.Id] <- symbol)
                     closure.Captured.Add((name, v, value))
                     read v)
+
+    /// The element of a value pack in an expansion.
+    member private _.ElementOfPack (scope: Scope) pos name (v: Variable) : TypedExpr =
+        match v.Type, expansion with
+        | TupleOf [ ExpansionOf(t, pack) ], Some({ IsRequirement = false } as current) ->
+            let isWithin =
+                match scope.Closure, current.Within with
+                | Some a, Some b -> obj.ReferenceEquals(a, b)
+                | None, None -> true
+                | _ -> false
+
+            if not isWithin then
+                fail pos $"a closure cannot capture the pack `{name}`. Make a tuple of it before, as in `let all = (...{name})`, and take that apart inside"
+
+            current.Mentioned.Add((name, Some pack, [ ExpansionOf(t, pack) ]))
+            placeOf (PackElement(typed (Read v) v.Type pos, 0)) t pos
+        | _ -> fail pos $"`{name}` is a pack, so it is not a value. Use it in an expansion, such as `(...{name})`"
 
     member private this.ReadName pos name =
         if name = "_" then
@@ -4586,6 +5087,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     let test = typed (ShortCircuit(true, compare GreaterEqual low, isBelow)) BoolType pos
                     Some test, [], Coverage.Built(Coverage.Numbers(a, b), [])
                 | _ -> fail pos $"a range pattern needs integers or characters, but this is {typeName subject.Type}"
+            | TuplePattern _, TupleOf types when hasExpansion types ->
+                fail pos $"a pattern cannot match {typeName subject.Type}, because its number of elements is not known here. Take it apart with a declaration, as in `let (...values) = row`"
             | TuplePattern patterns, TupleOf types when patterns.Length = types.Length ->
                 List.zip types patterns
                 |> List.mapi (fun i (t, pattern) -> i, placeOf (Part(subject, i)) t pattern.Pos, pattern)
@@ -5046,6 +5549,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// Whether an expression names a function without calling it, or is a closure.
     member private this.IsFunctionValue scope (e: Expr) =
         match e.Kind with
+        | Expansion _ -> this.AboutArgument scope e (this.IsFunctionValue scope)
         | Closure _ -> true
         | TypeArgs(inner, _) -> (this.TypeNamed scope e).IsNone && this.IsFunctionValue scope inner
         | Name name -> not (hasVariable scope name) && not (globals.ContainsKey name) && (this.FunctionsIn scope name).IsSome
@@ -5058,6 +5562,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// Whether the type of an argument can only be found with the help of its parameter.
     member private this.NeedsContext scope (arg: Expr) =
         match arg.Kind with
+        | Expansion _ -> this.AboutArgument scope arg (this.NeedsContext scope)
         | Uninit | Array [] -> true
         | Call({ Kind = Name "default" }, []) -> true
         | _ ->
@@ -5084,6 +5589,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | None -> false
 
         match e.Kind with
+        | Expansion _ -> this.AboutArgument scope e (this.IsFlexible scope)
         | Tuple parts -> List.exists (this.IsFlexible scope) parts
         | Range(Some start, Some stop, _) -> isOpen start && isOpen stop
         | Array values -> List.forall isOpen values
@@ -5136,7 +5642,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | None -> Map.empty
 
         (this.FunctionsIn scope name).Value
-        |> List.map (fun info -> { Info = info; Given = []; Bound = outer; Open = [] })
+        |> List.map (fun info -> { Info = info; Given = []; Bound = outer; Open = []; Empty = [] })
         |> this.OnlyVisible pos (Modules.moduleOf name) name
 
     /// Leaves out the functions that are private to another module, unless there is nothing else to report.
@@ -5189,10 +5695,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// A function as a value. `expected` are the types of the parameters that the context needs, as far as they are known.
     member private this.FunctionValue scope (e: Expr) (expected: Type option list option) : TypedExpr =
-        let callee, stated =
+        let callee, isStated, stated =
             match e.Kind with
-            | TypeArgs(inner, args) -> inner, args |> List.map (this.TypeArgument scope)
-            | _ -> e, []
+            | TypeArgs(inner, args) -> inner, true, args |> List.map (this.TypeArgument scope)
+            | _ -> e, false, []
 
         let name, namePos, candidates =
             match callee.Kind with
@@ -5200,17 +5706,29 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | Access(owner, name) -> name.Text, name.Pos, this.QualifiedCandidates scope owner name
             | _ -> failwith "this is not a function"
 
+        let candidates =
+            match candidates |> List.filter (fun (c: Candidate) -> not c.Info.TakesPack) with
+            | [] when not candidates.IsEmpty ->
+                fail e.Pos $"`{name}` takes any number of arguments, so it is not a value. Write a closure that calls it, as in `x => {name}(x)`"
+            | others -> others
+
         /// The type arguments with which a function has the expected parameters.
         let fit (c: Candidate) =
             let c = this.Opened c
+            let c = if isStated then this.WithStated c stated else c
             let info = c.Info
             let parameters = info.Parameters |> List.map (snd >> substitute c.Bound)
-            let own = info.TypeParameters |> List.skip (info.TypeParameters.Length - info.OwnTypeParameters)
-            let given = if stated.Length = own.Length then List.map2 (fun p t -> idOf (substitute c.Bound p), t) own stated else []
+            let own: Type list = this.OwnOf info
+            let hasPack = own |> List.exists _.IsPackOf
+
+            let given =
+                if not isStated || not hasPack && stated.Length <> own.Length then []
+                else this.StatedPairs e.Pos name c stated |> List.map (fun (p, t) -> idOf p, t)
+
             let solver = Solver(facts, c.Bound, c.Open |> List.map idOf |> set, given)
 
             let isPossible =
-                (stated.IsEmpty || stated.Length = own.Length)
+                (not isStated || hasPack || stated.Length = own.Length)
                 && (match expected with
                     | Some types when types.Length <> parameters.Length -> false
                     | Some types ->
@@ -5627,10 +6145,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let callee, typeArgs =
             match callee.Kind with
             // `List<i32>.new()` has its type arguments before the dot, and `list.map<f32>(...)` after the name.
+            | TypeArgs(inner, []) -> inner, [ PackOf [] ]
             | TypeArgs(inner, args) -> inner, args |> List.map (fun arg -> this.TypeArgument scope arg)
             | _ -> callee, []
 
-        let candidate info = { Info = info; Given = []; Bound = Map.empty; Open = [] }
+        let candidate info = { Info = info; Given = []; Bound = Map.empty; Open = []; Empty = [] }
         if symbols.HasCursor then this.AtCursor scope expected callee
 
         match callee.Kind with
@@ -5677,7 +6196,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Tuple [ value ] -> this.CallValue scope pos (this.Infer scope None value) args
         | Name("size_of" | "align_of" as name) ->
             match typeArgs, args with
-            | [ t ], [] -> typed (if name = "size_of" then SizeOf t else AlignmentOf t) (IntegerType USize) pos
+            | [ t ], [] when not t.IsPackOf -> typed (if name = "size_of" then SizeOf t else AlignmentOf t) (IntegerType USize) pos
             | _ -> fail pos $"`{name}` takes one type argument and no other arguments, as in `{name}<i32>()`"
         | Name("replace" | "forget" as name) ->
             let candidates = this.FunctionsNamed $"core_{name}" |> List.map candidate
@@ -5744,7 +6263,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | None, Name i ->
             match this.InterfaceFunctions interfaces[i] name.Text with
             | [] -> fail name.Pos $"`{i}` has no function `{name.Text}`"
-            | infos -> infos |> List.map (fun info -> { Info = info; Given = []; Bound = Map.empty; Open = [] })
+            | infos -> infos |> List.map (fun info -> { Info = info; Given = []; Bound = Map.empty; Open = []; Empty = [] })
         | _ -> failwith "this is neither a type nor an interface"
 
     /// `T(x)`, which is allowed only if it works for every value of the type of `x`.
@@ -5904,6 +6423,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// Finds type parameters that are not written. First come the ones that are known, then the arguments with a type of
     /// their own, then the type that the context expects, and last the arguments that could have several types.
     member private this.Solve scope pos (outer: Map<int, Type>) (wanted: Type list) (known: (Type * Type) list) (pairs: (Type * Expr) list) result expected what =
+        this.SolveCall scope pos outer wanted known pairs result expected what (fun _ mistake example ->
+            fail pos $"{mistake}. Write the type arguments, as in `{what}<{example}>`")
+
+    /// The same for the call of a function. `reportUnknown` gets the message about a type parameter that nothing decides, and
+    /// the type arguments that the program could write.
+    member private this.SolveCall scope pos (outer: Map<int, Type>) (wanted: Type list) (known: (Type * Type) list) (pairs: (Type * Expr) list) result expected what
+                                  (reportUnknown: Type -> string -> string -> unit) =
         let ids = wanted |> List.map idOf |> Set.ofList
         let solver = Solver(facts, outer, ids, known |> List.map (fun (p, t) -> idOf p, t))
 
@@ -5964,10 +6490,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | Optional value, t -> optionOf (complete value t)
                     | _ -> t
 
-                let value: TypedExpr =
+                let check scope (arg: Expr) : TypedExpr =
                     match arg.Kind with
                     | Closure(captures, own, body) -> this.Closure scope types (ifKnown result) (complete result) arg captures own body
                     | _ -> this.FunctionValue scope arg (Some types)
+
+                let value = if arg.Kind.IsExpansion then this.Spread scope arg check else check scope arg
 
                 this.Remember scope arg value
                 this.SignatureOf value.Type
@@ -6053,16 +6581,38 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         /// The type arguments that the program could write, if `p` is the given type.
         let example p t =
             wanted
-            |> List.map (fun other -> args.TryFind(idOf other) |> Option.defaultValue (if other = p then t else i32Type) |> typeName)
+            |> List.collect (fun other ->
+                match args.TryFind(idOf other) with
+                | Some(PackOf types) -> types
+                | Some t -> [ t ]
+                | None -> [ (if other = p then t else i32Type) ])
+            |> List.map typeName
             |> String.concat ", "
+
+        /// Where a mistake with a type parameter is. An element of a pack belongs to one argument.
+        let placeOf p =
+            if not (packElements.Contains(idOf p)) then
+                pos
+            else
+                let isMentioned = containsType ((=) p)
+
+                pairs
+                |> List.tryFind (fun (pattern, _) -> isMentioned pattern)
+                |> Option.orElse (pairs |> List.tryFind (fun (pattern, _) ->
+                    match pattern with
+                    | Parameter(id, _) when packElements.Contains id -> this.StatedFor pattern |> List.collect typesIn |> List.exists isMentioned
+                    | _ -> false))
+                |> Option.map (fun (_, arg) -> arg.Pos)
+                |> Option.defaultValue pos
 
         for p in wanted do
             if not (args.ContainsKey(idOf p)) then
-                let mistake = $"the type `{typeName p}` of `{what}` is not known here"
+                let pos = placeOf p
+                let mistake = $"the type `{typeName (oneOf p)}` of `{what}` is not known here"
                 let patterns = Option.toList result @ List.map fst pairs
                 let types = [ for pattern, value in arguments -> pattern, value.Type ]
 
-                match this.HintForOwner pos p args patterns types with
+                match (if p.IsPackOf then None else this.HintForOwner pos p args patterns types) with
                 | Some(inner, owner) ->
                     let isOnly = wanted |> List.forall (fun other -> other = p || args.ContainsKey(idOf other))
 
@@ -6072,10 +6622,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         | _ -> ""
 
                     fail pos $"{mistake}, because `{typeName inner}` does not decide it. Write the type arguments{example}"
-                | None -> fail pos $"{mistake}. Write the type arguments, as in `{what}<{example p i32Type}>`"
+                | None when packElements.Contains(idOf p) -> fail pos mistake
+                | None -> reportUnknown p mistake (example p i32Type)
 
         match Seq.tryHead solver.Unmet with
-        | Some(_, bound, t) ->
+        | Some(id, bound, t) ->
+            let pos = placeOf (Parameter(id, wanted |> List.tryFind (fun p -> idOf p = id) |> Option.map typeName |> Option.defaultValue ""))
+
             let reason =
                 match t with
                 | DynOf(own, _) when own.Interface.Id = bound.Interface.Id ->
@@ -6093,13 +6646,107 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match c.Info.TypeParameters |> List.filter (fun p -> not (c.Bound.ContainsKey(idOf p))) with
         | [] -> c
         | own ->
-            let opened = ref Map.empty<int, Type>
-            for p in own do
-                opened.Value <- opened.Value.Add(idOf p, this.CopyOf p (fun () -> opened.Value))
+            let all, opened = this.CopiesOf own c.Bound
+            { c with Bound = all; Open = opened @ c.Open }
+
+    /// The elements that a candidate has for a pack, as far as they are known. `t` is the pack of the function.
+    member private _.ElementsIn (c: Candidate) (t: Type) : Type list =
+        match substitute c.Bound t with
+        | PackOf types -> types
+        | _ -> failwith "this is not a pack"
+
+    /// Gives a pack of a candidate as many elements as there are in `like`, if their number is not known yet.
+    member private this.WithElements (c: Candidate) (t: Type) (like: Type list) : Candidate =
+        let isOpen pack = c.Open |> List.exists (fun p -> match p with PackOf [ ExpansionOf(_, own) ] -> own = pack | _ -> false)
+
+        match this.ElementsIn c t with
+        | [ ExpansionOf(_, pack) ] when isOpen pack ->
+            let members = c.Open |> List.filter (fun p -> match p with PackOf [ ExpansionOf(_, own) ] -> own = pack | _ -> false)
+            let all, _ = this.NewElements Map.empty (List.map oneOf members) like
+
+            let opened =
+                c.Open
+                |> List.collect (fun p ->
+                    match p with
+                    | PackOf _ when List.contains p members -> (match all[idOf p] with PackOf types -> List.map elementOf types | _ -> [])
+                    | _ -> [ p ])
 
             { c with
-                Bound = Map.fold (fun all id t -> Map.add id t all) c.Bound opened.Value
-                Open = (own |> List.map (fun p -> opened.Value[idOf p])) @ c.Open }
+                Bound = c.Bound |> Map.map (fun _ t -> substitute all t)
+                Open = opened
+                Empty = if like.IsEmpty then List.map oneOf members @ c.Empty else c.Empty }
+        | _ -> c
+
+    /// The type parameters that the program can state in a call of a function.
+    member private _.OwnOf(info: FunctionInfo) : Type list = info.TypeParameters |> List.skip (info.TypeParameters.Length - info.OwnTypeParameters)
+
+    /// Why a call cannot state the type arguments of a function, or an empty text.
+    member private this.WhyNotStated(info: FunctionInfo) : string =
+        let own = this.OwnOf info
+
+        match own |> List.filter _.IsPackOf with
+        | [] -> ""
+        | [ pack ] when List.last own = pack -> ""
+        | [ pack ] -> $"because its pack `{typeName (oneOf pack)}` is not the last type parameter"
+        | _ -> "because it has several packs"
+
+    /// The type parameters of a candidate with the type arguments that a call states.
+    member private this.StatedPairs (pos: Pos) (name: string) (c: Candidate) (typeArgs: Type list) : (Type * Type) list =
+        let own = this.OwnOf c.Info
+
+        match this.WhyNotStated c.Info with
+        | "" -> ()
+        | reason -> fail pos $"the type arguments of `{name}` cannot be written, {reason}. They follow from the arguments"
+
+        match List.tryLast own with
+        | Some(PackOf _ as pack) ->
+            let count = own.Length - 1
+
+            if typeArgs.Length < count then
+                fail pos ($"`{name}` needs at least " + quantity count "type argument" + $", but this call has {typeArgs.Length}")
+
+            let elements = this.ElementsIn c pack |> List.map elementOf
+            let others, stated = List.splitAt count typeArgs
+
+            if elements.Length <> stated.Length then
+                let types, arguments = quantity stated.Length "type", quantity elements.Length "argument"
+                fail pos $"this call states {types} for the pack `{typeName (oneOf pack)}`, but it has {arguments} for it"
+
+            List.zip (List.take count own |> List.map (substitute c.Bound)) others @ List.zip elements stated
+        | _ ->
+            if typeArgs.Length <> own.Length then
+                fail pos $"""`{name}` needs {quantity own.Length "type argument"}, but this call has {typeArgs.Length}"""
+
+            List.zip (own |> List.map (substitute c.Bound)) typeArgs
+
+    /// The candidate with as many elements in its own pack as the program states types for it.
+    member private this.WithStated (c: Candidate) (typeArgs: Type list) : Candidate =
+        match List.tryLast (this.OwnOf c.Info) with
+        | Some(PackOf _ as pack) when this.WhyNotStated c.Info = "" && typeArgs.Length >= c.Info.OwnTypeParameters - 1 ->
+            this.WithElements c pack (List.skip (c.Info.OwnTypeParameters - 1) typeArgs |> List.map (fun _ -> UnitType))
+        | _ -> c
+
+    /// One type for each argument that belongs to a value pack. Only their number has a meaning.
+    member private this.LikeArguments (scope: Scope) (args: Expr list) : Type list =
+        args
+        |> List.collect (fun arg ->
+            match arg.Kind with
+            | Expansion repeated ->
+                let mentioned =
+                    namesIn repeated
+                    |> Seq.tryPick (fun name ->
+                        match findLocal scope name, typeNames.TryFind name with
+                        | Some v, _ when valuePacks.Contains v.Id -> (match v.Type with TupleOf types -> Some types | _ -> None)
+                        | None, Some(PackOf types) -> Some types
+                        | _ -> None)
+
+                match mentioned with
+                | Some types -> types |> List.map (fun t -> match t with ExpansionOf(_, pack) -> ExpansionOf(UnitType, pack) | _ -> UnitType)
+                | None ->
+                    // The check says what is wrong.
+                    this.InferStart scope None arg |> ignore
+                    fail arg.Pos "this expansion mentions no pack"
+            | _ -> [ UnitType ])
 
     /// Explains why nothing decides a type parameter that appears only in a member type, as in `S.Of<i32>`. The example is the
     /// only type that the code could write for it.
@@ -6145,8 +6792,23 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// Selects one of several functions with the same name.
     member private this.CallOverloaded scope expected pos name (candidates: Candidate list) (typeArgs: Type list) (args: Expr list) =
-        let candidates = candidates |> List.map this.Opened
+        // `f<>()` states an empty pack.
+        let isStated = not typeArgs.IsEmpty
+        let typeArgs = if typeArgs = [ PackOf [] ] then [] else typeArgs
+
+        let candidates =
+            candidates
+            |> List.map (fun c ->
+                let c = this.Opened c
+                if isStated && not c.Info.TakesPack then this.WithStated c typeArgs else c)
+
+        for i, arg in List.indexed args do
+            if arg.Kind.IsExpansion then
+                if i <> args.Length - 1 then fail arg.Pos "an expansion must be the last argument"
+                packArguments.Add arg |> ignore
+
         if symbols.HasCursor then this.CursorArgument scope candidates args
+        let hasExpansion = args |> List.exists _.Kind.IsExpansion
 
         /// The parameters that the written arguments belong to.
         let rest (c: Candidate) =
@@ -6156,19 +6818,35 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let forms (c: Candidate) =
             let parameters = rest c
 
-            [ if parameters.Length = args.Length then
-                  { Candidate = c; Wanted = parameters; Packed = None }
+            [ if c.Info.TakesPack then
+                  let count = args.Length - (parameters.Length - 1)
+
+                  if count > 0 || count = 0 && not hasExpansion then
+                      let pack = packOf c.Info
+                      let like = this.LikeArguments scope (List.skip (parameters.Length - 1) args)
+                      let c = this.WithElements c pack like
+                      let elements = this.ElementsIn c pack
+
+                      // The packs of a type have their elements already.
+                      if elements |> List.map (fun (t: Type) -> t.IsExpansionOf) = (like |> List.map (fun (t: Type) -> t.IsExpansionOf)) then
+                          let c = if isStated then this.WithStated c typeArgs else c
+                          let wanted = List.take (parameters.Length - 1) (rest c) @ List.map elementOf elements
+                          { Candidate = c; Wanted = wanted; Packed = None; InPack = Some count }
+              elif hasExpansion then
+                  ()
+              elif parameters.Length = args.Length then
+                  { Candidate = c; Wanted = parameters; Packed = None; InPack = None }
               elif args.Length > parameters.Length && variadicFunctions.Contains c.Info.Name then
                   let others = args |> List.skip parameters.Length |> List.map (fun arg -> this.InferArgument scope arg)
                   for arg in others do this.CheckForC arg.Pos arg.Type
-                  { Candidate = c; Wanted = parameters @ List.map _.Type others; Packed = None }
-              if c.Info.IsVariadic && args.Length >= parameters.Length - 1 then
+                  { Candidate = c; Wanted = parameters @ List.map _.Type others; Packed = None; InPack = None }
+              if c.Info.IsVariadic && not hasExpansion && args.Length >= parameters.Length - 1 then
                   let count = args.Length - parameters.Length + 1
 
                   match List.last parameters with
                   | SliceOf(t, _) ->
                       let wanted = List.take (parameters.Length - 1) parameters @ List.replicate count t
-                      { Candidate = c; Wanted = wanted; Packed = Some count }
+                      { Candidate = c; Wanted = wanted; Packed = Some count; InPack = None }
                   | _ -> () ]
 
         /// The type arguments of a call.
@@ -6179,24 +6857,44 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let wanted = c.Open
 
             if wanted.IsEmpty then
-                if not typeArgs.IsEmpty then fail pos $"`{name}` has no type parameters"
+                if isStated && (this.OwnOf info).IsEmpty then fail pos $"`{name}` has no type parameters"
+                if isStated then this.StatedPairs pos name c typeArgs |> ignore
                 c.Bound
             else
-                let own = info.TypeParameters |> List.skip (info.TypeParameters.Length - info.OwnTypeParameters)
-
-                if not typeArgs.IsEmpty && typeArgs.Length <> own.Length then
-                    fail pos $"""`{name}` needs {quantity own.Length "type argument"}, but this call has {typeArgs.Length}"""
-
-                let stated = if typeArgs.IsEmpty then [] else List.zip (own |> List.map (substitute c.Bound)) typeArgs
+                let stated = if isStated then this.StatedPairs pos name c typeArgs else []
                 // The return type can depend on the body, which is checked only if it helps.
                 let result = if expected.IsSome then info.Result |> Option.map (substitute c.Bound) else None
-                let found = this.Solve scope pos c.Bound wanted stated (List.zip form.Wanted args) result expected name
+
+                let reportUnknown p mistake example =
+                    let canState = this.WhyNotStated info = ""
+                    let deciding = c.Empty |> List.tryFind (fun pack -> this.StatedFor pack |> List.collect typesIn |> List.exists (containsType ((=) p)))
+
+                    match deciding with
+                    | Some pack ->
+                        let isInResult = info.Result |> Option.exists (substitute c.Bound >> containsType ((=) p))
+
+                        let ways =
+                            [ if canState then $"the type arguments, as in `{name}<{example}>`"
+                              if isInResult then "the type of the result" ]
+
+                        let help = if ways.IsEmpty then $". So `{name}` needs an argument for `{typeName pack}`" else ". Write " + String.concat ", or " ways
+                        fail pos $"{mistake}, because the pack `{typeName pack}` is empty, and only its elements would decide `{typeName p}`{help}"
+                    | None when canState -> fail pos $"{mistake}. Write the type arguments, as in `{name}<{example}>`"
+                    | None -> fail pos $"{mistake}, and it cannot be written, {this.WhyNotStated info}"
+
+                let found = this.SolveCall scope pos c.Bound wanted stated (List.zip form.Wanted args) result expected name reportUnknown
                 for p in wanted do
                     let t = found[idOf p]
 
                     if not (maybeOwned.Contains(idOf p)) then
                         if name = "free" && info.Name.Pos < 0 && isOwned t then
                             fail pos $"`free` would free the memory and lose the value, but {typeName t} is owned. `take` moves the value out, and frees the memory too"
+
+                        // An element of a pack belongs to one argument.
+                        let pos =
+                            List.zip form.Wanted args
+                            |> List.tryPick (fun (pattern, arg) -> if pattern = p && packElements.Contains(idOf p) then Some arg.Pos else None)
+                            |> Option.defaultValue pos
 
                         this.RefuseOwnedArgument pos name t
 
@@ -6206,9 +6904,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let info = form.Candidate.Info
 
             let values =
-                match form.Packed with
-                | None -> values
-                | Some count ->
+                match form.Packed, form.InPack with
+                | None, None -> values
+                | None, Some count ->
+                    let first, last = List.splitAt (values.Length - count) values
+
+                    match substitute typeArgs (packOf info) with
+                    | PackOf types -> first @ [ this.TupleValue pos types last ]
+                    | _ -> failwith "this is not a pack"
+                | Some count, _ ->
                     let first, last = List.splitAt (values.Length - count) values
 
                     match List.last info.Parameters |> snd |> substitute typeArgs with
@@ -6230,13 +6934,36 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             List.map2 (fun t arg -> this.ExpectStart scope (substitute typeArgs t) arg) form.Wanted args |> call form typeArgs
 
         match candidates |> List.map forms |> List.filter (fun forms -> not forms.IsEmpty) with
+        | [] when hasExpansion ->
+            let arg = List.last args
+            let least = candidates |> List.map (fun c -> (rest c).Length) |> List.min
+
+            if candidates |> List.exists _.Info.IsVariadic then
+                fail arg.Pos "an expansion cannot be passed to a `params` parameter, because its elements can have different types"
+            else
+                match candidates |> List.tryPick (fun c -> if c.Info.TakesPack then Some(this.ElementsIn c (packOf c.Info)) else None) with
+                | Some elements when args.Length >= least ->
+                    let types = elements |> List.map typeName |> String.concat ", "
+                    fail arg.Pos $"`{name}` takes ({types}) in the place of its value pack, and this expansion can have another number of elements"
+                | _ -> fail arg.Pos $"`{name}` has no value pack for this expansion"
         | [] ->
             let counts = candidates |> List.map (fun c -> (rest c).Length) |> List.distinct |> List.sort
+            let least = candidates |> List.map (fun c -> (rest c).Length - (if c.Info.IsVariadic || c.Info.TakesPack then 1 else 0)) |> List.min
+            let packTypes = candidates |> List.filter _.Info.TakesPack |> List.map (fun c -> this.ElementsIn c (packOf c.Info))
+
+            match packTypes with
+            | [ types ] when candidates.Length = 1 && args.Length >= least && Typed.hasExpansion types ->
+                let repeated = typeName (List.last types)
+                fail pos $"`{name}` takes the elements of `{repeated}` here, whose number is not known, so its last argument must be an expansion"
+            | _ -> ()
 
             let takes =
                 match counts with
+                | [ _ ] when candidates.Length = 1 && packTypes.Length = 1 && not (Typed.hasExpansion packTypes.Head) ->
+                    quantity (least + packTypes.Head.Length) "argument"
+                | _ when not packTypes.IsEmpty -> "at least " + quantity least "argument"
                 | _ when candidates |> List.exists (fun c -> variadicFunctions.Contains c.Info.Name) -> $"""at least {quantity (List.min counts) "argument"}"""
-                | _ when candidates |> List.exists _.Info.IsVariadic -> $"""at least {quantity (List.min counts - 1) "argument"}"""
+                | _ when candidates |> List.exists _.Info.IsVariadic -> "at least " + quantity least "argument"
                 | [ one ] -> quantity one "argument"
                 | _ -> $"""{counts |> List.map string |> String.concat " or "} arguments"""
 
@@ -6284,11 +7011,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | [] -> acceptAny true
                 | some -> some
 
-            // A fixed number of parameters is more specific than any number.
+            // A fixed number of parameters is more specific than any number. A pack can also accept less than the others.
             let applicable =
-                match applicable |> List.filter (fun (form, _) -> not form.Candidate.Info.IsVariadic) with
-                | [] -> applicable
-                | some -> some
+                if applicable |> List.exists (fun (form: Form, _) -> not form.Candidate.Info.IsVariadic && form.InPack.IsNone) then
+                    applicable |> List.filter (fun (form: Form, _) -> not form.Candidate.Info.IsVariadic)
+                else
+                    applicable
 
             let isMoreSpecific (a: Form, _) (b: Form, _) =
                 let types (form: Form) =
@@ -6313,7 +7041,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | ArrayOf(a, _), SliceOf(b, _) -> a = b
                     | t, u -> startsAs t u
 
-                List.forall2 fits (types a) (types b)
+                let fixedIn (form: Form) = (types form).Length - form.InPack.Value
+
+                match a.InPack, b.InPack with
+                | Some _, None -> false
+                | None, Some _ -> List.forall2 fits (types a) (types b) && Seq.isEmpty solver.Unmet
+                | Some _, Some _ -> fixedIn a >= fixedIn b && List.forall2 fits (types a) (types b)
+                | None, None -> List.forall2 fits (types a) (types b)
 
             let best =
                 match applicable |> List.filter (fun f -> applicable |> List.forall (isMoreSpecific f)) with
@@ -6418,7 +7152,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         | Some t -> this.ExpectStart scope t start
                         | None -> this.InferStart scope None start
 
-                    for v, value in this.Local isVar binding start do
+                    for v, value in this.LocalWithPack isVar binding start do
                         let v =
                             match t, binding with
                             | Some(Const _ as t), NameBinding _ -> { v with Type = t }
@@ -6446,7 +7180,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | Local(_, binding, _, _) ->
                     let rec names binding =
                         match binding with
-                        | NameBinding name -> [ name ]
+                        | NameBinding name | PackBinding name -> [ name ]
                         | TupleBinding parts -> List.collect names parts
                         | StructBinding(_, fields) ->
                             fields |> List.collect (fun (name, inner) -> inner |> Option.map names |> Option.defaultValue [ name ])
@@ -6498,13 +7232,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let kind =
                 match binding with
                 | NameBinding name -> NamePattern(false, name, None)
+                | PackBinding name ->
+                    fail name.Pos "`...` is only allowed in a `let` or `var` declaration, as the last part of its outermost tuple"
                 | TupleBinding parts -> TuplePattern(List.map toPattern parts)
                 | StructBinding(path, fields) ->
                     PathPattern(path, Some(Fields(fields |> List.map (fun (name, inner) -> name, Option.map toPattern inner))))
 
             let pos =
                 match binding with
-                | NameBinding name -> name.Pos
+                | NameBinding name | PackBinding name -> name.Pos
                 | StructBinding(path, _) -> path.Head.Pos
                 | TupleBinding _ -> pos
 
@@ -6534,6 +7270,42 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | _ ->
             let whole = newVariable { Text = "_"; Pos = start.Pos } start.Type false
             (whole, start) :: this.Divide isVar binding whole start.Pos
+
+    /// `let (id, ...values) = row`, which makes a value pack from the end of a tuple.
+    member private this.LocalWithPack isVar binding (start: TypedExpr) : (Variable * TypedExpr) list =
+        match binding, start.Type with
+        | TupleBinding parts, NeverType when (List.last parts).IsPackBinding ->
+            let whole = newVariable { Text = "_"; Pos = start.Pos } NeverType false
+            (whole, start) :: [ for name in boundNames binding -> declareVariable VariableSymbol name NeverType isVar, typed (Read whole) NeverType start.Pos ]
+        | TupleBinding parts, t when (List.last parts).IsPackBinding ->
+            let name = (match List.last parts with PackBinding name -> name | _ -> failwith "this is not a pack")
+            let count = parts.Length - 1
+
+            match t with
+            | TupleOf types when hasExpansion types && types.Length = parts.Length ->
+                let whole = newVariable { Text = "_"; Pos = start.Pos } t false
+                let read pos = typed (Read whole) t pos
+
+                let before =
+                    List.zip (List.take count parts) (List.take count types)
+                    |> List.mapi (fun i (part, t) -> this.Local isVar part (placeOf (Part(read start.Pos, i)) t start.Pos))
+                    |> List.concat
+
+                let last = List.last types
+                let element = elementOf last
+                let pack = (match last with ExpansionOf(_, pack) -> pack | _ -> failwith "this is an expansion")
+                let copy = typed (Spread(placeOf (PackElement(read name.Pos, count)) element name.Pos, pack)) (withoutConst element) name.Pos
+                let values = typed (Build [ 0, copy ]) (TupleOf [ ExpansionOf(withoutConst element, pack) ]) name.Pos
+                let v = declareVariable VariableSymbol name values.Type isVar
+                declareValuePack name v
+                (whole, start) :: before @ [ v, values ]
+            | TupleOf types when hasExpansion types ->
+                let elements, names = quantity (types.Length - 1) "element", quantity count "name"
+                fail name.Pos $"{typeName t} has {elements} before its expansion, but this has {names} before `...{name.Text}`"
+            | TupleOf _ ->
+                fail name.Pos $"{typeName t} has a known number of elements, which have positions already. `...{name.Text}` needs a tuple type that ends with an expansion"
+            | _ -> fail name.Pos $"`...{name.Text}` needs a tuple type that ends with an expansion, but this is {typeName t}"
+        | _ -> this.Local isVar binding start
 
     member private this.Assign scope (target: Expr) op (value: Expr) =
         match target.Kind, op with
@@ -6841,8 +7613,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// Checks something that is not part of the current function, so `return` in it does not belong to the function.
     member private _.Outside(check: unit -> TypedExpr) : TypedExpr =
         let outerResult, outerSelf, outerReturns = expectedResult, selfType, returnTypes.ToArray()
-        let outerNames, outerEnclosing = typeNames, enclosing
+        let outerNames, outerEnclosing, outerExpansion = typeNames, enclosing, expansion
         enclosing <- []
+        expansion <- None
         expectedResult <- None
         selfType <- None
         typeNames <- Map.empty
@@ -6861,20 +7634,29 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             selfType <- outerSelf
             typeNames <- outerNames
             enclosing <- outerEnclosing
+            expansion <- outerExpansion
             returnTypes.Clear()
             returnTypes.AddRange outerReturns
 
     // --- Functions ---
 
+    member private _.DeclareParameters(f: FunctionInfo) : Variable list =
+        f.Parameters
+        |> List.mapi (fun i (name, t) ->
+            let v = declareVariable ParameterSymbol name t false
+            if f.TakesPack && i = f.Parameters.Length - 1 then declareValuePack name v
+            v)
+
     member private this.CheckBody (f: FunctionInfo) (result: Type option) =
-        let parameters = f.Parameters |> List.map (fun (name, t) -> declareVariable ParameterSymbol name t false)
+        let parameters = this.DeclareParameters f
         let scope = List.fold bind { emptyScope () with Functions = f.Locals } parameters
 
         // Another function can be inferred while the body of this one is being checked.
         let outerResult, outerSelf, outerReturns = expectedResult, selfType, returnTypes.ToArray()
         let outerNames, outerEnclosing, outerShared = typeNames, enclosing, isSharedBody
-        let outerSurrounding, outerDependent = surrounding, dependent
+        let outerSurrounding, outerDependent, outerExpansion = surrounding, dependent, expansion
         surrounding <- Map.empty
+        expansion <- None
         dependent <- Set.empty
         isSharedBody <- annotatedShared.Contains f.Name
         enclosing <- f.TypeParameters
@@ -6902,6 +7684,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             isSharedBody <- outerShared
             surrounding <- outerSurrounding
             dependent <- outerDependent
+            expansion <- outerExpansion
             returnTypes.Clear()
             returnTypes.AddRange outerReturns
 
@@ -7019,15 +7802,18 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if annotatedShared.Contains f.Name && f.TypeParameters.IsEmpty && f.Body.IsWritten then
                 fail f.Name.Pos $"`@shared` is for generic functions, and `{f.Name.Text}` has no type parameters"
 
+            if annotatedShared.Contains f.Name && f.TypeParameters |> List.exists _.IsPackOf then
+                fail f.Name.Pos $"`{f.Name.Text}` has a pack, so it cannot be `@shared`. The number of its parameters differs between its copies"
+
             if f.HasMistakes then
                 None
             else
                 // A requirement can have a mistake even if nothing depends on it.
-                for p in f.TypeParameters do this.RequiredOf p |> ignore
+                for p in f.TypeParameters do this.RequiredOf(oneOf p) |> ignore
 
                 let parameters, body =
                     match f.Body with
-                    | Missing | InRuntime | InC -> f.Parameters |> List.map (fun (name, t) -> declareVariable ParameterSymbol name t false), None
+                    | Missing | InRuntime | InC -> this.DeclareParameters f, None
                     | _ ->
                         let parameters, body, _ = this.CheckBody f (Some result)
                         parameters, Some(markFunctionValue (convert body result))
@@ -7036,7 +7822,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     { Id = f.Id
                       Name = f.Name.Text
                       Pos = f.Name.Pos
-                      TypeParameters = f.TypeParameters |> List.choose (function Parameter(id, _) -> Some id | _ -> None)
+                      TypeParameters = List.map idOf f.TypeParameters
                       Parameters = parameters
                       Result = result
                       Linkage = linkage
@@ -7126,7 +7912,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | Some inner -> fail p.Name.Pos $"`{p.Name.Text}` appears only in the member type `{typeName inner}`, so a call could not tell what it is"
             | None -> ()
 
-            if solver.Missing.Contains id then
+            if not (solver.Found.ContainsKey id) then
+                if p.IsPack then
+                    fail p.Name.Pos $"nothing in {typeName target} decides the pack `{p.Name.Text}`. A tuple does not, because its one element could be a tuple as well"
+
                 fail p.Name.Pos $"`{p.Name.Text}` does not appear in {typeName target}, so a call could not tell what it is"
 
     member private this.MakeSignatures place owner typeParameters names locals (f: Function) =
@@ -7134,6 +7923,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             (if variadicFunctions.Contains f.Name then List.take (f.Parameters.Length - 1) f.Parameters else f.Parameters)
             |> List.mapi (fun i parameter ->
                 match parameter, owner with
+                | Syntax.Parameter(name, isVariadic, { Kind = ExpansionType repeated; Pos = pos }, value), _ ->
+                    if isVariadic then fail name.Pos "a value pack takes any number of arguments already, so it cannot have `params`"
+                    if i <> f.Parameters.Length - 1 then fail name.Pos "a value pack must be the last parameter"
+                    if value.IsSome then fail name.Pos "a value pack cannot have a default value"
+                    name, tupleOf (this.RepeatType pos repeated), None
                 | Syntax.Parameter(name, isVariadic, t, value), _ ->
                     let t = this.ResolveVariable t
 
@@ -7167,7 +7961,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         for name, group in parameters |> List.map (fun (name, _, _) -> name) |> List.groupBy _.Text do
             if name <> "_" && group.Length > 1 then fail group[1].Pos $"there are two parameters `{name}`"
 
+        let takesPack = (match List.tryLast f.Parameters with Some(Syntax.Parameter(_, _, { Kind = ExpansionType _ }, _)) -> true | _ -> false)
+
         for (_, _, value), (next, _, nextValue) in List.pairwise parameters do
+            if value.IsSome && takesPack && nextValue.IsNone then
+                fail next.Pos "a value pack cannot follow a parameter with a default value, because a call could mean either one"
+
             let isVariadic = (match List.last f.Parameters with Syntax.Parameter(name, true, _, _) -> name = next | _ -> false)
 
             if value.IsSome && isVariadic then
@@ -7200,6 +7999,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                   TypeNames = names
                   Locals = locals
                   IsVariadic = (match List.tryLast f.Parameters with Some(Syntax.Parameter(_, true, _, _)) -> true | _ -> false)
+                  TakesPack = takesPack
                   Parameters = parameters |> List.map (fun (name, t, _) -> name, t)
                   Body = body
                   Result = result
@@ -7267,6 +8067,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             // The arguments of `List.new()` are still open. The block must leave them open too.
             let openParameters = this.OpenParameters t
+            let openParameters = openParameters @ (packsIn openParameters |> List.map oneOf)
 
             if solver.Now target <> t then
                 None
@@ -7295,7 +8096,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                           match this.Applies block t with
                           | Some bound ->
                               for info in this.Signatures (InBlock block) f do
-                                  owner, { Info = info; Given = []; Bound = bound; Open = [] }
+                                  owner, { Info = info; Given = []; Bound = bound; Open = []; Empty = [] }
                           | None -> () ]
 
             let isVisible (owner, c: Candidate) = not (hiddenFunctions.Contains c.Info.Name) || this.CanUse name.Pos owner
@@ -7315,8 +8116,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     f.TypeParameters
                     |> List.mapi (fun i p ->
                         match p with
-                        | Parameter(id, _) -> id, Parameter(-1 - i, "")
-                        | _ -> failwith "this is not a type parameter")
+                        // The first pack stands for all that belong together with it.
+                        | PackOf [ ExpansionOf(_, pack) ] ->
+                            let first = f.TypeParameters |> List.findIndex (fun p -> match p with PackOf [ ExpansionOf(_, other) ] -> other = pack | _ -> false)
+                            idOf p, packWith (-1 - i) "" (-1 - first)
+                        | _ -> idOf p, Parameter(-1 - i, ""))
                     |> Map.ofList
 
                 f.Owner |> Option.map (substitute args), f.Parameters |> List.map (snd >> substitute args)
@@ -7455,6 +8259,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         let declareType (name: Name) (typeParams: TypeParam list) make =
             checkTypeName name
+            this.CheckPacks true "a type" typeParams
             let parameters, _ = this.DeclareTypeParams Map.empty typeParams
 
             let id =
@@ -7555,11 +8360,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Import _ | Module _ -> failwith "`Modules` replaces these"
         | TypeAlias(name, typeParams, t) ->
             checkTypeName name
-
+            this.CheckPacks true "a type" typeParams
             let parameters, _ = this.DeclareTypeParams Map.empty typeParams
             aliases.Add(name.Text, (typeParams, parameters, t))
         | Interface(name, typeParams, requires, members) ->
             checkTypeName name
+            this.CheckPacks false "an interface" typeParams
             let self = Parameter(newId (), "Self")
             let parameters, names = withTypeNames Map.empty (Some self) (fun () -> this.DeclareTypeParams Map.empty typeParams)
             let id = { Id = newId (); Name = name.Text; Args = parameters }
@@ -7577,6 +8383,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         | TypeMember(name, typeParams, required, t) ->
                             if t.IsSome then fail name.Pos "an interface only names a member type. Each implementation states which type it is"
                             symbols.Use name.Pos (symbol MemberTypeSymbol name)
+                            this.CheckPacks false "a member type" typeParams
                             let own, names = withTypeNames names (Some self) (fun () -> this.DeclareTypeParams names typeParams)
                             Some({ Name = name; TypeParameters = own; TypeNames = names; Requires = required }: MemberDeclaration)
                         | _ -> None)
@@ -7648,7 +8455,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 unfinishedLayouts.Remove id.Id |> ignore
 
     member private this.MakeLayout declared =
-        let parameters (id: TypeId) = id.Args |> List.choose (function Parameter(id, _) -> Some id | _ -> None)
+        let parameters (id: TypeId) = id.Args |> List.map idOf
 
         let fields owner index (fields: Field list) =
             for name, group in fields |> List.map _.Name |> List.groupBy _.Text do
@@ -8155,7 +8962,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if isClean () then
                 forEach aliases (fun entry ->
                     let _, parameters, meaning = entry.Value
-                    aliasParameters <- parameters |> List.map idOf |> set
+                    aliasParameters <- parameters |> List.collect (fun p -> [ idOf p; idOf (oneOf p) ]) |> set
 
                     try
                         try

@@ -1,0 +1,194 @@
+// A pack stands for any number of types, and a value pack takes any number of arguments.
+import std.{print}
+
+fn print_all<...Ts: Display>(values: ...Ts) { _ = (...print(values)) }
+
+fn pack<...Ts>(values: ...Ts) -> (...Ts) { (...values) }
+fn after<...Ts>(id: usize, values: ...Ts) -> (usize, ...Ts) { (id, ...values) }
+fn options<...Ts>(values: ...Ts) -> (...?Ts) { (...Option.Some(values)) }
+
+// `...` applies to everything up to the next `,`.
+fn both<...Ts: Display>(values: ...Ts) -> (...(Ts, i32)) { (...(values, 1)) }
+
+fn defaults<...Ts: Default>() -> (...Ts) { (...Ts.default()) }
+fn labeled<T: Default, ...Ts: Default>(label: string) -> (string, T, ...Ts) { (label, T.default(), ...Ts.default()) }
+
+struct Group<...Ts> { values: (...Ts) }
+implement<...Ts> Group<...Ts> {
+    fn new(values: ...Ts) -> Self { Group { values: (...values) } }
+    fn get(self) -> (...Ts) { self.values }
+    fn with<...Us>(self, others: ...Us) -> ((...Ts), (...Us)) { (self.values, (...others)) }
+    fn replaced(self, values: ...Ts) -> Self { Group { values: (...values) } }
+}
+
+enum Choice<T, ...Ts> { One(T), All((...Ts)) }
+type Pair<...Ts> = (i32, ...Ts)
+
+// Two packs belong together because both types mention `Ts`. A later argument decides the type of an earlier one.
+fn assign_all<...Ts>(values: (...Ts), places: ...*Ts) {
+    let (...news) = values
+    _ = (...replace(places, news))
+}
+
+// The member type can be used in an expansion.
+interface Projection<R> {
+    type Value
+    fn read(self: *const Self, row: *const R) -> ?Self.Value
+}
+struct Same {}
+implement<R> Projection<R> for Same {
+    type Value = R
+    fn read(self: *const Self, row: *const R) -> ?R { *row }
+}
+struct Text {}
+implement Projection<i32> for Text {
+    type Value = string
+    fn read(self: *const Self, row: *const i32) -> ?string { if *row > 0 { "positive" } else { .None } }
+}
+fn read_all<R, ...Ps: Projection<R>>(row: *const R, projections: ...Ps) -> ?(...Ps.Value) {
+    (...projections.read(row)?)
+}
+
+fn forward<...Ts: Display>(values: ...Ts) {
+    print_all(...values)
+    print_all(0, ...values)
+    print_all(...f"<{values}>")
+}
+
+// Each copy has a closure of its own, which captures one element.
+fn call_all<...Ts, ...Fs: fn() -> Ts>(makers: ...Fs) -> (...Ts) { (...makers()) }
+fn captured<...Ts>(values: ...Ts) -> (...Ts) { call_all(...() => values) }
+
+// A closure can capture a tuple, and take it apart inside.
+fn inside<...Ts: Display>(values: ...Ts) {
+    let all = (...values)
+    let show = () => {
+        let (...values) = all
+        print_all(...values)
+    }
+    show()
+}
+
+fn main() {
+    print_all(1, "two", 3.5)
+    //> 1
+    //> two
+    //> 3.5
+    print_all()
+
+    let nothing: () = pack()
+    nothing
+    let one = pack(5)
+    print(one + 1)
+    //> 6
+    let (a, b) = pack("a", 2)
+    print(f"{a} {b}")
+    //> a 2
+
+    let id = after(7)
+    print(id)
+    //> 7
+    let (id, x, y) = after(8, true, "y")
+    print(f"{id} {x} {y}")
+    //> 8 true y
+
+    // One element that is a tuple stays one element.
+    let (first, second) = pack((1, 2))
+    print(f"{first} {second}")
+    //> 1 2
+    let (id, (first, second)) = after(9, (3, 4))
+    print(f"{id} {first} {second}")
+    //> 9 3 4
+
+    let (some, pair) = options(1, (2, 3))
+    print(some!)
+    //> 1
+    print(pair!.1)
+    //> 3
+    let option = options("o")
+    print(option ?? "none")
+    //> o
+
+    let ((x, i), (y, j)) = both("x", 2.5)
+    print(f"{x} {i} {y} {j}")
+    //> x 1 2.5 1
+
+    let (i, s) = defaults<i32, string>()
+    print(f"{i} '{s}'")
+    //> 0 ''
+    print(defaults<bool>())
+    //> false
+    let nothing: () = defaults<>()
+    nothing
+    let (name, n) = labeled<i32>("n")
+    print(f"{name} {n}")
+    //> n 0
+    let (name, n, x, b) = labeled<i32, f32, bool>("all")
+    print(f"{name} {n} {x} {b}")
+    //> all 0 0.0 false
+
+    let group = Group.new(1, "g")
+    let (n, s) = group.get()
+    print(f"{n} {s}")
+    //> 1 g
+    let ((n, s), other) = group.with(true)
+    print(f"{n} {s} {other}")
+    //> 1 g true
+    print(group.replaced(5, "new").values.1)
+    //> new
+    let written: Group<i32, string> = Group { values: (3, "w") }
+    print(written.values.0)
+    //> 3
+    let empty: Group<> = Group.new()
+    empty.get()
+    let single: Group<(i32, i32)> = Group { values: (4, 5) }
+    print(single.get().1)
+    //> 5
+
+    let choice: Choice<bool, i32, i32> = .All((6, 7))
+    match choice {
+        case .One(b) => print(b)
+        case .All((a, b)) => print(a + b)
+    }
+    //> 13
+    let alias: Pair<bool> = (1, true)
+    print(alias.1)
+    //> true
+    let short: Pair<> = 2
+    print(short)
+    //> 2
+
+    var n = 0
+    var s = ""
+    assign_all((5, "five"), &n, &s)
+    print(f"{n} {s}")
+    //> 5 five
+    assign_all(6, &n)
+    print(n)
+    //> 6
+    assign_all(())
+
+    let number = 5
+    if let (same, text) = read_all(&number, Same {}, Text {}) { print(f"{same} {text}") }
+    //> 5 positive
+    let negative = -5
+    if let _ = read_all(&negative, Same {}, Text {}) { print("impossible") } else { print("nothing") }
+    //> nothing
+
+    forward("f", 1)
+    //> f
+    //> 1
+    //> 0
+    //> f
+    //> 1
+    //> <f>
+    //> <1>
+
+    let (a, b) = captured(1, "c")
+    print(f"{a} {b}")
+    //> 1 c
+    inside("in", 2)
+    //> in
+    //> 2
+    inside()
+}

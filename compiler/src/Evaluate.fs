@@ -572,7 +572,7 @@ type Evaluator(source: Source, maxSteps: int64) =
                 | DynResult(cell, table) ->
                     this.All args (fun values -> this.Call e.Pos (List.item slot (source.Table table)) (PointerResult cell :: values))
                 | _ -> failwith "this is not a `dyn` value")
-        | CallValue _ | IntoDyn _ | RefersTo _ -> failwith "`Instances` replaces these"
+        | CallValue _ | IntoDyn _ | RefersTo _ | PackElement _ | Spread _ -> failwith "`Instances` replaces these"
         | IntoJoin value | FromJoin value ->
             this.Then value (fun result ->
                 match value.Type, result, e.Type with

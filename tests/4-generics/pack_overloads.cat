@@ -1,0 +1,71 @@
+// A function with a value pack takes part in the selection like any other function.
+import std.{List, print}
+
+fn show(value: i32) { print("one i32") }
+fn show(values: params []const i32) { print("many i32") }
+fn show<...Ts: Display>(values: ...Ts) { print("a pack") }
+
+struct World { count: i32 }
+implement World {
+    fn put<T>(self: *const Self, element: T) { print("one") }
+    fn put<...Ts>(self: *const Self, elements: ...Ts) { print("any number") }
+    fn put_all<...Ts>(self: *const Self, elements: ...Ts) { self.put(...elements) }
+}
+
+// The one with more parameters before the pack is more specific.
+fn join<...Ts>(values: ...Ts) { print("any") }
+fn join<T, ...Ts>(first: T, rest: ...Ts) { print("at least one") }
+
+// The first argument has a type parameter of its own.
+fn collect<R, ...Fs: fn() -> R>(makers: ...Fs) -> List<R> {
+    var list: List<R> = List.init()
+    _ = (...list.push(makers()))
+    list
+}
+
+fn count_with<T, ...Ts>(start: T, values: ...Ts) -> T { start }
+
+fn main() {
+    show(1)
+    //> one i32
+    show(1, 2)
+    //> many i32
+    show(1, "a")
+    //> a pack
+    show("a")
+    //> a pack
+
+    let world = World { count: 0 }
+    world.put(1)
+    //> one
+    world.put(1, "a")
+    //> any number
+    world.put()
+    //> any number
+    world.put_all(1)
+    //> any number
+
+    join()
+    //> any
+    join(1)
+    //> at least one
+    join(1, "a")
+    //> at least one
+
+    var values: List<i32> = collect()
+    print(values.len())
+    //> 0
+    values.free()
+    var stated = collect<i32>()
+    print(stated.len())
+    //> 0
+    stated.free()
+    var some = collect(() => 1, () => 2)
+    print(some.len())
+    //> 2
+    some.free()
+
+    let small: u8 = count_with(5, "x", 1.5)
+    print(small)
+    //> 5
+}

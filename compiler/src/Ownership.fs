@@ -339,7 +339,7 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
     member private this.Look(e: TypedExpr) : unit =
         match e.Kind with
         | Read v -> useVariable v e.Pos
-        | Part(inner, _) | Contents(inner, _, _) | Constant inner | FromJoin inner -> this.Look inner
+        | Part(inner, _) | PackElement(inner, _) | Contents(inner, _, _) | Constant inner | FromJoin inner -> this.Look inner
         | Element(inner, index, _) ->
             this.Look inner
             this.Value index
@@ -609,10 +609,17 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
     member private this.Value(e: TypedExpr) : unit =
         if state.IsSome then
             match e.Kind with
-            | Read _ | Part _ | Contents _ | Constant _ | Follow _ | Element _ | FromJoin _ | Temporary _ ->
+            | Read _ | Part _ | PackElement _ | Contents _ | Constant _ | Follow _ | Element _ | FromJoin _ | Temporary _ ->
                 if isOwned e.Type && isPlace e then this.Move e else this.Look e
             | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | CStringValue _ | Utf16StringValue _ | UnitValue
             | FunctionPointer _ | SizeOf _ | AlignmentOf _ -> ()
+            | Spread(inner, _) ->
+                // There can be any number of copies, also none, so this is like the body of a loop.
+                let start = state
+                this.Value inner
+
+                join [ start; state ] (fun v ->
+                    fail e.Pos $"the expansion moves {nameOf v}, which is from outside the expansion, so the next copy would find it empty")
             | Uninitialized -> if isOwned e.Type then fail e.Pos $"{typeName e.Type} is owned, so it cannot be `uninit`"
             | AddressOf place -> this.Look place
             | HoldsVariant(place, _) | VariantNumber place | HoldsType(place, _) -> this.Look place
@@ -701,7 +708,8 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
                 let loop = loops |> List.find (fun (l: Loop) -> l.Id = id)
                 loop.Continues <- leave loop.Depth loop.Holding Success e.Pos @ loop.Continues
 
-            if e.Type = NeverType then state <- None
+            // The code after an expansion can be reached, because the pack can be empty.
+            if e.Type = NeverType && not e.Kind.IsSpread then state <- None
 
     member private _.RefuseOwned pos id start (typeArgs: Type list) =
         match typeArgs |> List.indexed |> List.tryFind (fun (i, t) -> i >= start && isOwned t && not (program.AcceptsOwned id i)) with

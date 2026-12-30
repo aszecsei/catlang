@@ -187,7 +187,7 @@ let private declaredSymbol (item: Item) (name: Name) : Symbol option =
 
 let rec private namesOf binding =
     match binding with
-    | NameBinding name -> [ name.Text ]
+    | NameBinding name | PackBinding name -> [ name.Text ]
     | TupleBinding parts -> List.collect namesOf parts
     | StructBinding(_, fields) ->
         fields |> List.collect (fun (name, inner) -> match inner with Some b -> namesOf b | None -> [ name.Text ])
@@ -990,7 +990,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                 let names = parts |> List.map _.Part |> this.Path env env.TypeParams.Contains
                 let modules, rest = parts |> List.splitAt (parts.Length - names.Length)
 
-                match modules |> List.tryFind (fun part -> not part.Args.IsEmpty) with
+                match modules |> List.tryFind (fun part -> part.HasArgs) with
                 | Some part -> fail part.Part.Pos $"`{part.Part.Text}` is a module, so it has no type arguments"
                 | None -> PathType(List.map2 (fun name part -> this.PathPart env { part with Part = name }) names rest)
             | SelfType parts -> SelfType(List.map (this.PathPart env) parts)
@@ -1003,6 +1003,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
             | TupleType parts -> TupleType(List.map inside parts)
             | FunctionType(abi, parameters, result) -> FunctionType(abi, List.map inside parameters, Option.map inside result)
             | JoinType types -> JoinType(List.map inside types)
+            | ExpansionType t -> ExpansionType(inside t)
 
         { t with Kind = kind }
 
@@ -1074,6 +1075,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                 |> FString
             | Tuple parts -> Tuple(List.map inside parts)
             | Array values -> Array(List.map inside values)
+            | Expansion e -> Expansion(inside e)
             | Unary(Const, e) -> Unary(Const, this.Expr { env with Unusable = env.Locals } e)
             | Unary(op, e) -> Unary(op, inside e)
             | Binary(op, a, b) -> Binary(op, inside a, inside b)
@@ -1195,7 +1197,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
 
     member private this.Binding env binding =
         match binding with
-        | NameBinding _ -> binding
+        | NameBinding _ | PackBinding _ -> binding
         | TupleBinding parts -> TupleBinding(List.map (this.Binding env) parts)
         | StructBinding(path, fields) ->
             let fields = fields |> List.map (fun (name, inner) -> name, Option.map (this.Binding env) inner)
@@ -1331,6 +1333,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                     match binding with
                     | NameBinding { Text = "_" } -> binding
                     | NameBinding name -> NameBinding(unique name)
+                    | PackBinding name -> PackBinding(unique name)
                     | TupleBinding parts -> TupleBinding(List.map rename parts)
                     | StructBinding(path, fields) ->
                         let field (name, inner) = name, Some(rename (Option.defaultValue (NameBinding name) inner))

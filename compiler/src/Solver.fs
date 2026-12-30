@@ -5,20 +5,28 @@ module CatLang.Solver
 open System.Collections.Generic
 open CatLang.Typed
 
-/// Whether a type parameter can be found from a type, which is not the case if only a member type mentions it.
+/// Whether a type parameter can be found from a type, which is not the case if only a member type mentions it. A tuple does
+/// not decide a pack.
 let rec isVisible id t =
     let inside = List.exists (isVisible id)
 
     match t with
     | Parameter(other, _) -> other = id
-    | TupleOf types | JoinOf types -> inside types
+    | TupleOf types -> types |> List.map elementOf |> inside
+    | JoinOf types | PackOf types -> inside types
+    | ExpansionOf(t, pack) -> wholePack pack = id || isVisible id t
     | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> isVisible id t
     | NamedStruct id | NamedEnum id -> inside id.Args
     | DynOf(bound, _) -> inside (typesIn bound)
     | CFunction(parameters, result) -> inside parameters || isVisible id result
     | _ -> false
 
-let mentions (ids: Set<int>) t = t |> containsType (function Parameter(id, _) -> ids.Contains id | _ -> false)
+/// Whether a type contains one of these type parameters. A pack that is not known yet is one of them, with its id as a whole.
+let mentions (ids: Set<int>) t =
+    t |> containsType (function
+        | Parameter(id, _) -> ids.Contains id
+        | ExpansionOf(_, pack) -> ids.Contains(wholePack pack)
+        | _ -> false)
 
 /// The arguments of an interface that a type implements, and its member types.
 type Implemented = { Args: Type list; Member: string -> Type list -> Type option }
@@ -38,7 +46,11 @@ type Facts =
       ImplementationOf: TypeId -> Type -> Implemented option
       /// The one implementation of an interface with any arguments, if there is one.
       OnlyImplementation: int -> Type -> Implemented option
-      CommonType: Type -> Type -> Type option }
+      CommonType: Type -> Type -> Type option
+      /// Gives these types to a pack and to all packs that belong together with it. Only the number of the types matters, and
+      /// whether the last one is an expansion. The first argument says which packs are needed, by their ids. The results are the
+      /// packs, and the new type parameters in them.
+      Elements: (int -> bool) -> int -> Type list -> Map<int, Type> * int list }
 
 /// Something that must be true. The first type is the pattern, which contains the type parameters to find. The type
 /// parameters in the second one belong to the code that is checked.
@@ -61,22 +73,31 @@ type Condition =
         | NeverRemains -> None
 
 /// What a solver knew at some point.
-type State = private { Found: (int * Type) list; Owners: Map<int, Type>; Groups: int; Families: int }
+type State = private { Wanted: Set<int>; Packs: Map<int, Type>; Found: (int * Type) list; Owners: Map<int, Type>; Groups: int; Families: int }
 
 /// `wanted` are the type parameters to find, `outer` are others that the patterns or the requirements can contain, with their
 /// meaning, and `stated` are the ones that the program writes itself.
 ///
 /// The conditions come in groups. What an earlier group decides counts more than what a later one says, because the
 /// arguments of a call come before its context, and literals come after that. In a group, the order does not matter.
-type Solver(facts: Facts, outer: Map<int, Type>, wanted: Set<int>, stated: (int * Type) list) =
+///
+/// Once the number of elements of a pack is known, the pack becomes a list of new type parameters, which are wanted too.
+type Solver(facts: Facts, outer: Map<int, Type>, firstWanted: Set<int>, stated: (int * Type) list) =
+    let mutable wanted = firstWanted
+    /// The packs with a known number of elements, and the type parameters for these.
+    let mutable packs = Map.empty<int, Type>
     let found = Dictionary<int, Type>()
     let groups = List<Condition list>()
     /// Type parameters for which a value has the type `Never`.
     let never = HashSet<int>()
-    let state () = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
+    let state () =
+        let types = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
+        if packs.IsEmpty then types else types |> Map.map (fun _ t -> if t.IsPackOf then facts.Substitute types t else t)
+
     let restart () =
         found.Clear()
         for id, t in stated do found[id] <- t
+        for KeyValue(id, t) in packs do found[id] <- t
 
     do restart ()
 
@@ -85,9 +106,28 @@ type Solver(facts: Facts, outer: Map<int, Type>, wanted: Set<int>, stated: (int 
     let missing () = wanted |> Set.filter (found.ContainsKey >> not)
     let isComplete () = wanted |> Set.forall found.ContainsKey
 
+    let isUnknownPack pack = wanted.Contains(wholePack pack) && not (found.ContainsKey(wholePack pack))
+
+    /// Writes the packs with a known number of elements as their elements.
+    let openPacks t =
+        if packs.IsEmpty || not (t |> containsType (function ExpansionOf(_, pack) -> packs.ContainsKey(wholePack pack) | _ -> false)) then t
+        else facts.Substitute packs t
+
+    /// Decides that a pack has as many elements as `types`.
+    let decide pack types =
+        if isUnknownPack pack then
+            let all, ids = facts.Elements wanted.Contains pack types
+            wanted <- Set.union wanted (set ids)
+
+            for KeyValue(id, t) in all do
+                packs <- packs.Add(id, t)
+                found[id] <- t
+
     /// Replaces the member types in a type whose owner is among `types`. Their type arguments stay open, so that they can still
     /// be found.
     let rec expand (types: Map<int, Type>) t : Type =
+        let t = openPacks t
+
         let decides id =
             t |> containsType (function MemberOf(owner, i, _, _) -> owner :: i.Args |> List.exists (isVisible id) | _ -> false)
 
@@ -109,7 +149,19 @@ type Solver(facts: Facts, outer: Map<int, Type>, wanted: Set<int>, stated: (int 
         // An array literal can become a slice.
         | SliceOf(p, _), ArrayOf(a, _)
         | ArrayOf(p, _), ArrayOf(a, _) -> inside p a
+        // It could mean several elements, or one that is a tuple, so it never decides a pack.
+        | TupleOf ps, _ when (match List.last ps with ExpansionOf(_, pack) -> isUnknownPack pack | _ -> false) -> ()
         | TupleOf ps, TupleOf types when ps.Length = types.Length -> List.iter2 inside ps types
+        | ExpansionOf(p, _), ExpansionOf(t, _) -> inside p t
+        | PackOf ps, PackOf types ->
+            match List.tryLast ps with
+            | Some(ExpansionOf(_, pack)) when types.Length >= ps.Length - 1 && not (hasExpansion (List.take (ps.Length - 1) types)) ->
+                decide pack (List.skip (ps.Length - 1) types)
+            | _ -> ()
+
+            match openPacks pattern with
+            | PackOf ps when ps.Length = types.Length -> List.iter2 inside ps types
+            | _ -> ()
         | CFunction(ps, p), CFunction(types, t) when ps.Length = types.Length -> List.iter2 inside (p :: ps) (t :: types)
         // A function or a closure in a variable.
         | CFunction(ps, p), NamedStruct _ ->
@@ -287,7 +339,7 @@ type Solver(facts: Facts, outer: Map<int, Type>, wanted: Set<int>, stated: (int 
         | _ -> ()
 
     /// The types that were found so far.
-    member _.Found = state ()
+    member _.Found = if packs.IsEmpty then state () else state () |> Map.filter (fun _ t -> not (t.IsPackOf && mentions (missing ()) t))
     member _.IsComplete = isComplete ()
     /// The type parameters that are not known yet.
     member _.Missing = missing ()
@@ -296,7 +348,7 @@ type Solver(facts: Facts, outer: Map<int, Type>, wanted: Set<int>, stated: (int 
     /// Whether a value for this type parameter was a `Never`, and nothing else has decided it yet.
     member _.IsNeverSoFar id = never.Contains id && not (found.ContainsKey id)
     /// A type with everything that is known now.
-    member _.Now t = facts.Substitute (state ()) t
+    member _.Now t = facts.Substitute (state ()) (openPacks t)
     /// The meanings of `outer` and of what was found.
     member _.All =
         let found = state ()
@@ -321,10 +373,12 @@ type Solver(facts: Facts, outer: Map<int, Type>, wanted: Set<int>, stated: (int 
                             if not (facts.Meets bound t) then id, bound, t
         }
 
-    member _.Save() : State = { Found = [ for entry in found -> entry.Key, entry.Value ]; Owners = owners; Groups = groups.Count; Families = families.Count }
+    member _.Save() : State = { Wanted = wanted; Packs = packs; Found = [ for entry in found -> entry.Key, entry.Value ]; Owners = owners; Groups = groups.Count; Families = families.Count }
 
     /// Goes back to an earlier state, to try something else.
     member _.Restore(state: State) =
+        wanted <- state.Wanted
+        packs <- state.Packs
         found.Clear()
         for id, t in state.Found do found[id] <- t
         owners <- state.Owners

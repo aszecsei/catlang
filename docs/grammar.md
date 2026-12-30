@@ -77,10 +77,10 @@ comma-or-nl = ',' NL* / NL+
 function = 'fn' name-or-default type-params? '(' params? ')' ('->' type)? block?
 name-or-default = NAME / 'default'
 params = param (',' param)* ','?
-param = '...' / 'self' (':' type)? / NAME ':' 'params'? type ('=' expr)?
+param = '...' / 'self' (':' type)? / NAME ':' '...' type / NAME ':' 'params'? type ('=' expr)?
 
 type-params = '<' type-param (',' type-param)* ','? '>'
-type-param = NAME requirements?
+type-param = '...'? NAME requirements?
 requirements = ':' type-unary ('+' type-unary)*
 
 struct = 'owned'? 'struct' NAME type-params? fields
@@ -110,7 +110,7 @@ global = 'global' 'var' binding (':' type)? '=' expr
        / 'let' binding (':' type)? '=' expr
 ```
 
-A function can have no block only in an `interface` or in an `extern` block. `...` is allowed only in an `extern` block. A `member-type` has a `type` after `=` in an `implement` block, and only there.
+A function can have no block only in an `interface` or in an `extern` block. `...` as a parameter of its own is allowed only in an `extern` block. A `member-type` has a `type` after `=` in an `implement` block, and only there.
 
 ## Types
 
@@ -120,16 +120,17 @@ type-unary = ('*' / 'const' / 'dyn' / '?' / '??') type-unary
            / '[' expr? ']' type-unary
            / type-primary
 type-primary = function-type
-             / '(' (type (',' type)* ','?)? ')'
+             / '(' (element-type (',' element-type)* ','?)? ')'
              / 'Self' member-name*
              / path type-args? member-name*
 member-name = '.' NAME type-args?
+element-type = '...'? type
 function-type = ('extern' STRING)? 'fn' '(' (type (',' type)* ','?)? ')' ('->' type)?
-type-args = '<' type-arg (',' type-arg)* ','? '>'
-type-arg = NAME type-args? '=' type / type
+type-args = '<' (type-arg (',' type-arg)* ','?)? '>'
+type-arg = NAME type-args? '=' type / element-type
 ```
 
-`??` in a type is two `?` operators. A `type-arg` with a name is allowed only for an interface.
+`??` in a type is two `?` operators. A `type-arg` with a name is allowed only for an interface. An `element-type` with `...` must be the last one of its list.
 
 ## Statements
 
@@ -144,13 +145,14 @@ target = unary
 assign-op = '=' / '+=' / '-=' / '*=' / '/=' / '%=' / '&=' / '|=' / '^=' / '<<='
           / '+%=' / '-%=' / '*%=' / shift-right-assign
 
-binding = '(' binding (',' binding)* ','? ')'
+binding = '(' '...' NAME ','? ')'
+        / '(' binding (',' binding)* (',' '...' NAME)? ','? ')'
         / path '{' NL* (binding-field (comma-or-nl binding-field)* comma-or-nl?)? '}'
         / NAME
 binding-field = NAME (':' binding)?
 ```
 
-An assignment is a statement and not an expression, so a `match` arm or a closure that assigns needs a block.
+`...` in a `binding` is allowed only in a `local`, in its outermost parentheses. An assignment is a statement and not an expression, so a `match` arm or a closure that assigns needs a block.
 
 ## Expressions
 
@@ -185,7 +187,8 @@ suffix = '.' (NAME / INT / 'default')
        / '(' args? ')'
        / '[' expr ']'
        / '?' / '!'
-args = expr (',' expr)* ','?
+args = arg (',' arg)* ','?
+arg = '...'? expr
 after-type-args = '(' / ')' / '[' / ']' / '{' / '}' / '.' / ',' / ';' / ':' / '?'
                 / '==' / '!=' / '|' / '^' / '&&' / '||' / '&' / NL / END
 struct-value = '{' NL* (value-field (comma-or-nl value-field)* comma-or-nl?)? '}'
@@ -206,6 +209,8 @@ arm = 'case' pattern ('if' head)? '=>' expr
 loop = (NAME ':')? ('while' condition / 'for' '&'? binding 'in' head) block
 jump = 'return' expr? / ('break' / 'continue') NAME?
 ```
+
+An `arg` with `...` must be the last one of a tuple or a call. It is not allowed in an array.
 
 `head` is an `expr` in which a `struct-value` or a `closure` can appear only inside parentheses, brackets, or a block. This decides two cases that could otherwise be read in two ways:
 

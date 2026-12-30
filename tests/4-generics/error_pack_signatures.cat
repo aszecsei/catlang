@@ -1,0 +1,12 @@
+// Where a pack and an expansion can be in a signature.
+struct Group<...Ts> { values: (...Ts) }
+struct Plain<T> { x: T }
+fn no_pack_type(values: ...i32) {}  // error: this expansion mentions no pack
+fn not_last<...Ts>(values: ...Ts, x: i32) {}  // error: a value pack must be the last parameter
+fn tuple_not_last<...Ts>(values: (...Ts, i32)) {}  // error: an expansion must be the last element of its list
+fn nested_type<...Ts>(values: (...(i32, ...Ts))) {}  // error: an expansion cannot contain another expansion
+fn unlinked<...As, ...Bs>(a: Group<...As>, b: Group<...Bs>) -> (...(As, Bs)) { 0 }  // error: `As` and `Bs` can have different numbers of elements
+fn plain_args<...Ts>(p: Plain<...Ts>) {}  // error: `Plain` has no pack, so an expansion cannot give its type arguments
+fn with_default<...Ts>(values: ...Ts = 1) {}  // error: a value pack cannot have a default value
+fn function_type<...Ts>(f: dyn fn(...Ts) -> i32) {}  // error: an expansion cannot be the parameters of a function type
+fn main() {}
