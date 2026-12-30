@@ -1,0 +1,92 @@
+import std.{List, print}
+
+interface Loader {
+    type Settings: Display
+    fn load() -> Self.Settings
+}
+struct Number {}
+implement Loader for Number {
+    type Settings = i32
+    fn load() -> i32 { 6 }
+}
+
+// Here, `L.Settings` is `Never` if `L` is.
+struct State<L: Loader> {
+    last: ?L.Settings
+    pair: (?L.Settings, i32)
+    all: List<L.Settings>
+}
+fn load<L: Loader>() -> L.Settings { L.load() }
+fn show<L: Loader>(settings: L.Settings) { print(settings) }
+fn pass<L: Loader>(settings: ?L.Settings) -> ?L.Settings {
+    if let .Some(s) = settings { print(s) } else { print("nothing") }
+    return settings
+}
+fn count<L: Loader>(all: []const L.Settings) -> usize { all.len() }
+fn either<L: Loader>(value: (L.Settings | string)) -> (L.Settings | string) { value }
+fn apply<L: Loader, F: fn(L.Settings) -> L.Settings>(loader: ?*L, settings: ?L.Settings, change: F) {
+    if let .Some(s) = settings { print(change(s)) } else { print("unchanged") }
+}
+fn double(n: i32) -> i32 { n * 2 }
+
+// Here, the requirement says that it is `i32`.
+fn use_all<L: Loader<Settings = i32>>(loader: ?*L, is_ready: bool) {
+    if is_ready { show<L>(load<L>()) }
+    print(pass<L>(.None) ?? 8)
+
+    let none: []const i32 = []
+    print(count<L>(none))
+    let text: i32 | string = "text"
+    print(either<L>(text))
+    apply(loader, .None, n => n + 1)
+    apply(loader, .None, double)
+
+    var state = State<L> { last: .None, pair: (.None, 3), all: List.init() }
+    state.last = .None
+    state.pair.1 += 1
+    print(state.pair.1)
+    print(state.pair.0 ?? 9)
+    match state.last {
+        case .Some(last) => print(last)
+        case .None => print("empty")
+    }
+}
+@shared
+fn shared<L: Loader<Settings = i32>>(settings: ?i32) {
+    let state = State<L> { last: settings, pair: (settings, 5), all: List.init() }
+    print(state.pair.1 + (state.last ?? 0))
+}
+fn give<L: Loader<Settings = i32>>(settings: i32) {
+    print("before")
+    show<L>(settings)  // stops: this needs a value of the type `Never`, which has none
+}
+
+fn main() {
+    use_all<Number>(.None, true)
+    //> 6
+    //> nothing
+    //> 8
+    //> 0
+    //> text
+    //> unchanged
+    //> unchanged
+    //> 4
+    //> 9
+    //> empty
+    use_all<Never>(.None, false)
+    //> nothing
+    //> 8
+    //> 0
+    //> text
+    //> unchanged
+    //> unchanged
+    //> 4
+    //> 9
+    //> empty
+    shared<Number>(2)     //> 7
+    shared<Never>(.None)  //> 5
+    give<Number>(1)
+    //> before
+    //> 1
+    give<Never>(1)        //> before
+}

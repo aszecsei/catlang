@@ -410,6 +410,16 @@ let rec dependsOnParameter t =
     | DynOf(bound, _) -> bound.Interface.Args @ List.map snd bound.Members |> List.exists dependsOnParameter
     | _ -> false
 
+let rec mentionsNever t =
+    match t with
+    | NeverType -> true
+    | TupleOf types | JoinOf types -> List.exists mentionsNever types
+    | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> mentionsNever t
+    | NamedStruct id | NamedEnum id -> List.exists mentionsNever id.Args
+    | CFunction(parameters, result) -> List.exists mentionsNever (result :: parameters)
+    | DynOf(bound, _) -> bound.Interface.Args @ List.map snd bound.Members |> List.exists mentionsNever
+    | _ -> false
+
 /// The number of parts of a type. It stops at 10000, because a type can double with each step.
 let countParts t =
     let rec count left t =

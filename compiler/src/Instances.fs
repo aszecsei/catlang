@@ -26,6 +26,10 @@ type Rules =
       /// The checked definition of a function, or `None` if it has mistakes.
       Find: int -> TypedFunction option
       Meaning: Pos -> int -> Type list -> TypedExpr list -> Meaning
+      /// The types of the parameters of a function, and of its result, for its type arguments.
+      Signature: int -> Type list -> Type list * Type
+      Layouts: Layouts
+      NewId: unit -> int
       /// What calling a value does, with the type of the result.
       CallValue: TypedExpr -> TypedExpr list -> Type -> TypedKind
       /// The functions in the table of a `dyn` type for a type of value.
@@ -35,9 +39,102 @@ type Rules =
       /// Reports a type that has no size, because it contains itself.
       RequireEnd: Pos -> Type -> unit }
 
+/// Whether two types that are the same in generic code are different in a copy. With `S: Loader<Settings = i32>`, generic code
+/// uses `S.Settings` as an `i32`. If `S` is `Never`, the functions and the types that do not have this requirement still use
+/// `Never.Settings`, which is `Never`.
+let rec private isConflict a b =
+    let any a b = List.length a = List.length b && List.exists2 isConflict a b
+
+    match withoutConst a, withoutConst b with
+    | a, b when a = b -> false
+    | NeverType, _ | _, NeverType -> true
+    | JoinOf a, JoinOf b -> set a <> set b
+    | JoinOf _, _ | _, JoinOf _ -> true
+    | TupleOf a, TupleOf b -> any a b
+    | (PointerTo(a, _), PointerTo(b, _)) | (SliceOf(a, _), SliceOf(b, _)) | (ArrayOf(a, _), ArrayOf(b, _)) -> isConflict a b
+    | (NamedStruct a, NamedStruct b) | (NamedEnum a, NamedEnum b) -> any a.Args b.Args
+    | CFunction(a, r), CFunction(b, s) -> any (r :: a) (s :: b)
+    | DynOf(a, _), DynOf(b, _) -> any (a.Interface.Args @ List.map snd a.Members) (b.Interface.Args @ List.map snd b.Members)
+    | _ -> false
+
+/// Evaluates something and then stops the program, where a value of the type `t` is expected.
+let private stopAfter (e: TypedExpr) t =
+    let message = typed (StringValue "this needs a value of the type `Never`, which has none") StringType e.Pos
+    let stop = typed (Sequence([ Evaluate e ], typed (Panic message) NeverType e.Pos)) NeverType e.Pos
+    if t = NeverType then stop else typed (Convert stop) t e.Pos
+
+/// The fields of a struct, a tuple, or a variant.
+let private fieldsOf (layouts: Layouts) t variant =
+    match withoutConst t with
+    | TupleOf types -> types
+    | NamedStruct id -> layouts.Struct id |> List.map _.Type
+    | NamedEnum id -> (layouts.Enum id |> List.item variant).Fields |> List.map _.Type
+    | JoinOf types -> [ List.item variant types ]
+    | _ -> []
+
+/// Gives a value the type that is expected in a copy, if there is a conflict. A value that contains no value of the type
+/// `Never`, such as `.None`, can have the other type too. Any other one stops the program. So does a pointer, because what
+/// it points to cannot change its type.
+let rec private fit (rules: Rules) (value: TypedExpr) target : TypedExpr =
+    if not (isConflict value.Type target) then
+        value
+    elif value.Type = NeverType then
+        typed (Convert value) target value.Pos
+    else
+
+    let make kind t = typed kind t value.Pos
+    let v = { Id = rules.NewId(); Name = "value"; Type = withoutConst value.Type; CanChange = false; IsGlobal = false }
+    let read = make (Read v) v.Type
+    let using body = make (Sequence([ Declare(v, value) ], body)) target
+
+    let parts variant part =
+        List.zip (fieldsOf rules.Layouts v.Type variant) (fieldsOf rules.Layouts target variant)
+        |> List.mapi (fun i (t, wanted) -> i, fit rules (make (part i) t) wanted)
+
+    match v.Type, withoutConst target with
+    | TupleOf _, TupleOf _ | NamedStruct _, NamedStruct _ -> using (make (Build(parts 0 (fun i -> Part(read, i)))) target)
+    | NamedEnum id, NamedEnum _ ->
+        let last = (rules.Layouts.Enum id).Length - 1
+
+        let arm variant =
+            { Test = if variant = last then None else Some(make (HoldsVariant(read, variant)) BoolType)
+              Bindings = []
+              Apart = []
+              Guard = None
+              Body = make (BuildVariant(variant, parts variant (fun i -> Contents(read, variant, i)))) target }
+
+        using (make (Select(List.map arm [ 0..last ])) target)
+    | SliceOf _, SliceOf(element, isConst) ->
+        let usize = IntegerType USize
+        let length = make (Length read) usize
+        let first = make (FirstElement read) (match v.Type with SliceOf(t, isConst) -> PointerTo(t, isConst) | t -> t)
+        let empty = make (SliceFrom(make (CastAddress first) (PointerTo(element, isConst)), length)) target
+        using (make (Choose(make (Compare(Equal, length, make (IntValue 0I) usize)) BoolType, empty, stopAfter read target)) target)
+    | JoinOf types, wanted ->
+        let isWanted t = match wanted with JoinOf others -> List.contains t others | _ -> t = wanted
+
+        let choose t rest =
+            let found = make (FromJoin read) t
+            let found = if t = wanted then found else make (IntoJoin found) target
+            make (Choose(make (HoldsType(read, t)) BoolType, found, rest)) target
+
+        using (List.foldBack choose (List.filter isWanted types) (stopAfter read target))
+    | t, JoinOf others when List.contains t others -> make (IntoJoin value) target
+    | _ -> stopAfter value target
+
+/// Whether a place contains a part that `fit` has replaced, so that it is not a place any more.
+let rec private isReplaced (e: TypedExpr) =
+    match e.Kind with
+    | Convert _ | Sequence _ | IntoJoin _ -> true
+    | Element({ Type = SliceOf _ }, _, _) -> false
+    | Part(inner, _) | Contents(inner, _, _) | Constant inner | FromJoin inner | Element(inner, _, _) -> isReplaced inner
+    | _ -> false
+
 type private Replacer =
     { Type: Type -> Type
-      Call: Pos -> int -> Type list -> TypedExpr list -> Choice<int * TypedExpr list, TypedExpr>
+      /// The id of a copy with its arguments and the type of its result, or what replaces the call.
+      Call: Pos -> int -> Type list -> TypedExpr list -> Choice<int * TypedExpr list * Type option, TypedExpr>
+      Rules: Rules
       CallValue: TypedExpr -> TypedExpr list -> Type -> TypedKind
       Table: Pos -> Bound -> Type -> int
       Known: TypedExpr -> bool option
@@ -66,12 +163,54 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
     let inside = replace r
     let t = r.Type
     let variable (v: Variable) = { v with Type = t v.Type }
+    let fit = fit r.Rules
     let parts (parts: (int * TypedExpr) list) = parts |> List.map (fun (i, e) -> i, inside e)
+
+    /// The parts of a new value, with the types that they have in the copy.
+    let newParts variant values =
+        let whole = t e.Type
+        let values = parts values
+
+        if mentionsNever whole then
+            let types = fieldsOf r.Rules.Layouts whole variant
+            values |> List.map (fun (i, value) -> i, fit value (List.item i types))
+        else
+            values
+
+    /// A part of a value, or a part of a part, with the type that it has in the copy.
+    let rec raw (e: TypedExpr) : TypedExpr =
+        let part whole variant index (make: TypedExpr -> TypedKind) =
+            let whole = raw whole
+            let own = if mentionsNever whole.Type then List.item index (fieldsOf r.Rules.Layouts whole.Type variant) else t e.Type
+            typed (make whole) own e.Pos
+
+        match e.Kind with
+        | Part(whole, i) -> part whole 0 i (fun whole -> Part(whole, i))
+        | Contents(whole, variant, i) -> part whole variant i (fun whole -> Contents(whole, variant, i))
+        | Constant whole -> let whole = raw whole in typed (Constant whole) whole.Type e.Pos
+        | _ -> inside e
+
+    /// A place for a pointer or a slice, which needs the exact type. A place with another type in the copy stops the program.
+    let place (e: TypedExpr) =
+        let found, wanted = raw e, t e.Type
+
+        if isPlace e && (isReplaced found || isConflict found.Type wanted) then
+            typed (Temporary(stopAfter (typed UnitValue UnitType e.Pos) wanted)) wanted e.Pos
+        else
+            inside e
+
+    let store (target: TypedExpr) value =
+        let found = raw target
+
+        if isReplaced found then Evaluate(stopAfter (inside value) UnitType)
+        elif found.Type = NeverType && t target.Type <> NeverType then Evaluate(fit (inside value) NeverType)
+        elif isConflict found.Type (t target.Type) then Store(found, fit (inside value) found.Type)
+        else Store(inside target, inside value)
 
     let rec statement s =
         match s with
         | Declare(v, start) -> Declare(variable v, inside start)
-        | Store(target, value) -> Store(inside target, inside value)
+        | Store(target, value) -> store target value
         | Evaluate e -> Evaluate(inside e)
         | Deferred(s, kind) -> Deferred(statement s, kind)
 
@@ -81,14 +220,19 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
         | FunctionPointer(id, _) when id < 0 -> e.Kind
         | FunctionPointer(id, typeArgs) ->
             match r.Call e.Pos id (List.map t typeArgs) [] with
-            | Choice1Of2(id, _) -> FunctionPointer(id, [])
+            | Choice1Of2(copy, _, _) ->
+                let typeArgs = List.map t typeArgs
+
+                if List.exists mentionsNever typeArgs && isConflict (CFunction(r.Rules.Signature id typeArgs)) (t e.Type) then
+                    (stopAfter (typed UnitValue UnitType e.Pos) (t e.Type)).Kind
+                else
+                    FunctionPointer(copy, [])
             | Choice2Of2 _ -> failwith "a function of an interface has no address"
         | CallPointer(f, args) -> CallPointer(inside f, List.map inside args)
         | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | UnitValue | Uninitialized
         | BreakLoop _ | ContinueLoop _ -> e.Kind
         | Read v -> Read(variable v)
-        | Part(e, i) -> Part(inside e, i)
-        | Contents(e, variant, i) -> Contents(inside e, variant, i)
+        | Part _ | Contents _ | Constant _ -> (fit (raw e) (t e.Type)).Kind
         | HoldsVariant(e, variant) -> HoldsVariant(inside e, variant)
         | VariantNumber e -> VariantNumber(inside e)
         // A type argument can be `Never`, which is not part of any join.
@@ -100,18 +244,17 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
         | FromJoin _ when t e.Type = NeverType -> Uninitialized
         | FromJoin e -> FromJoin(inside e)
         | Follow e -> Follow(inside e)
-        | Constant e -> Constant(inside e)
         | Element(e, index, isChecked) -> Element(inside e, inside index, isChecked)
-        | AddressOf e -> AddressOf(inside e)
+        | AddressOf e -> AddressOf(place e)
         | Temporary e -> Temporary(inside e)
         | TakeSlice(e, start, stop, inclusive, isChecked) ->
-            TakeSlice(inside e, Option.map inside start, Option.map inside stop, inclusive, isChecked)
+            TakeSlice(place e, Option.map inside start, Option.map inside stop, inclusive, isChecked)
         | Length e -> Length(inside e)
         | FirstElement e -> FirstElement(inside e)
         | BytesOf e -> BytesOf(inside e)
         | BuildArray values -> BuildArray(List.map inside values)
-        | Build values -> Build(parts values)
-        | BuildVariant(variant, values) -> BuildVariant(variant, parts values)
+        | Build values -> Build(newParts 0 values)
+        | BuildVariant(variant, values) -> BuildVariant(variant, newParts variant values)
         | NegateValue(e, overflow) -> NegateValue(inside e, overflow)
         | NotValue e -> NotValue(inside e)
         | BitNotValue e -> BitNotValue(inside e)
@@ -134,7 +277,8 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
         | CallFunction(id, _, args) when id < 0 -> CallFunction(id, [], List.map inside args)
         | CallFunction(id, typeArgs, args) ->
             match r.Call e.Pos id (List.map t typeArgs) (List.map inside args) with
-            | Choice1Of2(id, args) -> CallFunction(id, [], args)
+            | Choice1Of2(id, args, Some result) -> (fit (typed (CallFunction(id, [], args)) result e.Pos) (t e.Type)).Kind
+            | Choice1Of2(id, args, None) -> CallFunction(id, [], args)
             // The call only stops the program, so it fits the type that is expected here.
             | Choice2Of2 stop when stop.Type = NeverType && t e.Type <> NeverType -> Convert(inside stop)
             | Choice2Of2 e -> (inside e).Kind
@@ -278,7 +422,7 @@ type Instances(rules: Rules) =
         let result = callOf pos id typeArgs args
 
         match result with
-        | Choice1Of2(id, _) when isForProgram ->
+        | Choice1Of2(id, _, _) when isForProgram ->
             if not (calls.ContainsKey caller) then calls[caller] <- HashSet()
             calls[caller].Add id |> ignore
             uses.Add(struct (caller, pos, id)) |> ignore
@@ -288,15 +432,34 @@ type Instances(rules: Rules) =
 
     and callOf pos id typeArgs args =
         match rules.Meaning pos id typeArgs args with
-        | Ordinary args when typeArgs.IsEmpty -> Choice1Of2(need id, args)
+        | Ordinary args when typeArgs.IsEmpty ->
+            let args, result = fitted id typeArgs args
+            Choice1Of2(need id, args, result)
         | Ordinary args ->
-            let make () = rules.Find id |> Option.map (fun f -> copy 0 (List.zip f.TypeParameters typeArgs |> Map.ofList) f)
+            let args, result = fitted id typeArgs args
+
+            let make () =
+                rules.Find id
+                |> Option.map (fun f ->
+                    let copy = copy 0 (List.zip f.TypeParameters typeArgs |> Map.ofList) f
+                    // Types without a conflict are the same for all copies of a shared function, but this one can have others.
+                    { copy with IsShared = f.IsShared && not (List.exists mentionsNever typeArgs) })
+
             let number = copyOf pos id typeArgs make
             origins[number] <- (id, typeArgs)
-            Choice1Of2(number, args)
+            Choice1Of2(number, args, result)
         | Other(id, typeArgs, args) -> call pos id typeArgs args
         | Instead e -> Choice2Of2 e
-        | Written make -> Choice1Of2(copyOf pos id typeArgs (fun () -> Some(copy 0 Map.empty (make ()))), args)
+        | Written make -> Choice1Of2(copyOf pos id typeArgs (fun () -> Some(copy 0 Map.empty (make ()))), args, None)
+
+    /// The arguments with the types of the parameters, and the type of the result if it can be another one than expected.
+    and fitted id typeArgs (args: TypedExpr list) =
+        if List.exists mentionsNever typeArgs || args |> List.exists (fun arg -> mentionsNever arg.Type) then
+            let parameters, result = rules.Signature id typeArgs
+            // A variadic function has more arguments than parameters.
+            args |> List.mapi (fun i arg -> match List.tryItem i parameters with Some t -> fit rules arg t | None -> arg), Some result
+        else
+            args, None
 
     and table pos bound target =
         let number =
@@ -326,6 +489,7 @@ type Instances(rules: Rules) =
     and replacer pos args =
         { Type = typeIn pos args
           Call = call
+          Rules = rules
           CallValue = rules.CallValue
           Table = table
           Known = known
