@@ -1,0 +1,42 @@
+import std.{print}
+
+// Requirements and member types can decide type parameters in turn, any number of times.
+interface Next { type To<T> }
+struct Same {}
+implement Next for Same { type To<T> = T }
+struct Start {}
+implement Next for Start { type To<T> = Same }
+
+fn chain<A: Next<To<i32> = B>, B: Next, C: Next<To<i32> = D>, D: Next, E>(a: A, c: B.To<C>, e: D.To<E>) -> usize {
+    size_of<E>()
+}
+fn longer<A: Next<To<i32> = B>, B: Next, C: Next<To<i32> = D>, D: Next, E: Next<To<i32> = F>, F: Next, G>(
+    g: F.To<G>, e: D.To<E>, c: B.To<C>, a: A
+) -> usize {
+    size_of<G>()
+}
+
+// The second one is more specific, because the first one accepts its parameters.
+fn select<A: Next<To<i32> = B>, B: Next, C: Next<To<i32> = D>, D: Next, E>(a: A, c: B.To<C>, e: D.To<E>) -> i32 { 1 }
+fn select(a: Start, c: Start, e: bool) -> i32 { 2 }
+
+fn run(f: dyn fn(Start, Start, i64) -> usize) -> usize { f(Start {}, Start {}, 1) }
+fn run_longer(f: dyn fn(i16, Start, Start, Start) -> usize) -> usize { f(1, Start {}, Start {}, Start {}) }
+
+// A join of type parameters has a member type that is stated to be the same.
+interface Boxed { type Item }
+struct A {}
+struct B {}
+implement Boxed for A { type Item = i16 }
+implement Boxed for B { type Item = i16 }
+fn boxed<X: Boxed>(x: X) -> usize { size_of<X.Item>() }
+fn join<T, X: Boxed<Item = T>, Y: Boxed<Item = T>>(x: X | Y) -> usize { boxed(x) }
+
+fn main() {
+    print(chain(Start {}, Start {}, true))              //> 1
+    print(run(chain))                                   //> 8
+    print(run_longer(longer))                           //> 2
+    print(select(Start {}, Start {}, true))             //> 2
+    print(select(Start {}, Start {}, "a"))              //> 1
+    print(join<i16, A, B>(A {}))                        //> 2
+}

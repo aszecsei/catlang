@@ -1,0 +1,15 @@
+// The type arguments of an interface decide its member types, but nothing tells which ones `A.Of` means.
+interface Family<T> {
+    type Of<U>
+    type Item
+}
+struct A {}
+implement<T> Family<T> for A {
+    type Of<U> = T
+    type Item = T
+}
+
+fn family(x: A.Of<i32>) {}      // error: A implements `Family<T>` for more than one type, so it is not known here which `Of` this is
+fn item(x: A.Item) {}           // error: so it is not known here which `Item` this is
+
+fn main() {}

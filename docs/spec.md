@@ -1377,10 +1377,10 @@ fn settings<L: Loader>() -> L.Settings { L.Settings.default() }
 
 These rules follow for other features:
 
-- If a type parameter requires two interfaces that both have a member type `Item`, `T.Item` is a compile error.
+- If a type parameter requires two interfaces that both have a member type `Item`, `T.Item` is a compile error. So is `A.Item` if a block such as `implement<T> Family<T> for A` gives `A` the interface for many types.
 - A more [specific implementation](#specialization) must use the same member types as the general one that it replaces, so that code that uses the general one stays correct.
 - A `dyn` type must state every member type, as in `dyn Iterator<Item = Enemy>`.
-- A [type join](#type-joins) implements an interface with member types only if they are the same for all of its types.
+- A [type join](#type-joins) implements an interface with member types only if they are the same for all of its types. In generic code, they must be known to be the same.
 - An implementation with `via` uses the member types of the embedded field.
 - With `via` and in a type join, `Self` is another type than for the field or for the types of the join. If the interface requires something with `Self`, as in `type Item: Partner<Self>`, it must be true for both.
 - A member type does not tell which type it belongs to, because many types can have the same one. `implement<I: Iterator> Display for I.Item` is therefore a compile error: from an `i32`, the compiler could not find `I`.

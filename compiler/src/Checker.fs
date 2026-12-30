@@ -1891,9 +1891,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             anyArguments[key] <- args
             args
 
-    /// The member types that a match gives an interface, for all their type arguments.
-    member private this.AllMembers t (id: TypeId) (m: Match) : Type option list =
-        interfacesById[id.Id].Members |> List.map (fun declared -> m.Member declared.Name.Text (this.AnyArguments t id declared))
+    /// The member types that a match for `source` gives an interface, for all their type arguments. These are the ones for `t`,
+    /// so that several matches can be compared. One that is not known stays a member type of `source`.
+    member private this.AllMembers t (id: TypeId) source (m: Match) : Type list =
+        interfacesById[id.Id].Members
+        |> List.map (fun declared ->
+            let name, any = declared.Name.Text, this.AnyArguments t id declared
+            m.Member name any |> Option.defaultValue (MemberOf(source, id, name, any)))
 
     /// The embedded field that an implementation with `via` uses: its number and its type.
     member private this.FieldOf (implementation: Implementation) (field: Name) =
@@ -1975,12 +1979,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 elif not (this.IsWholeDynamic i false) then
                     []
                 else
-                    let others = types.Tail |> List.map (this.Matches interfaceId)
-                    let members (m: Match) = this.AllMembers t { i.Id with Args = m.Args } m
+                    let others = types.Tail |> List.map (fun other -> other, this.Matches interfaceId other)
+                    let members source (m: Match) = this.AllMembers t { i.Id with Args = m.Args } source m
 
                     this.Matches interfaceId types.Head
                     |> List.filter (fun m ->
-                        others |> List.forall (List.exists (fun other -> other.Args = m.Args && members other = members m)))
+                        others
+                        |> List.forall (fun (source, matches) ->
+                            matches |> List.exists (fun other -> other.Args = m.Args && members source other = members types.Head m)))
                     |> List.filter (fun m ->
                         let bound = { Interface = { i.Id with Args = m.Args }; Members = [] }
                         this.WithRequired t bound |> List.tail |> List.forall (fun required -> this.Meets required t))
@@ -2365,6 +2371,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 before <- found.Count
                 for pattern, actual in pairs do learn ids found (substitute (typesOf found) pattern) actual
 
+    /// Learns from types and from requirements in turn, because each of them can decide something that the other one needs.
+    member private this.LearnFromAllAndRequirements (outer: Map<int, Type>) ids (found: Dictionary<int, Type>) (pairs: (Type * Type) list) =
+        let mutable before = -1
+
+        while found.Count > before do
+            before <- found.Count
+            this.LearnFromAll ids found pairs
+            this.LearnFromRequirements outer ids found
+
     /// The member type of a type, which stays a `MemberOf` if the type is a type parameter. For `Never`, it is `Never`, unless
     /// a block for every type says something else.
     ///
@@ -2475,11 +2490,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             [ if interfacesWith.ContainsKey name.Text then
                   for i in interfacesWith[name.Text] do
                       if declares name i then
-                          for args in this.Matches i.Id.Id t |> List.map _.Args |> List.distinct do
-                              { i.Id with Args = args } ]
+                          for m in this.Matches i.Id.Id t |> List.distinctBy _.Args do
+                              { i.Id with Args = m.Args }, m.Open ]
 
         match candidates with
-        | [ id ] ->
+        | [ id, _ :: _ ] ->
+            fail name.Pos $"{typeName t} implements `{boundName { Interface = id; Members = [] }}` for more than one type, so it is not known here which `{name.Text}` this is"
+        | [ id, [] ] ->
             symbols.Use name.Pos (symbol MemberTypeSymbol (this.DeclarationOf id name.Text).Name)
             this.MemberWith name t id (this.PathArguments part)
         | [] when t = NeverType && interfacesWith.ContainsKey name.Text && interfacesWith[name.Text] |> Seq.exists (declares name) ->
@@ -2957,7 +2974,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let membersFrom source =
                     matches
                     |> List.tryFind (fun m -> match m.Reason with Declared(d, _) -> d = source | _ -> false)
-                    |> Option.map (this.AllMembers t id)
+                    |> Option.map (this.AllMembers t id t)
 
                 if membersFrom special <> membersFrom general then
                     fail pos $"a more specific implementation of `{i.Name.Text}` must have the same member types as the general one"
@@ -5277,14 +5294,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | Some types when types.Length <> parameters.Length -> false
                     | Some types ->
                         let known = List.zip parameters types |> List.choose (fun (p, t) -> t |> Option.map (fun t -> p, t))
-                        this.LearnFromAll ids found known
-                        this.LearnFromRequirements c.Bound ids found
-                        // What a requirement decided can decide a member type.
-                        this.LearnFromAll ids found (known |> List.map (fun (p, t) -> substitute (typesOf found) p, t))
+                        this.LearnFromAllAndRequirements c.Bound ids found known
                         true
-                    | None -> true)
+                    | None ->
+                        this.LearnFromRequirements c.Bound ids found
+                        true)
 
-            this.LearnFromRequirements c.Bound ids found
             let args = typesOf found
             let isWhole = ids |> Set.forall args.ContainsKey
             let all = Map.fold (fun all id t -> Map.add id t all) (c.Bound |> Map.map (fun _ t -> substitute args t)) args
@@ -6423,7 +6438,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let c = b.Candidate
                 let ids = c.Info.TypeParameters @ c.Open |> List.map idOf |> List.filter (fun id -> not (c.Bound.ContainsKey id))
                 let found = Dictionary()
-                this.LearnFromAll (set ids) found (List.zip (types b) (types a))
+                this.LearnFromAllAndRequirements c.Bound (set ids) found (List.zip (types b) (types a))
                 let args = typesOf found
 
                 let fits t u =
