@@ -1078,6 +1078,20 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             { Substitute = substitute
               Find = fun id -> this.CheckedFunction id
               Meaning = fun pos id typeArgs args -> this.Meaning pos id typeArgs args
+              Signature =
+                fun id typeArgs ->
+                    let typeParameters, parameters, result =
+                        match checkedFunctions.TryGetValue id with
+                        // This includes closures, which have no declaration.
+                        | true, Some f -> f.TypeParameters, f.Parameters |> List.map _.Type, f.Result
+                        | _ ->
+                            let info = infos[id]
+                            List.map idOf info.TypeParameters, List.map snd info.Parameters, this.ResultOf info.Name.Pos info
+
+                    let inCopy = substitute (List.zip typeParameters typeArgs |> Map.ofList)
+                    List.map inCopy parameters, inCopy result
+              Layouts = layouts
+              NewId = newId
               CallValue = fun callee args result -> this.MeaningOfValue callee args result
               Table = fun bound t -> this.TableFor bound t
               Known = fun condition -> this.ConditionValue condition
