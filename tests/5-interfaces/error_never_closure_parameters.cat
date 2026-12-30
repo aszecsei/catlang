@@ -1,0 +1,12 @@
+fn double(n: i32) -> i32 { n * 2 }
+fn five() -> i32 { 5 }
+fn change(n: *?i32) { *n = 5 }
+fn two(a: i32, b: i32) -> i32 { a + b }
+
+fn main() {
+    let a: dyn fn(i32) -> Never = &double   // error: does not implement
+    let b: dyn fn() -> Never = &five        // error: does not implement
+    let c: dyn fn(*?Never) = &change        // error: does not implement
+    let d: dyn fn(Never) -> i32 = &two      // error: does not implement
+    let e: dyn fn(Never) -> string = &double  // error: does not implement
+}

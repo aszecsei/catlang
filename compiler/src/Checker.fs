@@ -1987,10 +1987,42 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | None -> false
         | Some args -> (this.ArgumentsFor general args wanted).IsSome
 
+    /// Whether a function with the types `own` can be used where the types `wanted` are needed. The last type is the result.
+    /// They are the same, except where a parameter needs a `Never`, which converts to every type.
+    member private _.CanStandFor (wanted: Type list) (own: Type list) =
+        let rec hasNoValue t =
+            match withoutConst t with
+            | NeverType -> true
+            | TupleOf types -> List.exists hasNoValue types
+            | PointerTo(t, _) -> hasNoValue t
+            | _ -> false
+
+        let rec accepts wanted own =
+            match withoutConst wanted, withoutConst own with
+            | wanted, own when wanted = own -> true
+            | NeverType, _ -> true
+            | TupleOf a, TupleOf b -> a.Length = b.Length && List.forall2 accepts a b
+            | NamedEnum a, NamedEnum b when a.Id = b.Id && (a.Id = optionId || a.Id = resultId) -> List.forall2 accepts a.Args b.Args
+            // An address stays the same, so what it refers to cannot convert.
+            | PointerTo(a, isConst), PointerTo(b, other) -> isConst = other && hasNoValue a && accepts a b
+            | _ -> false
+
+        if wanted.Length <> own.Length then
+            false
+        else
+            let parameters, result = List.splitAt (wanted.Length - 1) wanted
+            let ownParameters, ownResult = List.splitAt (own.Length - 1) own
+
+            List.forall2 accepts parameters ownParameters
+            // Nothing can call a function if a parameter has no values, so its result does not matter.
+            && (result = ownResult || List.exists hasNoValue parameters && List.forall2 accepts result ownResult)
+
     member private this.Meets (bound: Bound) t =
         let t = withoutConst t
 
         t = NeverType
+        || bound.Interface.Id = functionInterface
+           && this.Matches functionInterface t |> List.exists (fun m -> this.CanStandFor bound.Interface.Args m.Args)
         || (this.Find bound.Interface t
             |> this.MostSpecific
             |> List.exists (fun m -> bound.Members |> List.forall (fun (name, wanted) -> m.Member name = Some wanted)))
