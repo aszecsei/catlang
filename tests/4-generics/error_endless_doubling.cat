@@ -1,5 +1,5 @@
 // The type doubles with each step, so it is far too large long before it is nested deeply.
-fn grow<T>(n: i32, x: T) -> i32 {       // error: copies without end
+fn grow<T>(n: i32, x: T) -> i32 {
     if n == 0 { 0 } else { grow(n - 1, (x, x)) }
 }
-fn main() { _ = grow(3, 1) }
+fn main() { _ = grow(3, 1) }            // error: copies without end

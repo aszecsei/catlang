@@ -1,0 +1,20 @@
+// Whether the types grow depends on the implementation, so the mistake is at the call that chooses it, even if that one
+// calls the function through others.
+interface Step { type Next: Step }
+
+struct Nothing {}
+implement Step for Nothing { type Next = Nothing }
+
+struct Box<T> { x: ?T }
+implement<T> Step for Box<T> { type Next = Box<Box<T>> }
+
+fn grow<T: Step>(n: i32) -> i32 {
+    if n == 0 { 0 } else { grow<T.Next>(n - 1) }
+}
+
+fn start<T: Step>() -> i32 { grow<T>(3) }
+
+fn main() {
+    _ = start<Nothing>()
+    _ = start<Box<i32>>()               // error: `grow` calls itself with ever larger type arguments
+}

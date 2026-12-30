@@ -1,5 +1,5 @@
-fn grow<T>(x: T, n: i32) -> () {        // error: copies without end
+fn grow<T>(x: T, n: i32) -> () {
     if n > 0 { grow(Wrapper { x }, n - 1) }
 }
 struct Wrapper<T> { x: T }
-fn main() { grow(1, 3) }
+fn main() { grow(1, 3) }                // error: copies without end

@@ -384,7 +384,7 @@ The number of tables is therefore finite unless the function calls itself with e
 error: `grow` calls itself with ever larger type arguments, so it would need copies without end
 ```
 
-If `Of<T>` is `Empty` for every `T`, the types stop growing, and the same function compiles. The error depends on the implementation, so it appears [where the program uses the function with it](#where-the-error-appears). Today it [appears at the definition](https://github.com/aszecsei/catlang/issues/183) of `grow`.
+If `Of<T>` is `Empty` for every `T`, the types stop growing, and the same function compiles. The error depends on the implementation, so it appears [where the program uses the function with it](#where-the-error-appears).
 
 ### Owned types
 
