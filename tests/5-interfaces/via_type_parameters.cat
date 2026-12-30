@@ -1,0 +1,24 @@
+import std.{print}
+
+interface Visit { type Item
+    fn visit<F: fn(Self.Item) -> i32>(self: *const Self, f: F) -> i32
+    fn either<T>(self: *const Self, other: T, is_other: bool) -> Self.Item | T }
+
+struct Inner { x: i32 }
+implement Visit for Inner {
+    type Item = i32
+    fn visit<F: fn(i32) -> i32>(self: *const Self, f: F) -> i32 { f(self.x) }
+    fn either<T>(self: *const Self, other: T, is_other: bool) -> i32 | T { if is_other { return other }; self.x }
+}
+
+struct Wrapper { y: i32, embed inner: Inner }
+implement Visit for Wrapper via inner
+
+fn main() {
+    let w = Wrapper { y: 2, inner: Inner { x: 20 } }
+    print(w.visit(x => x + w.y))    //> 22
+    match w.either("other", true) {
+        case x: i32 => print(x)
+        case s: string => print(s)              //> other
+    }
+}

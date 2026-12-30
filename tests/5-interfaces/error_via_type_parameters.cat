@@ -1,0 +1,20 @@
+interface Copy { fn twin<T>(self: *const Self, t: T) -> Self }
+interface Same { fn same<T>(self: *const Self, other: *const Self, t: T) -> bool }
+interface Visit { fn visit<F: fn(*const Self) -> i32>(self: *const Self, f: F) -> i32 }
+interface Call { fn call(self: *const Self, f: extern "C" fn(*const Self) -> i32) -> i32 }
+interface Make { fn make<T>(t: T) -> i32 }
+
+struct Inner { x: i32 }
+implement Copy for Inner { fn twin<T>(self: *const Self, t: T) -> Self { *self } }
+implement Same for Inner { fn same<T>(self: *const Self, other: *const Self, t: T) -> bool { self.x == other.x } }
+implement Visit for Inner { fn visit<F: fn(*const Self) -> i32>(self: *const Self, f: F) -> i32 { f(self) } }
+implement Call for Inner { fn call(self: *const Self, f: extern "C" fn(*const Self) -> i32) -> i32 { f(self) } }
+implement Make for Inner { fn make<T>(t: T) -> i32 { 1 } }
+
+struct Wrapper { y: i32, embed inner: Inner }
+implement Copy for Wrapper via inner    // error: `twin` cannot be passed on to `inner`, because it has another `Self` or no `self`
+implement Same for Wrapper via inner    // error: `same` cannot be passed on to `inner`, because it has another `Self` or no `self`
+implement Visit for Wrapper via inner   // error: `visit` cannot be passed on to `inner`, because it has another `Self` or no `self`
+implement Call for Wrapper via inner    // error: `call` cannot be passed on to `inner`, because it has another `Self` or no `self`
+implement Make for Wrapper via inner    // error: `make` cannot be passed on to `inner`, because it has another `Self` or no `self`
+fn main() {}

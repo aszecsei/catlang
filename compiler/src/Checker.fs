@@ -2171,12 +2171,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     member private _.IsFree(info: FunctionInfo) = info.Owner = Some interfaces["Free"].Self
 
-    /// Whether a function of an interface can be called through a `dyn` value, or a `dyn const` value. `free` cannot, because
-    /// such a value refers to something that something else owns.
-    member private this.IsDynamic (info: FunctionInfo) isConst =
+    /// Whether a function of an interface takes or returns another `Self`, or its type parameters require something of `Self`,
+    /// as in `F: fn(Self)`. A member type of `Self` does not count.
+    member private this.HasOtherSelf(info: FunctionInfo) =
         let self = idOf info.Owner.Value
 
-        /// Another value of the type `Self` would have an unknown type. A member type is known.
         let rec mentionsSelf t =
             match t with
             | MemberOf(Parameter(id, _), interfaceId, _) when id = self -> List.exists mentionsSelf interfaceId.Args
@@ -2184,14 +2183,26 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | TupleOf types | JoinOf types -> List.exists mentionsSelf types
             | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t | MemberOf(t, _, _) -> mentionsSelf t
             | NamedStruct id | NamedEnum id -> List.exists mentionsSelf id.Args
-            | DynOf(bound, _) -> bound.Interface.Args @ List.map snd bound.Members |> List.exists mentionsSelf
+            | DynOf(bound, _) -> boundMentionsSelf bound
+            | CFunction(parameters, result) -> List.exists mentionsSelf (result :: parameters)
             | _ -> false
 
+        and boundMentionsSelf bound = bound.Interface.Args @ List.map snd bound.Members |> List.exists mentionsSelf
+
+        let own = info.TypeParameters |> List.skip (info.TypeParameters.Length - info.OwnTypeParameters)
+        let others = if info.IsMethod then info.Parameters.Tail else info.Parameters
+
+        List.exists (snd >> mentionsSelf) others
+        || mentionsSelf (this.ResultOf info.Name.Pos info)
+        || own |> List.exists (this.StatedFor >> List.exists boundMentionsSelf)
+
+    /// Whether a function of an interface can be called through a `dyn` value, or a `dyn const` value. `free` cannot, because
+    /// such a value refers to something that something else owns. Another `Self` would have an unknown type.
+    member private this.IsDynamic (info: FunctionInfo) isConst =
         info.IsMethod
         && not (this.IsFree info)
         && info.OwnTypeParameters = 0
-        && not (info.Parameters.Tail |> List.exists (snd >> mentionsSelf))
-        && not (mentionsSelf (this.ResultOf info.Name.Pos info))
+        && not (this.HasOtherSelf info)
         && (not isConst || (match snd info.Parameters.Head with PointerTo(_, false) -> false | _ -> true))
 
     /// Whether every function can be called through a `dyn` value. One with a body and type parameters is an ordinary
@@ -2664,9 +2675,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 fail field.Pos $"the type of `{field.Text}` ({typeName inner}) does not implement `{boundName bound}`"
 
             for info in i.Functions |> List.collect (this.Signatures(InInterface i)) do
-                let isPassedOn = this.IsDynamic info false || this.IsFree info || (info.IsMethod && info.OwnTypeParameters > 0)
-
-                if not isPassedOn then
+                if not info.IsMethod || this.HasOtherSelf info then
                     fail field.Pos $"`{info.Name.Text}` cannot be passed on to `{field.Text}`, because it has another `Self` or no `self`"
         | Members members ->
             let written = this.MemberTypes implementation
