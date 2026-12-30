@@ -5,6 +5,27 @@ fn show(value: i32) { print("one i32") }
 fn show(values: params []const i32) { print("many i32") }
 fn show<...Ts: Display>(values: ...Ts) { print("a pack") }
 
+// These differ in the number of arguments that they accept.
+fn tuple<...Ts>(values: (...Ts)) { print("a tuple") }
+fn tuple<...Ts>(values: ...Ts) { print("arguments") }
+
+interface Both<X> {
+    fn both<...Ts>(self: *const Self, values: (...Ts))
+    fn both<...Ts>(self: *const Self, values: ...Ts)
+}
+struct One {}
+implement Both<i32> for One {
+    fn both<...Ts>(self: *const Self, values: ...Ts) { print("arguments") }
+    fn both<...Ts>(self: *const Self, values: (...Ts)) { print("a tuple") }
+}
+
+// The pack of a type is known, so `put` accepts only its types.
+struct Slots<...Ts> { values: (...Ts) }
+implement<...Ts> Slots<...Ts> {
+    fn put(self, values: ...Ts) { print("the types") }
+    fn put<T>(self, value: T) { print("any type") }
+}
+
 struct World { count: i32 }
 implement World {
     fn put<T>(self: *const Self, element: T) { print("one") }
@@ -34,6 +55,21 @@ fn main() {
     //> a pack
     show("a")
     //> a pack
+
+    show()
+    //> many i32
+
+    tuple(1, 2)
+    //> arguments
+    tuple<i32, i32>((1, 2))
+    //> a tuple
+    One {}.both(1, "a")
+    //> arguments
+    let slots: Slots<i32> = Slots { values: 1 }
+    slots.put(1)
+    //> the types
+    slots.put("a")
+    //> any type
 
     let world = World { count: 0 }
     world.put(1)

@@ -393,6 +393,15 @@ and [<ReferenceEquality>] private LocalFunctions =
       /// They can call each other, so this includes the functions themselves.
       mutable Visible: Map<string, LocalFunctions> }
 
+/// The types of parameters as text. The type of a value pack is written without parentheses, unlike the one of a tuple.
+let private parameterNames takesPack (types: Type list) =
+    types
+    |> List.mapi (fun i t ->
+        match t with
+        | TupleOf [ ExpansionOf _ as repeated ] when takesPack && i = types.Length - 1 -> typeName repeated
+        | _ -> typeName t)
+    |> String.concat ", "
+
 /// The types of the arguments that belong to the value pack of a function.
 let private packOf (info: FunctionInfo) =
     match List.tryLast info.Parameters with
@@ -733,6 +742,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | TupleOf types -> List.exists isOwned types
         | NamedStruct id -> layouts.Owned.Contains id.Id
         | NamedEnum id -> (id.Id = optionId || id.Id = resultId) && List.exists isOwned id.Args
+        | ExpansionOf(t, _) -> isOwned t
         | _ -> false
 
     /// The fields that are marked with `embed`, by the id of the struct.
@@ -1444,16 +1454,42 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// `...T`: one type for each element that is known here, and an `ExpansionOf` for the others.
     member private this.RepeatType pos (repeated: TypeExpr) : Type list =
-        this.Repeat pos None (fun () -> this.Resolve repeated)
-        |> List.map (fun (t, pack) -> match pack with Some pack -> ExpansionOf(t, pack) | None -> t)
+        this.Repeat pos None [] (fun () -> this.Resolve repeated)
+        |> List.map (fun (t, pack) ->
+            // Generic code could neither move the elements one by one nor end them.
+            this.RefuseOwned pos "an expansion" t
+            match pack with Some pack -> ExpansionOf(t, pack) | None -> t)
 
-    /// Checks something with one element of each pack that it names.
-    member private _.WithElement<'a> (index: int) (within: Captures option) (check: unit -> 'a) : 'a * Expanding =
+    /// The packs that an expression names, in order. Each one is given by its elements.
+    member private _.PacksNamed (scope: Scope) (e: Expr) : Type list list =
+        outerNames e
+        |> List.choose (fun (name, isType) ->
+            // A type can have the name of a variable.
+            match (if isType then None else findLocal scope name), typeNames.TryFind name with
+            | Some v, _ when valuePacks.Contains v.Id -> (match v.Type with TupleOf types -> Some types | _ -> None)
+            | None, Some(PackOf types) -> Some types
+            | _ -> None)
+
+    /// The packs that decide how often an expression is repeated.
+    member private this.DecidingPacks scope e : int list =
+        this.PacksNamed scope e |> List.choose (List.tryLast >> Option.bind packIn) |> List.distinct
+
+    /// Checks something with one element of each pack that it names. `deciding` are the packs that decide the number of elements.
+    member private _.WithElement<'a> (index: int) (within: Captures option) (deciding: int list) (check: unit -> 'a) : 'a * Expanding =
         let outerExpansion, outerEnclosing = expansion, enclosing
         let current = { Index = index; Within = within; Mentioned = ResizeArray(); IsRequirement = false }
         expansion <- Some current
-        // What is copied for each element, such as a closure, depends on the types of the element.
-        enclosing <- enclosing @ (packsIn enclosing |> List.map oneOf |> List.filter (fun p -> not (List.contains p enclosing)))
+
+        // What is copied for each element, such as a closure, depends on the types of the element. Another pack can have fewer
+        // elements, so it may not have one for this copy.
+        let elements =
+            enclosing
+            |> List.choose (fun p ->
+                match p with
+                | PackOf [ ExpansionOf(p, pack) ] when List.contains pack deciding && not (List.contains p enclosing) -> Some p
+                | _ -> None)
+
+        enclosing <- enclosing @ elements
 
         try
             check (), current
@@ -1463,13 +1499,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// Checks what an expansion repeats, once for each element of its packs. In a definition, one check stands for all of the
     /// elements, and the result has the pack that decides their number.
-    member private this.Repeat<'a> (pos: Pos) (within: Captures option) (check: unit -> 'a) : ('a * int option) list =
+    member private this.Repeat<'a> (pos: Pos) (within: Captures option) (deciding: int list) (check: unit -> 'a) : ('a * int option) list =
         match expansion with
         | Some outer when not outer.IsRequirement -> fail pos "an expansion cannot contain another expansion"
         | _ -> ()
 
         let rec from index =
-            match (try Some(this.WithElement index within check) with NoElements -> None) with
+            match (try Some(this.WithElement index within deciding check) with NoElements -> None) with
             | None -> []
             | Some(value, found) ->
                 match found.Mentioned |> Seq.distinctBy (fun (_, pack, _) -> pack) |> Seq.toList with
@@ -3212,7 +3248,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                               if d.OwnTypeParameters <> info.OwnTypeParameters then
                                   fail f.Name.Pos $"""`{f.Name.Text}` has {quantity d.OwnTypeParameters "type parameter"} in `{i.Name.Text}`"""
 
-                              let types = snd (expected d) |> List.map typeName |> String.concat ", "
+                              let types = parameterNames d.TakesPack (snd (expected d))
                               let self = if d.IsMethod then ", and the first one is `self`" else ""
                               fail f.Name.Pos $"the parameters of `{f.Name.Text}` must have the types ({types}), as in `{i.Name.Text}`{self}"
                       | _ -> () ]
@@ -3465,7 +3501,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let all = this.InterfaceFunctions i name
 
                 for f, g in List.allPairs all all do
-                    if f.Id < g.Id && f.OwnTypeParameters = g.OwnTypeParameters && f.IsMethod = g.IsMethod && f.Parameters.Length = g.Parameters.Length then
+                    if f.Id < g.Id && f.OwnTypeParameters = g.OwnTypeParameters && f.IsMethod = g.IsMethod && f.TakesPack = g.TakesPack && f.Parameters.Length = g.Parameters.Length then
                         let names = List.zip (ownOf g) (ownOf f) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
                         let first, second = List.map snd f.Parameters, g.Parameters |> List.map (snd >> substitute names)
 
@@ -3920,7 +3956,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         let values =
             try
-                this.Repeat pos scope.Closure (fun () ->
+                this.Repeat pos scope.Closure (this.DecidingPacks scope repeated) (fun () ->
                     // What was found for another element is not true for this one.
                     let inside = if isFirst.Value then scope else { scope with Loops = scope.Loops }
                     isFirst.Value <- false
@@ -3970,7 +4006,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// Asks something about an argument, where the name of a pack stands for one element.
     member private this.AboutArgument scope (e: Expr) (ask: Expr -> bool) : bool =
         match e.Kind with
-        | Expansion repeated -> (try this.WithElement 0 scope.Closure (fun () -> ask repeated) |> fst with NoElements -> false)
+        | Expansion repeated -> (try this.WithElement 0 scope.Closure (this.DecidingPacks scope repeated) (fun () -> ask repeated) |> fst with NoElements -> false)
         | _ -> ask e
 
     /// A tuple whose last element is an expansion.
@@ -6829,16 +6865,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         |> List.collect (fun arg ->
             match arg.Kind with
             | Expansion repeated ->
-                let mentioned =
-                    outerNames repeated
-                    |> List.tryPick (fun (name, isType) ->
-                        // A type can have the name of a variable.
-                        match (if isType then None else findLocal scope name), typeNames.TryFind name with
-                        | Some v, _ when valuePacks.Contains v.Id -> (match v.Type with TupleOf types -> Some types | _ -> None)
-                        | None, Some(PackOf types) -> Some types
-                        | _ -> None)
-
-                match mentioned with
+                match this.PacksNamed scope repeated |> List.tryHead with
                 | Some types -> types |> List.map (fun t -> match t with ExpansionOf(_, pack) -> ExpansionOf(UnitType, pack) | _ -> UnitType)
                 | None ->
                     // The check says what is wrong.
@@ -6998,6 +7025,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                 Map.fold (fun all id t -> Map.add id t all) (c.Bound |> Map.map (fun _ t -> substitute found t)) found
 
+        /// The function of a form, before the arguments decided how many elements its pack has.
+        let unshaped (form: Form) = candidates |> List.find (fun c -> c.Info.Id = form.Candidate.Info.Id)
+
         let call (form: Form) (typeArgs: Map<int, Type>) (values: TypedExpr list) =
             let info = form.Candidate.Info
 
@@ -7109,43 +7139,68 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | [] -> acceptAny true
                 | some -> some
 
+            /// Whether the function has a value pack that is not known before the arguments are. The packs of a type are known.
+            let takesAnyNumber (form: Form) =
+                form.InPack.IsSome && not (unshaped form).Open.IsEmpty
+                && (match this.ElementsIn (unshaped form) (packOf form.Candidate.Info) with
+                    | [ ExpansionOf(_, pack) ] ->
+                        (unshaped form).Open |> List.exists (fun p -> match p with PackOf [ ExpansionOf(_, own) ] -> own = pack | _ -> false)
+                    | _ -> false)
+
             // A fixed number of parameters is more specific than any number. A pack can also accept less than the others.
             let applicable =
-                if applicable |> List.exists (fun (form: Form, _) -> not form.Candidate.Info.IsVariadic && form.InPack.IsNone) then
+                if applicable |> List.exists (fun (form: Form, _) -> not form.Candidate.Info.IsVariadic && not (takesAnyNumber form)) then
                     applicable |> List.filter (fun (form: Form, _) -> not form.Candidate.Info.IsVariadic)
                 else
                     applicable
 
             let isMoreSpecific (a: Form, _) (b: Form, _) =
-                let types (form: Form) =
-                    let c = form.Candidate
+                let givenIn (c: Candidate) =
                     let given = c.Info.Parameters |> List.take c.Given.Length |> List.map (snd >> substitute c.Bound)
 
-                    let given =
-                        match name, given with
-                        // Only the key selects between `lookup` and `index`, not whether the function can change the value.
-                        | "[]", PointerTo(t, _) :: rest -> PointerTo(t, true) :: rest
-                        | _ -> given
+                    match name, given with
+                    // Only the key selects between `lookup` and `index`, not whether the function can change the value.
+                    | "[]", PointerTo(t, _) :: rest -> PointerTo(t, true) :: rest
+                    | _ -> given
 
-                    given @ form.Wanted
+                let types (form: Form) = form.Candidate, givenIn form.Candidate @ form.Wanted
 
-                let c = b.Candidate
-                let solver = solverFor c.Bound c.Open
-                solver.Learn(List.map2 (fun p t -> Expected(p, t)) (types b) (types a))
+                /// The parameters of a function that takes any number of arguments, with this many for its last parameter.
+                let repeated count (form: Form) =
+                    let c = unshaped form
 
-                let fits t u =
+                    if c.Info.TakesPack then
+                        let c = this.WithElements c (packOf c.Info) (List.replicate count UnitType)
+                        c, givenIn c @ List.take (List.length (rest c) - 1) (rest c) @ List.map elementOf (this.ElementsIn c (packOf c.Info))
+                    else
+                        let parameters = rest c
+                        let element = (match List.last parameters with SliceOf(t, _) -> t | t -> t)
+                        c, givenIn c @ List.take (parameters.Length - 1) parameters @ List.replicate count element
+
+                let fits (solver: Solver) t u =
                     match t, solver.Now u with
                     // Only a literal is accepted by both, and the array accepts only the ones with its own length.
                     | ArrayOf(a, _), SliceOf(b, _) -> a = b
                     | t, u -> startsAs t u
 
-                let fixedIn (form: Form) = (types form).Length - form.InPack.Value
+                /// Whether the second parameters accept everything that the first ones do.
+                let accepts (_, first) (c: Candidate, second) =
+                    let solver = solverFor c.Bound c.Open
+                    solver.Learn(List.map2 (fun p t -> Expected(p, t)) second first)
+                    List.forall2 (fits solver) first second && (not c.Info.TakesPack || Seq.isEmpty solver.Unmet)
 
-                match a.InPack, b.InPack with
-                | Some _, None -> false
-                | None, Some _ -> List.forall2 fits (types a) (types b) && Seq.isEmpty solver.Unmet
-                | Some _, Some _ -> fixedIn a >= fixedIn b && List.forall2 fits (types a) (types b)
-                | None, None -> List.forall2 fits (types a) (types b)
+                let takesMany (form: Form) = form.Candidate.Info.IsVariadic || takesAnyNumber form
+                let fixedIn (form: Form) = form.Candidate.Info.Parameters.Length - 1
+
+                if not (takesAnyNumber a || takesAnyNumber b) || not (takesMany a) then
+                    not (takesAnyNumber a) && accepts (types a) (types b)
+                else
+                    // Both take any number of arguments, so the ones of this call do not show everything that they accept: it can
+                    // have none for the last parameter. One more argument than the fixed ones stands for all the others.
+                    let more = fixedIn a - fixedIn b
+                    takesMany b && not (takesAnyNumber a && not (takesAnyNumber b)) && more >= 0
+                    && accepts (repeated 1 a) (repeated (1 + more) b)
+                    && accepts (types a) (types b)
 
             let best =
                 match applicable |> List.filter (fun f -> applicable |> List.forall (isMoreSpecific f)) with
@@ -8229,8 +8284,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             if infos
                |> List.take i
-               |> List.exists (fun other -> other.Name.Text = info.Name.Text && types other = types info && not (isElsewhere other)) then
-                let types = info.Parameters |> List.map (snd >> typeName) |> String.concat ", "
+               |> List.exists (fun other -> other.Name.Text = info.Name.Text && other.TakesPack = info.TakesPack && types other = types info && not (isElsewhere other)) then
+                let types = parameterNames info.TakesPack (List.map snd info.Parameters)
                 fail info.Name.Pos $"there are two functions `{info.Name.Text}({types})`"
 
     /// Checks the annotations of a declaration. `allowed` are the ones that make sense there.

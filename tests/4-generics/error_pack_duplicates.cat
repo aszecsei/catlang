@@ -1,0 +1,4 @@
+// The names of packs and parameters make no difference.
+fn same<...Ts>(values: ...Ts) {}
+fn same<...Us>(others: ...Us) {}  // error: there are two functions `same(...Us)`
+fn main() {}

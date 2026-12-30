@@ -1277,7 +1277,7 @@ An expansion can only be the last element of a tuple or a tuple type, the last t
 
 The copies are evaluated from left to right. If one of them leaves the function, for example with `?`, the later ones are not evaluated. A closure in an expansion is created once for each element, and captures that element. It cannot capture a whole pack.
 
-An expansion can use an [owned](#owned-structs) variable from outside, but not move it, because the next copy would find it empty. An owned value that a copy creates must end in the same copy, and a copy cannot give an owned value. As after a [loop](#where-paths-join), the code after an expansion counts as reachable. The types in a pack cannot be owned.
+An expansion can use an [owned](#owned-structs) variable from outside, but not move it, because the next copy would find it empty. An owned value that a copy creates must end in the same copy, and a copy cannot give an owned value. As after a [loop](#where-paths-join), the code after an expansion counts as reachable. The types in a pack cannot be owned, and neither can the type that an expansion repeats, as in `...(Sound, Ts)`.
 
 #### Storing a Pack
 

@@ -91,6 +91,7 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
         | TupleOf types -> List.exists isOwned types
         | NamedStruct id -> layouts.Owned.Contains id.Id
         | NamedEnum id -> (id.Id = optionId || id.Id = resultId) && List.exists isOwned id.Args
+        | ExpansionOf(t, _) -> isOwned t
         | Parameter(id, _) -> known.TryFind id |> Option.exists isOwned
         | _ -> false
 
