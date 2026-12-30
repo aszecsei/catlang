@@ -6997,6 +6997,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         functions[f.Name.Text] <- ResizeArray [ f ]
         cFunctions.Add f |> ignore
 
+    member private _.RequireDistinctMemberTypes(names: Name list) =
+        for name, group in names |> List.groupBy _.Text do
+            if group.Length > 1 then fail group[1].Pos $"there are two member types `{name}`"
+
     member private this.DeclareName isCore (item: Item) =
         match item.Declaration with
         | FunctionItem f ->
@@ -7129,6 +7133,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | TypeMember(name, _, _) ->
                         statedMembers.Add((item.Pos, name))
                         symbols.Use name.Pos (symbol MemberTypeSymbol name)
+
+                members |> List.choose (function TypeMember(name, _, _) -> Some name | _ -> None) |> this.RequireDistinctMemberTypes
             | _ -> ()
         | Import _ | Module _ -> failwith "`Modules` replaces these"
         | TypeAlias(name, typeParams, t) ->
@@ -7165,8 +7171,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | FunctionMember(annotations, _, f) -> this.FunctionAnnotations f annotations
                 | _ -> ()
 
-            for name, group in i.Members |> List.map fst |> List.groupBy _.Text do
-                if group.Length > 1 then fail group[1].Pos $"there are two member types `{name}`"
+            this.RequireDistinctMemberTypes (List.map fst i.Members)
 
             interfaces.Add(name.Text, i)
             interfacesById.Add(id.Id, i)

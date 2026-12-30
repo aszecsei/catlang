@@ -1,0 +1,22 @@
+interface One { type Out }
+interface Two { type Out
+ type In
+ type Out }                                   // error: there are two member types `Out`
+interface Number {}
+interface Strict { type Out: Number }
+struct S {}
+struct Box<T> { x: T }
+implement Number for i32 {}
+implement One for S {
+    type Out = i32
+    type Out = bool                           // error: there are two member types `Out`
+}
+implement<T> One for Box<T> {
+    type Out = T
+    type Out = T                              // error: there are two member types `Out`
+}
+implement Strict for S {
+    type Out = i32
+    type Out = bool                           // error: there are two member types `Out`
+}
+fn main() {}
