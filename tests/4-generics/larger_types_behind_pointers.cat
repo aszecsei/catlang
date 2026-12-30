@@ -1,0 +1,50 @@
+// A pointer has a fixed size, so a type can point to a larger version of itself, although these versions never end.
+import std.{print}
+
+struct Nested<T> { value: T, next: ?*Nested<?T> = .None }
+struct Pair<T> { value: T, rest: []const Pair<(T, T)> = [] }
+struct Tree<T> { value: T, both: ?*(Tree<[2]T>, Tree<[3]T>) = .None }
+enum Chain<T> { End, Link(T, *Chain<?T>) }
+
+// The program has no values of the larger types that these functions use, so only the pointers lead to them.
+fn follow(nested: Nested<bool>) -> bool {
+    match nested.next { case .Some(next) => next.value == .None; case .None => true }
+}
+fn element(pair: Pair<bool>) -> bool { pair.rest.len() == 0 || pair.rest[0].rest[0].value.0.1 }
+fn part(pair: Pair<u8>) -> bool { pair.rest.len() == 0 || pair.rest[0].rest[0..].len() == 0 }
+fn move(nested: Nested<u8>) -> bool {
+    match nested.next { case .Some(next) => next.offset(1) == next; case .None => true }
+}
+
+fn main() {
+    let unused: ?*Nested<string> = .None
+    print(unused == .None)                  //> true
+
+    var inner: Nested<?i32> = Nested { value: 2 }
+    let outer = Nested { value: 1, next: &inner }
+    match outer.next {
+        case .Some(next) => {
+            next.value = 3
+            print(next.value ?? 0)          //> 3
+            print(next.next == .None)       //> true
+        }
+        case .None => {}
+    }
+
+    let pairs = [Pair { value: (1, 2) }, Pair { value: (3, 4) }, Pair { value: (5, 6) }]
+    let first: Pair<i32> = Pair { value: 0, rest: pairs[..] }
+    print(first.rest.len())                 //> 3
+    print(first.rest[1..][1].value.0)       //> 5
+
+    let tree = Tree { value: true }
+    print(tree.both == .None)               //> true
+
+    var end: Chain<?i32> = .End
+    let chain: Chain<i32> = .Link(7, &end)
+    print(match chain { case .Link(value, _) => value; case .End => 0 })  //> 7
+
+    print(follow(Nested { value: true }))   //> true
+    print(element(Pair { value: true }))    //> true
+    print(part(Pair { value: 1 }))          //> true
+    print(move(Nested { value: 1 }))        //> true
+}

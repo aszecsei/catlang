@@ -182,14 +182,14 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
     /// type is its address.
     let isUnknown t = hasUnknownLayout (plain t)
 
-    /// The names of tuples, structs, enums, arrays, and slices. A pointer needs only the name of the type.
+    /// The names of tuples, structs, enums, arrays, and slices. A pointer needs only the name of the type, until the program uses
+    /// what is there.
     let declarations = StringBuilder()
     /// Their definitions, in the order in which they need each other.
     let definitions = StringBuilder()
     let prototypes = StringBuilder()
     let typeNames = Dictionary<Type, string>()
     let defined = HashSet<Type>()
-    let undefined = Queue<Type>()
 
     /// The types in each variant of an enum. A join has a variant for each of its types.
     let variantsOf t =
@@ -210,7 +210,8 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | Some(number, values) -> integerConstant number (List.item variant values)
         | None -> string variant
 
-    /// The name of a type, which might not be defined yet.
+    /// The name of a type, which might never be defined. A pointer in a struct can lead to a larger version of the struct, and so on
+    /// without end, so only the types that the program needs get a definition.
     let rec nameOf t =
         match plain t with
         | UnitType | NeverType -> "char"
@@ -233,7 +234,6 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                     | _ -> $"array{number}"
 
                 typeNames.Add(t, name)
-                undefined.Enqueue t
                 declarations.Append($"typedef struct {name} {name};\n") |> ignore
                 name
         | CFunction(parameters, result) as t ->
@@ -308,6 +308,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | NamedStruct id when program.Layouts.Packs.ContainsKey id.Id ->
             definitions.Append($"#pragma pack(push, {program.Layouts.Packs[id.Id]})\n{definition}#pragma pack(pop)\n") |> ignore
         | _ -> definitions.Append definition |> ignore
+
+    /// Defines the type of the values at an address, which C needs to access them, and to compute the address of another one.
+    let needDefinition t = cType t |> ignore
 
     /// Memory that computed values refer to, and that belongs to no global variable: its name, its type, and the rest of its declaration.
     let constants = List<string * string * string>()
@@ -820,7 +823,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             let moved =
                 match whole.Type with
                 | SliceOf(t, _) | ArrayOf(t, _) when isUnknown t -> $"{first} + {start} * {number (SizeNumber(plain t))}"
-                | SliceOf(t, _) | ArrayOf(t, _) when hasValue t -> $"{first} + {start}"
+                | SliceOf(t, _) | ArrayOf(t, _) when hasValue t ->
+                    needDefinition t
+                    $"{first} + {start}"
                 | _ -> first
 
             hold e.Type $"({cType e.Type}){{ {moved}, {stop} - {start} }}"
@@ -993,6 +998,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             | PointerTo(t, _) when isUnknown t -> hold e.Type $"{p} + (ptrdiff_t){n} * (ptrdiff_t){number (SizeNumber(plain t))}"
             // A value of type () takes no memory, so all of them have the same address.
             | PointerTo(t, _) when not (hasValue t) -> p
+            | PointerTo(t, _) ->
+                needDefinition t
+                hold e.Type $"{p} + (ptrdiff_t){n}"
             | _ -> hold e.Type $"{p} + (ptrdiff_t){n}"
         | SliceFrom(pointer, count) ->
             let p = this.Expr pointer
@@ -1288,6 +1296,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             | _ -> this.Place inner
         | Follow pointer ->
             let pointer = this.Expr pointer
+            needDefinition e.Type
             mark e.Pos
             if isUnknown e.Type then pointer else $"(*{pointer})"
         | Element(whole, index, isChecked) ->
@@ -1304,7 +1313,9 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             if isChecked then line $"if ({index} >= {length}) cat_fail_index({locationOf e.Pos}, {index}, {length});"
             mark e.Pos
             if isUnknown e.Type then $"({elements} + {index} * {number (SizeNumber(plain e.Type))})"
-            else $"{elements}[{index}]"
+            else
+                needDefinition e.Type
+                $"{elements}[{index}]"
         | Constant inner -> this.Place inner
         | Temporary value ->
             let v = this.Expr value
@@ -1603,9 +1614,6 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             |> String.concat ""
 
         let constants = constants |> Seq.map (fun (name, t, rest) -> $"{start (changing.Contains name) t} {rest}") |> String.concat ""
-
-        while undefined.Count > 0 do
-            cType (undefined.Dequeue()) |> ignore
 
         $"{declarations}{definitions}{prototypes}{announced}{constants}{started}{out}"
 

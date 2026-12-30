@@ -536,7 +536,7 @@ If a variable has the same name as the field, the value can be left out: `Enemy 
 
 The default value of a field is evaluated each time a struct value is created without that field. The values that are written are evaluated first, in the order in which they are written, and then the default values, in the order in which the fields are declared.
 
-A struct or an enum cannot contain itself, directly or through other types, because it would have no fixed size. It can contain a pointer to a value of its own type.
+A struct or an enum cannot contain itself, directly or through other types, because it would have no fixed size. It can contain a pointer to a value of its own type, also with other type arguments: a `struct Nested<T>` can have a field of type `?*Nested<?T>`.
 
 If only some type arguments make a type contain itself, for example through a [member type](#member-types), the declaration is correct, and the use with these type arguments is an error. If the type arguments of a generic function cause this, the error is at the call outside of generic code that leads to it, and only if the program needs the function.
 
