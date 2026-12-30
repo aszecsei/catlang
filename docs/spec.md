@@ -1742,9 +1742,22 @@ button.on_click(3)  // calls the function in the field
 
 A call such as `button.on_click(3)` calls the value of a field if the type has no method with that name. If it has both, and the module can see the field, the call is a compile error, and `(button.on_click)(3)` calls the value of the field.
 
-A function value implements only the function type that has exactly its parameter types and return type. Automatic conversions do not apply to them.
+A function value implements only the function type that has exactly its parameter types and return type. Automatic conversions do not apply to them, with two exceptions.
 
-The only exception is [`Never`](#never), which converts to every type. A function that takes an `i32` can therefore be used where a `fn(Never)` is needed. This also applies to a `Never` inside a tuple, an option, or a `Result`, and behind a pointer if nothing can be there. If a parameter has no values, nothing can call the function, so a `Never` in the return type can be another type too. Generic code needs this: in a function with `I: Iterator<Item = i32>`, the closure in `it.map(v => v + 1)` takes an `i32`, but `map` expects one that takes an `I.Item`, which is `Never` if `I` is.
+The first one is a function that only reads. If a function type has a parameter `*T`, a function that takes a `*const T` implements it too, because the caller gives it a pointer that can do more than the function needs. The same applies to `[]T` and `[]const T`, and to `dyn fn`:
+
+```
+struct Row { speed: i32 }
+
+fn speed(row: *const Row) -> ?i32 { row.speed }
+fn select<T, F: fn(*Row) -> ?T>(row: *Row, f: F) -> ?T { f(row) }
+
+select(&row, speed)  // the same as select(&row, r => speed(r))
+```
+
+The reverse is a compile error, because a function that takes a `*T` could change what the caller only wants to show. The exception is only for the parameter itself, and not for a pointer inside of another type, such as `?*T` or `**T`, or for the return type. If several functions have the name, one with exactly the needed parameters is chosen before one that only reads.
+
+The second one is [`Never`](#never), which converts to every type. A function that takes an `i32` can therefore be used where a `fn(Never)` is needed. This also applies to a `Never` inside a tuple, an option, or a `Result`, and behind a pointer if nothing can be there. If a parameter has no values, nothing can call the function, so a `Never` in the return type can be another type too. Generic code needs this: in a function with `I: Iterator<Item = i32>`, the closure in `it.map(v => v + 1)` takes an `i32`, but `map` expects one that takes an `I.Item`, which is `Never` if `I` is.
 
 A closure gets its type from the place where it is used, so its body is checked against the return type that is needed there, like the body of a named function. If that type is a `Result` or an option, the body can give just the value, even if the type arguments are not known yet. An error type that nothing decides is `Never`, because the closure cannot fail. A closure that always leaves in another way, such as with `panic`, has no result, so a result type that nothing decides is `Never` too:
 

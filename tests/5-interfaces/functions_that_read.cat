@@ -1,0 +1,76 @@
+// A function that only reads through a pointer or a slice fits where the caller could also change something.
+import std.{print}
+
+struct Row { hp: i32, speed: i32 }
+
+fn speed(row: *const Row) -> ?i32 { row.speed }
+fn heal(row: *Row) -> ?i32 {
+    row.hp += 1
+    row.hp
+}
+fn generic<T>(value: *const T) -> ?i32 { 7 }
+fn total(items: []const i32) -> i32 {
+    var sum = 0
+    for x in items { sum += x }
+    sum
+}
+
+// The function with exactly the needed parameters comes first.
+fn both(row: *const Row) -> ?i32 { 1 }
+fn both(row: *Row) -> ?i32 { 2 }
+
+fn select<T, F: fn(*Row) -> ?T>(row: *Row, f: F) -> ?T { f(row) }
+fn pass<F: fn(*Row) -> ?i32>(row: *Row, f: F) -> ?i32 { select(row, f) }
+@shared fn shared<F: fn(*Row) -> ?i32>(row: *Row, f: F) -> ?i32 { f(row) }
+fn stored(row: *Row, f: dyn fn(*Row) -> ?i32) -> ?i32 { f(row) }
+fn stored_again(row: *Row, f: dyn fn(*const Row) -> ?i32) -> ?i32 { stored(row, f) }
+fn fold<T, F: fn([]i32) -> T>(items: []i32, f: F) -> T { f(items) }
+fn fold_stored(items: []i32, f: dyn fn([]i32) -> i32) -> i32 { f(items) }
+
+fn kind(f: dyn fn(*Row) -> ?i32) -> string { "can change" }
+fn kind(f: dyn fn(*const Row) -> ?i32) -> string { "only reads" }
+
+interface Access { fn access(self: *const Self) -> string }
+implement<F: fn(*Row) -> ?i32> Access for F { fn access(self: *const Self) -> string { "can change" } }
+implement<F: fn(*const Row) -> ?i32> Access for F { fn access(self: *const Self) -> string { "only reads" } }
+
+struct Query { f: dyn fn(*Row) -> ?i32 }
+
+fn with_number<T, F: fn(*i32) -> T>(f: F) -> T {
+    var x = 9
+    f(&x)
+}
+fn read(x: *const i32) -> i32 { *x }
+let DURING_COMPILATION = with_number(read)
+
+fn main() {
+    var row = Row { hp: 1, speed: 5 }
+    print(select(&row, speed)!)             //> 5
+    print(select(&row, heal)!)              //> 2
+    print(select(&row, generic)!)           //> 7
+    print(select(&row, both)!)              //> 2
+    print(pass(&row, speed)!)               //> 5
+    print(shared(&row, speed)!)             //> 5
+    print(stored(&row, speed)!)             //> 5
+    print(stored_again(&row, speed)!)       //> 5
+
+    let extra = 100
+    let closure = (row: *const Row) => {
+        let sum: ?i32 = .Some(row.speed + extra)
+        sum
+    }
+    print(select(&row, closure)!)           //> 105
+    print(shared(&row, closure)!)           //> 105
+    print(stored(&row, &closure)!)          //> 105
+    let query = Query { f: &closure }
+    print(query.f(&row)!)                   //> 105
+
+    var items = [1, 2, 3]
+    print(fold(items[..], total))           //> 6
+    print(fold_stored(items[..], total))    //> 6
+
+    print(kind(heal))                       //> can change
+    print(kind(speed))                      //> only reads
+    print(closure.access())                 //> only reads
+    print(DURING_COMPILATION)               //> 9
+}
