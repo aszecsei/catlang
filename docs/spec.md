@@ -1420,7 +1420,7 @@ An implementation follows these rules:
 
 A use states all type arguments, and they must meet the requirements of the interface. `S.Of` alone is not a type. In generic code, `S.Of<A>` and `S.Of<B>` are known to be the same type only if `A` and `B` are. The compiler also does not assume that they are different, because an implementation can make them equal.
 
-A requirement can state the member type for certain arguments, and give it a name. The arguments must meet what the interface requires. If that mentions `Self`, the compiler checks it where it knows the type. Here, `World<S>` can be compared if both of its containers can:
+A requirement can state the member type for certain arguments, and give it a name. The arguments must meet what the interface requires. If that mentions `Self`, the compiler checks it where it knows the type. The generic code itself can rely on it, so `S.Of<i32>` is allowed there. Here, `World<S>` can be compared if both of its containers can:
 
 ```
 implement<S: Storage<Of<string> = N, Of<i32> = H>, N: Equal, H: Equal> Equal for World<S> {

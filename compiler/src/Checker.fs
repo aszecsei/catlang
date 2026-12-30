@@ -330,6 +330,8 @@ type private TypeUse =
       Owner: Map<int, Type> option
       /// The type parameters among them whose meaning is not known here.
       Unknown: Set<int>
+      /// Whether the arguments meet the requirements in any case.
+      IsGuaranteed: bool
       /// The alias that the program wrote here, if its meaning contains this use.
       Alias: string option }
 
@@ -1353,14 +1355,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.Use pos name declared args =
         if args <> declared then
             let pos, alias = match usedAlias with Some(pos, alias) -> pos, Some alias | None -> pos, None
-            this.CheckOrRemember { Pos = pos; Name = name; Declared = declared; Args = args; Owner = None; Unknown = Set.empty; Alias = alias }
+            this.CheckOrRemember { Pos = pos; Name = name; Declared = declared; Args = args; Owner = None; Unknown = Set.empty; IsGuaranteed = false; Alias = alias }
 
     member private this.CheckOrRemember(typeUse: TypeUse) =
         if knowsImplementations then this.CheckUse typeUse else uses.Add typeUse
 
     /// Checks the type arguments of a member type. `owner` says what `Self` and the type parameters of the interface mean. In a
     /// requirement, `Self` is missing, because the type is not known there. `Meets` checks what mentions it.
-    member private this.UseMember (name: Name) (interfaceId: TypeId) (owner: Map<int, Type>) (args: Type list) =
+    member private this.UseMember (name: Name) (interfaceId: TypeId) (owner: Map<int, Type>) (args: Type list) isGuaranteed =
         let declared = this.DeclarationOf interfaceId name.Text
         let count = declared.TypeParameters.Length
 
@@ -1372,7 +1374,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let pos, alias = match usedAlias with Some(pos, alias) -> pos, Some alias | None -> name.Pos, None
             let self = idOf interfacesById[interfaceId.Id].Self
             let unknown = if owner.ContainsKey self then Set.empty else set [ self ]
-            this.CheckOrRemember { Pos = pos; Name = name.Text; Declared = declared.TypeParameters; Args = args; Owner = Some owner; Unknown = unknown; Alias = alias }
+            this.CheckOrRemember { Pos = pos; Name = name.Text; Declared = declared.TypeParameters; Args = args; Owner = Some owner; Unknown = unknown; IsGuaranteed = isGuaranteed; Alias = alias }
 
     /// Reports a type that has no size, because its type arguments make it contain itself, or that has a member type without
     /// an end.
@@ -1736,7 +1738,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | None -> fail name.Pos $"`{i.Name.Text}` has no member type `{name.Text}`"
 
                     let args = this.PathArguments part
-                    this.UseMember name i.Id owner args
+                    this.UseMember name i.Id owner args false
                     name.Pos, ((name.Text, args), resolve arg.Type))
 
             for m, group in stated |> List.groupBy (snd >> fst) do
@@ -2477,7 +2479,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.MemberWith (name: Name) t (id: TypeId) (args: Type list) : Type =
         let i = interfacesById[id.Id]
         let owner = List.zip (i.Self :: i.Id.Args) (t :: id.Args) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
-        this.UseMember name id owner args
+
+        // If a requirement states this member type, `Meets` checks its arguments for the type that `t` stands for.
+        let isStated = this.Find id t |> List.exists (fun m -> m.Reason.IsIsRequired && (m.Member name.Text args).IsSome)
+        this.UseMember name id owner args isStated
         let t = this.MemberType t id name.Text args
         this.RequireEndOfWritten name.Pos t
         t
@@ -2515,7 +2520,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let all = interfacesWith[name.Text] |> Seq.filter (declares name) |> Seq.toList
             let i = all |> List.tryFind fits |> Option.defaultValue all.Head
             symbols.Use name.Pos (symbol MemberTypeSymbol (this.DeclarationOf i.Id name.Text).Name)
-            this.MemberWith name t i.Id args
+            // What this interface requires does not matter, because another one can have the same member type.
+            this.UseMember name i.Id Map.empty args true
+            NeverType
         | [] -> fail name.Pos $"{typeName t} has no member type `{name.Text}`"
         | _ -> fail name.Pos $"{typeName t} has several member types `{name.Text}`, because it implements several interfaces with one"
 
@@ -3132,7 +3139,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if typeUse.Owner.IsSome || typeUse.Name <> "Option" && typeUse.Name <> "Result" && types.ContainsKey typeUse.Name then
                 this.RefuseOwnedArgument typeUse.Pos typeUse.Name t
 
-            if unknown.IsEmpty || not (this.Mentions unknown t) then
+            if not typeUse.IsGuaranteed && (unknown.IsEmpty || not (this.Mentions unknown t)) then
                 for bound in this.StatedFor p do
                     let bound = substituteBound meaning bound
                     let isKnown = unknown.IsEmpty || not (typesIn bound |> List.exists (this.Mentions unknown))
@@ -6094,6 +6101,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         /// Checks a closure, or selects a function, when the other arguments have decided what its parameters are.
         let learnFromFunction (pattern, arg: Expr) =
+            if mentionsMemberType pattern then families.Add pattern
+
             match functionTypeOf (now pattern) with
             | None -> ()
             | Some(parameters, result) ->
@@ -6134,7 +6143,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     if this.Mentions (Set.filter isOpen ids) result then waiting.Add(pattern, arg))
 
                 learnStep (fun () ->
-                    match pattern with
+                    match expand pattern with
                     | Parameter(id, _) -> found[id] <- value.Type
                     | _ -> ()
 
@@ -6213,17 +6222,28 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 this.LearnFromRequirements outer ids found)
 
             for func in all do
-                match fst func with
+                match expand (fst func) with
                 | Parameter(id, _) when ids.Contains id -> learnStep (fun () -> found.Remove id |> ignore)
                 | _ -> ()
                 learnFromFunction func
 
         if found.Count < ids.Count then
-            for func in functions do
-                // The parameters of a closure have to be known before it is checked.
-                let needed = match functionTypeOf (fst func) with Some(parameters, _) -> parameters | None -> []
-                if needed |> List.exists (this.Mentions(Set.filter isOpen ids)) then settle ()
-                learnFromFunction func
+            let rec learnFromFunctions functions =
+                let later = List<Type * Expr>()
+
+                for func in functions do
+                    match functionTypeOf (now (fst func)) with
+                    // Another function can decide the owner of the member type.
+                    | None when mentionsMemberType (fst func) -> later.Add func
+                    | target ->
+                        // The parameters of a closure have to be known before it is checked.
+                        let needed = match target with Some(parameters, _) -> parameters | None -> []
+                        if needed |> List.exists (this.Mentions(Set.filter isOpen ids)) then settle ()
+                        learnFromFunction func
+
+                if later.Count < List.length functions then learnFromFunctions (List.ofSeq later)
+
+            learnFromFunctions functions
             settle ()
 
         let args = solved ()

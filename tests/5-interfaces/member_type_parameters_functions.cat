@@ -1,0 +1,33 @@
+import std.{print}
+
+// A closure or a function can be the argument for a member type that means a type parameter.
+interface Family { type Of<T> }
+struct Id {}
+implement Family for Id { type Of<T> = T }
+
+fn call<S: Family, F: fn() -> i32>(s: S, f: S.Of<F>) -> usize { size_of<F>() }
+fn before<S: Family, F: fn(i32) -> R, R>(f: S.Of<F>, s: S) -> usize { size_of<R>() }
+// Only the second function decides the owner.
+fn made<S: Family, M: fn() -> S, F: fn(i32) -> R, R>(f: S.Of<F>, make: M) -> usize { size_of<R>() }
+fn ends<S: Family, F: fn() -> ?R, R>(s: S, f: S.Of<F>) -> usize { size_of<R>() }
+
+struct Caller {}
+implement Caller {
+    fn run<S: Family, F: fn() -> i32>(self, s: S, f: S.Of<F>, x: i32) -> i32 { 1 }
+    fn run<S: Family, F: fn() -> i32>(self, s: S, f: S.Of<F>, x: string) -> i32 { 2 }
+}
+
+fn four() -> i32 { 4 }
+fn half(x: i32) -> i16 { 1 }
+
+fn main() {
+    let big: i64 = 5
+    print(call(Id {}, () => 4))             //> 1
+    print(call(Id {}, () => big as! i32))   //> 8
+    print(call(Id {}, four))                //> 1
+    print(before(x => x == 1, Id {}))       //> 1
+    print(before(half, Id {}))              //> 2
+    print(made(x => big, () => Id {}))      //> 8
+    print(ends(Id {}, () => big))    //> 8
+    print(Caller {}.run(Id {}, () => 4, "a"))   //> 2
+}

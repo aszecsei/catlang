@@ -9,6 +9,14 @@ implement Storage for Options { type Of<T> = ?T }
 struct World<S: Storage> { health: S.Of<i32> }
 fn made<S: Storage>() -> S.Of<i32> { S.Of<i32>.make() }   // stops: `Never` has no function `make`
 
+// `Never.Of` is `Never` for every type argument, whichever interface comes first.
+interface Mark {}
+interface Marked { type In<T: Mark> }
+interface Unmarked { type In<T> }
+interface OtherUnmarked { type Out<T> }
+interface OtherMarked { type Out<T: Mark> }
+fn nothing(x: ?Never.In<i32>, y: ?Never.Out<i32>) -> bool { x == .None && y == .None }
+
 fn size_of_option<T>(x: T) -> usize { size_of<T>() }
 
 fn main() {
@@ -16,6 +24,7 @@ fn main() {
     print(size_of_option(missing) > 0) //> true
     let none: Options.Of<Never> = .None
     print(made<Options>() == .None)    //> true
+    print(nothing(.None, .None))       //> true
     let never: ?Never.Of<string> = .None
     _ = made<Never>()
 }
