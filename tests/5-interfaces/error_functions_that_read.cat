@@ -1,0 +1,23 @@
+// Only a parameter itself can be `const`, and never the other way around.
+fn write(row: *i32) -> i32 { *row = 1; 1 }
+fn deep(row: *const *const i32) -> i32 { **row }
+fn maybe(row: ?*const i32) -> i32 { 1 }
+fn fill(items: []i32) -> i32 { 1 }
+fn give(row: *i32) -> *i32 { row }
+fn look<F: fn(*const i32) -> i32>(row: *const i32, f: F) -> i32 { f(row) }
+fn nested<F: fn(**i32) -> i32>(f: F) {}
+fn optional<F: fn(?*i32) -> i32>(f: F) {}
+fn slices<F: fn([]const i32) -> i32>(f: F) {}
+fn returns<F: fn(*i32) -> *const i32>(f: F) {}
+fn tuple<F: fn((*i32, i32)) -> i32>(f: F) {}
+fn pair(p: (*const i32, i32)) -> i32 { 1 }
+fn main() {
+    let x = 1
+    look(&x, write)              // error: there is no function `write` with the parameters (*const i32)
+    look(&x, (r: *i32) => 1)     // error: `look` needs a type that implements `fn(*const i32) -> i32`, but a closure does not
+    nested(deep)                 // error: there is no function `deep` with the parameters (**i32)
+    optional(maybe)              // error: there is no function `maybe` with the parameters (?*i32)
+    slices(fill)                 // error: there is no function `fill` with the parameters ([]const i32)
+    returns(give)                // error: `returns` needs a type that implements `fn(*i32) -> *const i32`, but the function `give` does not
+    tuple(pair)                  // error: there is no function `pair` with the parameters ((*i32, i32))
+}

@@ -8,6 +8,7 @@ open System.Text.RegularExpressions
 open CatLang.Syntax
 open CatLang.Symbols
 open CatLang.Typed
+open CatLang.Solver
 open CatLang.Evaluate
 open CatLang.Instances
 
@@ -64,22 +65,6 @@ let private joinBounds (bounds: Bound list) : Bound list =
 /// The meaning of a member type that a requirement states.
 let private memberIn (bound: Bound) name (own: Type list) : Type option =
     bound.Members |> List.tryFind (fst >> (=) (name, own)) |> Option.map snd
-
-/// Whether a type contains a type parameter outside of a member type.
-let rec private isVisible id t =
-    let inside = List.exists (isVisible id)
-
-    match t with
-    | Parameter(other, _) -> other = id
-    | TupleOf types | JoinOf types -> inside types
-    | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> isVisible id t
-    | NamedStruct id | NamedEnum id -> inside id.Args
-    | DynOf(bound, _) -> inside (typesIn bound)
-    | CFunction(parameters, result) -> inside (result :: parameters)
-    | _ -> false
-
-/// Type parameters that were found, for `substitute`.
-let private typesOf (found: Dictionary<int, Type>) = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
 
 /// The type inside the options and results that a value can convert to. A literal takes this type.
 let rec private innermost t =
@@ -708,50 +693,6 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | DynOf(bound, true) -> this.Meets bound from
             | _ -> false)
 
-    /// Finds type parameters: `pattern` contains them, and `actual` is the type of a value that has to convert to it.
-    /// `whenNever` gets the parameters for which the value has the type `Never`, which decides nothing: it fits every type.
-    let rec learnAlso whenNever (wanted: Set<int>) (found: Dictionary<int, Type>) pattern actual =
-        let learn = learnAlso whenNever wanted found
-
-        match pattern, actual with
-        | Parameter(id, _), _ when wanted.Contains id ->
-            if actual = NeverType then whenNever id
-            elif not (found.ContainsKey id) then found[id] <- withoutConst actual
-        | Const p, a -> learn p (withoutConst a)
-        | PointerTo(p, _), PointerTo(a, _)
-        | SliceOf(p, _), SliceOf(a, _)
-        // An array literal can become a slice.
-        | SliceOf(p, _), ArrayOf(a, _)
-        | ArrayOf(p, _), ArrayOf(a, _) -> learn p a
-        | TupleOf ps, TupleOf types when ps.Length = types.Length -> List.iter2 learn ps types
-        | CFunction(ps, p), CFunction(types, t) when ps.Length = types.Length -> List.iter2 learn (p :: ps) (t :: types)
-        // A function or a closure in a variable.
-        | CFunction(ps, p), NamedStruct id when callables.ContainsKey id.Id ->
-            match this.SignatureOf actual with
-            | Some(types, t) when ps.Length = types.Length -> List.iter2 learn (p :: ps) (t :: types)
-            | _ -> ()
-        | NamedStruct p, NamedStruct a
-        | NamedEnum p, NamedEnum a when p.Id = a.Id -> List.iter2 learn p.Args a.Args
-        | DynOf(p, _), DynOf(a, _) when p.Interface.Id = a.Interface.Id ->
-            List.iter2 learn p.Interface.Args a.Interface.Args
-            this.LearnMembers learn wanted found p (memberIn a)
-        // The type parameters that decide the first type are known, so only the arguments can be open.
-        | MemberOf(p, id, name, ps), MemberOf(a, other, otherName, args)
-            when p = a && id = other && name = otherName && not (this.Mentions wanted p || List.exists (this.Mentions wanted) id.Args) ->
-            List.iter2 learn ps args
-        // A pointer can become a `dyn` value, and so can another value if it is an argument.
-        | DynOf(p, _), PointerTo(t, _)
-        | DynOf(p, _), t -> this.LearnFromImplementation wanted found p t
-        | Optional p, a
-        | Outcome(p, _), a -> learn p a
-        | _ -> ()
-
-    let learn wanted found pattern actual = learnAlso ignore wanted found pattern actual
-
-    /// For a type that has to be the same as the pattern, so `Never` is a type like any other.
-    let learnExactly wanted (found: Dictionary<int, Type>) pattern actual =
-        learnAlso (fun id -> found.TryAdd(id, NeverType) |> ignore) wanted found pattern actual
-
     let commonType a b =
         if convertsTo a b then Some b
         elif convertsTo b a then Some a
@@ -760,6 +701,26 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// The type that all of these convert to, if it is one of them.
     let commonOf types =
         (Some NeverType, types) ||> List.fold (fun common t -> common |> Option.bind (fun common -> commonType common t))
+
+    /// What the solver needs to know about the program.
+    let facts: Facts =
+        { Substitute = substitute
+          SubstituteBound = substituteBound
+          RequiredOf = fun t -> this.RequiredOf t
+          StatedFor = fun t -> this.StatedFor t
+          Meets = fun bound t -> this.Meets bound t
+          SignatureOf = fun t -> this.SignatureOf t
+          ImplementationOf =
+            fun wanted t ->
+                match this.Find wanted t |> this.MostSpecific with
+                | [ m ] -> Some { Args = m.Args; Member = m.Member }
+                | _ -> None
+          OnlyImplementation =
+            fun id t ->
+                match this.Matches id t |> this.MostSpecific with
+                | [ m ] when m.Open.IsEmpty -> Some { Args = m.Args; Member = m.Member }
+                | _ -> None
+          CommonType = commonType }
 
     let newId () =
         nextId <- nextId + 1
@@ -992,6 +953,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
           Closed = None }
 
     let idOf t = (match t with Parameter(id, _) -> id | _ -> failwith "this is not a type parameter")
+
+    /// Finds type parameters. `outer` gives the meaning of others.
+    let solverFor (outer: Map<int, Type>) (wanted: Type list) = Solver(facts, outer, wanted |> List.map idOf |> set, [])
 
     let isBuiltIn name (t: Type) = this.Meets { Interface = interfaces[name].Id; Members = [] } t
     let hasEquality t = isBuiltIn "Equal" t
@@ -1822,7 +1786,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             finally
                 unfinishedMemberRequirements.Remove key |> ignore
 
-    member private _.Mentions (ids: Set<int>) t = t |> containsType (function Parameter(id, _) -> ids.Contains id | _ -> false)
+    member private _.Mentions (ids: Set<int>) t = mentions ids t
 
     /// The member type that hides a type parameter, if the parameter appears nowhere else in these types. A type such as
     /// i32 can be `M.Out` for many `M`, so it does not tell what `M` is.
@@ -2076,18 +2040,27 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// All type arguments of a block, if `wanted` is what it implements. `args` are the ones that the type decides.
     member private this.ArgumentsFor (implementation: Implementation) (args: Map<int, Type>) (wanted: TypeId) : Map<int, Type> option =
         let _, parameters, _ = this.Target implementation.Block
-        let ids = parameters |> List.map idOf |> List.filter (args.ContainsKey >> not) |> set
-        let pattern = (this.BoundOf implementation).Interface.Args
-        let found = Dictionary()
-        List.iter2 (learnExactly ids found) pattern wanted.Args
+        let known, missing = parameters |> List.partition (fun p -> args.ContainsKey(idOf p))
+        // The types in `args` and `wanted` can contain the type parameters of the block themselves.
+        let unknown = missing |> List.map (this.StandIn implementation.Block)
+        // What the stand-ins require mentions the other stand-ins.
+        let outer = known |> List.map (fun p -> idOf (this.StandIn implementation.Block p), args[idOf p]) |> Map.ofList
+        let solver = solverFor outer unknown
+        let inUse = List.fold2 (fun all p t -> Map.add (idOf p) t all) args missing unknown
+        let pattern = (this.BoundOf implementation).Interface.Args |> List.map (substitute inUse)
         // The requirements can decide what neither the type nor the interface mentions.
-        if found.Count < ids.Count then this.LearnFromRequirements args ids found
-        let all = found |> Seq.fold (fun all entry -> Map.add entry.Key entry.Value all) args
+        solver.Learn(List.map2 (fun p t -> Same(p, t)) pattern wanted.Args)
 
-        if List.map (substitute all) pattern <> wanted.Args then None
+        if pattern |> List.map solver.Now <> wanted.Args then None
         else
+            let found = solver.Found
+
+            let all =
+                List.zip missing unknown
+                |> List.fold (fun all (p, t) -> match found.TryFind(idOf t) with Some t -> Map.add (idOf p) t all | None -> all) args
+
             this.Search (implementation.Block, Some wanted, List.ofSeq all.Values) (fun () ->
-                if this.MeetsRequirements(ids, all) then Some all else None)
+                if this.MeetsRequirements solver then Some all else None)
 
     /// Searches for an implementation. There is none if the search depends on itself, or if it leads to others without end.
     member private _.Search search (find: unit -> Map<int, Type> option) =
@@ -2147,7 +2120,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Some args -> (this.ArgumentsFor general args wanted).IsSome
 
     /// Whether a function with the types `own` can be used where the types `wanted` are needed. The last type is the result.
-    /// They are the same, except where a parameter needs a `Never`, which converts to every type.
+    /// They are the same, except where a parameter needs a `Never`, which converts to every type, and where the function only
+    /// reads through a pointer or a slice that could also change something.
     member private _.CanStandFor (wanted: Type list) (own: Type list) =
         let rec hasNoValue t =
             match withoutConst t with
@@ -2166,13 +2140,19 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | PointerTo(a, isConst), PointerTo(b, other) -> isConst = other && hasNoValue a && accepts a b
             | _ -> false
 
+        let acceptsParameter wanted own =
+            match withoutConst wanted, withoutConst own with
+            | PointerTo(a, false), PointerTo(b, true) -> accepts (PointerTo(a, true)) (PointerTo(b, true))
+            | SliceOf(a, false), SliceOf(b, true) -> a = b
+            | wanted, own -> accepts wanted own
+
         if wanted.Length <> own.Length then
             false
         else
             let parameters, result = List.splitAt (wanted.Length - 1) wanted
             let ownParameters, ownResult = List.splitAt (own.Length - 1) own
 
-            List.forall2 accepts parameters ownParameters
+            List.forall2 acceptsParameter parameters ownParameters
             // Nothing can call a function if a parameter has no values, so its result does not matter.
             && (result = ownResult || List.exists hasNoValue parameters && List.forall2 accepts result ownResult)
 
@@ -2311,93 +2291,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | _ -> false)
         | _ -> false
 
-    /// Whether type arguments implement what the type parameters require.
-    /// `args` can also give the type parameters of an enclosing block, which are not in `ids`.
-    member private this.MeetsRequirements(ids: Set<int>, args: Map<int, Type>) =
-        ids
-        |> Set.forall (fun id ->
-            match args.TryFind id with
-            | None -> true
-            | Some t when isOwned t && not (maybeOwned.Contains id) -> false
-            | Some t ->
-                // What these interfaces require themselves was checked where the type implements them.
-                this.StatedFor(Parameter(id, ""))
-                |> List.forall (fun bound ->
-                    let missing = ids |> Set.filter (args.ContainsKey >> not)
-                    let isOpen = typesIn bound |> List.exists (this.Mentions missing)
-                    isOpen || this.Meets (substituteBound args bound) t))
-
-    /// Finds type parameters in the arguments and the member types of an interface that a type implements.
-    member private this.LearnFromImplementation wanted found (pattern: Bound) t =
-        let missing = wanted |> Set.filter ((found: Dictionary<int, Type>).ContainsKey >> not)
-        let isOpen = not missing.IsEmpty && typesIn pattern |> List.exists (this.Mentions missing)
-
-        if isOpen && t <> NeverType then
-            /// The implementation for the arguments of the interface, if they are known already.
-            let chosen =
-                if pattern.Interface.Args |> List.exists (this.Mentions missing) then []
-                else
-                    let known = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
-                    this.Find { pattern.Interface with Args = pattern.Interface.Args |> List.map (substitute known) } t |> this.MostSpecific
-
-            match chosen with
-            | [ m ] -> this.LearnMembers (learn wanted found) wanted found pattern m.Member
-            | _ ->
-
-            match this.Matches pattern.Interface.Id t |> this.MostSpecific with
-            | [ m ] when m.Open.IsEmpty ->
-                List.iter2 (learn wanted found) pattern.Interface.Args m.Args
-                this.LearnMembers (learn wanted found) wanted found pattern m.Member
-            | _ -> ()
-
-    /// Learns from the member types that a requirement states. The type arguments of a member type have to be known first.
-    member private this.LearnMembers learn wanted (found: Dictionary<int, Type>) (pattern: Bound) (memberOf: string -> Type list -> Type option) =
-        for (name, own), p in pattern.Members do
-            let missing = wanted |> Set.filter (found.ContainsKey >> not)
-
-            if not (own |> List.exists (this.Mentions missing)) then
-                memberOf name (own |> List.map (substitute (typesOf found))) |> Option.iter (learn p)
-
-    /// Finds type parameters with the help of what the others require, as in `<T, I: Iterator<Item = T>>`.
-    /// `outer` are the ones that are known already.
-    member private this.LearnFromRequirements (outer: Map<int, Type>) ids (found: Dictionary<int, Type>) =
-        let mutable before = -1
-
-        while found.Count > before do
-            before <- found.Count
-
-            let known = outer |> Map.toList |> List.filter (fun (id, _) -> not (found.ContainsKey id))
-
-            let decided = [ for id in ids do if found.ContainsKey id then id, found[id] ]
-
-            for id, t in decided @ known do
-                for bound in this.RequiredOf(Parameter(id, "")) do
-                    // A member type decides nothing before the type that it belongs to is known.
-                    let known = if typesIn bound |> List.exists mentionsMemberType then Map.fold (fun all id t -> Map.add id t all) outer (typesOf found) else outer
-                    this.LearnFromImplementation ids found (substituteBound known bound) t
-
-    /// Finds type parameters: each first type contains them, and the second one is the type of a value that has to convert to
-    /// it. A type parameter can decide a member type in another one of these types, so this repeats until nothing new follows.
-    member private this.LearnFromAll ids (found: Dictionary<int, Type>) (pairs: (Type * Type) list) =
-        for pattern, actual in pairs do learn ids found pattern actual
-
-        match pairs |> List.filter (fst >> mentionsMemberType) with
-        | [] -> ()
-        | pairs ->
-            let mutable before = -1
-
-            while found.Count > before do
-                before <- found.Count
-                for pattern, actual in pairs do learn ids found (substitute (typesOf found) pattern) actual
-
-    /// Learns from types and from requirements in turn, because each of them can decide something that the other one needs.
-    member private this.LearnFromAllAndRequirements (outer: Map<int, Type>) ids (found: Dictionary<int, Type>) (pairs: (Type * Type) list) =
-        let mutable before = -1
-
-        while found.Count > before do
-            before <- found.Count
-            this.LearnFromAll ids found pairs
-            this.LearnFromRequirements outer ids found
+    /// Whether the types that a solver found so far are what the type parameters require.
+    member private _.MeetsRequirements(solver: Solver) =
+        solver.Found |> Map.forall (fun id t -> not (isOwned t) || maybeOwned.Contains id) && Seq.isEmpty solver.Unmet
 
     /// The member type of a type, which stays a `MemberOf` if the type is a type parameter. For `Never`, it is `Never`, unless
     /// a block for every type says something else.
@@ -2749,8 +2645,16 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match callee.Type with
         | NamedStruct id ->
             let c = callables[id.Id]
+            let inCopy = substitute (List.zip c.TypeParameters id.Args |> Map.ofList)
+            let typeArgs = c.TypeArgs |> List.map inCopy
 
-            let typeArgs = c.TypeArgs |> List.map (substitute (List.zip c.TypeParameters id.Args |> Map.ofList))
+            let args =
+                List.zip args c.Parameters
+                |> List.map (fun (arg, own) ->
+                    match arg.Type, inCopy own with
+                    // The function only reads through it.
+                    | (PointerTo(_, false) | SliceOf(_, false)), (PointerTo(_, true) | SliceOf(_, true) as own) when convertsTo arg.Type own -> convert arg own
+                    | _ -> arg)
 
             if c.TakesSelf then
                 CallFunction(c.Function, typeArgs, callee :: args)
@@ -2935,7 +2839,6 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         if bound.Interface.Id = functionInterface then fail implementation.Interface.Pos "only functions and closures implement a function type"
         let i = interfacesById[bound.Interface.Id]
         let target, parameters, _ = this.Target implementation.Block
-        let ids = parameters |> List.map idOf |> set
 
         match implementation.Body with
         | Via field when isOwned target && (i.Name.Text = "Free" || this.TakesValue target bound) ->
@@ -2959,11 +2862,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let isGiven = target :: bound.Interface.Args |> List.exists (this.Mentions(set [ idOf p ]))
 
             if hidden.IsSome || not isGiven then
-                let found = Dictionary()
-                for t in target :: bound.Interface.Args do learn ids found t t
-                this.LearnFromRequirements Map.empty ids found
+                let solver = solverFor Map.empty parameters
+                solver.Learn [ for t in target :: bound.Interface.Args -> Expected(t, t) ]
 
-                if not (found.ContainsKey(idOf p)) then
+                if solver.Missing.Contains(idOf p) then
                     match hidden with
                     | Some inner -> fail pos $"`{typeName p}` appears only in the member type `{typeName inner}`, so a use could not tell what it is"
                     | None -> ()
@@ -3176,7 +3078,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.FunctionFits (expected: Type option) (info: FunctionInfo) bound =
         match expected, info.Result with
         | Some(FunctionTarget(types, result)), Some found when symbols.TakesFunction ->
-            List.map (snd >> substitute bound >> withoutConst) info.Parameters = List.map withoutConst types && withoutConst (substitute bound found) = withoutConst result
+            this.CanStandFor (List.map withoutConst types @ [ withoutConst result ]) ((info.Parameters |> List.map (snd >> substitute bound >> withoutConst)) @ [ withoutConst (substitute bound found) ])
         | _, found -> found |> Option.exists (substitute bound >> this.Fits expected)
 
     /// The functions with one name, as one offer.
@@ -5300,37 +5202,39 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         /// The type arguments with which a function has the expected parameters.
         let fit (c: Candidate) =
-            let c = this.Renewed c
+            let c = this.Opened c
             let info = c.Info
-            let wanted = (info.TypeParameters |> List.filter (fun p -> not (c.Bound.ContainsKey(idOf p)))) @ c.Open
-            let ids = wanted |> List.map idOf |> set
-            let found = Dictionary()
             let parameters = info.Parameters |> List.map (snd >> substitute c.Bound)
             let own = info.TypeParameters |> List.skip (info.TypeParameters.Length - info.OwnTypeParameters)
-            if stated.Length = own.Length then List.iter2 (fun p t -> found[idOf (substitute c.Bound p)] <- t) own stated
+            let given = if stated.Length = own.Length then List.map2 (fun p t -> idOf (substitute c.Bound p), t) own stated else []
+            let solver = Solver(facts, c.Bound, c.Open |> List.map idOf |> set, given)
 
             let isPossible =
                 (stated.IsEmpty || stated.Length = own.Length)
                 && (match expected with
                     | Some types when types.Length <> parameters.Length -> false
                     | Some types ->
-                        let known = List.zip parameters types |> List.choose (fun (p, t) -> t |> Option.map (fun t -> p, t))
-                        this.LearnFromAllAndRequirements c.Bound ids found known
+                        solver.Learn(List.zip parameters types |> List.choose (fun (p, t) -> t |> Option.map (fun t -> Expected(p, t))))
                         true
                     | None ->
-                        this.LearnFromRequirements c.Bound ids found
+                        solver.Solve()
                         true)
 
-            let args = typesOf found
-            let isWhole = ids |> Set.forall args.ContainsKey
-            let all = Map.fold (fun all id t -> Map.add id t all) (c.Bound |> Map.map (fun _ t -> substitute args t)) args
+            let all = solver.All
+
+            let own = info.Parameters |> List.map (snd >> substitute all)
+
+            /// Whether the function has exactly the expected parameters. It can also only read what they could change.
+            let isExact = expected |> Option.forall (List.forall2 (fun p t -> t = None || t = Some p) own)
 
             let matches =
-                match expected with
-                | Some types -> List.forall2 (fun p t -> t = None || t = Some(substitute all p)) (info.Parameters |> List.map snd) types
-                | None -> true
+                isExact
+                || List.forall2 (fun p t ->
+                    match p, t with
+                    | (PointerTo(_, true) | SliceOf(_, true)), Some(PointerTo(_, false) | SliceOf(_, false) as t) -> convertsTo t p
+                    | _ -> t = None || t = Some p) own (Option.defaultValue [] expected)
 
-            if isPossible && isWhole && matches && this.MeetsRequirements(ids, all) then Some(info, all) else None
+            if isPossible && solver.IsComplete && matches && this.MeetsRequirements solver then Some((info, all), isExact) else None
 
         let types () =
             match expected with
@@ -5340,7 +5244,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | _ -> ""
 
         let fitting =
-            match candidates |> List.choose fit with
+            let fitting = candidates |> List.choose fit
+
+            // A function with exactly these parameters comes before one that only reads.
+            let best =
+                match fitting |> List.filter snd with
+                | [] -> List.map fst fitting
+                | exact -> List.map fst exact
+
+            match best with
             | (info, args) :: others as all when not others.IsEmpty ->
                 let types (info: FunctionInfo, args) = info.Parameters |> List.map (snd >> substitute args)
 
@@ -5989,111 +5901,33 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Const _ -> fail arg.Type.Pos "a type argument cannot be `const`. Put `const` where the type is used, as in `[]const T`"
         | t -> t
 
-    /// Replaces the member types in a type whose owner is among `types`. Their type arguments stay open, so that they can still
-    /// be learned.
-    member private this.Expand (types: Map<int, Type>) t : Type =
-        let decides id =
-            t |> containsType (function MemberOf(owner, i, _, _) -> owner :: i.Args |> List.exists (isVisible id) | _ -> false)
-
-        let owners, others = if mentionsMemberType t then types |> Map.partition (fun id _ -> decides id) else Map.empty, types
-        // The meaning can contain member types of other owners.
-        if owners.IsEmpty then t else this.Expand others (substitute owners t)
-
     /// Finds type parameters that are not written. First come the ones that are known, then the arguments with a type of
     /// their own, then the type that the context expects, and last the arguments that could have several types.
     member private this.Solve scope pos (outer: Map<int, Type>) (wanted: Type list) (known: (Type * Type) list) (pairs: (Type * Expr) list) result expected what =
         let ids = wanted |> List.map idOf |> Set.ofList
-        let found = Dictionary<int, Type>()
-        /// Type parameters for which some argument has `Never`. They are `Never` if nothing else decides them.
-        let never = HashSet<int>()
-        let learnArgument = learnAlso (never.Add >> ignore) ids found
-
-        for p, t in known do
-            found[idOf p] <- t
-
-        let solved () = typesOf found
+        let solver = Solver(facts, outer, ids, known |> List.map (fun (p, t) -> idOf p, t))
 
         /// Replaces the member types in a type whose owner is known by now.
-        let now pattern = if mentionsMemberType pattern then substitute (solved ()) pattern else pattern
+        let now pattern = if mentionsMemberType pattern then solver.Now pattern else pattern
 
         /// The arguments that were checked and whose parameters have a member type.
         let arguments = List<Type * TypedExpr>()
-        /// All types with a member type that something was learned from.
-        let families = List<Type>()
-        /// Everything that was learned from, in this order.
-        let steps = List<unit -> unit>()
-        /// The type parameters that `expand` replaces.
-        let mutable owners = solved ()
-        let expand pattern = this.Expand owners pattern
-
-        /// Learns something. If a member type has another meaning afterwards, because its owner is known now, everything is
-        /// learned again from the start. An earlier step can have found something else than it does with this meaning.
-        let learnStep (step: unit -> unit) =
-            steps.Add step
-            step ()
-
-            if families.Count > 0 then
-                // Two type parameters could depend on each other so that this never ends.
-                let mutable left = 10 + 2 * ids.Count
-                let changes types = families |> Seq.exists (fun t -> this.Expand types t <> expand t)
-
-                while left > 0 && changes (solved ()) do
-                    left <- left - 1
-                    owners <- solved ()
-                    found.Clear()
-                    for p, t in known do found[idOf p] <- t
-                    for step in steps do step ()
-
-        /// Learns from arguments with a known type. If a parameter is only a type parameter, its argument can convert, so
-        /// the type parameter becomes the common type of all such arguments.
-        let learnValues (pairs: (Type * TypedExpr) list) =
-            // A type parameter can also appear next to the member type.
-            for pattern, value in pairs do
-                if mentionsMemberType pattern then learnArgument pattern value.Type
-
-            let pairs = pairs |> List.map (fun (pattern, value) -> expand pattern, value)
-            let isWhole pattern = (match pattern with Parameter(id, _) -> ids.Contains id | _ -> false)
-            let whole, parts = pairs |> List.partition (fst >> isWhole)
-
-            for pattern, value in parts do
-                learnArgument pattern value.Type
-
-            let settled = Set.ofSeq found.Keys
-
-            for pattern, value in whole do
-                let id = idOf pattern
-
-                if not (settled.Contains id) then
-                    match found.TryGetValue id with
-                    | true, t -> found[id] <- commonType t value.Type |> Option.defaultValue t
-                    | _ -> learnArgument pattern value.Type
-
-            this.LearnFromRequirements outer ids found
 
         let learnFrom (pairs: (Type * TypedExpr) list) =
-            let special = pairs |> List.filter (fst >> mentionsMemberType)
-            arguments.AddRange special
-            families.AddRange(List.map fst special)
-            learnStep (fun () -> learnValues pairs)
-
-        /// Learns from a type that is not the one of an argument.
-        let learnType learn pattern t =
-            learn pattern t
-            if mentionsMemberType pattern then learn (expand pattern) t
+            arguments.AddRange(pairs |> List.filter (fst >> mentionsMemberType))
+            solver.Learn(pairs |> List.map (fun (pattern, value) -> Converts(pattern, value.Type)))
 
         /// Checks the arguments that can still decide a type parameter. The others wait, because they can depend on the type
         /// of their parameter.
         let infer pairs =
-            let missing = ids |> Set.filter (found.ContainsKey >> not)
-
             pairs
-            |> List.filter (fst >> now >> this.Mentions missing)
+            |> List.filter (fst >> now >> solver.IsOpen)
             |> List.map (fun (pattern, arg) -> pattern, this.InferArgument scope arg)
 
         /// The function type that a parameter needs.
         let functionTypeOf pattern =
             match pattern with
-            | Parameter(id, _) when ids.Contains id && not (found.ContainsKey id) ->
+            | Parameter(id, _) when solver.Missing.Contains id ->
                 this.RequiredOf pattern
                 |> List.map (substituteBound outer)
                 |> List.tryPick (function FunctionBound(parameters, result) -> Some(parameters, result) | _ -> None)
@@ -6102,18 +5936,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         /// Functions whose result leaves a type open because it is `Never`. Another function can still decide the type.
         let waiting = List<Type * Expr>()
-        let isOpen id = never.Contains id && not (found.ContainsKey id)
 
         /// Checks a closure, or selects a function, when the other arguments have decided what its parameters are.
         let learnFromFunction (pattern, arg: Expr) =
-            if mentionsMemberType pattern then families.Add pattern
+            solver.Watch pattern
 
             match functionTypeOf (now pattern) with
             | None -> ()
             | Some(parameters, result) ->
                 let ifKnown t =
-                    let t = substitute (solved ()) t
-                    if this.Mentions (ids |> Set.filter (found.ContainsKey >> not)) t then None else Some t
+                    let t = solver.Now t
+                    if solver.IsOpen t then None else Some t
 
                 let types = parameters |> List.map ifKnown
 
@@ -6139,48 +5972,24 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 this.Remember scope arg value
                 this.SignatureOf value.Type
                 |> Option.iter (fun (actual, actualResult) ->
-                    families.AddRange(result :: parameters |> List.filter mentionsMemberType)
+                    let own = if actual.Length = parameters.Length then List.map2 (fun p t -> Expected(p, t)) parameters actual else []
+                    solver.Add(own @ [ Converts(result, actualResult) ])
+                    if this.Mentions (Set.filter solver.IsNeverSoFar ids) result then waiting.Add(pattern, arg))
 
-                    learnStep (fun () ->
-                        if actual.Length = parameters.Length then List.iter2 (learnType (learn ids found)) parameters actual
-                        learnType learnArgument result actualResult)
-
-                    if this.Mentions (Set.filter isOpen ids) result then waiting.Add(pattern, arg))
-
-                learnStep (fun () ->
-                    match expand pattern with
-                    | Parameter(id, _) -> found[id] <- value.Type
-                    | _ -> ()
-
-                    this.LearnFromRequirements outer ids found)
+                solver.Learn [ Chosen(pattern, value.Type) ]
 
         let functions, values = pairs |> List.partition (fun (_, arg) -> this.IsFunctionValue scope arg)
         let fixedTypes, flexible = values |> List.filter (snd >> this.NeedsContext scope >> not) |> List.partition (snd >> this.IsFlexible scope >> not)
         if not wanted.IsEmpty then learnFrom (infer fixedTypes)
 
-        let learnFromContext pattern expected =
-            if mentionsMemberType pattern then families.Add pattern
-
-            learnStep (fun () ->
-                learnType (learn ids found) pattern expected
-                this.LearnFromRequirements outer ids found)
-
         /// Whether the type parameters that are known so far meet their requirements, and accept the arguments that depend on
         /// their context.
         let isPossible () =
-            let types = solved ()
-            let isKnown t = not (this.Mentions (ids |> Set.filter (types.ContainsKey >> not)) t)
-
-            let meets p =
-                this.StatedFor p
-                |> List.map (substituteBound outer >> substituteBound types)
-                |> List.forall (fun bound -> not (isKnown (DynOf(bound, true))) || this.Meets bound types[idOf p])
-
             let accepts (pattern, arg) =
-                let t = substitute types pattern
-                not (isKnown t) || succeeds (fun () -> this.ExpectStart scope t arg |> ignore; true)
+                let t = solver.Now pattern
+                solver.IsOpen t || succeeds (fun () -> this.ExpectStart scope t arg |> ignore; true)
 
-            wanted |> List.filter (idOf >> types.ContainsKey) |> List.forall meets && List.forall accepts flexible
+            Seq.isEmpty solver.Unmet && List.forall accepts flexible
 
         /// The types whose values convert to this one because it can carry them, after the type itself.
         let rec carried t =
@@ -6190,28 +5999,20 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         match result, expected with
         | Some pattern, Some expected when
-            (match now pattern with Parameter(id, _) -> ids.Contains id && not (found.ContainsKey id) | _ -> false) && not flexible.IsEmpty
+            (match now pattern with Parameter(id, _) -> solver.Missing.Contains id | _ -> false) && not flexible.IsEmpty
             ->
             // The result can convert to the expected type, so the type parameter does not have to be that type.
-            let before = Seq.toList found
-            let ownersBefore, stepsBefore, familiesBefore = owners, steps.Count, families.Count
+            let before = solver.Save()
 
             let fits t =
-                learnFromContext pattern t
-
-                isPossible ()
-                || (found.Clear()
-                    for entry in before do found.Add(entry.Key, entry.Value)
-                    owners <- ownersBefore
-                    steps.RemoveRange(stepsBefore, steps.Count - stepsBefore)
-                    families.RemoveRange(familiesBefore, families.Count - familiesBefore)
-                    false)
+                solver.Learn [ Expected(pattern, t) ]
+                isPossible () || (solver.Restore before; false)
 
             carried (withoutConst expected) |> List.exists fits |> ignore
-        | Some pattern, Some expected -> learnFromContext pattern expected
+        | Some pattern, Some expected -> solver.Learn [ Expected(pattern, expected) ]
         | _ -> ()
 
-        if found.Count < ids.Count then
+        if not solver.IsComplete then
             // An integer literal can stand for a floating-point number, but not the reverse.
             let decimals, others = flexible |> List.partition (fun (_, arg) -> literalType (valueBehindAddress arg |> Option.defaultValue arg) = Some f32Type)
             learnFrom (infer decimals)
@@ -6222,17 +6023,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let all = waiting.ToArray()
             waiting.Clear()
 
-            learnStep (fun () ->
-                for id in never do found.TryAdd(id, NeverType) |> ignore
-                this.LearnFromRequirements outer ids found)
+            solver.Learn [ NeverRemains ]
 
             for func in all do
-                match expand (fst func) with
-                | Parameter(id, _) when ids.Contains id -> learnStep (fun () -> found.Remove id |> ignore)
-                | _ -> ()
+                solver.Forget(fst func)
                 learnFromFunction func
 
-        if found.Count < ids.Count then
+        if not solver.IsComplete then
             let rec learnFromFunctions functions =
                 let later = List<Type * Expr>()
 
@@ -6243,7 +6040,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     | target ->
                         // The parameters of a closure have to be known before it is checked.
                         let needed = match target with Some(parameters, _) -> parameters | None -> []
-                        if needed |> List.exists (this.Mentions(Set.filter isOpen ids)) then settle ()
+                        if needed |> List.exists (this.Mentions(Set.filter solver.IsNeverSoFar ids)) then settle ()
                         learnFromFunction func
 
                 if later.Count < List.length functions then learnFromFunctions (List.ofSeq later)
@@ -6251,7 +6048,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             learnFromFunctions functions
             settle ()
 
-        let args = solved ()
+        let args = solver.Found
 
         /// The type arguments that the program could write, if `p` is the given type.
         let example p t =
@@ -6265,7 +6062,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let patterns = Option.toList result @ List.map fst pairs
                 let types = [ for pattern, value in arguments -> pattern, value.Type ]
 
-                match this.HintForOwner pos p found patterns types with
+                match this.HintForOwner pos p args patterns types with
                 | Some(inner, owner) ->
                     let isOnly = wanted |> List.forall (fun other -> other = p || args.ContainsKey(idOf other))
 
@@ -6277,42 +6074,36 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     fail pos $"{mistake}, because `{typeName inner}` does not decide it. Write the type arguments{example}"
                 | None -> fail pos $"{mistake}. Write the type arguments, as in `{what}<{example p i32Type}>`"
 
-        for p in wanted do
-            for bound in this.StatedFor p do
-                let t = args[idOf p]
-                let bound = bound |> substituteBound outer |> substituteBound args
+        match Seq.tryHead solver.Unmet with
+        | Some(_, bound, t) ->
+            let reason =
+                match t with
+                | DynOf(own, _) when own.Interface.Id = bound.Interface.Id ->
+                    ", because not every function of the interface can be called through a `dyn` value"
+                | _ -> this.UnmetReason bound t
 
-                if not (this.Meets bound t) then
-                    let reason =
-                        match t with
-                        | DynOf(own, _) when own.Interface.Id = bound.Interface.Id ->
-                            ", because not every function of the interface can be called through a `dyn` value"
-                        | _ -> this.UnmetReason bound t
-
-                    fail pos $"`{what}` needs a type that implements `{boundName bound}`, but {typeName t} does not{reason}"
+            fail pos $"`{what}` needs a type that implements `{boundName bound}`, but {typeName t} does not{reason}"
+        | None -> ()
 
         args
 
-    /// Gives a function new type parameters if the code that uses it has the same ones, because it calls itself. The type
-    /// arguments can contain them, and mean something else.
-    member private this.Renewed(c: Candidate) : Candidate =
-        let own = c.Info.TypeParameters |> List.filter (fun p -> not (c.Bound.ContainsKey(idOf p)))
-        let isAround p = List.contains p enclosing || typeNames |> Map.exists (fun _ t -> t = p)
-
-        if not (List.exists isAround own) then
-            c
-        else
-            let renewed = ref Map.empty<int, Type>
+    /// Gives a function new type parameters, which stand for the types to find. The code that uses it can have the same type
+    /// parameters, because it calls itself, and they mean something else there.
+    member private this.Opened(c: Candidate) : Candidate =
+        match c.Info.TypeParameters |> List.filter (fun p -> not (c.Bound.ContainsKey(idOf p))) with
+        | [] -> c
+        | own ->
+            let opened = ref Map.empty<int, Type>
             for p in own do
-                renewed.Value <- renewed.Value.Add(idOf p, this.CopyOf p (fun () -> renewed.Value))
+                opened.Value <- opened.Value.Add(idOf p, this.CopyOf p (fun () -> opened.Value))
 
             { c with
-                Bound = Map.fold (fun all id t -> Map.add id t all) c.Bound renewed.Value
-                Open = (own |> List.map (fun p -> renewed.Value[idOf p])) @ c.Open }
+                Bound = Map.fold (fun all id t -> Map.add id t all) c.Bound opened.Value
+                Open = (own |> List.map (fun p -> opened.Value[idOf p])) @ c.Open }
 
     /// Explains why nothing decides a type parameter that appears only in a member type, as in `S.Of<i32>`. The example is the
     /// only type that the code could write for it.
-    member private this.HintForOwner pos p (found: Dictionary<int, Type>) (patterns: Type list) (arguments: (Type * Type) list) : (Type * Type option) option =
+    member private this.HintForOwner pos p (found: Map<int, Type>) (patterns: Type list) (arguments: (Type * Type) list) : (Type * Type option) option =
         /// The type that an argument has in the place of the member type.
         let actual inner =
             let place = Parameter(newId (), "")
@@ -6323,14 +6114,14 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             arguments
             |> List.tryPick (fun (pattern, actual) ->
-                let result = Dictionary()
-                learn (set [ idOf place ]) result (marked pattern) actual
-                match result.TryGetValue(idOf place) with | true, t -> Some t | _ -> None)
+                let solver = solverFor Map.empty [ place ]
+                solver.Add [ Expected(marked pattern, actual) ]
+                solver.Found.TryFind(idOf place))
 
         let example inner =
             match inner, actual inner with
             | MemberOf(owner, id, name, own), Some wanted when owner = p ->
-                let known = typesOf found
+                let known = found
                 let id = { id with Args = List.map (substitute known) id.Args }
                 let own = own |> List.map (substitute known)
 
@@ -6354,7 +6145,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// Selects one of several functions with the same name.
     member private this.CallOverloaded scope expected pos name (candidates: Candidate list) (typeArgs: Type list) (args: Expr list) =
-        let candidates = candidates |> List.map this.Renewed
+        let candidates = candidates |> List.map this.Opened
         if symbols.HasCursor then this.CursorArgument scope candidates args
 
         /// The parameters that the written arguments belong to.
@@ -6385,7 +6176,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let c = form.Candidate
             let info = c.Info
 
-            let wanted = (info.TypeParameters |> List.filter (fun p -> not (c.Bound.ContainsKey(idOf p)))) @ c.Open
+            let wanted = c.Open
 
             if wanted.IsEmpty then
                 if not typeArgs.IsEmpty then fail pos $"`{name}` has no type parameters"
@@ -6513,13 +6304,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     given @ form.Wanted
 
                 let c = b.Candidate
-                let ids = c.Info.TypeParameters @ c.Open |> List.map idOf |> List.filter (fun id -> not (c.Bound.ContainsKey id))
-                let found = Dictionary()
-                this.LearnFromAllAndRequirements c.Bound (set ids) found (List.zip (types b) (types a))
-                let args = typesOf found
+                let solver = solverFor c.Bound c.Open
+                solver.Learn(List.map2 (fun p t -> Expected(p, t)) (types b) (types a))
 
                 let fits t u =
-                    match t, substitute args u with
+                    match t, solver.Now u with
                     // Only a literal is accepted by both, and the array accepts only the ones with its own length.
                     | ArrayOf(a, _), SliceOf(b, _) -> a = b
                     | t, u -> startsAs t u
@@ -6538,9 +6327,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         let covers (wide: FunctionInfo) (narrow: FunctionInfo) =
                             match wide.Owner, narrow.Owner with
                             | Some pattern, Some t ->
-                                let found = Dictionary()
-                                learn (wide.TypeParameters |> List.map idOf |> set) found pattern t
-                                substitute (found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq) pattern = t
+                                let solver = solverFor Map.empty wide.TypeParameters
+                                solver.Add [ Expected(pattern, t) ]
+                                solver.Now pattern = t
                             | _ -> false
 
                         let a, b = a.Candidate.Info, b.Candidate.Info
@@ -7329,17 +7118,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// Every type parameter of an anonymous block must follow from the type.
     member private this.CheckBlock(block: ImplementBlock) =
         let target, parameters, _ = this.Target block
-        let found = Dictionary()
-        let ids = parameters |> List.map idOf |> set
-        learn ids found target target
-        this.LearnFromRequirements Map.empty ids found
+        let solver = solverFor Map.empty parameters
+        solver.Learn [ Expected(target, target) ]
 
         for p, id in List.zip block.TypeParams (List.map idOf parameters) do
             match this.HiddenIn [ target ] id with
             | Some inner -> fail p.Name.Pos $"`{p.Name.Text}` appears only in the member type `{typeName inner}`, so a call could not tell what it is"
             | None -> ()
 
-            if not (found.ContainsKey id) then
+            if solver.Missing.Contains id then
                 fail p.Name.Pos $"`{p.Name.Text}` does not appear in {typeName target}, so a call could not tell what it is"
 
     member private this.MakeSignatures place owner typeParameters names locals (f: Function) =
@@ -7452,25 +7239,43 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// The type arguments for which an `implement` block belongs to a type, or `None` if there are none. Some can be
     /// missing if they do not follow from the type.
     member private this.Applies (block: ImplementBlock) t : Map<int, Type> option =
+        let target, parameters, _ = this.Target block
+
+        /// Most blocks are for another type, which is visible without a search.
+        let isOther =
+            match target, t with
+            | NamedStruct a, NamedStruct b | NamedEnum a, NamedEnum b -> a.Id <> b.Id
+            | (NamedStruct _ | NamedEnum _), _ -> true
+            | _ -> parameters.IsEmpty && target <> t
+
+        if isOther then None
+        else
+
         this.Search (block, None, [ t ]) (fun () ->
-            let target, parameters, _ = this.Target block
-            let ids = parameters |> List.map idOf |> set
-            let found = Dictionary()
-            learnExactly ids found target t
-            let solved () = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
+            // Inside of the block, `t` can contain its type parameters, which mean something else there.
+            let unknown =
+                if this.Mentions (parameters |> List.map idOf |> set) t then parameters |> List.map (this.StandIn block) else parameters
+
+            let target = substitute (List.zip (List.map idOf parameters) unknown |> Map.ofList) target
+            let solver = solverFor Map.empty unknown
+            solver.Add [ Same(target, t) ]
+
+            /// What was found, for the type parameters of the block itself.
+            let solved () =
+                let found = solver.Found
+                List.zip parameters unknown |> List.choose (fun (p, t) -> found.TryFind(idOf t) |> Option.map (fun t -> idOf p, t)) |> Map.ofList
 
             // The arguments of `List.new()` are still open. The block must leave them open too.
             let openParameters = this.OpenParameters t
 
-            if substitute (solved ()) target <> t then
+            if solver.Now target <> t then
                 None
             elif not openParameters.IsEmpty then
-                if found.Values |> Seq.exists (fun t -> not (List.contains t openParameters)) then None
+                if solver.Found.Values |> Seq.exists (fun t -> not (List.contains t openParameters)) then None
                 else solved () |> Map.filter (fun _ t -> not (List.contains t openParameters)) |> Some
             else
-                this.LearnFromRequirements Map.empty ids found
-                let args = solved ()
-                if this.MeetsRequirements(ids, args) then Some args else None)
+                solver.Solve()
+                if this.MeetsRequirements solver then Some(solved ()) else None)
 
     /// The functions with a name that a type gets from blocks without an interface.
     member private this.BlockMethodsOf t (name: Name) : Candidate list =

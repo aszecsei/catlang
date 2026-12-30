@@ -151,6 +151,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Derive.fs` | writes the automatic implementations, and those of the built-in types |
 | `Coverage.fs` | whether the arms of a `match` cover every value, which the checker uses |
 | `Evaluate.fs` | runs parts of the checked program to compute global variables, and the lengths of arrays for the checker |
+| `Solver.fs` | finds the types that type parameters stand for |
 | `Checker.fs` | the syntax tree to the checked program |
 | `EmitC.fs` | the checked program to C. A `@shared` function becomes one C function, which finds sizes, offsets, and functions in a table for each combination of type arguments |
 | `Analysis.fs` | checks a program without building it, for the command line and for editors |
@@ -164,6 +165,31 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `runtime/system.c` | files, folders, other programs, time, arguments, threads, and the terminal, for programs that use these parts of the standard library |
 | `../std/` | the standard library, which the build copies next to the compiler. `index.cat` exports what the other files declare |
 | `../math/` | the math library, which the build copies in the same way |
+
+## Type inference
+
+`Solver.fs` is the only place that finds type arguments. The checker says what must be true, and does not look for types itself:
+
+| Condition | Meaning | Used for |
+| --- | --- | --- |
+| `Same` | two types are equal | an `implement` block and the type that it could belong to |
+| `Converts` | a value converts to a type | the arguments of a call, and the result of a closure |
+| `Expected` | the context needs a type | the type that a call has to give, and the parameters of a function value |
+| `Chosen` | a type parameter stands for this function | an argument that is a function or a closure |
+| `NeverRemains` | nothing else will follow | type parameters that only had a `Never` |
+
+What the type parameters require, as in `I: Iterator<Item = T>`, always counts, so nobody has to add it. `Solve` repeats all of this until nothing new follows. `Unmet` lists the requirements that the types do not meet.
+
+These rules keep the result independent of the order of the steps:
+
+- **Groups:** conditions that are added together have no order. A later group cannot change what an earlier one has decided, except with `Chosen`. A call uses this: first come the arguments with a type of their own, then the context, then literals, and closures last.
+- **Member types:** an `i32` can decide `T` before the solver knows that `S.Of<T>` is `[2]T`. When the owner of a member type becomes known, the solver starts again with all conditions, because an earlier one could now decide something else.
+- **Common types:** several values for one type parameter decide their common type, but only if nothing else in the group decides it.
+- **New type parameters:** a function that calls itself has the same type parameters inside and outside of the call. `Opened` therefore gives every call new ones to find, and `StandIn` does this for a block. In a condition, the first type contains the ones to find, and the second one belongs to the code around it.
+
+To try something, `Save` and `Restore` go back to an earlier state. Each of several functions with the same name has a solver of its own.
+
+The checker still decides when to check an argument, because the type of a literal or a closure depends on what is known by then. It also writes the messages, with `Missing` and `Unmet`.
 
 ## Editors
 
