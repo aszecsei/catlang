@@ -231,7 +231,7 @@ type private Reader(src: string, start: Pos, inHole: bool, errors: ResizeArray<D
     let readChar () =
         let start = pos
         pos <- pos + 1
-        let value = if at 0 = '\'' || at 0 = '\n' then 0 else readCharacter ()
+        let value = if pos >= src.Length || at 0 = '\'' || at 0 = '\n' then 0 else readCharacter ()
 
         if at 0 = '\'' && pos > start + 1 then
             pos <- pos + 1
