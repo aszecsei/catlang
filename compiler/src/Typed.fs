@@ -307,6 +307,8 @@ type Layouts(load: int -> unit, substitute: Map<int, Type> -> Type -> Type) =
     member val Owned = HashSet<int>()
     /// The types that `findEndless` has found to have an end.
     member val Finite = HashSet<TypeId>()
+    /// The types for which `findEndlessBehind` has found nothing.
+    member val Checked = HashSet<TypeId>()
     /// The member types whose meaning always leads to another member type.
     member val Endless = HashSet<Type>()
     member _.IsKnown id = structs.ContainsKey id || enums.ContainsKey id
@@ -527,6 +529,50 @@ let findEndless (layouts: Layouts) (wanted: int option) t : Endless option =
         | _ -> None
 
     visit [] t
+
+/// Finds a member type without an end in everything that a type leads to, also behind pointers.
+///
+/// A struct can point to larger and larger versions of itself, so this stops after 8 of them. It does not look further then,
+/// but a program that uses such a type names it, and the compiler checks it there.
+let findEndlessBehind (layouts: Layouts) t : Type option =
+    let visited = HashSet<TypeId>()
+    let mutable isWhole = true
+
+    let rec visit path t =
+        match t with
+        | TupleOf types | JoinOf types -> types |> List.tryPick (visit path)
+        | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> visit path t
+        | CFunction(parameters, result) -> result :: parameters |> List.tryPick (visit path)
+        | DynOf(bound, _) -> typesIn bound |> List.tryPick (visit path)
+        | NamedStruct id | NamedEnum id when not (layouts.Checked.Contains id || visited.Contains id) ->
+            let parts = countParts t
+            let versions = path |> List.filter (fun (other, otherParts) -> other = id.Id && otherParts <= parts)
+
+            if versions.Length >= 8 || parts = 10000 || visited.Count >= 10000 then
+                isWhole <- false
+                None
+            else
+                visited.Add id |> ignore
+
+                let contents =
+                    match t with
+                    | NamedStruct _ -> layouts.Struct id
+                    | _ -> layouts.Enum id |> List.collect _.Fields
+
+                let path = (id.Id, parts) :: path
+
+                contents
+                |> List.tryPick (fun f -> findEndlessMember layouts f.Type)
+                |> Option.orElseWith (fun () -> id.Args @ List.map _.Type contents |> List.tryPick (visit path))
+        | _ -> None
+
+    let found = visit [] t
+
+    if found.IsNone then
+        if isWhole then layouts.Checked.UnionWith visited
+        else match t with NamedStruct id | NamedEnum id -> layouts.Checked.Add id |> ignore | _ -> ()
+
+    found
 
 /// Whether the layout of a type can depend on a type parameter. The size of an address does not depend on what is there.
 let rec hasUnknownLayout t =

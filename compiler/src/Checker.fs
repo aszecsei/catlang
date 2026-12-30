@@ -1391,7 +1391,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 fail pos $"`{typeName endless}` contains itself, so it would have no fixed size. Store a pointer to it instead"
             | Some(HasNoMeaning endless) -> failFor endless
             | Some HasTooManyTypes -> fail pos $"{typeName t} contains more than 10000 other types, so the compiler does not compute its size"
-            | None -> ()
+            | None -> findEndlessBehind layouts t |> Option.iter failFor
 
     /// The same for a type that the program writes. It waits until the member types are known that the type can need.
     member private this.RequireEndOfWritten pos t =
@@ -1965,7 +1965,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 |> List.map (fun bound ->
                     { Args = bound.Interface.Args
                       Open = []
-                      Member = memberIn bound
+                      // One that is not stated is known only as `T.Item`.
+                      Member = fun name own -> memberIn bound name own |> Option.orElse (Some(MemberOf(t, bound.Interface, name, own)))
                       Reason = IsRequired })
             | IntegerType _ -> is (isAny forParts)
             | FloatingType _ -> is (isAny [ "Equal"; "Comparable"; "Display"; "Default" ])
@@ -2079,6 +2080,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let pattern = (this.BoundOf implementation).Interface.Args
         let found = Dictionary()
         List.iter2 (learnExactly ids found) pattern wanted.Args
+        // The requirements can decide what neither the type nor the interface mentions.
+        if found.Count < ids.Count then this.LearnFromRequirements args ids found
         let all = found |> Seq.fold (fun all entry -> Map.add entry.Key entry.Value all) args
 
         if List.map (substitute all) pattern <> wanted.Args then None
@@ -2185,8 +2188,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 bound.Members
                 |> List.forall (fun ((name, own), wanted) ->
                     m.Member name own = Some wanted
-                    // What a type parameter requires is checked for the type that it stands for.
-                    && (m.Reason.IsIsRequired || (this.UnmetArgument t bound.Interface name own).IsNone))))
+                    && (this.States t bound.Interface name own || (this.UnmetArgument t bound.Interface name own).IsNone))))
+
+    /// Whether a type parameter has a requirement that states this member type. The type that it stands for is checked, so the
+    /// arguments of the member type fit.
+    member private this.States t (id: TypeId) name (own: Type list) =
+        this.RequiredOf t |> List.exists (fun bound -> bound.Interface = id && (memberIn bound name own).IsSome)
 
     /// Finds a type argument of a member type of `t` that does not implement what the interface requires, and this requirement.
     member private this.UnmetArgument t (id: TypeId) name (own: Type list) : (Type * Bound) option =
@@ -2359,14 +2366,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         while found.Count > before do
             before <- found.Count
 
-            for id in ids do
-                match found.TryGetValue id with
-                | true, t ->
-                    for bound in this.RequiredOf(Parameter(id, "")) do
-                        // A member type decides nothing before the type that it belongs to is known.
-                        let known = if typesIn bound |> List.exists mentionsMemberType then Map.fold (fun all id t -> Map.add id t all) outer (typesOf found) else outer
-                        this.LearnFromImplementation ids found (substituteBound known bound) t
-                | _ -> ()
+            let known = outer |> Map.toList |> List.filter (fun (id, _) -> not (found.ContainsKey id))
+
+            let decided = [ for id in ids do if found.ContainsKey id then id, found[id] ]
+
+            for id, t in decided @ known do
+                for bound in this.RequiredOf(Parameter(id, "")) do
+                    // A member type decides nothing before the type that it belongs to is known.
+                    let known = if typesIn bound |> List.exists mentionsMemberType then Map.fold (fun all id t -> Map.add id t all) outer (typesOf found) else outer
+                    this.LearnFromImplementation ids found (substituteBound known bound) t
 
     /// Finds type parameters: each first type contains them, and the second one is the type of a value that has to convert to
     /// it. A type parameter can decide a member type in another one of these types, so this repeats until nothing new follows.
@@ -2479,10 +2487,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.MemberWith (name: Name) t (id: TypeId) (args: Type list) : Type =
         let i = interfacesById[id.Id]
         let owner = List.zip (i.Self :: i.Id.Args) (t :: id.Args) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
-
-        // If a requirement states this member type, `Meets` checks its arguments for the type that `t` stands for.
-        let isStated = this.Find id t |> List.exists (fun m -> m.Reason.IsIsRequired && (m.Member name.Text args).IsSome)
-        this.UseMember name id owner args isStated
+        this.UseMember name id owner args (this.States t id name.Text args)
         let t = this.MemberType t id name.Text args
         this.RequireEndOfWritten name.Pos t
         t
@@ -2955,7 +2960,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             if hidden.IsSome || not isGiven then
                 let found = Dictionary()
-                learn ids found target target
+                for t in target :: bound.Interface.Args do learn ids found t t
                 this.LearnFromRequirements Map.empty ids found
 
                 if not (found.ContainsKey(idOf p)) then

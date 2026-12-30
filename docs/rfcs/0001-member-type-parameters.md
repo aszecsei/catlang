@@ -361,6 +361,7 @@ The compiler cannot decide in general whether a type ends, so it has limits. A l
 | depth of the type arguments of a copy, as today | 64 |
 | versions of one struct or enum with different type arguments that contain each other without a pointer, and do not become smaller | 64 |
 | types that are visited in total, to find the size of one | 10000 |
+| versions of one struct or enum that point to each other and do not become smaller, to find member types without an end behind pointers | 8 |
 
 The number of parts is the limit that the search for an implementation already has. That search keeps its own rules: with `implement<F: App<F>> App<F> for W`, a use that needs `W` to implement `App<W>` is an error, because the answer depends on itself.
 

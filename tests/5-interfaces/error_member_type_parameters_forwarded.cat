@@ -1,0 +1,13 @@
+// A member type that is not stated is only known to be itself.
+interface For<S> {}
+interface Family { type Of<T: For<Self>> }
+interface Storage { type Of<T> }
+
+fn storage<S: Storage<Of<i32> = H>, H>(s: S) {}
+fn other<S: Storage>(s: S) { storage<S, S.Of<u8>>(s) }      // error: `storage` needs a type that implements `Storage<Of<i32> = S.Of<u8>>`, but S does not
+
+// The arguments still have to fit.
+fn family<S: Family<Of<i32> = H>, H>(s: S) {}
+fn misfit<S: Family>(s: S) { family(s) }                    // error: because `Of<i32>` needs a type that implements `For<S>`, but i32 does not
+
+fn main() {}

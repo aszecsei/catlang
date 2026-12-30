@@ -1437,7 +1437,7 @@ The rules for other member types apply here too, with these additions:
 - `via` cannot pass on a function that mentions `Self` in the arguments of a member type, as in `Self.Of<Self>`.
 - Neither an argument nor the type itself can be [owned](#owned-structs).
 
-The meaning of a member type can lead to another one. With `type To<F: Apply> = F.To<F>` for a type `Itself`, `Itself.To<Itself>` always leads to itself, so it is a compile error. The compiler gives up after 64 member types that lead to each other, after 10000 in total, or if the type has more than 10000 parts. The error is at the same place as for a type that [contains itself](#structs).
+The meaning of a member type can lead to another one. With `type To<F: Apply> = F.To<F>` for a type `Itself`, `Itself.To<Itself>` always leads to itself, so it is a compile error. The compiler gives up after 64 member types that lead to each other, after 10000 in total, or if the type has more than 10000 parts. The error is at the same place as for a type that [contains itself](#structs). It does not matter whether the member type is behind a pointer, also in a field of another type. If a type points to larger and larger versions of itself, the compiler looks at 8 of them.
 
 #### Extending Types
 
