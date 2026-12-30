@@ -1,0 +1,13 @@
+// The types of `inner` become too deep first, but it does not call itself, so the message is about `grow`.
+struct A<T> { x: T }
+struct B<T> { x: T }
+fn inner<T>(x: T) {}
+fn outer<T>(x: T) { inner(A { x: A { x } }) }
+fn grow<T>(n: i32, x: T) {
+    outer(x)
+    if n > 0 {
+        grow(n - 1, A { x })
+        grow(n - 1, B { x })
+    }
+}
+fn main() { grow(3, 1) }                // error: `grow` calls itself with ever larger type arguments
