@@ -552,6 +552,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     /// What each type parameter must implement.
     let requirements = Dictionary<int, Lazy<Bound list>>()
     let unfinishedRequirements = HashSet<int>()
+    /// The type joins and interfaces whose member types are being checked.
+    let unfinishedJoins = HashSet<struct (Type * TypeId)>()
     /// What each interface requires, by its id.
     let requiredInterfaces = Dictionary<int, Bound list>()
     let unfinishedInterfaces = HashSet<int>()
@@ -1343,7 +1345,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         if knowsImplementations then this.CheckUse typeUse else uses.Add typeUse
 
     /// Checks the type arguments of a member type. `owner` says what `Self` and the type parameters of the interface mean. In a
-    /// requirement, `Self` is missing, because the type is not known there.
+    /// requirement, `Self` is missing, because the type is not known there. `Meets` checks what mentions it.
     member private this.UseMember (name: Name) (interfaceId: TypeId) (owner: Map<int, Type>) (args: Type list) =
         let declared = this.DeclarationOf interfaceId name.Text
         let count = declared.TypeParameters.Length
@@ -1982,6 +1984,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     |> List.filter (fun m ->
                         let bound = { Interface = { i.Id with Args = m.Args }; Members = [] }
                         this.WithRequired t bound |> List.tail |> List.forall (fun required -> this.Meets required t))
+                    |> List.filter (fun m ->
+                        // What a member type requires can lead back here.
+                        let search = struct (t, { i.Id with Args = m.Args })
+
+                        not (unfinishedJoins.Add search)
+                        || (try
+                                types |> List.forall (fun part -> (this.MisfitOf t part { i.Id with Args = m.Args }).IsNone)
+                            finally
+                                unfinishedJoins.Remove search |> ignore))
                     |> List.map (fun m -> { m with Reason = IsBuiltIn })
             | DynOf(bound, _) when interfaceId = functionInterface && bound.Interface.Id = interfaceId ->
                 [ { builtIn with Args = bound.Interface.Args; Reason = IsDynamic } ]
@@ -2153,7 +2164,94 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
            && this.Matches functionInterface t |> List.exists (fun m -> this.CanStandFor bound.Interface.Args m.Args)
         || (this.Find bound.Interface t
             |> this.MostSpecific
-            |> List.exists (fun m -> bound.Members |> List.forall (fun (name, wanted) -> m.Member (fst name) (snd name) = Some wanted)))
+            |> List.exists (fun m ->
+                bound.Members
+                |> List.forall (fun ((name, own), wanted) ->
+                    m.Member name own = Some wanted
+                    // What a type parameter requires is checked for the type that it stands for.
+                    && (m.Reason.IsIsRequired || (this.UnmetArgument t bound.Interface name own).IsNone))))
+
+    /// Finds a type argument of a member type of `t` that does not implement what the interface requires, and this requirement.
+    member private this.UnmetArgument t (id: TypeId) name (own: Type list) : (Type * Bound) option =
+        if own.IsEmpty then
+            None
+        else
+            let i = interfacesById[id.Id]
+            let declared = this.DeclarationOf id name
+            let args = List.zip (i.Self :: i.Id.Args @ declared.TypeParameters) (t :: id.Args @ own) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
+
+            List.zip declared.TypeParameters own
+            |> List.tryPick (fun (p, arg) ->
+                this.StatedFor p
+                |> List.map (substituteBound args)
+                |> List.tryFind (fun required -> not (this.Meets required arg))
+                |> Option.map (fun required -> arg, required))
+
+    /// Explains why a type does not meet a requirement that states a member type, if an argument of the member type is the reason.
+    member private this.UnmetReason (bound: Bound) t =
+        if bound.Interface.Id = functionInterface || (this.Find bound.Interface t).IsEmpty then
+            ""
+        else
+            bound.Members
+            |> List.tryPick (fun ((name, own), _) -> this.UnmetArgument t bound.Interface name own |> Option.map (fun found -> (name, own), found))
+            |> Option.map (fun (m, (arg, required)) ->
+                $", because `{memberName m}` needs a type that implements `{boundName required}`, but {typeName arg} does not")
+            |> Option.defaultValue ""
+
+    /// The same for what the implementation requires. It can require less than the interface.
+    member private this.UnmetByImplementation t (id: TypeId) name (own: Type list) : (Type * Bound) option =
+        match this.Find id t |> this.MostSpecific, t with
+        | { Reason = Declared(implementation, decided) } :: _, _ ->
+            let args = this.ArgumentsFor implementation decided id |> Option.defaultValue decided
+
+            match implementation.Body with
+            | Via field ->
+                let _, inner = this.FieldOf implementation field
+                this.UnmetByImplementation (substitute args inner) id name own
+            | _ ->
+                this.StatedMemberTypes implementation
+                |> List.tryFindBack (fun stated -> stated.Name.Text = name)
+                |> Option.bind (fun stated ->
+                    let parameters, _ = this.StatedMemberType implementation stated
+
+                    // A different number is reported at the implementation.
+                    if parameters.Length <> own.Length then None
+                    else
+                        let all = List.fold2 (fun all p t -> Map.add (idOf p) t all) args parameters own
+
+                        List.zip parameters own
+                        |> List.tryPick (fun (p, arg) ->
+                            this.StatedFor p
+                            |> List.map (substituteBound all)
+                            |> List.tryFind (fun required -> not (this.Meets required arg))
+                            |> Option.map (fun required -> arg, required)))
+        | _, JoinOf types -> types |> List.tryPick (fun part -> this.UnmetByImplementation part id name own)
+        | _ -> this.UnmetArgument t id name own
+
+    /// Explains why `t` cannot have the member types of another type, which implements the interface. `Self` is `t` instead of
+    /// that type, so what the interface requires with `Self` can be wrong for it.
+    member private this.MisfitOf t source (id: TypeId) : string option =
+        let i = interfacesById[id.Id]
+        let self = set [ idOf i.Self ]
+
+        i.Members
+        |> List.tryPick (fun declared ->
+            let name = declared.Name.Text
+            let any = this.AnyArguments t id declared
+
+            match this.UnmetByImplementation source id name any with
+            | Some(arg, required) ->
+                Some $"`{typeName arg}` of `{name}` must implement `{boundName required}` for {typeName source}, but not for {typeName t}"
+            | None ->
+                let args = List.zip (i.Self :: i.Id.Args @ declared.TypeParameters) (t :: id.Args @ any) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
+                let meaning = this.MemberType source id name any
+
+                this.RequiredOfMember i declared
+                // The other requirements are true for the same type, unless they depend on what the type parameters require.
+                |> List.filter (fun required -> not any.IsEmpty || typesIn required |> List.exists (this.Mentions self))
+                |> List.map (substituteBound args)
+                |> List.tryFind (fun required -> not (this.Meets required meaning))
+                |> Option.map (fun required -> $"`{name}` must implement `{boundName required}`, but {typeName meaning} does not"))
 
     /// What an automatic implementation of `Free` does with a field of a type.
     member private this.FreeingOf t : Freeing =
@@ -2843,7 +2941,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         for required in this.WithRequired target bound |> List.tail do
             if not (this.Meets required target) then
-                fail pos $"`{i.Name.Text}` requires `{boundName required}`, but {typeName target} does not implement it"
+                fail pos $"`{i.Name.Text}` requires `{boundName required}`, but {typeName target} does not implement it{this.UnmetReason required target}"
 
         /// The implementations that come before this one, so that every pair is looked at once.
         for other in implementations[i.Id.Id] |> Seq.takeWhile (fun other -> other <> implementation) do
@@ -2904,6 +3002,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             if not (this.Meets bound inner) then
                 fail field.Pos $"the type of `{field.Text}` ({typeName inner}) does not implement `{boundName bound}`"
+
+            this.MisfitOf target inner bound.Interface
+            |> Option.iter (fun reason -> fail field.Pos $"the member types of `{field.Text}` do not fit here, because {reason}")
 
             for info in i.Functions |> List.collect (this.Signatures(InInterface i)) do
                 if not info.IsMethod || this.HasOtherSelf info then
@@ -3019,7 +3120,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                             | Some alias when alias <> typeUse.Name -> alias, $" (because of `{typeUse.Name}`)"
                             | _ -> typeUse.Name, ""
 
-                        fail typeUse.Pos $"`{owner}` needs a type that implements `{boundName bound}`{reason}, but {typeName t} does not"
+                        fail typeUse.Pos $"`{owner}` needs a type that implements `{boundName bound}`{reason}, but {typeName t} does not{this.UnmetReason bound t}"
 
     // --- Expressions ---
 
@@ -6094,7 +6195,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         match t with
                         | DynOf(own, _) when own.Interface.Id = bound.Interface.Id ->
                             ", because not every function of the interface can be called through a `dyn` value"
-                        | _ -> ""
+                        | _ -> this.UnmetReason bound t
 
                     fail pos $"`{what}` needs a type that implements `{boundName bound}`, but {typeName t} does not{reason}"
 

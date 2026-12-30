@@ -1,0 +1,74 @@
+import std.{print}
+
+// What an interface requires with `Self` can be true for a field and for the type around it, and for each type of a join.
+interface For<S> {}
+interface Family {
+    type Item: For<Self>
+    type Of<T: For<Self>>
+    type Iter: Leads<Item = Self.Item>
+}
+interface Leads { type Item }
+
+struct X {}
+struct Box<T: For<Inner>> { x: T }
+struct Steps {}
+implement Leads for Steps { type Item = X }
+implement<S> For<S> for X {}
+implement<S> For<S> for i32 {}
+
+struct Inner {}
+implement Family for Inner {
+    type Item = X
+    type Of<T> = (T, T)
+    type Iter = Steps
+}
+struct Other {}
+implement Family for Other {
+    type Item = X
+    type Of<T> = (T, T)
+    type Iter = Steps
+}
+
+// Everything that fits the outer type fits the field as well.
+interface Loose { type Kind<T: For<Inner>> }
+implement Loose for Inner { type Kind<T: For<Inner>> = Box<T> }
+struct Outer { embed inner: Inner }
+implement Family for Outer via inner
+struct Outside { embed outer: Outer }
+implement Family for Outside via outer
+struct Mark {}
+implement For<Outside> for Mark {}
+fn mark(x: Outside.Of<Mark>) -> i32 { 7 }
+implement Loose for Outer via inner
+
+fn first<S: Family<Of<i32> = P>, P>(s: S, pair: P) -> P { pair }
+// The caller has checked what the requirement states.
+fn again<S: Family<Of<i32> = (i32, i32)>>(s: S) -> i32 { first(s, (3, 4)).0 }
+fn item<S: Family>(s: S, x: S.Item) -> i32 { 5 }
+fn joined(s: Inner | Other) -> i32 { item(s, X {}) }
+
+// A member type of a join can be the join.
+interface Same { type Next: Same + Any<Self> }
+interface Any<S> {}
+implement<T> Any<A> for T {}
+implement<T> Any<B> for T {}
+implement<T> Any<A | B> for T {}
+struct A {}
+struct B {}
+implement Same for A { type Next = A | B }
+implement Same for B { type Next = A | B }
+fn same<S: Same>(s: S) -> i32 { 6 }
+fn circle(s: A | B) -> i32 { same(s) }
+
+// Reading the type arguments takes the same time for each level.
+struct Deep<T> { x: ?*T }
+fn deep(x: ?*Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<Deep<i32>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>) -> bool { x == .None }
+
+fn main() {
+    print(again(Inner {}))                  //> 3
+    print(joined(Inner {}))                 //> 5
+    print(circle(A {}))                     //> 6
+    let box: Outer.Kind<X> = Box { x: X {} }
+    print(mark((Mark {}, Mark {})))         //> 7
+    print(deep(.None))                      //> true
+}

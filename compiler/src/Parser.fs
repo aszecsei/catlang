@@ -193,15 +193,22 @@ and private resultType c p : Reply<TypeExpr option> =
         p
 
 and private typeArgs c p : Reply<TypeArg list> =
-    let named =
-        parser {
-            let! part = pathPart
-            do! symbol "="
-            let! t = typeExpr
-            return { Member = Some part; Type = t }
-        }
+    // `Of<i32> = T` starts like a type. Reading the start only once matters, because each level of nested type arguments would
+    // otherwise double the work.
+    let arg: Parser<TypeArg> =
+        fun c p ->
+            match typeExpr c p with
+            | Success({ Kind = PathType [ part ] }, next) when isAt c next "=" && not (isAt c p "(") ->
+                parser {
+                    do! symbol "="
+                    let! t = typeExpr
+                    return { Member = Some part; Type = t }
+                }
+                <|| (c, next)
+            | Success(t, next) -> Success({ Member = None; Type = t }, next)
+            | Failure -> Failure
 
-    between "<" ">" (sepBy1 comma (choice [ named; typeExpr |> map (fun t -> { Member = None; Type = t }) ])) c p
+    between "<" ">" (sepBy1 comma arg) c p
 
 and private requirements c p : Reply<TypeExpr list> =
     optional

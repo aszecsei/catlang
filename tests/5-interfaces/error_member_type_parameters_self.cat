@@ -1,0 +1,42 @@
+// `Self` in what an interface requires of a member type, or of its type parameters.
+interface For<S> {}
+interface Family { type Of<T: For<Self>> }
+
+struct Inner {}
+struct Box<T: For<Inner>> { x: T }
+implement Family for Inner { type Of<T: For<Inner>> = Box<T> }
+
+// `Outer.Of<X>` would be `Box<X>`, but an X that fits Outer might not fit Inner.
+struct Outer { embed inner: Inner }
+implement Family for Outer via inner    // error: the member types of `inner` do not fit here, because `T` of `Of` must implement `For<Inner>` for Inner, but not for Outer
+
+interface Chosen { type Item: For<Self> }
+struct X {}
+implement For<Inner> for X {}
+implement Chosen for Inner { type Item = X }
+implement Chosen for Outer via inner    // error: `Item` must implement `For<Outer>`, but X does not
+
+// A requirement on `Self` is checked where the type is known.
+struct Other {}
+struct Empty<T> { x: ?T }
+implement Family for Other { type Of<T> = Empty<T> }
+interface Part: Family<Of<i32> = Empty<i32>> {}
+implement Part for Other {}             // error: `Part` requires `Family<Of<i32> = Empty<i32>>`, but Other does not implement it, because `Of<i32>` needs a type that implements `For<Other>`, but i32 does not
+
+// The member type implements something only because of what its type parameter requires.
+interface Bag {}
+interface Bags { type Of<T: For<Self>>: Bag }
+struct Wrap<T> { x: ?T }
+implement<T: For<Inner>> Bag for Wrap<T> {}
+implement Bags for Inner { type Of<T> = Wrap<T> }
+implement Bags for Outer via inner      // error: `Of` must implement `Bag`, but Wrap<T> does not
+
+// The requirement can come from a field of the field.
+struct Middle { embed inner: Inner }
+interface Chain { type Of<T: For<Self>> }
+implement<T> For<Outside> for Wrap<T> {}
+struct Outside { embed middle: Middle }
+implement Chain for Inner { type Of<T: For<Inner>> = Box<T> }
+implement Chain for Middle via inner    // error: `T` of `Of` must implement `For<Inner>` for Inner, but not for Middle
+
+fn main() {}

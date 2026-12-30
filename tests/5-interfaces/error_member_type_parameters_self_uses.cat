@@ -1,0 +1,32 @@
+// `Self` in what an interface requires of a member type: uses of the interface, in code.
+interface For<S> {}
+interface Family { type Of<T: For<Self>> }
+interface Chosen { type Item: For<Self> }
+struct X {}
+struct Inner {}
+implement For<Inner> for X {}
+implement Chosen for Inner { type Item = X }
+
+// Both types of the join have the same member types, but these do not fit the join itself.
+struct Other {}
+implement For<Other> for X {}
+implement Chosen for Other { type Item = X }
+implement Family for Other { type Of<T> = Empty<T> }
+struct Third {}
+implement Family for Third { type Of<T: For<Third>> = Empty<T> }
+struct Empty<T> { x: ?T }
+
+fn chosen<S: Chosen>(s: S) {}
+fn family<S: Family>(s: S) {}
+fn join(a: Inner | Other, b: Other | Third) {
+    chosen(a)               // error: `chosen` needs a type that implements `Chosen`
+    family(b)               // error: `family` needs a type that implements `Family`
+}
+
+// A requirement on a type parameter can only be checked for the type that it stands for.
+fn stated<S: Family<Of<i32> = Empty<i32>>>(s: S) {}
+fn uses() {
+    stated(Other {})                    // error: `stated` needs a type that implements `Family<Of<i32> = Empty<i32>>`, but Other does not, because `Of<i32>` needs a type that implements `For<Other>`, but i32 does not
+}
+
+fn main() {}

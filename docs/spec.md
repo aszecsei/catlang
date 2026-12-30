@@ -1382,6 +1382,7 @@ These rules follow for other features:
 - A `dyn` type must state every member type, as in `dyn Iterator<Item = Enemy>`.
 - A [type join](#type-joins) implements an interface with member types only if they are the same for all of its types.
 - An implementation with `via` uses the member types of the embedded field.
+- With `via` and in a type join, `Self` is another type than for the field or for the types of the join. If the interface requires something with `Self`, as in `type Item: Partner<Self>`, it must be true for both.
 - A member type does not tell which type it belongs to, because many types can have the same one. `implement<I: Iterator> Display for I.Item` is therefore a compile error: from an `i32`, the compiler could not find `I`.
 
 In front of a member type, a known type can stand as well: `Countdown.Item` is `i32`.
@@ -1419,7 +1420,7 @@ An implementation follows these rules:
 
 A use states all type arguments, and they must meet the requirements of the interface. `S.Of` alone is not a type. In generic code, `S.Of<A>` and `S.Of<B>` are known to be the same type only if `A` and `B` are. The compiler also does not assume that they are different, because an implementation can make them equal.
 
-A requirement can state the member type for certain arguments, and give it a name. Here, `World<S>` can be compared if both of its containers can:
+A requirement can state the member type for certain arguments, and give it a name. The arguments must meet what the interface requires. If that mentions `Self`, the compiler checks it where it knows the type. Here, `World<S>` can be compared if both of its containers can:
 
 ```
 implement<S: Storage<Of<string> = N, Of<i32> = H>, N: Equal, H: Equal> Equal for World<S> {

@@ -402,7 +402,7 @@ Allowing it would need `maybe_owned` in the declaration of a member type, becaus
 | [Required interfaces](../spec.md#required-interfaces) | the rule of today applies to an interface that requires `Storage`. It can be used with `dyn` only if `Storage` has a function that cannot be called through a `dyn` value. The `dyn` type then does not implement `Storage`, so nothing needs the member type |
 | [Specialization](../spec.md#specialization) | the specific implementation must have the same member type as the general one, for all arguments |
 | [Type joins](../spec.md#type-joins) | a join implements the interface only if the member type is the same for all of its types, for all arguments. As today, every function of the interface must also be one that can be called through a `dyn` value. This is a condition for the functions, so it does not matter that the interface has no `dyn` type |
-| `via` | uses the member type of the embedded field. A function whose parameters or result mention `Self` in the arguments of a member type, such as `Self.Of<Self>`, cannot be passed on, because `Self` is another type for the field |
+| `via` | uses the member type of the embedded field. A function whose parameters or result mention `Self` in the arguments of a member type, such as `Self.Of<Self>`, cannot be passed on, because `Self` is another type for the field. For the same reason, everything that the interface requires with `Self`, of a member type or of its type parameters, must be true for both types |
 
 For `via`, this includes functions with type parameters, as [today](https://github.com/aszecsei/catlang/issues/182).
 
