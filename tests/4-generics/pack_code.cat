@@ -1,0 +1,165 @@
+// Packs together with the other features of the language.
+import std.{print}
+
+fn keep<...Ts>(values: ...Ts) -> (...Ts) { (...values) }
+
+// The interfaces that the compiler can implement.
+struct Group<...Ts> { values: (...Ts) }
+implement<...Ts: Equal> Equal for Group<...Ts>
+implement<...Ts: Comparable> Comparable for Group<...Ts>
+implement<...Ts: Default> Default for Group<...Ts>
+implement<...Ts: Display> Display for Group<...Ts> {
+    fn display(self: *const Self, out: dyn Writer) {
+        let (...each) = self.values
+        _ = (...each.display(out))
+    }
+}
+
+enum Choice<...Ts> { All((...Ts)), Nothing }
+implement<...Ts: Equal> Equal for Choice<...Ts>
+
+fn same<...Ts: Equal>(a: (...Ts), b: (...Ts)) -> bool { a == b }
+fn show_tuple<...Ts: Display>(values: ...Ts) { print((...values)) }
+
+// A function of an interface can have a pack, and call another one with it.
+interface Bag {
+    fn put_all<...Ts>(self: *Self, values: ...Ts) -> i32
+    fn twice<...Ts>(self: *Self, values: ...Ts) -> i32 { self.put_all(...values) + self.put_all(...values) }
+}
+struct Counter { n: i32 }
+implement Counter { fn put<T>(self: *Self, value: T) { self.n += 1 } }
+implement Bag for Counter {
+    fn put_all<...Ts>(self: *Self, values: ...Ts) -> i32 {
+        _ = (...self.put(values))
+        self.n
+    }
+}
+fn fill<B: Bag>(bag: *B) -> i32 { bag.put_all(1, "a", true) }
+
+// These are computed during compilation.
+fn count<...Ts>(values: ...Ts) -> i32 {
+    var n = 0
+    _ = (...{
+        n += 1
+        values
+    })
+    n
+}
+let total: i32 = count(1, "a", 2.5)
+let pair: (i32, string) = keep(4, "four")
+
+// Each copy has variables and loops of its own.
+fn loops<...Ts: Display>(values: ...Ts) -> i32 {
+    var total = 0
+    _ = (...{
+        let copy = values
+        for i in 0..5 {
+            if i == 2 { break }
+            total += i
+            print(copy)
+        }
+    })
+    total
+}
+
+fn local<...Ts: Display>(values: ...Ts) {
+    fn show<U: Display>(value: U) { print(value) }
+    fn many<...Us: Display>(tag: string, values: ...Us) {
+        print(tag)
+        _ = (...show(values))
+    }
+    many("local", ...values)
+}
+
+// `?` leaves the function before the next copy.
+fn returned<...Ts>(values: ...?Ts) -> ?(...Ts) { (...values?) }
+fn views<...Ts: Display>(values: ...*const Ts) { _ = (...print(*values)) }
+
+fn variables<...Ts: Display>(values: ...Ts) {
+    var (...copies) = (...values)
+    var (...pairs) = (...(values, 1))
+    _ = (...{ pairs.1 += 1 })
+    _ = (...{ copies = pairs.0 })
+    let (...both) = (...(copies, pairs))
+    _ = (...print(both.1.1))
+    _ = (...print(copies))
+}
+
+fn call<T, F: fn(T) -> i32>(value: T, f: F) -> i32 { f(value) }
+fn closures<...Ts: Display>(values: ...Ts) {
+    _ = (...call(values, value => {
+        print(f"{value} {values}")
+        1
+    }))
+}
+
+fn first_missing<...Ts>(values: ...?Ts) -> bool {
+    _ = (...if values == .None { return true } else { 0 })
+    false
+}
+
+fn main() {
+    let a: Group<i32, string> = Group { values: (1, "x") }
+    print(a == Group<i32, string> { values: (1, "x") })
+    //> true
+    print(a < Group<i32, string> { values: (2, "a") })
+    //> true
+    print(a)
+    //> 1x
+    let empty: Group<i32, bool> = default()
+    print(empty)
+    //> 0false
+    let choice: Choice<i32, i32> = .All((1, 2))
+    print(choice == .All((1, 2)))
+    //> true
+    print(same<i32, i32>((1, 2), (1, 3)))
+    //> false
+    print(same<>((), ()))
+    //> true
+    show_tuple(1, "z", 2.5)
+    //> (1, z, 2.5)
+    show_tuple(1)
+    //> 1
+
+    var counter = Counter { n: 0 }
+    print(fill(&counter))
+    //> 3
+    print(counter.twice(1, 2))
+    //> 12
+    print(total)
+    //> 3
+    print(pair.1)
+    //> four
+
+    print(loops("l", 2))
+    //> l
+    //> l
+    //> 2
+    //> 2
+    //> 2
+    local("a", 2)
+    //> local
+    //> a
+    //> 2
+    if let (n, s) = returned(Option.Some(1), Option.Some("b")) { print(f"{n}{s}") }
+    //> 1b
+    let missing: ?string = .None
+    if let _ = returned(Option.Some(1), missing) { print("impossible") } else { print("missing") }
+    //> missing
+    let x = 5
+    views(&x, &"s")
+    //> 5
+    //> s
+    variables("v", 6)
+    //> 2
+    //> 2
+    //> v
+    //> 6
+    closures("d", 3)
+    //> d d
+    //> 3 3
+    print(first_missing(Option.Some(1), missing))
+    //> true
+    print(keep(keep(1, 2), keep(3), keep()).0.1)
+    //> 2
+}

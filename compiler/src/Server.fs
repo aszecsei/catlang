@@ -1285,8 +1285,13 @@ type private Server(options: Checker.Options, platform: Platform, libraries: Mod
             if signatures.IsEmpty then
                 None
             else
+                /// Whether the last parameter takes any number of arguments, as `params` or as a value pack.
+                let takesMore (label: string) (first, last) =
+                    let parameter = label.Substring(first, last - first)
+                    parameter.Contains "params " || parameter.Contains ": ..."
+
                 let accepts (label: string, places: (int * int) list, _) =
-                    places.Length > call.Argument || (match List.tryLast places with Some(first, last) -> label.Substring(first, last - first).Contains "params " | None -> call.Argument = 0)
+                    places.Length > call.Argument || (match List.tryLast places with Some place -> takesMore label place | None -> call.Argument = 0)
 
                 let isChosen (symbol: Symbol) = (match chosen with Some other -> other.Pos = symbol.Pos | None -> false)
                 let fitting = List.zip candidates signatures |> List.indexed |> List.filter (fun (_, (_, s)) -> accepts s)
@@ -1299,7 +1304,7 @@ type private Server(options: Checker.Options, platform: Platform, libraries: Mod
                 /// Every further argument belongs to the last parameter if it takes any number of them.
                 let argument (label: string, places: (int * int) list, _) =
                     match List.tryLast places with
-                    | Some(first, last) when label.Substring(first, last - first).Contains "params " -> min call.Argument (places.Length - 1)
+                    | Some place when takesMore label place -> min call.Argument (places.Length - 1)
                     | _ -> call.Argument
 
                 Some(object [

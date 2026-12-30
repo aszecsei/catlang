@@ -399,6 +399,19 @@ struct One<T> { x: T }
 implement<T> Pairs for One<T> { type Of<«¦A»> = (T, «A», ?«A») }
 fn main() { let x: One<i32>.Of<bool> = (1, true, .None); _ = x }
 ''')
+    find("a pack", '''struct Group<...As> { values: (...As) }
+fn keep<...«¦Ts», ...Fs: fn(«Ts») -> i32>(group: Group<...«Ts»>, makers: (...Fs), values: ...*const «Ts») -> (...?«Ts») { (...Option.Some(*values)) }
+fn main() { }
+''')
+    find("a value pack", '''fn keep<...Ts>(«¦values»: ...Ts) -> (...Ts) { (...«values») }
+fn main() { _ = keep(1, "a") }
+''')
+    find("a value pack from a tuple", '''fn keep<...Ts>(row: (i32, ...Ts)) -> (...Ts) {
+    let (_, ...«¦values») = row
+    (...«values»)
+}
+fn main() { }
+''')
     find("a type parameter", '''fn first<«¦T»>(a: «T», b: «T») -> «T» { _ = b; a }
 fn other<T>(a: T) -> T { a }
 fn main() { _ = other(first(1, 2)) }

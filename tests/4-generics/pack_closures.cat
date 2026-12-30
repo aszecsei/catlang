@@ -1,0 +1,46 @@
+// A closure in an expansion belongs to the packs of the expansion. Other packs can have fewer elements, or none.
+import std.{print}
+
+struct Group<...Ts> { values: (...Ts) }
+fn call<T, F: fn() -> T>(f: F) -> T { f() }
+
+fn test<...As: Display, ...Bs: Display>(group: Group<...As>, bs: ...Bs) -> (...Bs) {
+    let (...values) = group.values
+    _ = (...print(f"b {bs}"))
+    _ = (...call(() => {
+        print(f"a {values}")
+        1
+    }))
+
+    fn inner<...Cs: Display>(cs: ...Cs) {
+        _ = (...call(() => {
+            print(f"c {cs}")
+            1
+        }))
+    }
+    inner(...bs)
+    (...call(() => call(() => bs)))
+}
+
+fn main() {
+    let (first, second) = test(Group<> { values: () }, 1, "x")
+    //> b 1
+    //> b x
+    //> c 1
+    //> c x
+    print(f"{first} {second}")
+    //> 1 x
+    test(Group<i32, i32> { values: (7, 8) })
+    //> a 7
+    //> a 8
+    let group: Group<string> = Group { values: "g" }
+    print(test(group, 1, 2, 3).2)
+    //> b 1
+    //> b 2
+    //> b 3
+    //> a g
+    //> c 1
+    //> c 2
+    //> c 3
+    //> 3
+}

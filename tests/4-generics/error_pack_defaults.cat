@@ -1,0 +1,10 @@
+// Default values with expansions are checked in the definition, and give the same mistakes for known elements.
+fn pack<...As>(xs: ...As) -> (...As) { (...xs) }
+fn one<T>(x: T) -> i32 { 1 }
+struct Fixed<...Ts: Default> { value: i32 = one(...Ts.default()) }  // error: `one` has no value pack for this expansion
+struct Early<...Ts: Default> { values: (...Ts) = pack(...Ts.default(), 1) }  // error: an expansion must be the last argument
+fn main() {
+    _ = Fixed<> {}
+    _ = Fixed<i32> {}
+    _ = Early<i32, bool> {}
+}

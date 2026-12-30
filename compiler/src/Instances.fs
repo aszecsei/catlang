@@ -50,7 +50,7 @@ let rec private isConflict a b =
     | NeverType, _ | _, NeverType -> true
     | JoinOf a, JoinOf b -> set a <> set b
     | JoinOf _, _ | _, JoinOf _ -> true
-    | TupleOf a, TupleOf b -> any a b
+    | (TupleOf a, TupleOf b) | (PackOf a, PackOf b) -> any a b
     | (PointerTo(a, _), PointerTo(b, _)) | (SliceOf(a, _), SliceOf(b, _)) | (ArrayOf(a, _), ArrayOf(b, _)) -> isConflict a b
     | (NamedStruct a, NamedStruct b) | (NamedEnum a, NamedEnum b) -> any a.Args b.Args
     | CFunction(a, r), CFunction(b, s) -> any (r :: a) (s :: b)
@@ -127,7 +127,7 @@ let rec private isReplaced (e: TypedExpr) =
     match e.Kind with
     | Convert _ | Sequence _ | IntoJoin _ -> true
     | Element({ Type = SliceOf _ }, _, _) -> false
-    | Part(inner, _) | Contents(inner, _, _) | Constant inner | FromJoin inner | Element(inner, _, _) -> isReplaced inner
+    | Part(inner, _) | PackElement(inner, _) | Contents(inner, _, _) | Constant inner | FromJoin inner | Element(inner, _, _) -> isReplaced inner
     | _ -> false
 
 type private Replacer =
@@ -138,6 +138,13 @@ type private Replacer =
       CallValue: TypedExpr -> TypedExpr list -> Type -> TypedKind
       Table: Pos -> Bound -> Type -> int
       Known: TypedExpr -> bool option
+      /// How to replace the copies of an expansion, one for each element of the pack with this id.
+      Elements: int -> Replacer list
+      /// The number of the element, in one of these copies.
+      Index: int
+      /// The new ids of the variables and the loops that such a copy and the ones around it declare. The other copies have
+      /// their own.
+      NewIds: Dictionary<int, int> option
       /// What a shared function does instead of an operation that depends on its type arguments. Its operands are not
       /// replaced yet.
       Slot: TypedExpr -> TypedKind option }
@@ -162,16 +169,52 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
 
     let inside = replace r
     let t = r.Type
-    let variable (v: Variable) = { v with Type = t v.Type }
+    let currentId id =
+        match r.NewIds with
+        | Some ids -> (match ids.TryGetValue id with | true, id -> id | _ -> id)
+        | None -> id
+
+    /// The id of something that this expression declares. What is declared comes before its uses.
+    let declaredId id =
+        match r.NewIds with
+        | Some ids ->
+            ids[id] <- r.Rules.NewId()
+            ids[id]
+        | None -> id
+
+    let variable (v: Variable) = { v with Id = currentId v.Id; Type = t v.Type }
+    let declared (v: Variable) = { v with Id = declaredId v.Id; Type = t v.Type }
     let fit = fit r.Rules
-    let parts (parts: (int * TypedExpr) list) = parts |> List.map (fun (i, e) -> i, inside e)
+
+    /// Code in such a copy can also use what the code around it has declared, which can be a copy itself.
+    let elements pack =
+        r.Elements pack |> List.map (fun inner ->
+            { inner with NewIds = Some(match r.NewIds with Some ids -> Dictionary ids | None -> Dictionary()) })
+
+    let parts (parts: (int * TypedExpr) list) =
+        parts
+        |> List.collect (fun (i, e) ->
+            match e.Kind with
+            | Spread(repeated, pack) -> elements pack |> List.mapi (fun k r -> i + k, replace r repeated)
+            | _ -> [ i, inside e ])
+
+    /// Whether a tuple with an expansion has one element in this copy. The element is the whole value then.
+    let isOneElement (whole: TypedExpr) =
+        match withoutConst whole.Type with
+        | TupleOf types ->
+            match List.last types with
+            | ExpansionOf(_, pack) -> types.Length - 1 + (r.Elements pack).Length = 1
+            | _ -> false
+        | _ -> false
 
     /// The parts of a new value, with the types that they have in the copy.
     let newParts variant values =
         let whole = t e.Type
+        let hasPack = (match withoutConst e.Type with TupleOf types -> hasExpansion types | _ -> false)
         let values = parts values
 
-        if mentionsNever whole then
+        // One element of a pack is the whole value.
+        if mentionsNever whole && not (hasPack && values.Length < 2) then
             let types = fieldsOf r.Rules.Layouts whole variant
             values |> List.map (fun (i, value) -> i, fit value (List.item i types))
         else
@@ -185,7 +228,9 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
             typed (make whole) own e.Pos
 
         match e.Kind with
+        | Part(whole, _) | PackElement(whole, _) when isOneElement whole -> { raw whole with Pos = e.Pos }
         | Part(whole, i) -> part whole 0 i (fun whole -> Part(whole, i))
+        | PackElement(whole, before) -> part whole 0 (before + r.Index) (fun whole -> Part(whole, before + r.Index))
         | Contents(whole, variant, i) -> part whole variant i (fun whole -> Contents(whole, variant, i))
         | Constant whole -> let whole = raw whole in typed (Constant whole) whole.Type e.Pos
         | _ -> inside e
@@ -209,7 +254,9 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
 
     let rec statement s =
         match s with
-        | Declare(v, start) -> Declare(variable v, inside start)
+        | Declare(v, start) ->
+            let start = inside start
+            Declare(declared v, start)
         | Store(target, value) -> store target value
         | Evaluate e -> Evaluate(inside e)
         | Deferred(s, kind) -> Deferred(statement s, kind)
@@ -229,10 +276,12 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
                     FunctionPointer(copy, [])
             | Choice2Of2 _ -> failwith "a function of an interface has no address"
         | CallPointer(f, args) -> CallPointer(inside f, List.map inside args)
-        | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | UnitValue | Uninitialized
-        | BreakLoop _ | ContinueLoop _ -> e.Kind
+        | IntValue _ | FloatValue _ | BoolValue _ | StringValue _ | CharValue _ | UnitValue | Uninitialized -> e.Kind
+        | BreakLoop id -> BreakLoop(currentId id)
+        | ContinueLoop id -> ContinueLoop(currentId id)
         | Read v -> Read(variable v)
-        | Part _ | Contents _ | Constant _ -> (fit (raw e) (t e.Type)).Kind
+        | Part _ | PackElement _ | Contents _ | Constant _ -> (fit (raw e) (t e.Type)).Kind
+        | Spread _ -> failwith "an expansion is a part of a tuple"
         | HoldsVariant(e, variant) -> HoldsVariant(inside e, variant)
         | VariantNumber e -> VariantNumber(inside e)
         // A type argument can be `Never`, which is not part of any join.
@@ -253,6 +302,11 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
         | FirstElement e -> FirstElement(inside e)
         | BytesOf e -> BytesOf(inside e)
         | BuildArray values -> BuildArray(List.map inside values)
+        | Build values when (match withoutConst e.Type with TupleOf types -> hasExpansion types | _ -> false) ->
+            match newParts 0 values with
+            | [] -> UnitValue
+            | [ _, one ] -> one.Kind
+            | parts -> Build parts
         | Build values -> Build(newParts 0 values)
         | BuildVariant(variant, values) -> BuildVariant(variant, newParts variant values)
         | NegateValue(e, overflow) -> NegateValue(inside e, overflow)
@@ -301,18 +355,20 @@ let rec private replace (r: Replacer) (e: TypedExpr) : TypedExpr =
         | DisplayPanic e -> DisplayPanic(inside e)
         | Sequence(statements, value) -> Sequence(List.map statement statements, inside value)
         | Choose(condition, a, b) -> Choose(inside condition, inside a, inside b)
-        | WhileLoop(id, condition, body) -> WhileLoop(id, inside condition, inside body)
+        | WhileLoop(id, condition, body) ->
+            let id = declaredId id
+            WhileLoop(id, inside condition, inside body)
         | RangeLoop(id, v, start, stop, inclusive, body) ->
-            RangeLoop(id, variable v, inside start, inside stop, inclusive, inside body)
+            let id, start, stop = declaredId id, inside start, inside stop
+            RangeLoop(id, declared v, start, stop, inclusive, inside body)
         | Select arms ->
             Select(
                 arms
                 |> List.map (fun arm ->
-                    { Test = Option.map inside arm.Test
-                      Bindings = arm.Bindings |> List.map (fun (v, e) -> variable v, inside e)
-                      Apart = []
-                      Guard = Option.map inside arm.Guard
-                      Body = inside arm.Body })
+                    let test = Option.map inside arm.Test
+                    let bindings = arm.Bindings |> List.map (fun (v, e) -> (let e = inside e in declared v, e))
+                    let guard = Option.map inside arm.Guard
+                    { Test = test; Bindings = bindings; Apart = []; Guard = guard; Body = inside arm.Body })
             )
         | ReturnValue e -> ReturnValue(inside e)
 
@@ -344,12 +400,26 @@ let rec private depthOf t =
     let deepest types = 1 + (types |> List.map depthOf |> List.fold max 0)
 
     match t with
-    | TupleOf types | JoinOf types -> deepest types
-    | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> 1 + depthOf t
+    | TupleOf types | JoinOf types | PackOf types -> deepest types
+    | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t | ExpansionOf(t, _) -> 1 + depthOf t
     | NamedStruct id | NamedEnum id -> deepest id.Args
     | CFunction(parameters, result) -> deepest (result :: parameters)
     | DynOf(bound, _) -> deepest (typesIn bound)
     | _ -> 0
+
+/// The number of elements of the longest pack in some types.
+let private longestPack types =
+    let mutable longest = 0
+
+    for t in types do
+        t |> containsType (function
+            | PackOf elements ->
+                longest <- max longest elements.Length
+                false
+            | _ -> false)
+        |> ignore
+
+    longest
 
 /// The first type in an expression that contains a type parameter or a member type of an unknown type, and its place.
 let private unknownIn (e: TypedExpr) : (Type * Pos) option =
@@ -509,7 +579,16 @@ type Instances(rules: Rules) =
           CallValue = rules.CallValue
           Table = table
           Known = known
+          Elements = fun pack -> elements pos args pack
+          Index = 0
+          NewIds = None
           Slot = fun _ -> None }
+
+    and elements pos args pack =
+        match Map.tryFind (wholePack pack) args with
+        | Some(PackOf types) ->
+            types |> List.mapi (fun i _ -> { replacer pos (argumentsAt i args) with Index = i })
+        | _ -> failwith "a copy knows the elements of each pack"
 
     /// The one body of a shared function. What depends on the type arguments moves to functions of its own.
     let share (f: TypedFunction) =
@@ -635,6 +714,24 @@ type Instances(rules: Rules) =
             for i in needed.Count - 1 .. -1 .. found do waiting.Push needed[i]
             found <- needed.Count
 
+        /// Whether the longest pack of a function has grown 64 times on the way to a copy. Generic code cannot make a pack
+        /// shorter, so this would not end. The types do not become deeper, so their depth does not show it. The longest pack
+        /// does not have to grow with each call, because a function can have several packs that take turns.
+        let hasGrowingPack id =
+            let original id = (match origins.TryGetValue id with | true, (original, _) -> Some original | _ -> None)
+            let lengthOf id = longestPack (fst makers[-1 - id])
+
+            let rec grows count length from =
+                count >= 64
+                || (match parents.TryGetValue from with
+                    | true, parent when parent < 0 && original parent = original id ->
+                        let own = lengthOf parent
+                        if own < length then grows (count + 1) own parent else grows count length parent
+                    | true, parent -> grows count length parent
+                    | _ -> false)
+
+            (original id).IsSome && lengthOf id > 64 && grows 0 (lengthOf id) id
+
         /// The innermost function that calls itself on the way to a copy.
         let recursiveOn id =
             let rec path id =
@@ -662,7 +759,7 @@ type Instances(rules: Rules) =
             result.Add f
             if f.IsShared then addShared id
 
-            if id < 0 && fst makers[-1 - id] |> List.exists (fun t -> isHuge t || depthOf t > 64) then
+            if id < 0 && fst makers[-1 - id] |> List.exists (fun t -> isHuge t || depthOf t > 64) || id < 0 && hasGrowingPack id then
                 let name = (recursiveOn id |> Option.defaultValue f).Name
                 endless <- Some { Pos = places[id]; Message = $"`{name}` calls itself with ever larger type arguments, so it would need copies without end" }
 

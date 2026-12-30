@@ -1,0 +1,10 @@
+// Three packs take turns, so the longest one does not grow with each call. They still grow without end.
+struct Group<...Ts> { values: (...Ts) }
+fn grow<...As, ...Bs, ...Cs>(a: Group<...As>, b: Group<...Bs>, c: Group<...Cs>) -> () {
+    let (...xs) = a.values
+    grow(b, c, Group<i32, ...As> { values: (1, ...xs) })
+}
+fn main() {
+    let none = Group<> { values: () }
+    grow(none, none, none)  // error: `grow` calls itself with ever larger type arguments, so it would need copies without end
+}

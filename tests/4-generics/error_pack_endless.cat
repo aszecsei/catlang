@@ -1,0 +1,5 @@
+// A pack that grows with each call needs copies without end, although its types do not become deeper.
+fn grow<...Ts>(values: ...Ts) -> () { grow(1, ...values) }
+fn main() {
+    grow()  // error: `grow` calls itself with ever larger type arguments, so it would need copies without end
+}

@@ -1,0 +1,22 @@
+// The types that a function accepts decide which one is more specific, also in a call without arguments for the last parameter.
+fn pointers(values: params []const i32) {}
+fn pointers<...Ts>(values: ...*Ts) {}
+
+fn required(values: params []const (*i32)) {}
+fn required<...Ts: Display>(values: ...Ts) {}
+
+fn rest(first: i32, values: params []const i32) {}
+fn rest<...Ts>(first: i32, values: ...*Ts) {}
+
+fn prefix<T, ...Ts>(first: T, values: ...Ts) {}
+fn prefix<...Ts: Display>(values: ...Ts) {}
+
+fn main() {
+    pointers()   // error: several functions `pointers` accept (), and none is more specific than the others
+    pointers(1)
+    required()   // error: several functions `required` accept ()
+    rest(1)      // error: several functions `rest` accept (i32)
+    rest(1, 2)
+    prefix(1)    // error: several functions `prefix` accept (i32)
+    prefix()
+}

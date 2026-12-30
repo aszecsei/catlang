@@ -1,0 +1,62 @@
+// Mistakes in code with packs. All of them are reported in the definition.
+struct Group<...Ts> { values: (...Ts) }
+
+fn not_type<...Ts>(values: ...Ts) {
+    let x: Ts = 1  // error: `Ts` is a pack, so it is not a type
+}
+fn not_value<...Ts>(values: ...Ts) {
+    let x = values  // error: `values` is a pack, so it is not a value
+}
+fn expr_not_last<...Ts>(values: ...Ts) {
+    _ = (...values, 1)  // error: an expansion must be the last element of its list
+}
+fn arg_not_last<...Ts>(values: ...Ts) { not_value(...values, 1) }  // error: an expansion must be the last argument
+fn nested<...Ts>(values: ...Ts) {
+    _ = (...(1, ...values))  // error: an expansion cannot contain another expansion
+}
+fn unlinked_values<...As, ...Bs>(a: Group<...As>, bs: ...Bs) {
+    let (...as_) = a.values
+    _ = (...(as_, bs))  // error: `as_` and `bs` can have different numbers of elements
+}
+fn array<...Ts>(values: ...Ts) {
+    _ = [...values]  // error: an expansion cannot be in an array, because its elements can have different types
+}
+fn mention_none<...Ts>(values: ...Ts) {
+    _ = (...1)  // error: this expansion mentions no pack
+}
+fn wrong<...Ts>(group: Group<...Ts>) {
+    _ = (...group.values)  // error: this expansion mentions no pack
+}
+fn dot_in<...Ts>(row: (i32, ...Ts)) {
+    _ = row.1  // error: only the elements before the expansion have a position in (i32, ...Ts)
+}
+fn known_tuple() {
+    let (...xs) = (1, 2)  // error: (i32, i32) has a known number of elements, which have positions already
+}
+fn known_single() {
+    let (...xs) = 1  // error: `...xs` needs a tuple type that ends with an expansion, but this is i32
+}
+fn names<...Ts>(row: (i32, ...Ts)) {
+    let (a, b, ...xs) = row  // error: (i32, ...Ts) has 1 element before its expansion, but this has 2 names before `...xs`
+}
+fn inner_pack<...Ts>(row: (i32, (...Ts))) {
+    let (a, (...xs)) = row  // error: `...` is only allowed in a `let` or `var` declaration, as the last part of its outermost tuple
+}
+@shared fn shared<...Ts>(values: ...Ts) {}  // error: `shared` has a pack, so it cannot be `@shared`
+fn closure<...Ts>(values: ...Ts) {
+    let f = () => { _ = (...values) }  // error: a closure cannot capture the pack `values`
+}
+fn no_copy<...Ts: Display>(value: (...Ts)) {
+    let s = value == value  // error: values of type (...Ts) cannot be compared, because it does not implement `Equal`
+}
+fn sum(values: params []const i32) {}
+fn to_params<...Ts>(values: ...Ts) { sum(...values) }  // error: an expansion cannot be passed to a `params` parameter
+fn to_fixed<...Ts>(values: ...Ts) { only_one(...values) }  // error: `only_one` has no value pack for this expansion
+fn only_one(x: i32) {}
+fn needs<...Ts: Display>(values: ...Ts) {}
+fn unmet<...Ts>(values: ...Ts) { needs(...values) }  // error: `needs` needs a type that implements `Display`, but Ts does not
+interface Bag { fn put_all<...Ts>(self: *const Self, values: ...Ts) }
+fn through_dyn(bag: dyn Bag) { bag.put_all(1) }  // error: `put_all` cannot be called through a `dyn` value
+fn function_type<...Ts, F: fn(...Ts) -> i32>(f: F) {}  // error: an expansion cannot be the parameters of a function type
+fn requires<...Ts, U: Ts>(value: U) {}  // error: there is no interface `Ts`
+fn main() {}

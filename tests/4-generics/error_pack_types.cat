@@ -1,0 +1,8 @@
+// Only functions and blocks can have several packs.
+struct Two<...As, T> { x: i32 }  // error: a type can have only one pack, as its last type parameter
+struct TwoPacks<...As, ...Bs> { x: i32 }  // error: a type can have only one pack, as its last type parameter
+enum Late<...As, T> { A }  // error: a type can have only one pack, as its last type parameter
+type Al<...As, T> = i32  // error: a type can have only one pack, as its last type parameter
+interface HasPack<...Ts> { fn f() }  // error: an interface cannot have a pack
+interface Mem { type Item<...Ts> }  // error: a member type cannot have a pack
+fn main() {}

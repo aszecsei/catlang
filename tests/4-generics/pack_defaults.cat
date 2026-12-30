@@ -1,0 +1,66 @@
+// The default value of a field can give the elements of a pack to a value pack. A value of the struct knows how many there are.
+import std.{print}
+
+fn pack<...As>(xs: ...As) -> (...As) { (...xs) }
+fn row<T, ...As>(first: T, xs: ...As) -> (T, ...As) { (first, ...xs) }
+fn once<T, F: fn() -> T>(f: F) -> T { f() }
+fn call<...Rs, ...Fs: fn() -> Rs>(fs: ...Fs) -> (...Rs) { (...fs()) }
+
+// An expansion belongs to a value pack as a whole, so this can only use the last one, for any number of elements.
+fn pick(x: i32) -> i32 { 1 }
+fn pick<...As>(xs: ...As) -> i32 { 2 }
+
+struct Group<...Ts: Default> {
+    values: (...Ts) = pack(...Ts.default())
+}
+struct Row<...Ts: Default> {
+    values: (string, ...Ts) = row("row", ...Ts.default())
+    picked: i32 = pick(...Ts.default())
+    made: (...Ts) = call(...() => Ts.default())
+    again: (...Ts) = (...once(() => Ts.default()))
+}
+implement<...Ts: Default> Default for Group<...Ts>
+enum Either<...Ts: Default> { Named { values: (...Ts) = pack(...Ts.default()) }, None }
+
+// Here, only the first element is known.
+fn longer<...Ts: Default>(xs: ...Ts) -> (i32, ...Ts) {
+    let g = Group<i32, ...Ts> {}
+    let r = Row<bool, ...Ts> {}
+    let (first, ...others) = g.values
+    print(f"{r.values.0} {r.values.1} {r.picked} {r.made.0} {r.again.0}")
+    (first, ...others)
+}
+
+fn main() {
+    let g = Group<i32, bool> {}
+    print(f"{g.values.0} {g.values.1}")
+    //> 0 false
+    _ = Group<> {}
+    let one = Group<i32> {}
+    print(f"{one.values}")
+    //> 0
+    let d = Group<bool, i32, string>.default()
+    print(f"{d.values.0} {d.values.1} [{d.values.2}]")
+    //> false 0 []
+
+    let r = Row<i32, bool> {}
+    print(f"{r.values.0} {r.values.1} {r.values.2} {r.picked} {r.made.1} {r.again.1}")
+    //> row 0 false 2 false false
+    let single = Row<i32> {}
+    print(f"{single.values.1} {single.picked}")
+    //> 0 2
+    let empty = Row<> {}
+    print(f"{empty.values} {empty.picked}")
+    //> row 2
+
+    let either = Either<i32, bool>.Named {}
+    if let Either.Named { values } = either { print(f"{values.0} {values.1}") }
+    //> 0 false
+
+    let l = longer("x", 2)
+    //> row false 2 false false
+    print(f"{l.0} [{l.1}] {l.2}")
+    //> 0 [] 0
+    _ = longer()
+    //> row false 2 false false
+}

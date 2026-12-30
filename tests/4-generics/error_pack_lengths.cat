@@ -1,0 +1,36 @@
+// The same type can be repeated for different packs. These expansions can have different numbers of elements, so they are not the same.
+type Ignore<T> = i32
+struct Group<...Ts> { values: (...Ts) }
+implement<...Ts> Group<...Ts> {
+    fn put(self, values: ...Ignore<Ts>) {}
+}
+struct Numbers<...Ts> { values: (...Ignore<Ts>) }
+
+fn one<T>(value: T) -> i32 { 1 }
+fn sink<...Ts>(values: ...Ts) {}
+
+// Here, `Ts` and `Fs` have the same number of elements.
+interface Marked<T> {}
+fn linked<...Ts, ...Fs: Marked<Ignore<Ts>>>(group: Group<...Fs>, values: ...Ts) {}
+
+fn result<...Ts, ...Us>(group: Group<...Ts>, xs: ...Us) -> (...Ignore<Ts>) {
+    (...one(xs))  // error: expected (...i32), but this is (...i32). Their packs can have different numbers of elements
+}
+fn argument<...Ts, ...Us>(group: Group<...Ts>, xs: ...Us) {
+    group.put(...one(xs))  // error: this expansion can have another number of elements
+}
+fn others<...Ts: Marked<i32>, ...Us>(group: Group<...Ts>, xs: ...Us) {
+    let (...ts) = group.values
+    let same: (...Ignore<Ts>) = (...one(ts))
+    let other: (...Ignore<Ts>) = (...one(xs))  // error: Their packs can have different numbers of elements
+    let either = if true { (...one(ts)) } else { (...one(xs)) }  // error: (...i32)
+    let numbers: Numbers<...Ts> = Numbers<...Ts> { values: (...one(xs)) }  // error: Their packs can have different numbers of elements
+    linked(group, ...xs)  // error: expected Group<...Ts>, but this is Group<...Ts>. Their packs can have different numbers of elements
+}
+
+// A call cannot say how many elements an expansion has.
+fn stated<...Ts>(xs: ...Ts) {
+    sink<i32>(...one(xs))  // error: this call states the types for the pack `Ts`, but the number of elements in its expansion is not known
+    sink<>(...xs)          // error: this call states the types for the pack `Ts`, but the number of elements in its expansion is not known
+}
+fn main() {}

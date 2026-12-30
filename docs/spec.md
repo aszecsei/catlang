@@ -1245,6 +1245,109 @@ fn largest<T: Comparable>(items: []const T) -> ?T { ... }
 
 Closures and functions inside a shared function are shared too, unless they have an annotation of their own. The functions that it calls are not: each of them has separate copies, unless it is marked with `@shared` itself.
 
+### Type Parameter Packs
+
+A type parameter with `...` before its name is a pack, which stands for any number of types. A parameter whose type starts with `...` is a value pack, which takes any number of arguments. Each argument keeps its own type:
+
+```
+fn print_all<...Ts: Display>(values: ...Ts) { _ = (...print(values)) }
+
+print_all(1, "two", 3.5)
+```
+
+The requirements of a pack apply to each of its types. A function or an `implement` block can have several packs, in any position. A struct, an enum, or a type alias can have one, as its last type parameter. Interfaces and member types cannot have packs.
+
+A value pack must be the last parameter, and its type must mention a pack. The type can be more than the name of the pack, as in `places: ...*Ts`. A value pack cannot have a default value or `params`.
+
+#### Expansions
+
+A pack is not a type, and a value pack is not a value. Both are used in an expansion: `...` before a type or an expression repeats it once for each element. In each copy, the name of a pack stands for one element:
+
+| Written | With `Ts` = `f32, string` and `xs` = `a, b` |
+| --- | --- |
+| `(...Ts)` | `(f32, string)` |
+| `(usize, ...?Ts)` | `(usize, ?f32, ?string)` |
+| `Query<R, ...*const Ts>` | `Query<R, *const f32, *const string>` |
+| `(...xs)` | `(a, b)` |
+| `(...f(xs)?)` | `(f(a)?, f(b)?)` |
+| `show(1, ...xs)` | `show(1, a, b)` |
+| `(...Ts.default())` | `(f32.default(), string.default())` |
+
+An expansion can only be the last element of a tuple or a tuple type, the last type argument in the place of a pack, or the last argument in the place of a value pack. It must mention a pack, and cannot contain another expansion.
+
+The copies are evaluated from left to right. If one of them leaves the function, for example with `?`, the later ones are not evaluated. A closure in an expansion is created once for each element, and captures that element. It cannot capture a whole pack.
+
+An expansion can use an [owned](#owned-structs) variable from outside, but not move it, because the next copy would find it empty. An owned value that a copy creates must end in the same copy, and a copy cannot give an owned value. As after a [loop](#where-paths-join), the code after an expansion counts as reachable. The types in a pack cannot be owned, and neither can the type that an expansion repeats, as in `...(Sound, Ts)`.
+
+#### Storing a Pack
+
+A struct stores a pack in a tuple. A `let` or `var` declaration with `...` turns the end of such a tuple into a value pack again:
+
+```
+struct Group<...Ts> { values: (...Ts) }
+
+implement<...Ts: Display> Group<...Ts> {
+    fn print_all(self) {
+        let (...values) = self.values
+        _ = (...print(values))
+    }
+}
+```
+
+The names before `...` must match the elements before the expansion, as in `let (id, ...values) = row` for a `(usize, ...Ts)`. This is possible only in the outermost tuple of the declaration.
+
+#### Zero Elements and One Element
+
+There is no [tuple](#tuples) with one element. An expansion with few elements can therefore give another type:
+
+| Elements in `Ts` | `(...Ts)` | `(usize, ...Ts)` |
+| --- | --- | --- |
+| none | `()` | `usize` |
+| `f32` | `f32` | `(usize, f32)` |
+| `f32, string` | `(f32, string)` | `(usize, f32, string)` |
+
+Generic code does not have to treat these cases differently. With `row: (usize, ...Ts)`, `row.0` is the `usize` also if `Ts` is empty, and `&row.0`, an assignment to `row.0`, and `let (id, ...values) = row` work too. Only the elements before the expansion have a position.
+
+The number of elements comes from the pack, and not from the shape of the type. If `Ts` is the single type `(i32, i32)`, then `let (...values) = tuple` gives one element.
+
+#### Packs That Belong Together
+
+In a requirement of a pack, the name of another pack stands for the element at the same position:
+
+```
+fn query<R, ...Ts, ...Fs: fn(*const R) -> ?Ts>(rows: []const R, selectors: ...Fs) -> Query<R, ...Fs> {
+    Query { rows, next_row: 0, selectors: (...selectors) }
+}
+
+for (id, (place, health)) in query(rows, position, row => row.health) { ... }
+```
+
+Here, each function in `Fs` returns an option of the type at the same position in `Ts`. Such packs always have the same number of elements, so one expansion can mention both. It can also mention two value packs whose types mention the same pack:
+
+```
+fn assign_all<...Ts>(values: (...Ts), places: ...*Ts) {
+    let (...news) = values
+    _ = (...replace(places, news))
+}
+```
+
+An expansion with packs that can have different numbers of elements is a compile error.
+
+#### Type Arguments of Packs
+
+A call is checked as if the function had a separate parameter and a separate type parameter for each argument in the value pack. These rules are specific to packs:
+
+- A tuple type never decides a pack, because `(f32, string)` could mean two types or one that is a tuple. The pack must follow from a value pack, from the type arguments of a type, or from the requirement of another pack.
+- A call can state a pack only if it is the only one of the function and its last type parameter, as in `defaults<i32, string>()`. The type arguments of other functions with packs are always inferred. A call that ends with an expansion cannot state the pack either, because the number of elements is not known.
+- An empty pack is written by leaving it out, as in `Query<Row>`. If there is no other type argument, the list is empty: `Group<>`.
+- A call without arguments for a value pack makes it empty, and also the packs that belong together with it. If only the requirements of the pack mention another type parameter, something else must decide that one, such as the type that the context expects.
+
+A function with a value pack accepts any number of arguments, so in [overloading](#function-overloading), one with a fixed number of parameters or with [`params`](#variable-numbers-of-arguments) is more specific if the pack accepts everything that it accepts. A call with an expansion can only select a function with a value pack in that place, because the number of arguments is not known.
+
+A function with a pack cannot be [`@shared`](#annotations). A function with a value pack cannot be used as a value, but a closure can call it.
+
+If a function calls itself with a longer and longer pack, it would need copies without end, which is a compile error.
+
 ### Type Aliases
 
 `type` gives a type another name:
@@ -2733,6 +2836,8 @@ This is shorthand for passing an array literal, and does not allocate memory. Th
 
 A function with a fixed number of parameters is more specific than one with `params`, so it is selected if both accept a call.
 
+All elements of a slice have the same type. A [value pack](#type-parameter-packs) keeps the type of each argument, but needs a separate copy of the function for each combination of types.
+
 If the elements have a `dyn const` type, an argument can be a value, by the usual rule for [temporary storage](#temporary-storage):
 
 ```
@@ -4014,6 +4119,10 @@ Whether a program has a value or a pointer to it seldom matters to a reader who 
 Separate copies give the fastest code, and make the cost of generic code predictable. If the compiler chose between separate and shared copies on its own, performance would depend on a decision that is not visible in the code. The cost is larger programs and longer compile times, so a function can request a shared copy with an annotation.
 
 This differs from `dyn`, which allows values of different types to be used together. A shared copy still works with one type at a time. It is slower, because it reads the sizes of its values from a table and calls even the smallest functions of an interface, so it suits large functions that are used with many types and do not run often.
+
+### No tuple with one element for packs
+
+A query with one selector gives `(id, place)`, as code that is written by hand would. If an expansion always gave a tuple, this would be `(id, (place,))`, and the language would need a type that is useful only for packs. The cost is that a result can lose its tuple, so a program that changes from two selectors to one also changes its pattern.
 
 ### Aliases without requirements
 

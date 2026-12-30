@@ -1,0 +1,44 @@
+// The requirement of one pack names another pack that belongs together with it, and with the pack of the block.
+import std.{print}
+struct Group<...Ts> { values: (...Ts) }
+
+implement<...Ts> Group<...Ts> {
+    fn map<...Us, ...Fs: fn(Ts) -> Us>(self, fs: ...Fs) -> (...Us) {
+        let (...xs) = self.values
+        (...fs(xs))
+    }
+    // The requirement comes before what it names.
+    fn before<...Fs: fn(Ts) -> Us, ...Us>(self, fs: ...Fs) -> (...Us) {
+        let (...xs) = self.values
+        (...fs(xs))
+    }
+    // An ordinary type parameter in the requirement.
+    fn to<R, ...Fs: fn(Ts) -> R>(self, first: R, fs: ...Fs) -> (R, ...Fs) { (first, ...fs) }
+    fn forward<...Us, ...Fs: fn(Ts) -> Us>(self, fs: ...Fs) -> (...Us) { self.map(...fs) }
+}
+fn half(x: i32) -> f64 { 0.5 }
+fn no(x: bool) -> bool { !x }
+
+fn main() {
+    let g: Group<i32, bool> = Group { values: (1, true) }
+    let z = g.map(x => x + 1, x => !x)
+    print(f"{z.0} {z.1}")
+    //> 2 false
+    let n = g.map(half, no)
+    print(f"{n.0} {n.1}")
+    //> 0.5 false
+    let t: (i32, bool) = g.map(x => x, x => x)
+    print(f"{t.0} {t.1}")
+    //> 1 true
+    let b = g.before(x => !(x == 1), x => 7)
+    print(f"{b.0} {b.1}")
+    //> false 7
+    let (r, f, h) = g.to(5, x => x, x => 3)
+    print(f"{r} {f(1)} {h(true)}")
+    //> 5 1 3
+    let w = g.forward(x => x * 10, x => "s")
+    print(f"{w.0} {w.1}")
+    //> 10 s
+    let e: Group<> = Group { values: () }
+    e.map()
+}

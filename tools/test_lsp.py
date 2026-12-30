@@ -384,6 +384,13 @@ def test_offers():
         check("the second parameter", hint("go(.North, |"), ("go(direction: Direction, steps: i32)", "steps: i32", 1))
         check("a hint for a method", hint("pet.grow(|)"), ("grow(years: i32 = 1)", "years: i32 = 1", 1))
         check("a hint for overloaded functions", hint("_ = pick(|)")[2], 2)
+        many = "fn many<...Ts>(first: i32, values: ...Ts) { }\n    "
+        for what, args in [("the first", "1, |"), ("the third", '1, "a", true, |')]:
+            check(f"{what} argument of a value pack", hint(many + f"many({args})"),
+                  ("many<...Ts>(first: i32, values: ...Ts)", "values: ...Ts", 1))
+        check("members of an element of a pack",
+              names("fn show<...Ts: Display>(values: ...Ts) { _ = (...values.|) }"), ["display", "to_string"])
+        check("a type parameter that is a pack", "Ts" in names("fn show<...Ts>(values: (...|)) { }"), True)
         check("a hint in front of an argument", hint("go(|.North, 2)"), ("go(direction: Direction, steps: i32)", "direction: Direction", 1))
         check("no hint", hint("pet = |"), None)
         text, at = go("panic|(\"a\")")

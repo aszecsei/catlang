@@ -1,0 +1,158 @@
+// A tuple that ends with an expansion can become its only element. What generic code does with it changes too.
+import std.{print}
+
+fn print_all<...Ts: Display>(values: ...Ts) { _ = (...print(values)) }
+
+fn first<...Ts>(row: (usize, ...Ts)) -> usize { row.0 }
+fn first_behind<...Ts>(p: *const (usize, ...Ts)) -> usize { p.0 }
+fn set_first<...Ts>(p: *(usize, ...Ts), value: usize) { p.0 = value }
+fn pointer<...Ts>(p: *(usize, ...Ts)) -> *usize { &p.0 }
+fn fixed_pointer<...Ts>(p: *const (usize, ...Ts)) -> *const usize { &p.0 }
+
+fn changed<...Ts>(row: (usize, ...Ts)) -> (usize, ...Ts) {
+    var row = row
+    row.0 = row.0 + 1
+    row.0 += 1
+    let p: *usize = &row.0
+    *p *= 2
+    row
+}
+
+fn read_only<...Ts>(row: (usize, ...Ts)) -> usize {
+    let p: *const usize = &row.0
+    *p
+}
+
+fn apart<...Ts: Display>(row: (usize, ...Ts)) {
+    let (id, ...values) = row
+    print(id)
+    print_all(...values)
+    var (count, ...copies) = row
+    count += 10
+    print(count)
+    print_all(...copies)
+}
+
+fn built<...Ts>(values: ...Ts) -> (usize, ...Ts) {
+    let id: usize = 40
+    (id, ...values)
+}
+
+fn nested<...Ts: Display>(row: ((usize, string), ...Ts)) {
+    let ((id, name), ...values) = row
+    print(f"{id} {name} {row.0.1}")
+    print_all(...values)
+}
+
+struct Holder<...Ts> { row: (usize, ...Ts) }
+implement<...Ts> Holder<...Ts> {
+    fn next(self: *Self) -> usize {
+        self.row.0 += 1
+        self.row.0
+    }
+}
+
+// With one option, this is a `??T`.
+fn found<...Ts>(values: (...Ts), is_found: bool) -> ?(...Ts) {
+    if is_found { values } else { .None }
+}
+
+fn count<...Ts>(values: (...Ts)) -> i32 {
+    let (...each) = values
+    var n = 0
+    _ = (...add(&n, each))
+    n
+}
+fn add<T>(n: *i32, value: T) { *n += 1 }
+
+fn main() {
+    // The pack is empty, so the tuple is a `usize`.
+    print(first<>(3))
+    //> 3
+    print(first<bool>((4, true)))
+    //> 4
+
+    var id: usize = 5
+    set_first<>(&id, 6)
+    print(id)
+    //> 6
+    *pointer<>(&id) = 7
+    print(first_behind<>(&id))
+    //> 7
+    print(*fixed_pointer<>(&id))
+    //> 7
+
+    var row: (usize, string) = (1, "s")
+    set_first<string>(&row, 2)
+    *pointer<string>(&row) += 1
+    print(f"{row.0} {row.1} {first_behind<string>(&row)} {*fixed_pointer<string>(&row)}")
+    //> 3 s 3 3
+
+    print(changed<>(1))
+    //> 6
+    print(changed<bool>((2, false)).0)
+    //> 8
+    print(read_only<>(9))
+    //> 9
+    print(read_only<i32>((10, 0)))
+    //> 10
+
+    apart<>(11)
+    //> 11
+    //> 21
+    apart<bool, string>((12, true, "x"))
+    //> 12
+    //> true
+    //> x
+    //> 22
+    //> true
+    //> x
+
+    print(built())
+    //> 40
+    print(built("b").1)
+    //> b
+
+    nested<>((1, "one"))
+    //> 1 one one
+    nested<i32>(((2, "two"), 3))
+    //> 2 two two
+    //> 3
+
+    var small: Holder<> = Holder { row: 0 }
+    _ = small.next()
+    print(small.next())
+    //> 2
+    var large = Holder<bool> { row: (5, true) }
+    print(large.next())
+    //> 6
+
+    let none: ?i32 = .None
+    match found<?i32>(none, true) {
+        case .Some(value) => print(value ?? -1)
+        case .None => print("not found")
+    }
+    //> -1
+    match found<?i32>(none, false) {
+        case .Some(value) => print(value ?? -1)
+        case .None => print("not found")
+    }
+    //> not found
+    if let (a, b) = found<i32, i32>((1, 2), true) { print(a + b) }
+    //> 3
+    if let nothing = found<>((), true) {
+        nothing
+        print("nothing")
+    }
+    //> nothing
+
+    // The number of elements comes from the pack, and not from the shape of the type.
+    print(count<>(()))
+    //> 0
+    print(count<(i32, i32)>((1, 2)))
+    //> 1
+    print(count<i32, i32>((1, 2)))
+    //> 2
+    print(count<()>(()))
+    //> 1
+}

@@ -1,0 +1,48 @@
+// Calls of functions with packs. The message is at the argument with the mistake, if there is one.
+import std.{List, print}
+struct Group<...Ts> { values: (...Ts) }
+struct Pair<T, ...Ts> { first: T, rest: (...Ts) }
+struct Row { a: i32 }
+fn position(row: *const Row) -> ?i32 { row.a }
+fn query<R, ...Ts, ...Fs: fn(*const R) -> ?Ts>(rows: []const R, selectors: ...Fs) -> i32 { 0 }
+fn collect<R, ...Fs: fn() -> R>(makers: ...Fs) -> List<R> { List.init() }
+fn several<R, ...Ts, ...Fs: fn(Ts) -> R>(makers: ...Fs) -> List<R> { List.init() }
+fn hidden<R, ...Fs: fn() -> R>(makers: ...Fs) {}
+fn neither<R, ...Ts, ...Fs: fn(Ts) -> R>(makers: ...Fs) {}
+fn defaults<...Ts: Default>() -> (...Ts) { (...Ts.default()) }
+fn first_pack<...Ts, U>(x: U, values: ...Ts) {}
+fn needs<...Ts: Display>(values: ...Ts) {}
+fn take<A, ...Ts>(a: A, values: ...Ts) {}
+fn tuple<...Ts>(values: (...Ts)) {}
+fn assign_all<...Ts>(values: (...Ts), places: ...*Ts) {}
+fn main() {
+    let rows: []const Row = []
+    query(rows, position, 5)  // error: the type `Ts` of `query` is not known here
+    query(rows, position, x => x.b)  // error: `Row` has no field `b`
+    query(rows, () => 1)  // error: this closure has 0 parameters, but the function that it is used for has 1
+    let a = collect()  // error: the type `R` of `collect` is not known here, because the pack `Fs` is empty, and only its elements would decide `R`. Write the type arguments, as in `collect<i32>`, or the type of the result
+    let b = several()  // error: the type `R` of `several` is not known here, because the pack `Fs` is empty, and only its elements would decide `R`. Write the type of the result
+    hidden()  // error: the type `R` of `hidden` is not known here, because the pack `Fs` is empty, and only its elements would decide `R`. Write the type arguments, as in `hidden<i32>`
+    neither()  // error: the type `R` of `neither` is not known here, because the pack `Fs` is empty, and only its elements would decide `R`. So `neither` needs an argument for `Fs`
+    defaults()  // error: the type `Ts` of `defaults` is not known here
+    defaults<i32, Row>()  // error: `defaults` needs a type that implements `Default`, but Row does not
+    first_pack<i32>(1)  // error: the type arguments of `first_pack` cannot be written
+    needs(1, Row { a: 1 }, 2)  // error: `needs` needs a type that implements `Display`, but Row does not
+    take()  // error: `take` takes at least 1 argument, but this call has 0
+    take<i32>(1, 2)  // error: this call states 0 types for the pack `Ts`, but it has 1 argument for it
+    take<i32, i32>(1, "x")  // error: expected i32, but this is string
+    take<i32, string>(1, "x")  // allowed
+    take<>(1)  // error: `take` needs at least 1 type argument, but this call has 0
+    tuple((1, 2))  // error: the type `Ts` of `tuple` is not known here
+    var n = 0
+    assign_all((1, 2), &n)  // error: expected i32, but this is (i32, i32)
+    assign_all("a", &n)  // error: expected i32, but this is string
+    let f = take  // error: `take` takes any number of arguments, so it is not a value
+    let g: dyn fn(i32) = take  // error: `take` takes any number of arguments, so it is not a value
+    let p: Pair = Pair { first: 1, rest: 2 }  // error: `Pair` needs type arguments
+    let p: Pair<> = Pair { first: 1, rest: 2 }  // error: `Pair` needs at least 1 type argument, but this has 0
+    let q = Group { values: (1, 2) }  // error: the type `Ts` of `Group` is not known here
+    let r: Group<i32> = Group { values: "x" }  // error: expected i32, but this is string
+    let s = needs<i32>  // error: `needs` takes any number of arguments, so it is not a value
+    let t = size_of<>()  // error: `size_of` takes one type argument and no other arguments, as in `size_of<i32>()`
+}

@@ -1,0 +1,12 @@
+// An expansion cannot repeat an owned type, because generic code could not end the elements.
+owned struct Sound { id: i32 }
+type Loaded<T> = (Sound, T)
+
+fn tuples<...Ts>(values: ...(Sound, Ts)) {}      // error: an expansion cannot hold an owned value, but (Sound, Ts) is owned
+fn options<...Ts>(values: ...?(Sound, Ts)) {}    // error: is owned
+fn nested<...Ts>(values: ...((Ts, Sound), i32)) {}  // error: is owned
+fn stored<...Ts>(values: (i32, ...(Sound, Ts))) {}  // error: is owned
+fn aliased<...Ts>(values: ...Loaded<Ts>) {}      // error: is owned
+fn result<...Ts>(values: ...Ts) -> ?(...(Sound, Ts)) { .None }  // error: is owned
+fn pointers<...Ts>(values: ...*const (Sound, Ts)) {}
+fn main() {}

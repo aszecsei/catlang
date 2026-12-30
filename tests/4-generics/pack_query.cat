@@ -1,0 +1,58 @@
+import std.{print}
+
+struct Query<R, ...Fs> { rows: []const R, next_row: usize, selectors: (...Fs) }
+
+implement<R, ...Ts, ...Fs: fn(*const R) -> ?Ts> Query<R, ...Fs> {
+    private fn read(self: *const Self, row: *const R) -> ?(...Ts) {
+        let (...selectors) = self.selectors
+        (...selectors(row)?)
+    }
+}
+
+implement<R, ...Ts, ...Fs: fn(*const R) -> ?Ts> Iterator for Query<R, ...Fs> {
+    type Item = (usize, (...Ts))
+    fn next(self: *Self) -> ?(usize, (...Ts)) {
+        while self.next_row < self.rows.len() {
+            let id = self.next_row
+            self.next_row += 1
+            if let values = self.read(&self.rows[id]) { return (id, values) }
+        }
+        return .None
+    }
+}
+
+fn query<R, ...Ts, ...Fs: fn(*const R) -> ?Ts>(rows: []const R, selectors: ...Fs) -> Query<R, ...Fs> {
+    Query { rows, next_row: 0, selectors: (...selectors) }
+}
+
+struct Row { place: ?f32, speed: ?f32, health: ?i32 }
+fn position(row: *const Row) -> ?f32 { row.place }
+fn velocity(row: *const Row) -> ?f32 { row.speed }
+fn health(row: *const Row) -> ?i32 { row.health }
+
+fn main() {
+    let rows: []const Row = [
+        Row { place: 1.5, speed: 2.0, health: 9 },
+        Row { place: 4.0, speed: .None, health: 3 },
+    ]
+    for (id, (place, speed, hp)) in query(rows, position, velocity, health) {
+        print(f"{id}: {place} {speed} {hp}")
+        //> 0: 1.5 2.0 9
+    }
+    for (id, (place, hp)) in query(rows, position, row => row.health) {
+        print(f"{id}: {place} {hp}")
+        //> 0: 1.5 9
+        //> 1: 4.0 3
+    }
+
+    // One selector gives no tuple, and without selectors every row fits.
+    for (id, place) in query(rows, position) { print(f"{id}: {place}") }
+    //> 0: 1.5
+    //> 1: 4.0
+    for (id, nothing) in query(rows) {
+        nothing
+        print(f"{id}")
+        //> 0
+        //> 1
+    }
+}
