@@ -1,6 +1,6 @@
 # RFC 0012: Type Parameter Packs
 
-**Status:** Draft
+**Status:** Accepted
 
 A type parameter with `...` before its name is a pack: it stands for any number of types. A function can then take any number of arguments, keep the type of each one, and build a tuple from them:
 
@@ -335,7 +335,22 @@ show(1, 2)    // the second one, because the third one accepts everything that i
 show(1, "a")  // the third one
 ```
 
-In generic code, a call with an expansion can select only a function with a value pack in that place, because the number of arguments is not known. A function therefore cannot take a pack apart by calling an overload with one argument less, as in C++.
+A function for exactly one argument of any type is also more specific than one with a pack:
+
+```catlang
+fn put<T>(self: *const Self, element: T) { ... }
+fn put<...Ts>(self: *const Self, elements: ...Ts) { ... }
+
+world.put(1)       // the first one
+world.put(1, "a")  // the second one, as for a call without arguments
+```
+
+This needs a pack that accepts everything that `T` accepts. With `...Ts: Display` in the second function, neither would be more specific, and `world.put(1)` would be an error.
+
+In generic code, a call with an expansion can select only a function with a value pack in that place, because the number of arguments is not known. This has two consequences:
+
+- `world.put(...values)` uses the second function, even if `values` has one element. `world.put(1)` uses the first one, so two such functions should give the same result for one argument.
+- A function cannot take a pack apart by calling an overload with one argument less, as in C++.
 
 ### Other features
 
@@ -409,7 +424,9 @@ The tests need at least these cases:
 
 ### No change
 
-The program under [Problem](#problem) works, and its selectors are known during compilation too. The cost is a nested pattern in each loop and helper types in each such library. If queries stay the only use, this is a serious alternative.
+The program under [Problem](#problem) works, and its selectors are known during compilation too. The cost is a nested pattern in each loop and helper types in each such library.
+
+Queries are the only use that has been asked for, and packs affect much of the compiler. This one use is still enough to accept the proposal, because every library with such queries has these costs, and so does each program that uses one.
 
 ### Flat tuples without packs
 
@@ -429,7 +446,7 @@ C++ writes `Ts...` at the use. In CatLang, `f(xs)?...` would put the mark at the
 
 ### A tuple with one element
 
-With a form such as `(T,)`, `(...Ts)` would always be a tuple, and `row.0` would need no special rule. But a query with one selector would then give `(id, (place,))`, and the language would need a type that is useful only for packs. `(f32,)` also means `f32` today.
+With a form such as `(T,)`, `(...Ts)` would always be a tuple, and `row.0` would need no special rule. A library would also have the same shape for every number of selectors. But a query with one selector would then give `(id, (place,))`, and the language would need a type that is useful only for packs. `(f32,)` also means `f32` today. One element is therefore the element itself, which follows from the rules for tuples.
 
 ### Checking each copy instead of the definition
 
@@ -437,8 +454,7 @@ C++ checks a template again for each use. Packs would then need fewer rules, and
 
 ## Open questions
 
-- **Is one use enough?** Queries are the only use that has been asked for. A second one, such as running several tasks and returning all results as a tuple, would show whether the rules are general enough.
-- **Should `(...Ts)` with one element be the element itself?** This RFC says yes, because it follows from the rules for tuples and gives `(Entity, T)` for one selector. The price is the [rules for a tuple that became its only element](#using-a-tuple-that-became-its-only-element), and that a library cannot have the same shape for every number of selectors.
+None.
 
 ## Later additions
 
