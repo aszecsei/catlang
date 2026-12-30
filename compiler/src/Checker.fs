@@ -4,7 +4,6 @@
 module CatLang.Checker
 
 open System.Collections.Generic
-open Microsoft.FSharp.Reflection
 open System.Text.RegularExpressions
 open CatLang.Syntax
 open CatLang.Symbols
@@ -234,19 +233,106 @@ let rec private withoutConstants (chosen: Set<Pos>) (p: Pattern) : Pattern =
 
     { p with Kind = kind }
 
-/// Every text in a part of the syntax tree, which includes the names.
-let rec private namesIn (part: obj) : string seq =
-    match part with
-    | null -> Seq.empty
-    | :? string as text -> Seq.singleton text
-    | :? System.Collections.IEnumerable as parts -> parts |> Seq.cast<obj> |> Seq.collect namesIn
-    | part ->
-        let t = part.GetType()
+/// The names in an expression that can refer to a pack around it, in order, and whether each one is written as a type. In an
+/// expression, a type parameter can also stand where a value can, as in `T.default()`. A name that the expression declares
+/// itself is left out where it hides the one from outside.
+let private outerNames (e: Expr) : (string * bool) list =
+    let bind hidden (names: Name list) = names |> List.fold (fun all name -> Set.add name.Text all) hidden
+    let bindPattern hidden p = Modules.namesIn p |> List.fold (fun all name -> Set.add name all) hidden
 
-        if FSharpType.IsUnion t then FSharpValue.GetUnionFields(part, t) |> snd |> Seq.collect namesIn
-        elif FSharpType.IsRecord t then FSharpValue.GetRecordFields part |> Seq.collect namesIn
-        elif FSharpType.IsTuple t then FSharpValue.GetTupleFields part |> Seq.collect namesIn
-        else Seq.empty
+    // The types and the constants in here cannot depend on a variable, so they need no `hidden`.
+    let rec inType (t: TypeExpr) =
+        match t.Kind with
+        | PathType parts ->
+            [ for i, part in List.indexed parts do
+                  if i = 0 then part.Part.Text, true
+                  yield! List.collect inTypeArg part.Args ]
+        | SelfType parts -> parts |> List.collect (fun part -> List.collect inTypeArg part.Args)
+        | PointerType t | ConstType t | DynType t | OptionType t | SliceType t | ArrayType(_, t) | ExpansionType t -> inType t
+        | TupleType types | JoinType types -> List.collect inType types
+        | FunctionType(_, parameters, result) -> List.collect inType (parameters @ Option.toList result)
+
+    and inTypeArg (arg: TypeArg) =
+        (match arg.Member with Some part -> List.collect inTypeArg part.Args | None -> []) @ inType arg.Type
+
+    let inTypes types = types |> Option.toList |> List.collect inType
+
+    let rec inPattern (p: Pattern) =
+        let inPayload payload =
+            match payload with
+            | None -> []
+            | Some(Positional parts) -> List.collect inPattern parts
+            | Some(Fields fields) -> fields |> List.choose snd |> List.collect inPattern
+
+        match p.Kind with
+        | NamePattern(_, _, t) -> inTypes t
+        | TuplePattern parts | EitherPattern parts -> List.collect inPattern parts
+        | ShortVariantPattern(_, payload) | PathPattern(_, payload) -> inPayload payload
+        | LiteralPattern _ | RangePattern _ | ConstantPattern _ -> []
+
+    let rec inExpr (hidden: Set<string>) (e: Expr) : (string * bool) list =
+        let inside = inExpr hidden
+        let maybe e = e |> Option.toList |> List.collect inside
+        let value name = if hidden.Contains name then [] else [ name, false ]
+
+        match e.Kind with
+        // What `const` computes cannot depend on a pack.
+        | Int _ | Float _ | String _ | CString _ | Utf16String _ | Char _ | Bool _ | Uninit | SelfValue | SelfTypeValue | Variant _
+        | Break _ | Continue _ | Elided | Unary(UnaryOp.Const, _) -> []
+        | Name name -> value name
+        | FString parts -> parts |> List.collect (function Hole(e, _) -> inside e | Text _ -> [])
+        | Tuple parts | Array parts -> List.collect inside parts
+        | Unary(_, e) | Expansion e | Access(e, _) | TupleAccess(e, _) | Propagate e | Force e -> inside e
+        | Cast(e, t, _) -> inside e @ inType t
+        | TypeArgs(e, args) -> inside e @ List.collect inTypeArg args
+        | Binary(_, a, b) | Fallback(a, b) | Index(a, b) -> inside a @ inside b
+        | Range(start, stop, _) -> maybe start @ maybe stop
+        | StructValue(owner, fields) ->
+            inside owner @ (fields |> List.collect (fun (name, e) -> match e with Some e -> inside e | None -> value name.Text))
+        | Call(f, args) -> List.collect inside (f :: args)
+        | If(condition, block, otherwise) ->
+            let names, hidden = inCondition hidden condition
+            names @ inBlock hidden block @ maybe otherwise
+        | While(_, condition, block) ->
+            let names, hidden = inCondition hidden condition
+            names @ inBlock hidden block
+        | For(_, _, binding, sequence, block) -> inside sequence @ inBlock (bind hidden (boundNames binding)) block
+        | Match(e, arms) ->
+            inside e
+            @ (arms |> List.collect (fun arm ->
+                let hidden = arm.Pattern |> Option.fold bindPattern hidden
+                (arm.Pattern |> Option.toList |> List.collect inPattern)
+                @ (Option.toList arm.Guard @ [ arm.Body ] |> List.collect (inExpr hidden))))
+        | BlockValue block | Unchecked block -> inBlock hidden block
+        | Return e -> maybe e
+        | Closure(_, parameters, body) ->
+            (parameters |> List.collect (snd >> inTypes))
+            @ inExpr (bind hidden (parameters |> List.collect (fst >> boundNames))) body
+
+    and inCondition hidden condition =
+        match condition with
+        | Test e -> inExpr hidden e, hidden
+        | LetTest(pattern, e) -> inPattern pattern @ inExpr hidden e, bindPattern hidden pattern
+
+    and inBlock hidden (block: Block) =
+        let rec inStatement hidden (statement: Statement) =
+            match statement.Kind with
+            // The starting value can still use another variable with the same name.
+            | Local(_, binding, t, e) -> inTypes t @ inExpr hidden e, bind hidden (boundNames binding)
+            | Assign(target, _, e) -> inExpr hidden target @ inExpr hidden e, hidden
+            | ExprStatement e -> inExpr hidden e, hidden
+            | Defer(_, inner) -> fst (inStatement hidden inner), hidden
+            // It cannot use the variables around it, or an element of a pack.
+            | LocalFunction _ -> [], hidden
+
+        List.mapFold inStatement hidden block.Statements |> fst |> List.concat
+
+    inExpr Set.empty e
+
+/// The pack that an expansion in a list of types repeats.
+let private packIn t = (match t with ExpansionOf(_, pack) -> Some pack | _ -> None)
+
+let private hasExpansionInside t = t |> containsType _.IsExpansionOf
 
 let private quantity count what = if count = 1 then $"1 {what}" else $"{count} {what}s"
 
@@ -988,6 +1074,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | PointerTo _, DynOf _ -> ". The pointer cannot change the value, so this needs a `dyn const`"
                 | t, DynOf(bound, _) when this.Meets bound t -> ". Store the value in a variable, and add `&` before the name"
                 | t, DynOf(bound, _) -> $", which does not implement `{boundName bound}`"
+                // They repeat the same type, but for different packs.
+                | t, _ when typeName t = typeName target && hasExpansionInside t -> ". Their packs can have different numbers of elements"
                 | _ -> ""
 
             fail e.Pos $"expected {typeName target}, but this is {typeName e.Type}{hint}"
@@ -3914,13 +4002,18 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let elements =
             match expected with
             | Some(TupleOf types) when types.Length = elements.Length
-                                       && List.forall2 (fun t own -> withoutConst (elementOf t) = elementOf own && t.IsExpansionOf = own.IsExpansionOf) types elements -> types
+                                       && List.forall2 (fun t own -> withoutConst (elementOf t) = elementOf own && packIn t = packIn own) types elements -> types
             | _ -> elements
 
         this.TupleValue pos elements values
 
     /// The tuple with these elements, which can also be `()` or a single value.
     member private _.TupleValue pos (types: Type list) (values: TypedExpr list) : TypedExpr =
+        for t, value in Seq.zip types values do
+            match t, value.Kind with
+            | ExpansionOf(_, expected), Spread(_, pack) when expected <> pack -> failwith "an expansion repeats another pack than its type"
+            | _ -> ()
+
         match tupleOf types, values with
         | _, [] -> unitAt pos
         | t, [ value ] when not value.Kind.IsSpread -> { value with Type = t }
@@ -6705,7 +6798,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if typeArgs.Length < count then
                 fail pos ($"`{name}` needs at least " + quantity count "type argument" + $", but this call has {typeArgs.Length}")
 
-            let elements = this.ElementsIn c pack |> List.map elementOf
+            let elements = this.ElementsIn c pack
+
+            if hasExpansion elements then
+                fail pos $"this call states the types for the pack `{typeName (oneOf pack)}`, but the number of elements in its expansion is not known"
+
             let others, stated = List.splitAt count typeArgs
 
             if elements.Length <> stated.Length then
@@ -6733,9 +6830,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match arg.Kind with
             | Expansion repeated ->
                 let mentioned =
-                    namesIn repeated
-                    |> Seq.tryPick (fun name ->
-                        match findLocal scope name, typeNames.TryFind name with
+                    outerNames repeated
+                    |> List.tryPick (fun (name, isType) ->
+                        // A type can have the name of a variable.
+                        match (if isType then None else findLocal scope name), typeNames.TryFind name with
                         | Some v, _ when valuePacks.Contains v.Id -> (match v.Type with TupleOf types -> Some types | _ -> None)
                         | None, Some(PackOf types) -> Some types
                         | _ -> None)
@@ -6828,7 +6926,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       let elements = this.ElementsIn c pack
 
                       // The packs of a type have their elements already.
-                      if elements |> List.map (fun (t: Type) -> t.IsExpansionOf) = (like |> List.map (fun (t: Type) -> t.IsExpansionOf)) then
+                      if List.map packIn elements = List.map packIn like then
                           let c = if isStated then this.WithStated c typeArgs else c
                           let wanted = List.take (parameters.Length - 1) (rest c) @ List.map elementOf elements
                           { Candidate = c; Wanted = wanted; Packed = None; InPack = Some count }

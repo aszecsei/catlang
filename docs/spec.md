@@ -1338,7 +1338,7 @@ An expansion with packs that can have different numbers of elements is a compile
 A call is checked as if the function had a separate parameter and a separate type parameter for each argument in the value pack. These rules are specific to packs:
 
 - A tuple type never decides a pack, because `(f32, string)` could mean two types or one that is a tuple. The pack must follow from a value pack, from the type arguments of a type, or from the requirement of another pack.
-- A call can state a pack only if it is the only one of the function and its last type parameter, as in `defaults<i32, string>()`. The type arguments of other functions with packs are always inferred.
+- A call can state a pack only if it is the only one of the function and its last type parameter, as in `defaults<i32, string>()`. The type arguments of other functions with packs are always inferred. A call that ends with an expansion cannot state the pack either, because the number of elements is not known.
 - An empty pack is written by leaving it out, as in `Query<Row>`. If there is no other type argument, the list is empty: `Group<>`.
 - A call without arguments for a value pack makes it empty, and also the packs that belong together with it. If only the requirements of the pack mention another type parameter, something else must decide that one, such as the type that the context expects.
 

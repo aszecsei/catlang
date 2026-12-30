@@ -1,0 +1,62 @@
+// Only a name that refers to a pack decides the number of elements, and not a text or another name that looks the same.
+import std.{print}
+
+struct Group<...Ts> { values: (...Ts) }
+struct Names { Ts: i32, gs: i32 }
+
+fn count<...Ts>(values: ...Ts) -> i32 {
+    var n = 0
+    _ = (...{
+        _ = values
+        n += 1
+    })
+    n
+}
+fn call<T, F: fn(i32) -> T>(f: F) -> T { f(1) }
+
+// `Ts` and `gs` have two elements, and `Us` and `xs` have one.
+fn test<...Ts, ...Us>(group: Group<...Ts>, xs: ...Us) {
+    let (...gs) = group.values
+    print(count(...("Ts", xs)))
+    //> 1
+    print(count(...(f"gs {size_of<Us>() - size_of<Us>()}", xs)))
+    //> 1
+    print(count(...(Names { Ts: 1, gs: 2 }.gs, xs)))
+    //> 1
+    print(count(...call(gs => (gs, xs))))
+    //> 1
+    print(count(...{
+        let gs = 1
+        (gs, xs)
+    }))
+    //> 1
+    print(count(...{
+        for gs in 0..2 { _ = gs }
+        xs
+    }))
+    //> 1
+    print(count(...{
+        if let gs = Option.Some(1) { _ = gs }
+        xs
+    }))
+    //> 1
+    print(count(...match 5 { case gs => (gs, xs) }))
+    //> 1
+
+    // The starting value still means the pack.
+    print(count(...{
+        let gs = gs
+        gs
+    }))
+    //> 2
+    print(count(...size_of<Ts>()))
+    //> 2
+    let xs = 7
+    print(count(...(xs, gs)))
+    //> 2
+}
+
+fn main() {
+    let group: Group<i32, bool> = Group { values: (1, true) }
+    test(group, 1)
+}
