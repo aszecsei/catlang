@@ -1,0 +1,11 @@
+interface Wrapper { type Of<T> }
+struct Id {}
+implement Wrapper for Id { type Of<T> = T }
+struct Pointers {}
+implement Wrapper for Pointers { type Of<T> = ?*T }
+
+struct Node<W: Wrapper, T> { head: T, tail: W.Of<Node<W, ?T>> }
+struct Fine { node: ?Node<Pointers, i32> }
+struct Endless { node: ?Node<Id, i32> }                               // error: `Node<Id, i32>` contains itself
+
+fn main() {}

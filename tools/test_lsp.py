@@ -342,6 +342,8 @@ def test_offers():
         check("the position of a field in bits", "FIRST" in names("let FIRST = 0\nbits Flags: u8 { a: bool at | }", True), True)
         check("members of bits", names("bits Flags: u8 { a: bool at 0 }\nfn f(flags: Flags) { flags.| }", True), ["a"])
         check("member types", names("import std.{Iterator}\nfn f<I: Iterator>(item: I.|) { }", True), ["Item", "Iter"])
+        family = "interface Storage { type Of<T> }\nfn f<S: Storage>(item: S.|) { }"
+        check("a member type with type parameters", names(family, True), ["Of"])
         make = "interface Make { type Out: Default }\nfn f<M: Make>() { "
         check("member types in an expression", "Out" in names(make + "let a = M.| }", True), True)
         check("the functions of a member type", names(make + "let a = M.Out.| }", True), ["default"])

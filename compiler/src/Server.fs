@@ -277,7 +277,7 @@ let private outline (src: string) =
         members
         |> List.choose (function
             | FunctionMember(_, _, f) -> Some(functionEntry OutlineKind.Method f f.Name.Pos)
-            | TypeMember(name, _, _) -> Some(part OutlineKind.Class name []))
+            | TypeMember(name, _, _, _) -> Some(part OutlineKind.Class name []))
 
     let rec entries (items: Item list) =
         items

@@ -1,0 +1,12 @@
+import std.{List}
+
+interface Storage { type Of<T> }
+struct Lists {}
+implement Storage for Lists { type Of<T> = Self.Of<?T> }              // error: a member type depends on itself
+
+struct Left {}
+struct Right {}
+implement Storage for Left { type Of<T> = Right.Of<T> }               // error: a member type depends on itself
+implement Storage for Right { type Of<T> = Left.Of<T> }               // error: a member type depends on itself
+
+fn main() {}

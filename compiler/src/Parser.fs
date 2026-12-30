@@ -147,20 +147,13 @@ and private typePrimary c p : Reply<TypeExpr> =
               parser {
                   do! keyword "Self"
 
-                  let! members =
-                      many (
-                          parser {
-                              do! symbol "."
-                              return! name
-                          }
-                      )
-
+                  let! members = memberNames
                   return SelfType members
               }
               parser {
-                  let! names = path
-                  let! args = optional typeArgs
-                  return PathType(names, defaultArg args [])
+                  let! first = pathPart
+                  let! rest = memberNames
+                  return PathType(first :: rest)
               } ]
 
     (parser {
@@ -168,6 +161,25 @@ and private typePrimary c p : Reply<TypeExpr> =
         let! kind = kind
         return ({ Kind = kind; Pos = pos }: TypeExpr)
     })
+        c
+        p
+
+/// A name with its type arguments, as in `Of<i32>`.
+and private pathPart c p : Reply<PathPart> =
+    (parser {
+        let! name = name
+        let! args = optional typeArgs
+        return { Part = name; Args = defaultArg args [] }
+    })
+        c
+        p
+
+and private memberNames c p : Reply<PathPart list> =
+    many
+        (parser {
+            do! symbol "."
+            return! pathPart
+        })
         c
         p
 
@@ -183,10 +195,10 @@ and private resultType c p : Reply<TypeExpr option> =
 and private typeArgs c p : Reply<TypeArg list> =
     let named =
         parser {
-            let! name = name
+            let! part = pathPart
             do! symbol "="
             let! t = typeExpr
-            return { Member = Some name; Type = t }
+            return { Member = Some part; Type = t }
         }
 
     between "<" ">" (sepBy1 comma (choice [ named; typeExpr |> map (fun t -> { Member = None; Type = t }) ])) c p
@@ -1137,6 +1149,7 @@ let private memberDeclaration: Parser<Member> =
         parser {
             do! keyword "type"
             let! name = name
+            let! typeParams = typeParams
             let! requires = requirements
 
             let! t =
@@ -1147,7 +1160,7 @@ let private memberDeclaration: Parser<Member> =
                     }
                 )
 
-            return TypeMember(name, requires, t)
+            return TypeMember(name, typeParams, requires, t)
         }
 
     let functionMember =
@@ -1158,7 +1171,7 @@ let private memberDeclaration: Parser<Member> =
             return FunctionMember(annotations, isPrivate, f)
         }
 
-    let omitted = elided |> map (fun () -> TypeMember({ Text = "..."; Pos = 0 }, [], None))
+    let omitted = elided |> map (fun () -> TypeMember({ Text = "..."; Pos = 0 }, [], [], None))
     choice [ typeMember; functionMember; omitted ]
 
 let private implementDeclaration: Parser<Declaration> =

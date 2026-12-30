@@ -1,0 +1,4 @@
+interface Bag<T> {}
+interface Storage { type Of<T: Bag<Self.Of<T>>> }   // error: what `T` requires cannot mention `Of`, because `T` belongs to it
+
+fn main() {}

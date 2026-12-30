@@ -61,6 +61,13 @@ let private joinBounds (bounds: Bound list) : Bound list =
         |> List.groupBy _.Interface
         |> List.map (fun (id, group) -> { Interface = id; Members = group |> List.collect _.Members |> List.distinct |> List.sortBy fst })
 
+/// The meaning of a member type that a requirement states.
+let private memberIn (bound: Bound) name (own: Type list) : Type option =
+    bound.Members |> List.tryFind (fst >> (=) (name, own)) |> Option.map snd
+
+/// Type parameters that were found, for `substitute`.
+let private typesOf (found: Dictionary<int, Type>) = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
+
 /// The type inside the options and results that a value can convert to. A literal takes this type.
 let rec private innermost t =
     match t with
@@ -306,6 +313,10 @@ type private TypeUse =
       Name: string
       Declared: Type list
       Args: Type list
+      /// For a member type, what `Self` and the type parameters of its interface mean.
+      Owner: Map<int, Type> option
+      /// The type parameters among them whose meaning is not known here.
+      Unknown: Set<int>
       /// The alias that the program wrote here, if its meaning contains this use.
       Alias: string option }
 
@@ -321,6 +332,18 @@ type private ImplementBlock =
       mutable Known: (Type * Type list * Map<string, Type>) option
       mutable Declared: (Type list * Map<string, Type>) option }
 
+/// A member type in the declaration of an interface.
+type private MemberDeclaration =
+    { Name: Name
+      TypeParameters: Type list
+      /// What the names of all type parameters mean here.
+      TypeNames: Map<string, Type>
+      /// What the member type must implement.
+      Requires: TypeExpr list }
+
+/// A member type as an implementation states it.
+type private MemberStatement = { Name: Name; TypeParams: TypeParam list; Meaning: TypeExpr }
+
 [<ReferenceEquality>]
 type private InterfaceInfo =
     { /// Its arguments are the type parameters.
@@ -331,9 +354,11 @@ type private InterfaceInfo =
       TypeNames: Map<string, Type>
       /// The interfaces that a type must implement as well.
       Requires: TypeExpr list
-      /// The member types, with what they must implement.
-      Members: (Name * TypeExpr list) list
+      Members: MemberDeclaration list
       Functions: Function list }
+
+/// Whether an interface has a member type with this name.
+let private declares (name: Name) (i: InterfaceInfo) = i.Members |> List.exists (fun m -> m.Name.Text = name.Text)
 
 /// `implement Interface for T`
 [<ReferenceEquality>]
@@ -374,7 +399,8 @@ type private Match =
       Args: Type list
       /// Stand-ins for the type parameters of the `implement` block that the type does not decide. `Args` contains them.
       Open: Type list
-      Member: string -> Type option
+      /// A member type by its name, for its own type arguments.
+      Member: string -> Type list -> Type option
       Reason: Reason }
 
 /// The type of a closure, or of a function that is used as a value.
@@ -503,9 +529,20 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let interfaceOf = Dictionary<int, InterfaceInfo>()
     /// By the id of the interface.
     let implementations = Dictionary<int, ResizeArray<Implementation>>()
-    /// The member types that implementations state, with their meanings. Each one is resolved when it is first needed,
-    /// because it can mention others of the same implementation.
-    let memberTypes = Dictionary<TypeExpr, Type>(HashIdentity.Reference)
+    /// The member types that implementations state, with their type parameters and their meanings. Each one is resolved when it
+    /// is first needed, because it can mention others of the same implementation.
+    let memberTypes = Dictionary<TypeExpr, Type list * Type>(HashIdentity.Reference)
+    /// The type parameters of these member types, and the names that their meanings can use.
+    let memberParameters = Dictionary<TypeExpr, Type list * Map<string, Type>>(HashIdentity.Reference)
+    /// What interfaces require of their member types, by the id of the interface and the name.
+    let memberRequirements = Dictionary<struct (int * string), Bound list>()
+    /// What `AnyArguments` made.
+    let anyArguments = Dictionary<struct (Type * TypeId * string), Type list>()
+    /// How many member types are being replaced, because each one leads to the next, and how many there were since the first.
+    let mutable replacing = 0
+    let mutable replaced = 0
+    /// Whether the first one has reached a limit.
+    let mutable hasNoEnd = false
     let unfinishedMemberTypes = HashSet<TypeExpr>(HashIdentity.Reference)
     /// The searches for an implementation that are going on: the block, the interface with its arguments if they decide
     /// something, and the type or the type arguments of the block. One of them can depend on itself.
@@ -514,6 +551,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let mutable isEndless = false
     /// What each type parameter must implement.
     let requirements = Dictionary<int, Lazy<Bound list>>()
+    let unfinishedRequirements = HashSet<int>()
     /// What each interface requires, by its id.
     let requiredInterfaces = Dictionary<int, Bound list>()
     let unfinishedInterfaces = HashSet<int>()
@@ -614,8 +652,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     let inferring = Stack<FunctionInfo>()
 
     /// Replaces type parameters. A member type of a type that becomes known is replaced as well.
-    let substitute args t = substitute (fun t id name -> this.MemberType t id name) args t
-    let substituteBound args bound = substituteBound (fun t id name -> this.MemberType t id name) args bound
+    let substitute args t = substitute (fun t id name own -> this.MemberType t id name own) args t
+    let substituteBound args bound = substituteBound (fun t id name own -> this.MemberType t id name own) args bound
 
     /// Whether a value converts without being asked to, because nothing can be lost.
     let rec convertsTo from target =
@@ -678,7 +716,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | NamedEnum p, NamedEnum a when p.Id = a.Id -> List.iter2 learn p.Args a.Args
         | DynOf(p, _), DynOf(a, _) when p.Interface.Id = a.Interface.Id ->
             List.iter2 learn p.Interface.Args a.Interface.Args
-            this.LearnMembers learn p (fun name -> List.tryFind (fst >> (=) name) a.Members |> Option.map snd)
+            this.LearnMembers learn wanted found p (memberIn a)
+        // The type parameters that decide the first type are known, so only the arguments can be open.
+        | MemberOf(p, id, name, ps), MemberOf(a, other, otherName, args)
+            when p = a && id = other && name = otherName && not (this.Mentions wanted p || List.exists (this.Mentions wanted) id.Args) ->
+            List.iter2 learn ps args
         // A pointer can become a `dyn` value, and so can another value if it is an argument.
         | DynOf(p, _), PointerTo(t, _)
         | DynOf(p, _), t -> this.LearnFromImplementation wanted found p t
@@ -1137,17 +1179,9 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | t -> t, false
 
         match t.Kind with
-        | PathType([ name ], args) ->
-            let args =
-                args
-                |> List.map (fun arg ->
-                    if arg.Member.IsSome then fail t.Pos "`Item = T` is only allowed in what a type parameter requires"
-
-                    match this.Resolve arg.Type with
-                    | Const _ -> fail arg.Type.Pos "a type argument cannot be `const`. Put `const` where the type is used, as in `[]const T`"
-                    | t -> t)
-
-            this.NamedType t.Pos name.Text args
+        | PathType(first :: members) ->
+            let owner = this.NamedType t.Pos first.Part.Text (this.PathArguments first)
+            members |> List.fold this.MemberNamed owner
         | TupleType [] -> UnitType
         | TupleType parts -> TupleOf(List.map this.Resolve parts)
         | PointerType inner -> PointerTo(target inner)
@@ -1156,24 +1190,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let inner = this.Resolve element
             this.RefuseOwned element.Pos "an array" inner
             ArrayOf(inner, this.ArrayLength length)
-        | PathType({ Text = name; Pos = pos } :: (_ :: _ as members), []) when typeNames.ContainsKey name ->
-            this.UseType pos name
-            members |> List.fold this.MemberNamed typeNames[name]
         | SelfType members ->
             match selfType, members with
             | None, _ ->
                 refuseDependent t.Pos "Self"
                 fail t.Pos "`Self` is only allowed inside an `implement` block or an interface"
-            | Some _, first :: rest when typeNames.ContainsKey $"Self.{first.Text}" ->
-                // The block around this has such a member, so it is the last one with it that starts before.
-                statedMembers
-                |> Seq.filter (fun (start, name) -> name.Text = first.Text && start <= first.Pos)
-                |> Seq.sortBy fst
-                |> Seq.tryLast
-                |> Option.iter (fun (_, name) -> symbols.Use first.Pos (symbol MemberTypeSymbol name))
-
-                rest |> List.fold this.MemberNamed typeNames[$"Self.{first.Text}"]
-            | Some t, _ -> members |> List.fold this.MemberNamed t
+            | Some t, first :: rest -> rest |> List.fold this.MemberNamed (this.MemberOfSelf t first)
+            | Some t, [] -> t
         | ConstType inner -> Const(withoutConst (this.Resolve inner))
         | DynType inner ->
             let written, isConst =
@@ -1184,9 +1207,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let bound = this.ResolveBound written
 
             if bound.Interface.Id <> functionInterface then
-                for name, _ in interfacesById[bound.Interface.Id].Members do
-                    if not (List.exists (fst >> (=) name.Text) bound.Members) then
-                        fail t.Pos $"a `dyn` type must state every member type, as in `dyn {bound.Interface.Name}<{name.Text} = i32>`"
+                for m in interfacesById[bound.Interface.Id].Members do
+                    if not m.TypeParameters.IsEmpty then
+                        fail t.Pos $"`{bound.Interface.Name}` cannot be used with `dyn`, because its member type `{m.Name.Text}` has type parameters"
+
+                    if (memberIn bound m.Name.Text []).IsNone then
+                        fail t.Pos $"a `dyn` type must state every member type, as in `dyn {bound.Interface.Name}<{m.Name.Text} = i32>`"
 
             // A call never changes the function that it calls, so every `dyn fn` is `const`.
             let result = DynOf(bound, isConst || bound.Interface.Id = functionInterface)
@@ -1196,9 +1222,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                 // A function that takes another `Self` is not in the table, so its types do not matter.
                 if this.IsWholeDynamic i false then
-                    for name, _ in i.Members do
-                        if not (List.exists (fst >> (=) name.Text) required.Members) then
-                            fail t.Pos $"`{bound.Interface.Name}` requires `{i.Name.Text}`, but does not state its member type `{name.Text}`, so it cannot be used with `dyn`"
+                    for m in i.Members do
+                        if not m.TypeParameters.IsEmpty then
+                            fail t.Pos $"`{bound.Interface.Name}` requires `{i.Name.Text}`, whose member type `{m.Name.Text}` has type parameters, so it cannot be used with `dyn`"
+
+                        if (memberIn required m.Name.Text []).IsNone then
+                            fail t.Pos $"`{bound.Interface.Name}` requires `{i.Name.Text}`, but does not state its member type `{m.Name.Text}`, so it cannot be used with `dyn`"
 
             result
         | OptionType inner ->
@@ -1221,9 +1250,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let types = List.map this.Resolve parts
             List.iter2 (fun (part: TypeExpr) t -> this.RefuseOwned part.Pos "a type join" t) parts types
             joinOf types
-        | PathType(names, _) ->
-            refuseDependent t.Pos names.Head.Text
-            unsupported t.Pos "this type"
+        | PathType [] -> failwith "a path has a name"
+
+    /// The type arguments after a name.
+    member private this.PathArguments(part: PathPart) : Type list =
+        part.Args
+        |> List.map (fun arg ->
+            if arg.Member.IsSome then fail part.Part.Pos "`Item = T` is only allowed in what a type parameter requires"
+
+            match this.Resolve arg.Type with
+            | Const _ -> fail arg.Type.Pos "a type argument cannot be `const`. Put `const` where the type is used, as in `[]const T`"
+            | t -> t)
 
     member private this.NamedType pos name (args: Type list) =
         this.UseType pos name
@@ -1300,16 +1337,41 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.Use pos name declared args =
         if args <> declared then
             let pos, alias = match usedAlias with Some(pos, alias) -> pos, Some alias | None -> pos, None
-            let typeUse = { Pos = pos; Name = name; Declared = declared; Args = args; Alias = alias }
-            if knowsImplementations then this.CheckUse typeUse else uses.Add typeUse
+            this.CheckOrRemember { Pos = pos; Name = name; Declared = declared; Args = args; Owner = None; Unknown = Set.empty; Alias = alias }
 
-    /// Reports a type that has no size, because its type arguments make it contain itself.
+    member private this.CheckOrRemember(typeUse: TypeUse) =
+        if knowsImplementations then this.CheckUse typeUse else uses.Add typeUse
+
+    /// Checks the type arguments of a member type. `owner` says what `Self` and the type parameters of the interface mean. In a
+    /// requirement, `Self` is missing, because the type is not known there.
+    member private this.UseMember (name: Name) (interfaceId: TypeId) (owner: Map<int, Type>) (args: Type list) =
+        let declared = this.DeclarationOf interfaceId name.Text
+        let count = declared.TypeParameters.Length
+
+        if args.Length <> count then
+            if count = 0 then fail name.Pos $"`{name.Text}` has no type parameters"
+            else fail name.Pos $"""`{name.Text}` needs {quantity count "type argument"}, but this has {args.Length}"""
+
+        if count > 0 then
+            let pos, alias = match usedAlias with Some(pos, alias) -> pos, Some alias | None -> name.Pos, None
+            let self = idOf interfacesById[interfaceId.Id].Self
+            let unknown = if owner.ContainsKey self then Set.empty else set [ self ]
+            this.CheckOrRemember { Pos = pos; Name = name.Text; Declared = declared.TypeParameters; Args = args; Owner = Some owner; Unknown = unknown; Alias = alias }
+
+    /// Reports a type that has no size, because its type arguments make it contain itself, or that has a member type without
+    /// an end.
     member private _.RequireEnd pos t =
+        let failFor t =
+            fail pos $"the member type `{typeName t}` has no end, because its meaning always leads to another member type"
+
+        findEndlessMember layouts t |> Option.iter failFor
+
         // Whether this happens in generic code can depend on the type arguments.
         if not (dependsOnParameter t) then
             match findEndless layouts None t with
             | Some(ContainsItself endless) ->
                 fail pos $"`{typeName endless}` contains itself, so it would have no fixed size. Store a pointer to it instead"
+            | Some(HasNoMeaning endless) -> failFor endless
             | Some HasTooManyTypes -> fail pos $"{typeName t} contains more than 10000 other types, so the compiler does not compute its size"
             | None -> ()
 
@@ -1339,7 +1401,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         // They can name each other, and interfaces that are not declared yet.
         for p, t in List.zip parameters declared do
-            let isMark (required: TypeExpr) = (match required.Kind with PathType([ { Text = "maybe_owned" } ], []) -> true | _ -> false)
+            let isMark (required: TypeExpr) = (match required.Kind with PathType [ { Part = { Text = "maybe_owned" }; Args = [] } ] -> true | _ -> false)
 
             let requires =
                 match List.partition isMark p.Requires with
@@ -1349,7 +1411,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     maybeOwned.Add(idOf t) |> ignore
                     requires
 
-            requirements.Add(idOf t, lazy (withTypeNames names self (fun () -> List.map this.ResolveBound requires)))
+            let resolve () =
+                unfinishedRequirements.Add(idOf t) |> ignore
+
+                try
+                    withTypeNames names self (fun () -> List.map this.ResolveBound requires)
+                finally
+                    unfinishedRequirements.Remove(idOf t) |> ignore
+
+            requirements.Add(idOf t, lazy (resolve ()))
 
         declared, names
 
@@ -1516,33 +1586,31 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 Some(this.NamedType e.Pos name [])
             | _ -> None
         | TypeArgs({ Kind = Name name }, args) when types.ContainsKey name || aliases.ContainsKey name ->
-            Some(this.Resolve { Kind = PathType([ { Text = name; Pos = e.Pos } ], args); Pos = e.Pos })
+            Some(this.Resolve { Kind = PathType [ { Part = { Text = name; Pos = e.Pos }; Args = args } ]; Pos = e.Pos })
         | SelfTypeValue -> selfType
-        | Access(owner, name) ->
-            match this.TypeNamed scope owner, this.TypePath scope e with
-            | Some(NamedEnum id), _ when layouts.Enum id |> List.exists (fun v -> v.Name = name.Text) -> None
-            | Some t, Some path when this.HasMemberType t name || path = SelfType [ name ] && typeNames.ContainsKey $"Self.{name.Text}" ->
-                Some(this.Resolve { Kind = path; Pos = e.Pos })
-            | _ -> None
+        | Access(owner, name) -> this.MemberTypeNamed scope owner { Part = name; Args = [] }
+        | TypeArgs({ Kind = Access(owner, name) }, args) -> this.MemberTypeNamed scope owner { Part = name; Args = args }
         | _ -> None
 
-    /// `T.Item` or `Self.Item` as a type, if an expression has this form. The member type might not exist.
-    member private this.TypePath (scope: Scope) (e: Expr) : TypeKind option =
-        match e.Kind with
-        | Name name when typeNames.ContainsKey name && not (hasVariable scope name) -> Some(PathType([ { Text = name; Pos = e.Pos } ], []))
-        | SelfTypeValue -> Some(SelfType [])
-        | Access(owner, name) ->
-            match this.TypePath scope owner with
-            | Some(PathType(names, [])) -> Some(PathType(names @ [ name ], []))
-            | Some(SelfType names) -> Some(SelfType(names @ [ name ]))
-            | _ -> None
+    /// `T.Item` or `T.Of<i32>` in an expression, if `T` is a type and has this member type.
+    member private this.MemberTypeNamed scope (owner: Expr) (part: PathPart) : Type option =
+        match this.TypeNamed scope owner with
+        | Some(NamedEnum id) when layouts.Enum id |> List.exists (fun v -> v.Name = part.Part.Text) -> None
+        | Some t when owner.Kind.IsSelfTypeValue && Option.isSome (this.StatedForSelf part.Part.Text) -> Some(this.MemberOfSelf t part)
+        // Its type arguments are not written, so they are not known here.
+        | Some t when not (this.OpenParameters t).IsEmpty -> None
+        | Some t when this.HasMemberType t part.Part -> Some(this.MemberNamed t part)
         | _ -> None
+
+    /// The declaration of a member type.
+    member private _.DeclarationOf (interfaceId: TypeId) name : MemberDeclaration =
+        interfacesById[interfaceId.Id].Members |> List.find (fun m -> m.Name.Text = name)
 
     member private this.HasMemberType t (name: Name) =
         match interfacesWith.TryGetValue name.Text with
         | true, list ->
             list |> Seq.exists (fun i ->
-                i.Members |> List.exists (fun (other, _) -> other.Text = name.Text) && not (this.Matches i.Id.Id t).IsEmpty)
+                declares name i && not (this.Matches i.Id.Id t).IsEmpty)
         | _ -> false
 
     /// The enum whose variant `owner.name` names.
@@ -1609,12 +1677,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private _.Substitute args t = substitute args t
 
     /// The offers for the member types of an interface.
-    member private _.OffersOf(i: InterfaceInfo) = i.Members |> List.map (fun (name, _) -> offer (symbol MemberTypeSymbol name) Plain)
+    member private _.OffersOf(i: InterfaceInfo) = i.Members |> List.map (fun m -> offer (symbol MemberTypeSymbol m.Name) Plain)
 
     /// An interface as it is written in a requirement, or after `dyn`.
     member private this.ResolveBound(t: TypeExpr) : Bound =
         match t.Kind with
-        | PathType([ name ], args) when interfaces.ContainsKey name.Text ->
+        | PathType [ { Part = name; Args = args } ] when interfaces.ContainsKey name.Text ->
             let i = interfaces[name.Text]
             symbols.Global name.Text |> Option.iter (symbols.Use name.Pos)
 
@@ -1627,10 +1695,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             for arg in args do
                 match arg.Member, arg.Type.Kind with
-                | Some name, _ when symbols.IsCursor name.Text ->
+                | Some part, _ when symbols.IsCursor part.Part.Text ->
                     symbols.Place <- MemberName
                     symbols.Offer(fun () -> this.OffersOf i)
-                | None, PathType([ name ], []) when symbols.IsCursor name.Text -> symbols.Offer(fun () -> this.OffersOf i)
+                | None, PathType [ { Part = name } ] when symbols.IsCursor name.Text -> symbols.Offer(fun () -> this.OffersOf i)
                 | _ -> ()
 
             let positional, members = args |> List.partition _.Member.IsNone
@@ -1638,21 +1706,33 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             if positional.Length <> i.Id.Args.Length then
                 fail t.Pos $"""`{name.Text}` needs {quantity i.Id.Args.Length "type argument"}, but this has {positional.Length}"""
 
-            for arg in members do
-                let name = arg.Member.Value
+            let id = { i.Id with Args = positional |> List.map (fun arg -> resolve arg.Type) }
+            let owner = List.zip i.Id.Args id.Args |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
 
-                match i.Members |> List.tryFind (fun (other, _) -> other.Text = name.Text) with
-                | Some(declared, _) -> symbols.Use name.Pos (symbol MemberTypeSymbol declared)
-                | None -> fail name.Pos $"`{i.Name.Text}` has no member type `{name.Text}`"
+            let stated =
+                members
+                |> List.map (fun arg ->
+                    let part = arg.Member.Value
+                    let name = part.Part
 
-            { Interface = { i.Id with Args = positional |> List.map (fun arg -> resolve arg.Type) }
-              Members = members |> List.map (fun arg -> arg.Member.Value.Text, resolve arg.Type) |> List.sortBy fst }
+                    match i.Members |> List.tryFind (fun m -> m.Name.Text = name.Text) with
+                    | Some declared -> symbols.Use name.Pos (symbol MemberTypeSymbol declared.Name)
+                    | None -> fail name.Pos $"`{i.Name.Text}` has no member type `{name.Text}`"
+
+                    let args = this.PathArguments part
+                    this.UseMember name i.Id owner args
+                    name.Pos, ((name.Text, args), resolve arg.Type))
+
+            for m, group in stated |> List.groupBy (snd >> fst) do
+                if group.Length > 1 then fail (fst group[1]) $"the member type `{memberName m}` is stated twice"
+
+            { Interface = id; Members = stated |> List.map snd |> List.sortBy fst }
         | FunctionType(None, parameters, result) ->
             let result = result |> Option.map this.ResolveVariable |> Option.defaultValue UnitType
             functionBound (List.map this.ResolveVariable parameters) result
-        | PathType([ name ], _) when types.ContainsKey name.Text || aliases.ContainsKey name.Text || (numberType name.Text).IsSome ->
+        | PathType [ { Part = name } ] when types.ContainsKey name.Text || aliases.ContainsKey name.Text || (numberType name.Text).IsSome ->
             fail t.Pos $"`{name.Text}` is a type, not an interface"
-        | PathType([ name ], _) -> fail t.Pos $"there is no interface `{name.Text}`"
+        | PathType [ { Part = name } ] -> fail t.Pos $"there is no interface `{name.Text}`"
         | _ -> fail t.Pos "this is not an interface"
 
     /// The interfaces that an interface names in its declaration, for its own `Self` and type parameters.
@@ -1693,39 +1773,48 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             bounds
 
     /// The requirements as they are written.
-    member private _.StatedFor t : Bound list =
+    member private this.StatedFor t : Bound list =
         match t with
-        | Parameter(id, _) ->
+        | Parameter(id, name) ->
             match requirements.TryGetValue id with
+            | true, _ when unfinishedRequirements.Contains id -> fail localSymbols[id].Pos $"what `{name}` requires depends on itself"
             | true, bounds -> bounds.Value
             | _ -> []
-        | MemberOf(t, id, name) ->
+        | MemberOf(t, id, name, own) ->
             let i = interfacesById[id.Id]
-            let args = List.zip (i.Self :: i.Id.Args) (t :: id.Args) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
-            let _, required = i.Members |> List.find (fun (other, _) -> other.Text = name)
-            withTypeNames i.TypeNames (Some i.Self) (fun () -> required |> List.map this.ResolveBound) |> List.map (substituteBound args)
+            let declared = this.DeclarationOf id name
+            let args = List.zip (i.Self :: i.Id.Args @ declared.TypeParameters) (t :: id.Args @ own) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
+            this.RequiredOfMember i declared |> List.map (substituteBound args)
         | _ -> []
 
-    member private _.Mentions (ids: Set<int>) t =
-        let rec mentions t =
-            match t with
-            | Parameter(id, _) -> ids.Contains id
-            | TupleOf types | JoinOf types -> List.exists mentions types
-            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> mentions t
-            | NamedStruct id | NamedEnum id -> List.exists mentions id.Args
-            | MemberOf(t, id, _) -> mentions t || List.exists mentions id.Args
-            | DynOf(bound, _) -> List.exists mentions bound.Interface.Args || List.exists (snd >> mentions) bound.Members
-            | CFunction(parameters, result) -> List.exists mentions (result :: parameters)
-            | _ -> false
+    /// What an interface requires of a member type, for its own `Self` and type parameters.
+    member private this.RequiredOfMember (i: InterfaceInfo) (declared: MemberDeclaration) : Bound list =
+        let key = struct (i.Id.Id, declared.Name.Text)
 
-        mentions t
+        match memberRequirements.TryGetValue key with
+        | true, bounds -> bounds
+        | _ ->
+            let bounds = withTypeNames declared.TypeNames (Some i.Self) (fun () -> declared.Requires |> List.map this.ResolveBound)
+            memberRequirements[key] <- bounds
+            bounds
+
+    member private _.Mentions (ids: Set<int>) t = t |> containsType (function Parameter(id, _) -> ids.Contains id | _ -> false)
 
     /// The member type that hides a type parameter, if the parameter appears nowhere else in these types. A type such as
     /// i32 can be `M.Out` for many `M`, so it does not tell what `M` is.
     member private this.HiddenIn (types: Type list) id : Type option =
         let ids = set [ id ]
-        let found = Dictionary()
-        for t in types do learn ids found t t
+
+        let rec isVisible t =
+            match t with
+            | Parameter(other, _) -> other = id
+            | MemberOf _ -> false
+            | TupleOf types | JoinOf types -> List.exists isVisible types
+            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> isVisible t
+            | NamedStruct id | NamedEnum id -> List.exists isVisible id.Args
+            | DynOf(bound, _) -> List.exists isVisible (typesIn bound)
+            | CFunction(parameters, result) -> List.exists isVisible (result :: parameters)
+            | _ -> false
 
         let rec find t =
             match t with
@@ -1733,11 +1822,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | TupleOf types | JoinOf types -> List.tryPick find types
             | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> find t
             | NamedStruct id | NamedEnum id -> List.tryPick find id.Args
-            | DynOf(bound, _) -> bound.Interface.Args @ List.map snd bound.Members |> List.tryPick find
+            | DynOf(bound, _) -> List.tryPick find (typesIn bound)
             | CFunction(parameters, result) -> List.tryPick find (parameters @ [ result ])
             | _ -> None
 
-        if found.ContainsKey id then None else List.tryPick find types
+        if List.exists isVisible types then None else List.tryPick find types
 
     /// The interface with its arguments that an implementation is for.
     member private this.BoundOf(implementation: Implementation) =
@@ -1754,32 +1843,55 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             bound
 
     /// The member types that a written implementation states, as they are written.
-    member private _.StatedMemberTypes(implementation: Implementation) : (Name * TypeExpr) list =
+    member private _.StatedMemberTypes(implementation: Implementation) : MemberStatement list =
         match implementation.Body with
-        | Members members -> members |> List.choose (function TypeMember(name, _, Some t) -> Some(name, t) | _ -> None)
+        | Members members ->
+            members |> List.choose (function TypeMember(name, typeParams, _, Some t) -> Some { Name = name; TypeParams = typeParams; Meaning = t } | _ -> None)
         | _ -> []
 
-    /// The meaning of a member type that a written implementation states.
-    member private this.StatedMemberType (implementation: Implementation) (name: Name, t: TypeExpr) : Type =
+    /// The type parameters and the meaning of a member type that a written implementation states.
+    member private this.StatedMemberType (implementation: Implementation) (stated: MemberStatement) : Type list * Type =
+        let t = stated.Meaning
+
         match memberTypes.TryGetValue t with
-        | true, meaning -> meaning
+        | true, known -> known
         | _ ->
             let target, _, names = this.Target implementation.Block
             if not (unfinishedMemberTypes.Add t) then fail implementation.Block.Target.Pos "a member type depends on itself"
 
             try
+                // This happens only once, even if the type has a mistake.
+                if not (memberParameters.ContainsKey t) then
+                    memberParameters[t] <- withTypeNames names (Some target) (fun () -> this.DeclareTypeParams names stated.TypeParams)
+
+                let parameters, names = memberParameters[t]
                 let meaning = withTypeNames names (Some target) (fun () -> this.ResolveVariable t)
-                this.RefuseOwnedArgument t.Pos name.Text meaning
-                memberTypes[t] <- meaning
-                meaning
+                this.RefuseOwnedArgument t.Pos stated.Name.Text meaning
+                memberTypes[t] <- (parameters, meaning)
+                parameters, meaning
             finally
                 unfinishedMemberTypes.Remove t |> ignore
 
-    /// The meanings of all member types that a written implementation states.
-    member private this.MemberTypes(implementation: Implementation) : Map<string, Type> =
-        this.StatedMemberTypes implementation
-        |> List.map (fun (name, t) -> name.Text, this.StatedMemberType implementation (name, t))
-        |> Map.ofList
+    /// New type parameters that stand for any type arguments of a member type of `t`, with what the interface requires of them.
+    /// They are always the same for one type, so that the meanings in several implementations can be compared.
+    member private this.AnyArguments t (id: TypeId) (declared: MemberDeclaration) : Type list =
+        let key = struct (t, id, declared.Name.Text)
+
+        match anyArguments.TryGetValue key with
+        | true, args -> args
+        | _ ->
+            let i = interfacesById[id.Id]
+            let known = ref (List.zip (i.Self :: i.Id.Args) (t :: id.Args) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList)
+            for p in declared.TypeParameters do
+                known.Value <- known.Value.Add(idOf p, this.CopyOf p (fun () -> known.Value))
+
+            let args = declared.TypeParameters |> List.map (fun p -> known.Value[idOf p])
+            anyArguments[key] <- args
+            args
+
+    /// The member types that a match gives an interface, for all their type arguments.
+    member private this.AllMembers t (id: TypeId) (m: Match) : Type option list =
+        interfacesById[id.Id].Members |> List.map (fun declared -> m.Member declared.Name.Text (this.AnyArguments t id declared))
 
     /// The embedded field that an implementation with `via` uses: its number and its type.
     member private this.FieldOf (implementation: Implementation) (field: Name) =
@@ -1818,7 +1930,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     /// Every way in which a type implements an interface, with any type arguments of the interface.
     member private this.Matches (interfaceId: int) (t: Type) : Match list =
-        let nothing (_: string) : Type option = None
+        let nothing (_: string) (_: Type list) : Type option = None
         let builtIn = { Args = []; Open = []; Member = nothing; Reason = IsBuiltIn }
         let isNamed name = interfaceId <> functionInterface && interfaces[name].Id.Id = interfaceId
         let isAny names = List.exists isNamed names
@@ -1836,7 +1948,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 |> List.map (fun bound ->
                     { Args = bound.Interface.Args
                       Open = []
-                      Member = fun name -> bound.Members |> List.tryFind (fst >> (=) name) |> Option.map snd
+                      Member = memberIn bound
                       Reason = IsRequired })
             | IntegerType _ -> is (isAny forParts)
             | FloatingType _ -> is (isAny [ "Equal"; "Comparable"; "Display"; "Default" ])
@@ -1862,7 +1974,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     []
                 else
                     let others = types.Tail |> List.map (this.Matches interfaceId)
-                    let members (m: Match) = i.Members |> List.map (fun (name, _) -> m.Member name.Text)
+                    let members (m: Match) = this.AllMembers t { i.Id with Args = m.Args } m
 
                     this.Matches interfaceId types.Head
                     |> List.filter (fun m ->
@@ -1882,7 +1994,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       if b.Interface.Id = interfaceId && isWhole b then
                           { Args = b.Interface.Args
                             Open = []
-                            Member = fun name -> b.Members |> List.tryFind (fst >> (=) name) |> Option.map snd
+                            Member = memberIn b
                             Reason = IsDynamic } ]
             | NamedStruct id when interfaceId = functionInterface && callables.ContainsKey id.Id ->
                 let c = callables[id.Id]
@@ -1913,16 +2025,24 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         // counts for other type arguments of the interface, as in `T * Vec2<T>` if `T` requires only `T * T`.
         known @ (written |> List.filter (fun w -> known |> List.forall (fun k -> w.Open.IsEmpty && w.Args <> k.Args)))
 
-    /// A member type of an implementation, with the given arguments for the type parameters of its block.
-    member private this.DeclaredMember (implementation: Implementation) args name =
+    /// A member type of an implementation, with the given arguments for the type parameters of its block, and with its own ones.
+    member private this.DeclaredMember (implementation: Implementation) (args: Map<int, Type>) name (own: Type list) =
         match implementation.Body with
         | Via field ->
             let _, inner = this.FieldOf implementation field
-            Some(this.MemberType (substitute args inner) (substituteBound args (this.BoundOf implementation)).Interface name)
+            Some(this.MemberType (substitute args inner) (substituteBound args (this.BoundOf implementation)).Interface name own)
         | _ ->
             this.StatedMemberTypes implementation
-            |> List.tryFindBack (fun (stated, _) -> stated.Text = name)
-            |> Option.map (this.StatedMemberType implementation >> substitute args)
+            |> List.tryFindBack (fun stated -> stated.Name.Text = name)
+            |> Option.bind (fun stated ->
+                let parameters, meaning = this.StatedMemberType implementation stated
+
+                // A different number is reported at the implementation.
+                if parameters.Length <> own.Length then None
+                else
+                    // Both kinds of type parameters are replaced in one step, because the arguments can contain the ones of the block.
+                    let all = List.fold2 (fun all p t -> Map.add (idOf p) t all) args parameters own
+                    Some(substitute all meaning))
 
     /// All type arguments of a block, if `wanted` is what it implements. `args` are the ones that the type decides.
     member private this.ArgumentsFor (implementation: Implementation) (args: Map<int, Type>) (wanted: TypeId) : Map<int, Type> option =
@@ -2033,7 +2153,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
            && this.Matches functionInterface t |> List.exists (fun m -> this.CanStandFor bound.Interface.Args m.Args)
         || (this.Find bound.Interface t
             |> this.MostSpecific
-            |> List.exists (fun m -> bound.Members |> List.forall (fun (name, wanted) -> m.Member name = Some wanted)))
+            |> List.exists (fun m -> bound.Members |> List.forall (fun (name, wanted) -> m.Member (fst name) (snd name) = Some wanted)))
 
     /// What an automatic implementation of `Free` does with a field of a type.
     member private this.FreeingOf t : Freeing =
@@ -2082,13 +2202,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 this.StatedFor(Parameter(id, ""))
                 |> List.forall (fun bound ->
                     let missing = ids |> Set.filter (args.ContainsKey >> not)
-                    let isOpen = bound.Interface.Args @ List.map snd bound.Members |> List.exists (this.Mentions missing)
+                    let isOpen = typesIn bound |> List.exists (this.Mentions missing)
                     isOpen || this.Meets (substituteBound args bound) t))
 
     /// Finds type parameters in the arguments and the member types of an interface that a type implements.
     member private this.LearnFromImplementation wanted found (pattern: Bound) t =
         let missing = wanted |> Set.filter ((found: Dictionary<int, Type>).ContainsKey >> not)
-        let isOpen = not missing.IsEmpty && pattern.Interface.Args @ List.map snd pattern.Members |> List.exists (this.Mentions missing)
+        let isOpen = not missing.IsEmpty && typesIn pattern |> List.exists (this.Mentions missing)
 
         if isOpen && t <> NeverType then
             /// The implementation for the arguments of the interface, if they are known already.
@@ -2099,18 +2219,22 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     this.Find { pattern.Interface with Args = pattern.Interface.Args |> List.map (substitute known) } t |> this.MostSpecific
 
             match chosen with
-            | [ m ] -> this.LearnMembers (learn wanted found) pattern m.Member
+            | [ m ] -> this.LearnMembers (learn wanted found) wanted found pattern m.Member
             | _ ->
 
             match this.Matches pattern.Interface.Id t |> this.MostSpecific with
             | [ m ] when m.Open.IsEmpty ->
                 List.iter2 (learn wanted found) pattern.Interface.Args m.Args
-                this.LearnMembers (learn wanted found) pattern m.Member
+                this.LearnMembers (learn wanted found) wanted found pattern m.Member
             | _ -> ()
 
-    member private _.LearnMembers learn (pattern: Bound) (memberOf: string -> Type option) =
-        for name, p in pattern.Members do
-            memberOf name |> Option.iter (learn p)
+    /// Learns from the member types that a requirement states. The type arguments of a member type have to be known first.
+    member private this.LearnMembers learn wanted (found: Dictionary<int, Type>) (pattern: Bound) (memberOf: string -> Type list -> Type option) =
+        for (name, own), p in pattern.Members do
+            let missing = wanted |> Set.filter (found.ContainsKey >> not)
+
+            if not (own |> List.exists (this.Mentions missing)) then
+                memberOf name (own |> List.map (substitute (typesOf found))) |> Option.iter (learn p)
 
     /// Finds type parameters with the help of what the others require, as in `<T, I: Iterator<Item = T>>`.
     /// `outer` are the ones that are known already.
@@ -2124,23 +2248,126 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 match found.TryGetValue id with
                 | true, t ->
                     for bound in this.RequiredOf(Parameter(id, "")) do
-                        this.LearnFromImplementation ids found (substituteBound outer bound) t
+                        // A member type decides nothing before the type that it belongs to is known.
+                        let known = if typesIn bound |> List.exists mentionsMemberType then Map.fold (fun all id t -> Map.add id t all) outer (typesOf found) else outer
+                        this.LearnFromImplementation ids found (substituteBound known bound) t
                 | _ -> ()
+
+    /// Finds type parameters: each first type contains them, and the second one is the type of a value that has to convert to
+    /// it. A type parameter can decide a member type in another one of these types, so this repeats until nothing new follows.
+    member private this.LearnFromAll ids (found: Dictionary<int, Type>) (pairs: (Type * Type) list) =
+        for pattern, actual in pairs do learn ids found pattern actual
+
+        match pairs |> List.filter (fst >> mentionsMemberType) with
+        | [] -> ()
+        | pairs ->
+            let mutable before = -1
+
+            while found.Count > before do
+                before <- found.Count
+                for pattern, actual in pairs do learn ids found (substitute (typesOf found) pattern) actual
 
     /// The member type of a type, which stays a `MemberOf` if the type is a type parameter. For `Never`, it is `Never`, unless
     /// a block for every type says something else.
-    member private this.MemberType t (id: TypeId) name =
-        this.Find id t
-        |> this.MostSpecific
-        |> List.tryPick (fun m -> m.Member name)
-        |> Option.defaultWith (fun () -> if t = NeverType then NeverType else MemberOf(t, id, name))
+    ///
+    /// The meaning can contain other member types, which this replaces as well. If they never end, it stops at a limit, and the
+    /// type stays a `MemberOf`. `RequireEnd` reports it.
+    member private this.MemberType t (id: TypeId) name (own: Type list) : Type =
+        let unknown = MemberOf(t, id, name, own)
+
+        if layouts.Endless.Count > 0 && layouts.Endless.Contains unknown then
+            hasNoEnd <- replacing > 0
+            unknown
+        else
+
+        let matches =
+            // The search has limits of its own, and the member types that it needs do not lead to this one.
+            let outer = struct (replacing, replaced, hasNoEnd)
+            replacing <- 0
+
+            try
+                this.Find id t |> this.MostSpecific
+            finally
+                let struct (depth, total, isEndless) = outer
+                replacing <- depth
+                replaced <- total
+                hasNoEnd <- isEndless
+
+        let isFirst = (replacing = 0)
+
+        if isFirst then
+            replaced <- 0
+            hasNoEnd <- false
+
+        replaced <- replaced + 1
+        // The program itself has written the first one.
+        if not isFirst && (replacing >= 64 || replaced > 10000 || List.exists isHuge (t :: own)) then hasNoEnd <- true
+
+        if hasNoEnd then
+            unknown
+        else
+
+        replacing <- replacing + 1
+
+        let meaning =
+            try
+                matches
+                |> List.tryPick (fun m -> m.Member name own)
+                |> Option.defaultWith (fun () -> if t = NeverType then NeverType else unknown)
+            finally
+                replacing <- replacing - 1
+
+        if hasNoEnd || isHuge meaning then
+            if isFirst then layouts.Endless.Add unknown |> ignore
+            hasNoEnd <- not isFirst
+            unknown
+        else
+            meaning
+
+    /// What an implementation around the code states for `Self.Item`. For a member type with type parameters, this is a
+    /// `MemberOf`, whose meaning depends on the arguments.
+    member private _.StatedForSelf(name: string) : (Type * bool) option =
+        match typeNames.TryFind $"Self.{name}", typeNames.TryFind $"Self.{name}<>" with
+        | Some t, _ -> Some(t, false)
+        | _, Some t -> Some(t, true)
+        | _ -> None
+
+    /// `Self.Item`, where `Self` is `t`
+    member private this.MemberOfSelf t (part: PathPart) : Type =
+        let name = part.Part
+
+        match this.StatedForSelf name.Text with
+        | None -> this.MemberNamed t part
+        | Some(stated, isFamily) ->
+            // The block around this has such a member, so it is the last one with it that starts before.
+            statedMembers
+            |> Seq.filter (fun (start, other) -> other.Text = name.Text && start <= name.Pos)
+            |> Seq.sortBy fst
+            |> Seq.tryLast
+            |> Option.iter (fun (_, other) -> symbols.Use name.Pos (symbol MemberTypeSymbol other))
+
+            match stated with
+            | MemberOf(owner, id, _, _) when isFamily -> this.MemberWith name owner id (this.PathArguments part)
+            | _ when not part.Args.IsEmpty -> fail name.Pos $"`{name.Text}` has no type parameters"
+            | _ -> stated
+
+    /// A member type of an interface that `t` implements, with its type arguments as they are written.
+    member private this.MemberWith (name: Name) t (id: TypeId) (args: Type list) : Type =
+        let i = interfacesById[id.Id]
+        let owner = List.zip (i.Self :: i.Id.Args) (t :: id.Args) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
+        this.UseMember name id owner args
+        let t = this.MemberType t id name.Text args
+        this.RequireEndOfWritten name.Pos t
+        t
 
     member private this.OfferMemberTypes t : Offer list =
         [ for i in interfaces.Values do
               if not i.Members.IsEmpty && not (this.Matches i.Id.Id t).IsEmpty then yield! this.OffersOf i ]
 
-    /// `T.Item`
-    member private this.MemberNamed t (name: Name) : Type =
+    /// `T.Item`, or `T.Of<i32>`
+    member private this.MemberNamed t (part: PathPart) : Type =
+        let name = part.Part
+
         if symbols.IsCursor name.Text then
             symbols.Place <- MemberName
 
@@ -2149,19 +2376,22 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let candidates =
             [ if interfacesWith.ContainsKey name.Text then
                   for i in interfacesWith[name.Text] do
-                      if i.Members |> List.exists (fun (other, _) -> other.Text = name.Text) then
+                      if declares name i then
                           for args in this.Matches i.Id.Id t |> List.map _.Args |> List.distinct do
                               { i.Id with Args = args } ]
 
         match candidates with
         | [ id ] ->
-            interfacesById[id.Id].Members
-            |> List.tryFind (fun (other, _) -> other.Text = name.Text)
-            |> Option.iter (fun (declared, _) -> symbols.Use name.Pos (symbol MemberTypeSymbol declared))
-
-            let t = this.MemberType t id name.Text
-            this.RequireEndOfWritten name.Pos t
-            t
+            symbols.Use name.Pos (symbol MemberTypeSymbol (this.DeclarationOf id name.Text).Name)
+            this.MemberWith name t id (this.PathArguments part)
+        | [] when t = NeverType && interfacesWith.ContainsKey name.Text && interfacesWith[name.Text] |> Seq.exists (declares name) ->
+            // It implements every interface, and all of its member types are `Never`.
+            let args = this.PathArguments part
+            let fits (i: InterfaceInfo) = (this.DeclarationOf i.Id name.Text).TypeParameters.Length = args.Length
+            let all = interfacesWith[name.Text] |> Seq.filter (declares name) |> Seq.toList
+            let i = all |> List.tryFind fits |> Option.defaultValue all.Head
+            symbols.Use name.Pos (symbol MemberTypeSymbol (this.DeclarationOf i.Id name.Text).Name)
+            this.MemberWith name t i.Id args
         | [] -> fail name.Pos $"{typeName t} has no member type `{name.Text}`"
         | _ -> fail name.Pos $"{typeName t} has several member types `{name.Text}`, because it implements several interfaces with one"
 
@@ -2178,16 +2408,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         let rec mentionsSelf t =
             match t with
-            | MemberOf(Parameter(id, _), interfaceId, _) when id = self -> List.exists mentionsSelf interfaceId.Args
+            | MemberOf(Parameter(id, _), interfaceId, _, args) when id = self -> List.exists mentionsSelf (interfaceId.Args @ args)
             | Parameter(id, _) -> id = self
             | TupleOf types | JoinOf types -> List.exists mentionsSelf types
-            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t | MemberOf(t, _, _) -> mentionsSelf t
+            | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> mentionsSelf t
+            | MemberOf(t, interfaceId, _, args) -> mentionsSelf t || List.exists mentionsSelf (interfaceId.Args @ args)
             | NamedStruct id | NamedEnum id -> List.exists mentionsSelf id.Args
             | DynOf(bound, _) -> boundMentionsSelf bound
             | CFunction(parameters, result) -> List.exists mentionsSelf (result :: parameters)
             | _ -> false
 
-        and boundMentionsSelf bound = bound.Interface.Args @ List.map snd bound.Members |> List.exists mentionsSelf
+        and boundMentionsSelf bound = List.exists mentionsSelf (typesIn bound)
 
         let own = info.TypeParameters |> List.skip (info.TypeParameters.Length - info.OwnTypeParameters)
         let others = if info.IsMethod then info.Parameters.Tail else info.Parameters
@@ -2628,7 +2859,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let membersFrom source =
                     matches
                     |> List.tryFind (fun m -> match m.Reason with Declared(d, _) -> d = source | _ -> false)
-                    |> Option.map (fun m -> i.Members |> List.map (fun (name, _) -> m.Member name.Text))
+                    |> Option.map (this.AllMembers t id)
 
                 if membersFrom special <> membersFrom general then
                     fail pos $"a more specific implementation of `{i.Name.Text}` must have the same member types as the general one"
@@ -2678,26 +2909,26 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 if not info.IsMethod || this.HasOtherSelf info then
                     fail field.Pos $"`{info.Name.Text}` cannot be passed on to `{field.Text}`, because it has another `Self` or no `self`"
         | Members members ->
-            let written = this.MemberTypes implementation
+            let written = this.StatedMemberTypes implementation
+            for stated in written do this.StatedMemberType implementation stated |> ignore
 
             for m in members do
                 match m with
-                | TypeMember(name, required, t) ->
-                    if not (i.Members |> List.exists (fun (other, _) -> other.Text = name.Text)) then
+                | TypeMember(name, typeParams, required, t) ->
+                    if not (declares name i) then
                         fail name.Pos $"`{i.Name.Text}` has no member type `{name.Text}`"
 
                     if t.IsNone || not required.IsEmpty then
-                        fail name.Pos $"an implementation states the type, as in `type {name.Text} = i32`"
+                        let shown = memberName (name.Text, typeParams |> List.map (fun p -> Parameter(0, p.Name.Text)))
+                        fail name.Pos $"an implementation states the type, as in `type {shown} = i32`"
                 | _ -> ()
 
-            for name, _ in i.Members do
-                match written.TryFind name.Text with
-                | None -> fail pos $"this implementation of `{i.Name.Text}` does not state the type `{name.Text}`"
-                | Some t ->
-                    for required in this.RequiredOf(MemberOf(target, bound.Interface, name.Text)) do
-                        if not (this.Meets required t) then
-                            fail pos $"`{name.Text}` must implement `{boundName required}`, but {typeName t} does not"
+            for declared in i.Members do
+                match written |> List.tryFind (fun stated -> stated.Name.Text = declared.Name.Text) with
+                | None -> fail pos $"this implementation of `{i.Name.Text}` does not state the type `{declared.Name.Text}`"
+                | Some stated -> this.CheckMemberType implementation declared stated
 
+            this.CheckOverloads implementation
             let functions = this.FunctionsOf implementation
 
             for f in i.Functions do
@@ -2705,20 +2936,81 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     if info.Body.IsMissing && not (functions.ContainsKey info.Id) then
                         fail pos $"this implementation of `{i.Name.Text}` has no function `{f.Name.Text}`"
 
+    /// Checks that a member type of an implementation fits the interface, for every type argument that a use could have.
+    member private this.CheckMemberType (implementation: Implementation) (declared: MemberDeclaration) (stated: MemberStatement) =
+        let id = (this.BoundOf implementation).Interface
+        let target, _, _ = this.Target implementation.Block
+        let parameters, meaning = this.StatedMemberType implementation stated
+        let any = this.AnyArguments target id declared
+        let args = List.zip (List.map idOf parameters) any |> Map.ofList
+
+        for own, p in List.zip parameters any do
+            for required in this.RequiredOf own do
+                if not (this.Meets (substituteBound args required) p) then
+                    fail stated.Name.Pos $"`{typeName own}` requires `{boundName required}` here, but not in `{id.Name}`"
+
+        for required in this.RequiredOf(MemberOf(target, id, declared.Name.Text, any)) do
+            let t = substitute args meaning
+
+            if not (this.Meets required t) then
+                fail implementation.Block.Target.Pos $"`{declared.Name.Text}` must implement `{boundName required}`, but {typeName t} does not"
+
+    /// Two functions of an interface can differ only in member types. An implementation can make these the same, and then
+    /// nothing could tell which of the two functions it declares.
+    member private this.CheckOverloads(implementation: Implementation) =
+        let bound = this.BoundOf implementation
+        let i = interfacesById[bound.Interface.Id]
+        let target, _, _ = this.Target implementation.Block
+        let args = List.zip (i.Self :: i.Id.Args) (target :: bound.Interface.Args) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
+        let ownOf (f: FunctionInfo) = f.TypeParameters |> List.skip (f.TypeParameters.Length - f.OwnTypeParameters)
+
+        /// The first parts of two types that are written in different ways, if one of them is a member type.
+        let rec difference a b =
+            let inside a b = if List.length a = List.length b then List.tryPick id (List.map2 difference a b) else None
+
+            match a, b with
+            | a, b when a = b -> None
+            | (PointerTo(a, _), PointerTo(b, _)) | (SliceOf(a, _), SliceOf(b, _)) | (ArrayOf(a, _), ArrayOf(b, _)) | (Const a, Const b) -> difference a b
+            | (TupleOf a, TupleOf b) -> inside a b
+            | (NamedStruct a, NamedStruct b) | (NamedEnum a, NamedEnum b) when a.Id = b.Id -> inside a.Args b.Args
+            | (MemberOf _, _) | (_, MemberOf _) -> Some(a, b)
+            | _ -> None
+
+        for name, group in i.Functions |> List.groupBy _.Name.Text do
+            if group.Length > 1 then
+                let all = this.InterfaceFunctions i name
+
+                for f, g in List.allPairs all all do
+                    if f.Id < g.Id && f.OwnTypeParameters = g.OwnTypeParameters && f.IsMethod = g.IsMethod && f.Parameters.Length = g.Parameters.Length then
+                        let names = List.zip (ownOf g) (ownOf f) |> List.map (fun (p, t) -> idOf p, t) |> Map.ofList
+                        let first, second = List.map snd f.Parameters, g.Parameters |> List.map (snd >> substitute names)
+
+                        if List.map (substitute args) first = List.map (substitute args) second then
+                            let reason =
+                                match List.map2 difference first second |> List.tryPick id with
+                                | Some(a, b) -> $", because `{typeName a}` and `{typeName b}` are both {typeName (substitute args a)}"
+                                | None -> ""
+
+                            fail implementation.Block.Target.Pos $"two functions `{name}` of `{i.Name.Text}` have the same parameters here{reason}"
+
     /// Checks that the type arguments of a type implement what its declaration requires.
     member private this.CheckUse(typeUse: TypeUse) =
-        let meaning = List.zip (List.map idOf typeUse.Declared) typeUse.Args |> Map.ofList
+        let owner = defaultArg typeUse.Owner Map.empty
+        let meaning = List.fold2 (fun all p t -> Map.add (idOf p) t all) owner typeUse.Declared typeUse.Args
+
+        let unknown = Set.union typeUse.Unknown aliasParameters
 
         for p, t in List.zip typeUse.Declared typeUse.Args do
             // Whether an alias accepts a type is known only where the program uses the alias.
-            if typeUse.Name <> "Option" && typeUse.Name <> "Result" && types.ContainsKey typeUse.Name then
+            if typeUse.Owner.IsSome || typeUse.Name <> "Option" && typeUse.Name <> "Result" && types.ContainsKey typeUse.Name then
                 this.RefuseOwnedArgument typeUse.Pos typeUse.Name t
 
-            if aliasParameters.IsEmpty || not (this.Mentions aliasParameters t) then
+            if unknown.IsEmpty || not (this.Mentions unknown t) then
                 for bound in this.StatedFor p do
                     let bound = substituteBound meaning bound
+                    let isKnown = unknown.IsEmpty || not (typesIn bound |> List.exists (this.Mentions unknown))
 
-                    if not (this.Meets bound t) then
+                    if isKnown && not (this.Meets bound t) then
                         if boundName bound = "core_AtomicValue" then
                             fail typeUse.Pos $"an `Atomic` can hold an integer, a bool, a `bits` type, or a pointer, but not {typeName t}"
 
@@ -2825,7 +3117,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                   if (match numberType name with Some(IntegerType _) -> true | _ -> false) then offer (builtIn "wrap") (Parentheses true) ]
             | _ -> []
 
-        let memberTypes t = if (this.TypePath scope owner).IsSome then attempt (fun () -> this.OfferMemberTypes t) else []
+        let memberTypes t = if (this.OpenParameters t).IsEmpty then attempt (fun () -> this.OfferMemberTypes t) else []
 
         match this.TypeNamed scope owner, owner.Kind with
         | Some(NamedEnum id as t), _ -> this.OfferVariants id @ memberTypes t @ functions t
@@ -4714,7 +5006,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
     member private this.IsFunctionValue scope (e: Expr) =
         match e.Kind with
         | Closure _ -> true
-        | TypeArgs(inner, _) -> this.IsFunctionValue scope inner
+        | TypeArgs(inner, _) -> (this.TypeNamed scope e).IsNone && this.IsFunctionValue scope inner
         | Name name -> not (hasVariable scope name) && not (globals.ContainsKey name) && (this.FunctionsIn scope name).IsSome
         | Access({ Kind = Name owner }, _) when (numberType owner).IsSome -> false
         | Access(owner, name) when (this.VariantOwner scope owner name).IsSome -> false
@@ -4869,25 +5161,30 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         /// The type arguments with which a function has the expected parameters.
         let fit (c: Candidate) =
+            let c = this.Renewed c
             let info = c.Info
             let wanted = (info.TypeParameters |> List.filter (fun p -> not (c.Bound.ContainsKey(idOf p)))) @ c.Open
             let ids = wanted |> List.map idOf |> set
             let found = Dictionary()
             let parameters = info.Parameters |> List.map (snd >> substitute c.Bound)
             let own = info.TypeParameters |> List.skip (info.TypeParameters.Length - info.OwnTypeParameters)
-            if stated.Length = own.Length then List.iter2 (fun p t -> found[idOf p] <- t) own stated
+            if stated.Length = own.Length then List.iter2 (fun p t -> found[idOf (substitute c.Bound p)] <- t) own stated
 
             let isPossible =
                 (stated.IsEmpty || stated.Length = own.Length)
                 && (match expected with
                     | Some types when types.Length <> parameters.Length -> false
                     | Some types ->
-                        List.iter2 (fun p t -> Option.iter (learn ids found p) t) parameters types
+                        let known = List.zip parameters types |> List.choose (fun (p, t) -> t |> Option.map (fun t -> p, t))
+                        this.LearnFromAll ids found known
+                        this.LearnFromRequirements c.Bound ids found
+                        // What a requirement decided can decide a member type.
+                        this.LearnFromAll ids found (known |> List.map (fun (p, t) -> substitute (typesOf found) p, t))
                         true
                     | None -> true)
 
             this.LearnFromRequirements c.Bound ids found
-            let args = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
+            let args = typesOf found
             let isWhole = ids |> Set.forall args.ContainsKey
             let all = Map.fold (fun all id t -> Map.add id t all) (c.Bound |> Map.map (fun _ t -> substitute args t)) args
 
@@ -5276,6 +5573,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | [ arg ] -> arg
             | _ -> fail pos $"`{what}` takes 1 argument, but this call has {args.Length}"
 
+        let written = callee
+
         let callee, typeArgs =
             match callee.Kind with
             // `List<i32>.new()` has its type arguments before the dot, and `list.map<f32>(...)` after the name.
@@ -5302,8 +5601,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | Name name when (this.FunctionsIn scope name).IsSome ->
             let candidates = this.NamedCandidates scope callee.Pos name |> useCandidates callee.Pos
             this.CallOverloaded scope expected pos name candidates typeArgs args |> useCalled callee.Pos
-        | Name _ | SelfTypeValue | Access _ when (this.TypeNamed scope callee |> Option.bind layouts.Bits).IsSome ->
-            let target = (this.TypeNamed scope callee).Value
+        | Name _ | SelfTypeValue | Access _ when (this.TypeNamed scope written |> Option.bind layouts.Bits).IsSome ->
+            let target = (this.TypeNamed scope written).Value
             this.ConvertToBits scope pos target (one (typeName target))
         | Name "default" ->
             if not args.IsEmpty then fail pos $"`default` takes no arguments, but this call has {args.Length}"
@@ -5565,9 +5864,19 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         for p, t in known do
             found[idOf p] <- t
 
+        let solved () = typesOf found
+
+        /// Replaces the member types in a type whose owner is known by now.
+        let now pattern = if mentionsMemberType pattern then substitute (solved ()) pattern else pattern
+
+        /// The arguments that were checked, and other types that a pattern has to match. Those with a member type can decide
+        /// something later, when its owner is known.
+        let arguments = List<Type * TypedExpr>()
+        let others = List<Type * Type>()
+
         /// Learns from arguments with a known type. If a parameter is only a type parameter, its argument can convert, so
         /// the type parameter becomes the common type of all such arguments.
-        let learnFrom (pairs: (Type * TypedExpr) list) =
+        let learnOnce (pairs: (Type * TypedExpr) list) =
             let isWhole pattern = (match pattern with Parameter(id, _) -> ids.Contains id | _ -> false)
             let whole, parts = pairs |> List.partition (fst >> isWhole)
 
@@ -5586,16 +5895,34 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
             this.LearnFromRequirements outer ids found
 
+        /// Learns from the member types again, until nothing new follows.
+        let learnAgain () =
+            if arguments.Count + others.Count > 0 then
+                let mutable before = -1
+
+                while found.Count > before do
+                    before <- found.Count
+                    for pattern, t in others do learnArgument (now pattern) t
+                    learnOnce [ for pattern, value in arguments -> now pattern, value ]
+
+        let learnFrom (pairs: (Type * TypedExpr) list) =
+            arguments.AddRange(pairs |> List.filter (fst >> mentionsMemberType))
+            learnOnce (pairs |> List.map (fun (pattern, value) -> now pattern, value))
+            learnAgain ()
+
+        /// Learns from a type that is not the one of an argument.
+        let learnType learn pattern t =
+            if mentionsMemberType pattern then others.Add(pattern, t)
+            learn (now pattern) t
+
         /// Checks the arguments that can still decide a type parameter. The others wait, because they can depend on the type
         /// of their parameter.
         let infer pairs =
             let missing = ids |> Set.filter (found.ContainsKey >> not)
 
             pairs
-            |> List.filter (fst >> this.Mentions missing)
+            |> List.filter (fst >> now >> this.Mentions missing)
             |> List.map (fun (pattern, arg) -> pattern, this.InferArgument scope arg)
-
-        let solved () = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
 
         /// The function type that a parameter needs.
         let functionTypeOf pattern =
@@ -5613,7 +5940,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         /// Checks a closure, or selects a function, when the other arguments have decided what its parameters are.
         let learnFromFunction (pattern, arg: Expr) =
-            match functionTypeOf pattern with
+            match functionTypeOf (now pattern) with
             | None -> ()
             | Some(parameters, result) ->
                 let ifKnown t =
@@ -5644,8 +5971,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 this.Remember scope arg value
                 this.SignatureOf value.Type
                 |> Option.iter (fun (actual, actualResult) ->
-                    if actual.Length = parameters.Length then List.iter2 (learn ids found) parameters actual
-                    learnArgument result actualResult
+                    if actual.Length = parameters.Length then List.iter2 (learnType (learn ids found)) parameters actual
+                    learnType learnArgument result actualResult
                     if this.Mentions (Set.filter isOpen ids) result then waiting.Add(pattern, arg))
 
                 match pattern with
@@ -5653,14 +5980,16 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | _ -> ()
 
                 this.LearnFromRequirements outer ids found
+                learnAgain ()
 
-        let functions, others = pairs |> List.partition (fun (_, arg) -> this.IsFunctionValue scope arg)
-        let fixedTypes, flexible = others |> List.filter (snd >> this.NeedsContext scope >> not) |> List.partition (snd >> this.IsFlexible scope >> not)
+        let functions, values = pairs |> List.partition (fun (_, arg) -> this.IsFunctionValue scope arg)
+        let fixedTypes, flexible = values |> List.filter (snd >> this.NeedsContext scope >> not) |> List.partition (snd >> this.IsFlexible scope >> not)
         if not wanted.IsEmpty then learnFrom (infer fixedTypes)
 
         let learnFromContext pattern expected =
-            learn ids found pattern expected
+            learnType (learn ids found) pattern expected
             this.LearnFromRequirements outer ids found
+            learnAgain ()
 
         /// Whether the type parameters that are known so far meet their requirements, and accept the arguments that depend on
         /// their context.
@@ -5685,7 +6014,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | Optional value | Outcome(value, _) -> t :: carried value
             | _ -> [ t ]
 
-        match result, expected with
+        match Option.map now result, expected with
         | Some(Parameter(id, _) as pattern), Some expected when ids.Contains id && not (found.ContainsKey id) && not flexible.IsEmpty ->
             // The result can convert to the expected type, so the type parameter does not have to be that type.
             let before = Seq.toList found
@@ -5714,6 +6043,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             waiting.Clear()
             for id in never do found.TryAdd(id, NeverType) |> ignore
             this.LearnFromRequirements outer ids found
+            learnAgain ()
             for func in all do
                 match fst func with
                 | Parameter(id, _) when ids.Contains id -> found.Remove id |> ignore
@@ -5728,12 +6058,31 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 learnFromFunction func
             settle ()
 
-        let example = wanted |> List.map (fun p -> if found.ContainsKey(idOf p) then typeName found[idOf p] else "i32") |> String.concat ", "
         let args = solved ()
+
+        /// The type arguments that the program could write, if `p` is the given type.
+        let example p t =
+            wanted
+            |> List.map (fun other -> args.TryFind(idOf other) |> Option.defaultValue (if other = p then t else i32Type) |> typeName)
+            |> String.concat ", "
 
         for p in wanted do
             if not (args.ContainsKey(idOf p)) then
-                fail pos $"the type `{typeName p}` of `{what}` is not known here. Write the type arguments, as in `{what}<{example}>`"
+                let mistake = $"the type `{typeName p}` of `{what}` is not known here"
+                let patterns = Option.toList result @ List.map fst pairs
+                let types = [ for pattern, value in arguments -> pattern, value.Type ]
+
+                match this.HintForOwner pos p found patterns types with
+                | Some(inner, owner) ->
+                    let isOnly = wanted |> List.forall (fun other -> other = p || args.ContainsKey(idOf other))
+
+                    let example =
+                        match owner with
+                        | Some t when isOnly -> $", as in `{what}<{example p t}>`"
+                        | _ -> ""
+
+                    fail pos $"{mistake}, because `{typeName inner}` does not decide it. Write the type arguments{example}"
+                | None -> fail pos $"{mistake}. Write the type arguments, as in `{what}<{example p i32Type}>`"
 
         for p in wanted do
             for bound in this.StatedFor p do
@@ -5751,8 +6100,68 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         args
 
+    /// Gives a function new type parameters if the code that uses it has the same ones, because it calls itself. The type
+    /// arguments can contain them, and mean something else.
+    member private this.Renewed(c: Candidate) : Candidate =
+        let own = c.Info.TypeParameters |> List.filter (fun p -> not (c.Bound.ContainsKey(idOf p)))
+        let isAround p = List.contains p enclosing || typeNames |> Map.exists (fun _ t -> t = p)
+
+        if not (List.exists isAround own) then
+            c
+        else
+            let renewed = ref Map.empty<int, Type>
+            for p in own do
+                renewed.Value <- renewed.Value.Add(idOf p, this.CopyOf p (fun () -> renewed.Value))
+
+            { c with
+                Bound = Map.fold (fun all id t -> Map.add id t all) c.Bound renewed.Value
+                Open = (own |> List.map (fun p -> renewed.Value[idOf p])) @ c.Open }
+
+    /// Explains why nothing decides a type parameter that appears only in a member type, as in `S.Of<i32>`. The example is the
+    /// only type that the code could write for it.
+    member private this.HintForOwner pos p (found: Dictionary<int, Type>) (patterns: Type list) (arguments: (Type * Type) list) : (Type * Type option) option =
+        /// The type that an argument has in the place of the member type.
+        let actual inner =
+            let place = Parameter(newId (), "")
+
+            /// Puts the place where the member type was.
+            let marked pattern =
+                Typed.substitute (fun t id name own -> (let t = MemberOf(t, id, name, own) in if t = inner then place else t)) (Map.ofList [ idOf p, p ]) pattern
+
+            arguments
+            |> List.tryPick (fun (pattern, actual) ->
+                let result = Dictionary()
+                learn (set [ idOf place ]) result (marked pattern) actual
+                match result.TryGetValue(idOf place) with | true, t -> Some t | _ -> None)
+
+        let example inner =
+            match inner, actual inner with
+            | MemberOf(owner, id, name, own), Some wanted when owner = p ->
+                let known = typesOf found
+                let id = { id with Args = List.map (substitute known) id.Args }
+                let own = own |> List.map (substitute known)
+
+                let declared =
+                    [ for t in types.Values do
+                          match t with
+                          | StructDeclaration(id, _, _) when id.Args.IsEmpty -> id.Name, NamedStruct id
+                          | EnumDeclaration(id, _, _) when id.Args.IsEmpty -> id.Name, NamedEnum id
+                          | _ -> () ]
+                    |> List.filter (fun (name, t) -> program.Scopes.Knows (moduleAt pos) name && not (isOwned t))
+                    |> List.map snd
+
+                let builtIn = BoolType :: CharType :: StringType :: FloatingType F32 :: FloatingType F64 :: List.map (snd >> IntegerType) intTypes
+
+                match declared @ builtIn |> List.filter (fun t -> not (this.Find id t).IsEmpty && this.MemberType t id name own = wanted) with
+                | [ one ] -> Some one
+                | _ -> None
+            | _ -> None
+
+        this.HiddenIn patterns (idOf p) |> Option.map (fun inner -> inner, example inner)
+
     /// Selects one of several functions with the same name.
     member private this.CallOverloaded scope expected pos name (candidates: Candidate list) (typeArgs: Type list) (args: Expr list) =
+        let candidates = candidates |> List.map this.Renewed
         if symbols.HasCursor then this.CursorArgument scope candidates args
 
         /// The parameters that the written arguments belong to.
@@ -5794,7 +6203,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 if not typeArgs.IsEmpty && typeArgs.Length <> own.Length then
                     fail pos $"""`{name}` needs {quantity own.Length "type argument"}, but this call has {typeArgs.Length}"""
 
-                let stated = if typeArgs.IsEmpty then [] else List.zip own typeArgs
+                let stated = if typeArgs.IsEmpty then [] else List.zip (own |> List.map (substitute c.Bound)) typeArgs
                 // The return type can depend on the body, which is checked only if it helps.
                 let result = if expected.IsSome then info.Result |> Option.map (substitute c.Bound) else None
                 let found = this.Solve scope pos c.Bound wanted stated (List.zip form.Wanted args) result expected name
@@ -5913,8 +6322,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 let c = b.Candidate
                 let ids = c.Info.TypeParameters @ c.Open |> List.map idOf |> List.filter (fun id -> not (c.Bound.ContainsKey id))
                 let found = Dictionary()
-                List.iter2 (learn (set ids) found) (types b) (types a)
-                let args = found |> Seq.map (fun entry -> entry.Key, entry.Value) |> Map.ofSeq
+                this.LearnFromAll (set ids) found (List.zip (types b) (types a))
+                let args = typesOf found
 
                 let fits t u =
                     match t, substitute args u with
@@ -6684,8 +7093,17 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         Some target, parameters, names, Map.empty
                     | InImplementation implementation ->
                         let target, parameters, names = this.Target implementation.Block
-                        let members = this.MemberTypes implementation
-                        Some target, parameters, Map.fold (fun names name t -> Map.add $"Self.{name}" t names) names members, Map.empty
+                        let id = (this.BoundOf implementation).Interface
+
+                        /// How `StatedForSelf` finds a member type.
+                        let add names (stated: MemberStatement) =
+                            let name = stated.Name.Text
+
+                            match this.StatedMemberType implementation stated with
+                            | [], t -> Map.add $"Self.{name}" t names
+                            | own, _ -> Map.add $"Self.{name}<>" (MemberOf(target, id, name, own)) names
+
+                        Some target, parameters, this.StatedMemberTypes implementation |> List.fold add names, Map.empty
                     | InInterface i -> Some i.Self, i.Self :: i.Id.Args, i.TypeNames, Map.empty
                     | InFunction local -> local.Self, local.TypeParameters, local.TypeNames, local.Visible
 
@@ -7121,7 +7539,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     if isPrivate then hiddenFunctions.Add f.Name |> ignore
                     if not (methods.ContainsKey f.Name.Text) then methods[f.Name.Text] <- ResizeArray()
                     methods[f.Name.Text].Add((block, f))
-                | TypeMember(name, _, _) -> fail name.Pos "a member type is only allowed in the implementation of an interface"
+                | TypeMember(name, _, _, _) -> fail name.Pos "a member type is only allowed in the implementation of an interface"
         // These are declared after every name is known.
         | Implement(_, Some _, _, body) ->
             match body with
@@ -7130,11 +7548,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     match m with
                     | FunctionMember(_, true, f) -> fail f.Name.Pos "a function of an interface cannot be `private`, because the interface declares who can call it"
                     | FunctionMember(annotations, _, f) -> this.FunctionAnnotations f annotations
-                    | TypeMember(name, _, _) ->
+                    | TypeMember(name, _, _, _) ->
                         statedMembers.Add((item.Pos, name))
                         symbols.Use name.Pos (symbol MemberTypeSymbol name)
 
-                members |> List.choose (function TypeMember(name, _, _) -> Some name | _ -> None) |> this.RequireDistinctMemberTypes
+                members |> List.choose (function TypeMember(name, _, _, _) -> Some name | _ -> None) |> this.RequireDistinctMemberTypes
             | _ -> ()
         | Import _ | Module _ -> failwith "`Modules` replaces these"
         | TypeAlias(name, typeParams, t) ->
@@ -7158,10 +7576,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                   Members =
                     members
                     |> List.choose (function
-                        | TypeMember(name, required, t) ->
+                        | TypeMember(name, typeParams, required, t) ->
                             if t.IsSome then fail name.Pos "an interface only names a member type. Each implementation states which type it is"
                             symbols.Use name.Pos (symbol MemberTypeSymbol name)
-                            Some(name, required)
+                            let own, names = withTypeNames names (Some self) (fun () -> this.DeclareTypeParams names typeParams)
+                            Some({ Name = name; TypeParameters = own; TypeNames = names; Requires = required }: MemberDeclaration)
                         | _ -> None)
                   Functions = members |> List.choose (function FunctionMember(_, _, f) -> Some f | _ -> None) }
 
@@ -7171,13 +7590,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | FunctionMember(annotations, _, f) -> this.FunctionAnnotations f annotations
                 | _ -> ()
 
-            this.RequireDistinctMemberTypes (List.map fst i.Members)
+            this.RequireDistinctMemberTypes (i.Members |> List.map _.Name)
 
             interfaces.Add(name.Text, i)
             interfacesById.Add(id.Id, i)
             implementations.Add(id.Id, ResizeArray())
 
-            for name in (i.Members |> List.map (fun (name, _) -> name.Text)) @ (i.Functions |> List.map _.Name.Text) |> List.distinct do
+            for name in (i.Members |> List.map _.Name.Text) @ (i.Functions |> List.map _.Name.Text) |> List.distinct do
                 if not (interfacesWith.ContainsKey name) then interfacesWith[name] <- ResizeArray()
                 interfacesWith[name].Add i
         | Implement(_, None, _, _) -> unsupported item.Pos "this `implement` block"
@@ -7206,7 +7625,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                         fail f.Name.Pos "a function in an `extern` block has no body. Write `extern \"C\" fn` before a function that C can call"
                     this.DeclareCFunction f
                     blockOf[f.Name] <- block
-                | TypeMember(name, _, _) -> fail name.Pos "an `extern` block contains only functions"
+                | TypeMember(name, _, _, _) -> fail name.Pos "an `extern` block contains only functions"
         | ElidedItem -> fail item.Pos "`...` is only allowed in documentation"
 
     /// Finds the contents of a type that is needed before its turn.
@@ -7442,7 +7861,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         match findEndless layouts (Some id.Id) t with
         | Some(ContainsItself _) -> fail pos $"`{name}` contains itself, so it would have no fixed size. Store a pointer to it instead"
         // The place that uses the types reports this.
-        | Some HasTooManyTypes | None -> ()
+        | Some(HasTooManyTypes | HasNoMeaning _) | None -> ()
 
     /// Default values are checked even if nothing uses them.
     member private this.CheckDefaults declared =
@@ -7537,10 +7956,10 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 | Members members ->
                     for m in members do
                         match m with
-                        | TypeMember(name, _, _) ->
+                        | TypeMember(name, _, _, _) ->
                             i.Members
-                            |> List.tryFind (fun (other, _) -> other.Text = name.Text)
-                            |> Option.iter (fun (other, _) -> symbols.Families.Add((name.Pos, other.Pos)))
+                            |> List.tryFind (fun m -> m.Name.Text = name.Text)
+                            |> Option.iter (fun m -> symbols.Families.Add((name.Pos, m.Name.Pos)))
                         | _ -> ()
 
                     for entry in this.FunctionsOf implementation do
@@ -7657,7 +8076,16 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       Functions = None }
 
                 match written.Kind with
-                | PathType([ name ], _) when interfaces.ContainsKey name.Text -> implementations[interfaces[name.Text].Id.Id].Add implementation
+                | PathType [ { Part = name } ] when interfaces.ContainsKey name.Text ->
+                    let i = interfaces[name.Text]
+                    implementations[i.Id.Id].Add implementation
+
+                    for stated in this.StatedMemberTypes implementation do
+                        match i.Members |> List.tryFind (fun m -> m.Name.Text = stated.Name.Text) with
+                        | Some declared when declared.TypeParameters.Length <> stated.TypeParams.Length ->
+                            let count = quantity declared.TypeParameters.Length "type parameter"
+                            fail stated.Name.Pos $"`{stated.Name.Text}` has {count} in `{i.Name.Text}`, but {stated.TypeParams.Length} here"
+                        | _ -> ()
                 // This reports what is wrong.
                 | FunctionType _ -> fail written.Pos "only functions and closures implement a function type"
                 | _ -> this.ResolveBound written |> ignore
@@ -7713,7 +8141,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 forEachWithoutCircle [ i ] this.CheckCircle
 
             for i in interfaces.Values do
-                forEach i.Members (fun (name, _) -> this.RequiredOf(MemberOf(i.Self, i.Id, name.Text)) |> ignore)
+                forEach i.Members (fun m ->
+                    this.RequiredOf(MemberOf(i.Self, i.Id, m.Name.Text, m.TypeParameters)) |> ignore
+
+                    let isItself t = (match t with MemberOf(t, id, name, _) -> t = i.Self && id.Id = i.Id.Id && name = m.Name.Text | _ -> false)
+
+                    for p in m.TypeParameters do
+                        if this.StatedFor p |> List.collect typesIn |> List.exists (containsType isItself) then
+                            fail m.Name.Pos $"what `{typeName p}` requires cannot mention `{m.Name.Text}`, because `{typeName p}` belongs to it")
+
                 forEach [ i ] (fun i -> i.Functions |> List.collect (this.Signatures(InInterface i)) |> this.RequireDistinct)
 
             forEach all (fun implementation -> this.BoundOf implementation |> ignore)

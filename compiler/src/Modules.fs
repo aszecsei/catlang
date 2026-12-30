@@ -58,7 +58,9 @@ type Scopes =
       /// A module and the ones around it in the same file, from the inside out.
       Around: string -> string list
       /// Whether code in the first module can use what is private in the second one.
-      CanUsePrivate: string -> string -> bool }
+      CanUsePrivate: string -> string -> bool
+      /// Whether a module can use a declaration by its name alone.
+      Knows: string -> string -> bool }
 
 type Program =
     { Items: Item list
@@ -974,15 +976,24 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                 names
         | _ -> names
 
-    member private this.TypeArg env (arg: TypeArg) = { arg with Type = this.Type env arg.Type }
+    member private this.PathPart env (part: PathPart) = { part with Args = List.map (this.TypeArg env) part.Args }
+
+    member private this.TypeArg env (arg: TypeArg) : TypeArg =
+        { Member = Option.map (this.PathPart env) arg.Member; Type = this.Type env arg.Type }
 
     member private this.Type (env: Env) (t: TypeExpr) : TypeExpr =
         let inside = this.Type env
 
         let kind =
             match t.Kind with
-            | PathType(names, args) -> PathType(this.Path env env.TypeParams.Contains names, List.map (this.TypeArg env) args)
-            | SelfType _ -> t.Kind
+            | PathType parts ->
+                let names = parts |> List.map _.Part |> this.Path env env.TypeParams.Contains
+                let modules, rest = parts |> List.splitAt (parts.Length - names.Length)
+
+                match modules |> List.tryFind (fun part -> not part.Args.IsEmpty) with
+                | Some part -> fail part.Part.Pos $"`{part.Part.Text}` is a module, so it has no type arguments"
+                | None -> PathType(List.map2 (fun name part -> this.PathPart env { part with Part = name }) names rest)
+            | SelfType parts -> SelfType(List.map (this.PathPart env) parts)
             | PointerType t -> PointerType(inside t)
             | ConstType t -> ConstType(inside t)
             | DynType t -> DynType(inside t)
@@ -1254,8 +1265,9 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         members
         |> List.map (function
             | FunctionMember(annotations, isPrivate, f) -> FunctionMember(annotations, isPrivate, this.Function env f)
-            | TypeMember(name, required, t) ->
-                TypeMember(name, List.map (this.Type env) required, Option.map (this.Type env) t))
+            | TypeMember(name, typeParams, required, t) ->
+                let env, typeParams = this.TypeParams env typeParams
+                TypeMember(name, typeParams, List.map (this.Type env) required, Option.map (this.Type env) t))
 
     member private this.FieldList env (fields: Field list) =
         fields
@@ -1431,7 +1443,12 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                 match modules.TryGetValue path with
                 | true, Some m -> List.unfold (Option.map (fun (m: Module) -> m.Path, m.Parent)) (Some m)
                 | _ -> []
-          CanUsePrivate = this.CanUsePrivate }
+          CanUsePrivate = this.CanUsePrivate
+          Knows =
+            fun path unique ->
+                match modules.TryGetValue path with
+                | true, Some m -> this.VisibleNames m |> List.exists (fun (_, found) -> match found with Declared other -> other = unique | InModule _ -> false)
+                | _ -> false }
 
 /// What `loadAll` loads. A program that starts with a file consists of that file and of the modules that it imports.
 type Target =

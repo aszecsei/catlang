@@ -1,0 +1,21 @@
+interface Storage {
+    type Of<T>
+    type Elem
+
+    // A function with a body can use the family too.
+    fn wrap<T>(self: *const Self, x: Self.Of<T>) -> ?Self.Of<T> { .Some(x) }
+}
+
+struct Pairs<A> { x: ?A }
+implement<A> Storage for Pairs<A> {
+    type Of<T> = (A, T)
+    type Elem = A
+}
+
+module inner {
+    struct Deep {}
+    implement Storage for Deep {
+        type Of<T> = []const T
+        type Elem = u8
+    }
+}

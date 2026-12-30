@@ -1,0 +1,67 @@
+// The type parameters of a block and of a member type are replaced in one step, because the arguments can contain the ones
+// of the block.
+import std.{print}
+
+interface Storage {
+    type Of<T>
+    fn pair<T>(self: *const Self, x: T) -> Self.Of<T>
+}
+
+struct Tagged<T> { tag: T }
+implement<T> Storage for Tagged<T> {
+    type Of<U> = (T, U)
+    fn pair<U>(self: *const Self, x: U) -> Self.Of<U> { (self.tag, x) }
+}
+implement<T> Tagged<T> {
+    fn other(self: *const Self) -> Tagged<i32>.Of<T> {
+        let pair: Tagged<i32>.Of<T> = (7, self.tag)
+        let written: (i32, T) = pair
+        written
+    }
+}
+
+interface Family { type Of<X, Y> }
+struct Both<A, B> { a: A, b: B }
+implement<A, B> Family for Both<A, B> { type Of<X, Y> = (A, B, X, Y) }
+implement<A, B> Both<A, B> {
+    fn swapped(self: *const Self) -> Both<B, A>.Of<B, A> {
+        let all: (B, A, B, A) = (self.b, self.a, self.b, self.a)
+        all
+    }
+}
+
+// A function that calls itself has the same type parameters as the code around the call.
+fn depth<S: Storage, T>(storage: S, x: *const S.Of<T>, value: T, n: i32) -> i32 {
+    if n == 0 { return size_of<T>() as! i32 }
+    let next = Tagged<T> { tag: value }
+    let pair = next.pair(true)
+    depth(next, &pair, true, 0) + n
+}
+
+struct Box<T> { x: T }
+implement<T> Box<T> {
+    fn with<U>(self: *const Self, u: U, n: i32) -> (T, U) {
+        if n > 0 {
+            let inner = Box<U> { x: u }
+            let (same, number): (U, i64) = inner.with(i64(5), n - 1)
+            print(number)
+            return (self.x, same)
+        }
+        (self.x, u)
+    }
+}
+
+fn main() {
+    let (number, text) = Tagged { tag: "a" }.other()
+    print(f"{number} {text}")                       //> 7 a
+    let (b, a, _, _) = Both { a: 1, b: "b" }.swapped()
+    print(f"{b} {a}")                               //> b 1
+
+    let tagged = Tagged { tag: 1 }
+    let pair = tagged.pair("x")
+    print(depth(tagged, &pair, "y", 1))             //> 2
+
+    print(Box { x: 1 }.with("u", 1).1)
+    //> 5
+    //> u
+}

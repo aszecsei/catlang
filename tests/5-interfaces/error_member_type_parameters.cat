@@ -1,0 +1,17 @@
+import std.{List, HashMap}
+
+interface Bag<T> { fn size(self: *const Self) -> usize }
+implement<T> Bag<T> for List<T> { fn size(self: *const Self) -> usize { self.len() } }
+interface Storage { type Of<T>: Bag<T> }
+interface Tables { type Table<K: Hash + Equal, V> }
+interface Plain { type Out }
+interface Twins {
+    type Of<T>
+    type Of<A, B>            // error: there are two member types `Of`
+}
+
+// --- Declarations ---
+interface Repeated<T> { type Of<T> }                        // error: there are two type parameters `T`
+interface Doubled { type Of<T, T> }                         // error: there are two type parameters `T`
+
+fn main() {}

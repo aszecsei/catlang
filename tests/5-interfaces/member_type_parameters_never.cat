@@ -1,0 +1,21 @@
+import std.{print}
+
+interface Make { fn make() -> Self }
+implement<T> Make for ?T { fn make() -> ?T { .None } }
+interface Storage { type Of<T>: Make }
+struct Options {}
+implement Storage for Options { type Of<T> = ?T }
+
+struct World<S: Storage> { health: S.Of<i32> }
+fn made<S: Storage>() -> S.Of<i32> { S.Of<i32>.make() }   // stops: `Never` has no function `make`
+
+fn size_of_option<T>(x: T) -> usize { size_of<T>() }
+
+fn main() {
+    let missing: ?World<Never> = .None
+    print(size_of_option(missing) > 0) //> true
+    let none: Options.Of<Never> = .None
+    print(made<Options>() == .None)    //> true
+    let never: ?Never.Of<string> = .None
+    _ = made<Never>()
+}

@@ -1,0 +1,115 @@
+// A requirement can state a member type for certain arguments, and give it a name.
+import std.{List, print}
+
+interface Storage { type Of<T> }
+struct Lists {}
+implement Storage for Lists { type Of<T> = [2]T }
+struct Floats {}
+implement Storage for Floats { type Of<T> = fn_less<T> }
+struct fn_less<T> { x: ?T }
+
+struct World<S: Storage> { names: S.Of<string>, health: S.Of<i32> }
+implement<S: Storage<Of<string> = N, Of<i32> = H>, N: Equal, H: Equal> Equal for World<S> {
+    fn equal(self: *const Self, other: *const Self) -> bool {
+        self.names == other.names && self.health == other.health
+    }
+}
+
+struct Pair<S: Storage, T> { value: S.Of<T> }
+implement<S: Storage<Of<T> = B>, T, B: Equal> Equal for Pair<S, T> {
+    fn equal(self: *const Self, other: *const Self) -> bool { self.value == other.value }
+}
+
+// Inside, both names mean the same type.
+fn sum<S: Storage<Of<i32> = [2]i32>>(all: S.Of<i32>) -> i32 { all[0] + all[1] }
+fn first<S: Storage<Of<T> = H>, T, H>(storage: S, x: S.Of<T>, same: T) -> H { x }
+
+interface Convert<T> { fn convert(self: *const Self) -> T }
+implement<S: Storage<Of<i32> = [2]i32>> Convert<S.Of<i32>> for S {
+    fn convert(self: *const Self) -> S.Of<i32> { [3, 4] }
+}
+
+// A member type can state another one.
+interface Walkable {
+    type Iter<T>: Iterator<Item = T>
+    type Of<T>: Iterable<Iter = Self.Iter<T>>
+}
+struct Once<T> { value: ?T }
+implement<T> Iterator for Once<T> {
+    type Item = T
+    fn next(self: *Self) -> ?T {
+        let value = self.value
+        self.value = .None
+        value
+    }
+}
+struct One<T> { value: T }
+implement<T> Iterable for One<T> {
+    type Iter = Once<T>
+    fn iter(self: *const Self) -> Once<T> { Once { value: .Some(self.value) } }
+}
+struct Ones {}
+implement Walkable for Ones {
+    type Iter<T> = Once<T>
+    type Of<T> = One<T>
+}
+fn last<W: Walkable, T>(items: *const W.Of<T>, start: T) -> T {
+    var found = start
+    for x in *items { found = x }
+    found
+}
+
+// `via` uses the member type of the field, and a more specific implementation has the same one.
+struct Outer { embed inner: Lists }
+implement Storage for Outer via inner
+struct Many<T> { x: ?T }
+implement<T> Storage for Many<T> { type Of<U> = (T, U) }
+implement Storage for Many<i32> { type Of<V> = (i32, V) }
+
+// A join has the member type if all of its types have the same one.
+interface Shown {
+    type Of<T>
+    fn show(self: *const Self) -> i32
+}
+struct A {}
+struct B {}
+implement Shown for A {
+    type Of<T> = ?T
+    fn show(self: *const Self) -> i32 { 1 }
+}
+implement Shown for B {
+    type Of<U> = ?U
+    fn show(self: *const Self) -> i32 { 2 }
+}
+fn shown<S: Shown>(s: S, x: S.Of<i32>) -> i32 { s.show() }
+
+// Both arms are allowed, and the first one is used if the types are the same.
+fn arm<S: Storage>(x: S.Of<i32> | S.Of<u32>) -> i32 {
+    match x {
+        case a: S.Of<i32> => 1
+        case b: S.Of<u32> => 2
+    }
+}
+struct Nothing {}
+struct Nothings {}
+implement Storage for Nothings { type Of<T> = Nothing }
+
+fn main() {
+    let world = World<Lists> { names: ["a", "b"], health: [1, 2] }
+    print(world == World<Lists> { names: ["a", "b"], health: [1, 3] })   //> false
+    print(world == world)                                                //> true
+    print(Pair<Lists, i32> { value: [1, 2] } == Pair { value: [1, 2] })  //> true
+    print(sum<Lists>([4, 5]))                                            //> 9
+    print(first(Lists {}, [6, 7], 1)[1])                                 //> 7
+    print(Convert.convert(&Lists {})[0])                                 //> 3
+    print(last<Ones, i32>(&One { value: 8 }, 0))                         //> 8
+    let outer: Outer.Of<i32> = [1, 2]
+    print(outer.len())                                                   //> 2
+    let many: Many<i32>.Of<bool> = (3, true)
+    print(many.0)                                                        //> 3
+    let join: A | B = B {}
+    print(shown(join, .Some(1)))                                         //> 2
+    print(arm<Nothings>(Nothing {}))                                     //> 1
+    let y: Lists.Of<u32> = [1, 2]
+    print(arm<Lists>(y))                                                 //> 2
+}

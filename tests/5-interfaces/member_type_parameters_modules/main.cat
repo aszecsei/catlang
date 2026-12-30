@@ -1,0 +1,53 @@
+import storage
+import storage.{Storage}
+import std.{print}
+
+interface Bag {
+    type Item
+    fn empty() -> Self
+    fn item(self: *const Self) -> ?Self.Item
+}
+struct Nothing<T> { x: ?T }
+implement<T> Bag for Nothing<T> {
+    type Item = T
+    fn empty() -> Nothing<T> { Nothing { x: .None } }
+    fn item(self: *const Self) -> ?T { self.x }
+}
+interface Bags { type Of<T>: Bag }
+struct Nothings {}
+implement Bags for Nothings { type Of<T> = Nothing<T> }
+
+// A member type of a member type, and a function of one as a value.
+fn item<B: Bags>() -> ?B.Of<i32>.Item { B.Of<i32>.empty().item() }
+fn build<T, F: fn() -> T>(make: F) -> T { make() }
+fn through_value<B: Bags>() -> B.Of<bool> { build(B.Of<bool>.empty) }
+
+// The interface has a function that a `dyn` value does not have, so the value does not need the member type.
+interface Copies {
+    type Of<T>
+    fn copy(self: *const Self) -> Self
+}
+interface Named: Copies { fn name(self: *const Self) -> i32 }
+struct One {}
+implement Copies for One {
+    type Of<T> = T
+    fn copy(self: *const Self) -> Self { One {} }
+}
+implement Named for One { fn name(self: *const Self) -> i32 { 1 } }
+
+fn main() {
+    let pair: storage.Pairs<i32>.Of<bool> = (4, true)
+    print(pair.0)                                             //> 4
+    let elem: storage.Pairs<i32>.Elem = 5
+    print(elem)                                               //> 5
+    let deep: storage.inner.Deep.Of<i32> = [1, 2, 3]
+    print(deep.len())                                         //> 3
+    let pairs = storage.Pairs<i32> { x: .None }
+    print(pairs.wrap(pair)!.0)                                //> 4
+    print(item<Nothings>() == .None)                          //> true
+    print(through_value<Nothings>().x == .None)               //> true
+    print(Nothings.Of<u8>.empty().x == .None)                 //> true
+    let one = One {}
+    let named: dyn const Named = &one
+    print(named.name())                                       //> 1
+}

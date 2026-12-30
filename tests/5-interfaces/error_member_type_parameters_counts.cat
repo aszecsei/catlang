@@ -1,0 +1,7 @@
+interface Family { type Of<T> }
+interface Plain { type Out }
+struct A {}
+implement Family for A { type Of = i32 }          // error: `Of` has 1 type parameter in `Family`, but 0 here
+implement Plain for A { type Out<T> = T }         // error: `Out` has 0 type parameters in `Plain`, but 1 here
+
+fn main() {}

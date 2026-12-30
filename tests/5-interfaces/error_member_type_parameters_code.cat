@@ -1,0 +1,35 @@
+interface Family { type Of<T> }
+struct Lists {}
+implement Family for Lists { type Of<T> = []const T }
+struct Same {}
+implement Family for Same { type Of<T> = T }
+struct Other {}
+implement Family for Other { type Of<T> = T }
+struct Empty {}
+struct Empties {}
+implement Family for Empties { type Of<T> = Empty }
+
+// Whether they are the same depends on the implementation.
+fn different<S: Family>(x: S.Of<i32>) -> S.Of<bool> { x }          // error: expected S.Of<bool>, but this is S.Of<i32>
+fn value<S: Family>() { let a = S.Of<i32> }                        // error: this is a type, not a value
+fn without<S: Family>() { let a = S.Of }                           // error: `Of` needs 1 type argument, but this has 0
+fn unknown<S: Family>() { S.Of<i32>.empty() }                      // error: S.Of<i32> has no function `empty`
+
+fn size<S: Family>(items: *const S.Of<i32>) -> usize { 0 }
+fn sizes<S: Family, T>(items: *const S.Of<T>) -> usize { 0 }
+fn pair<A, S: Family>(a: A, items: S.Of<A>) -> usize { 0 }
+
+fn over<S: Family>(s: S, x: S.Of<i32>) {}
+fn over<S: Family>(s: S, x: S.Of<string>) {}
+
+fn main() {
+    let items: []const i32 = [1]
+    let n: i32 = 1
+    _ = size(&items)      // error: the type `S` of `size` is not known here, because `S.Of<i32>` does not decide it. Write the type arguments, as in `size<Lists>`
+    _ = size(&n)          // error: because `S.Of<i32>` does not decide it. Write the type arguments
+    _ = sizes(&items)     // error: the type `S` of `sizes` is not known here, because `S.Of<T>` does not decide it. Write the type arguments
+    _ = pair(true, [true])       // error: because `S.Of<A>` does not decide it
+    _ = pair(1, items)    // error: Write the type arguments, as in `pair<i32, Lists>`
+    over(Lists {}, items)
+    over(Empties {}, Empty {})   // error: several functions `over`
+}

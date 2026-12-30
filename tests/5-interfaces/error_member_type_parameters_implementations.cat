@@ -1,0 +1,65 @@
+import std.{List, HashMap}
+
+interface Bag<T> { fn size(self: *const Self) -> usize }
+implement<T> Bag<T> for List<T> { fn size(self: *const Self) -> usize { self.len() } }
+interface Storage { type Of<T>: Bag<T> }
+interface Tables { type Table<K: Hash + Equal, V> }
+interface Family { type Of<T> }
+struct Tagged<T> { x: T }
+owned struct Sound { id: i32 }
+struct Empty {}
+
+struct A {}
+implement<T> Family for Tagged<T> { type Of<T> = T }                     // error: there are two type parameters `T`
+struct B {}
+implement Tables for B { type Table<K, V> = HashMap<K, V> }              // error: `HashMap` needs a type that implements `Hash`, but K does not
+struct C {}
+implement Tables for C { type Table<K: Hash + Equal + Default, V> = K }  // error: `K` requires `Default` here, but not in `Tables`
+struct D {}
+implement Storage for D { type Of<T> = List<i32> }                       // error: `Of` must implement `Bag<T>`, but List<i32> does not
+struct E {}
+implement Family for E { type Of<T> = Sound }                            // error: `Of` needs a type that can be copied, but Sound is owned
+struct F {}
+implement Family for F { type Of<T>: Hash = T }                          // error: an implementation states the type, as in `type Of<T> = i32`
+implement Family for A {}                                                // error: does not state the type `Of`
+
+// A more specific implementation has the same member type for all arguments.
+interface Marked { type Of<T> }
+implement<T> Marked for Tagged<T> { type Of<U> = ?U }
+implement Marked for Tagged<i32> { type Of<U> = ?i32 }                   // error: must have the same member types as the general one
+
+// Two functions can become the same.
+interface Overloads {
+    type Of<T>
+    fn f(self: *const Self, x: Self.Of<i32>)
+    fn f(self: *const Self, x: Self.Of<string>)
+}
+implement Overloads for A {
+    type Of<T> = ?T
+    fn f(self: *const Self, x: ?i32) {}
+    fn f(self: *const Self, x: Self.Of<string>) {}
+}
+implement Overloads for B {   // error: two functions `f` of `Overloads` have the same parameters here, because `Self.Of<i32>` and `Self.Of<string>` are both Empty
+    type Of<T> = Empty
+    fn f(self: *const Self, x: Empty) {}
+}
+
+// `Self` is another type for the field.
+interface Nested {
+    type Of<T>
+    fn itself(self: *const Self) -> Self.Of<Self>
+}
+struct Inner {}
+implement Nested for Inner {
+    type Of<T> = ?T
+    fn itself(self: *const Self) -> ?Inner { .None }
+}
+struct Outer { embed inner: Inner }
+implement Nested for Outer via inner                                     // error: `itself` cannot be passed on to `inner`
+
+// A member type does not tell what it belongs to, and neither do its arguments.
+interface Convert<T> {}
+implement<S: Family, T> Convert<i32> for S.Of<T> {}                      // error: `S` appears only in the member type `S.Of<T>`
+implement<S: Family, T> Convert<S.Of<T>> for S {}                        // error: `T` appears only in the member type `S.Of<T>`
+
+fn main() {}

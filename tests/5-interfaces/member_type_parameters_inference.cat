@@ -1,0 +1,56 @@
+import std.{List, print}
+
+interface Storage { type Of<T> }
+struct Lists {}
+implement Storage for Lists { type Of<T> = []const T }
+struct Same {}
+implement Storage for Same { type Of<T> = T }
+
+// The order of the parameters does not matter.
+fn total<S: Storage, T>(storage: S, items: *const S.Of<T>, value: T) -> T { value }
+fn later<T, S: Storage>(items: *const S.Of<T>, storage: S) -> ?T { .None }
+
+// Each type parameter can decide the next one.
+interface Next { type To<T> }
+struct First {}
+implement Next for First { type To<T> = (T, T) }
+struct Second {}
+implement Next for Second { type To<T> = ?T }
+fn chain<A: Next, B: Next, C>(c: B.To<C>, b: A.To<B>, a: A) -> ?C { .None }
+
+// A literal still comes last, and takes the type that the others decide.
+fn literal<S: Storage, T>(storage: S, literal: S.Of<T>, value: T) -> T { literal_or(value) }
+fn literal_or<T>(x: T) -> T { x }
+
+// A requirement and a closure can decide it too.
+fn each<S: Storage, T, F: fn(S.Of<T>) -> bool>(storage: S, items: S.Of<T>, f: F) -> bool { f(items) }
+fn made<S: Storage, T, F: fn() -> S.Of<T>>(storage: S, f: F) -> ?T { .None }
+fn result<S: Storage, T>(storage: S) -> ?*const S.Of<T> { .None }
+
+// The arguments of the same member type are known to be the same.
+fn inner<S: Storage, T>(storage: S, items: *const S.Of<T>) -> usize { size_of<T>() }
+fn outer<S: Storage, U>(storage: S, items: *const S.Of<U>) -> usize { inner(storage, items) }
+
+fn main() {
+    let scores: []const i64 = [1, 2]
+    print(size_of_value(total(Lists {}, &scores, 3)))       //> 8
+    print(later(&scores, Lists {}) == .None)                //> true
+    let second: (Second, Second) = (Second {}, Second {})
+    let c: ?u16 = .Some(4)
+    print(size_of_value(chain(c, second, First {}) ?? 0))   //> 2
+    let small: u8 = 3
+    print(size_of_value(literal(Same {}, 1, small)))        //> 1
+    print(size_of_value(literal(Same {}, small, 1)))        //> 1
+    print(each(Lists {}, scores, all => all.len() == 2))    //> true
+    print(size_of_value(made(Lists {}, () => scores) ?? 0)) //> 8
+    let place: ?*const []const u16 = result(Lists {})
+    print(place == .None)                                   //> true
+    print(outer(Lists {}, &scores))                         //> 8
+
+    // The types that a function value needs are enough as well.
+    print(run(later, &scores) == .None)                     //> true
+}
+
+fn run(f: dyn fn(*const []const i64, Lists) -> ?i64, items: *const []const i64) -> ?i64 { f(items, Lists {}) }
+
+fn size_of_value<T>(value: T) -> usize { size_of<T>() }

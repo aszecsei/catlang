@@ -41,8 +41,9 @@ and Type =
     | JoinOf of Type list
     /// A type parameter, in a generic definition. The program has none after `Instances` has copied the definition.
     | Parameter of int * name: string
-    /// `T.Item`, the type that `T` uses as a member type of an interface, while `T` is not known.
-    | MemberOf of Type * interfaceId: TypeId * name: string
+    /// `T.Item` or `T.Of<i32>`, the type that `T` uses as a member type of an interface, while `T` is not known. If `T` is
+    /// known, the member type has no end, and `Layouts.Endless` contains it.
+    | MemberOf of Type * interfaceId: TypeId * name: string * args: Type list
     /// `dyn Widget`, or `dyn const Widget`
     | DynOf of Bound * isConst: bool
     /// `extern "C" fn(A, B) -> R`, the address of a function
@@ -53,8 +54,26 @@ and Type =
     /// The type of an expression that never finishes.
     | NeverType
 
-/// An interface with its type arguments, and the member types that are stated, as in `Iterator<Item = Enemy>`.
-and Bound = { Interface: TypeId; Members: (string * Type) list }
+/// An interface with its type arguments, and the member types that are stated, as in `Iterator<Item = Enemy>`. Each one has
+/// its name and its own type arguments, as in `Storage<Of<i32> = B>`.
+and Bound = { Interface: TypeId; Members: ((string * Type list) * Type) list }
+
+/// The types that an interface with its type arguments and member types contains.
+let typesIn (bound: Bound) = bound.Interface.Args @ (bound.Members |> List.collect (fun ((_, args), t) -> args @ [ t ]))
+
+/// Whether a type or a type that it contains passes a test.
+let rec containsType test t =
+    let inside = List.exists (containsType test)
+
+    test t
+    || match t with
+       | TupleOf types | JoinOf types -> inside types
+       | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> containsType test t
+       | NamedStruct id | NamedEnum id -> inside id.Args
+       | MemberOf(t, id, _, args) -> containsType test t || inside id.Args || inside args
+       | CFunction(parameters, result) -> inside parameters || containsType test result
+       | DynOf(bound, _) -> inside (typesIn bound)
+       | _ -> false
 
 let intTypes =
     [ "i8", I8
@@ -155,12 +174,18 @@ let rec typeName t =
     | UnitType -> "()"
     | NeverType -> "Never"
     | Const t -> "const " + operand t
-    | MemberOf(t, _, name) -> $"{typeName t}.{name}"
+    | MemberOf(t, _, name, args) -> $"{typeName t}.{memberName (name, args)}"
     | CFunction(parameters, result) ->
         let parameters = parameters |> List.map typeName |> String.concat ", "
         let result = if result = UnitType then "" else $" -> {typeName result}"
         $"extern \"C\" fn({parameters}){result}"
     | DynOf(bound, isConst) -> (if isConst && bound.Interface.Id <> functionInterface then "dyn const " else "dyn ") + boundName bound
+
+and private withArgs name args =
+    if List.isEmpty args then name else $"""{name}<{String.concat ", " args}>"""
+
+/// `Item`, or `Of<i32>`
+and memberName (name, args) = withArgs name (List.map typeName args)
 
 and boundName bound =
     match bound with
@@ -169,8 +194,8 @@ and boundName bound =
         let result = if result = UnitType then "" else $" -> {typeName result}"
         $"fn({parameters}){result}"
     | _ ->
-        let args = List.map typeName bound.Interface.Args @ (bound.Members |> List.map (fun (name, t) -> $"{name} = {typeName t}"))
-        if args.IsEmpty then bound.Interface.Name else $"""{bound.Interface.Name}<{String.concat ", " args}>"""
+        List.map typeName bound.Interface.Args @ (bound.Members |> List.map (fun (m, t) -> $"{memberName m} = {typeName t}"))
+        |> withArgs bound.Interface.Name
 
 /// The type of a copy.
 let withoutConst t =
@@ -203,7 +228,7 @@ let membersOf t =
     | _ -> [ t ]
 
 /// Replaces type parameters. `memberType` finds a member type of a type that might have become known.
-let rec substitute (memberType: Type -> TypeId -> string -> Type) (args: Map<int, Type>) t =
+let rec substitute (memberType: Type -> TypeId -> string -> Type list -> Type) (args: Map<int, Type>) t =
     let inside = substitute memberType args
 
     if args.IsEmpty then
@@ -220,13 +245,15 @@ let rec substitute (memberType: Type -> TypeId -> string -> Type) (args: Map<int
         | JoinOf types -> joinOf (List.map inside types)
         | CFunction(parameters, result) -> CFunction(List.map inside parameters, inside result)
         | Const t -> Const(inside t)
-        | MemberOf(t, id, name) -> memberType (inside t) { id with Args = List.map inside id.Args } name
+        | MemberOf(t, id, name, own) -> memberType (inside t) { id with Args = List.map inside id.Args } name (List.map inside own)
         | DynOf(bound, isConst) -> DynOf(substituteBound memberType args bound, isConst)
         | _ -> t
 
 and substituteBound memberType args (bound: Bound) =
     { Interface = { bound.Interface with Args = bound.Interface.Args |> List.map (substitute memberType args) }
-      Members = bound.Members |> List.map (fun (name, t) -> name, substitute memberType args t) }
+      Members =
+        bound.Members
+        |> List.map (fun ((name, own), t) -> (name, List.map (substitute memberType args) own), substitute memberType args t) }
 
 type FieldLayout = { Name: string; Type: Type }
 
@@ -280,6 +307,8 @@ type Layouts(load: int -> unit, substitute: Map<int, Type> -> Type -> Type) =
     member val Owned = HashSet<int>()
     /// The types that `findEndless` has found to have an end.
     member val Finite = HashSet<TypeId>()
+    /// The member types whose meaning always leads to another member type.
+    member val Endless = HashSet<Type>()
     member _.IsKnown id = structs.ContainsKey id || enums.ContainsKey id
     /// `parameters` are the ids of the type parameters.
     member _.SetStruct(id, parameters, fields) = structs[id] <- (parameters, fields)
@@ -400,25 +429,11 @@ let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
     | Parameter _ | MemberOf _ -> failwith "the size of a type parameter is not known"
 
 /// Whether a type contains a type parameter.
-let rec dependsOnParameter t =
-    match t with
-    | Parameter _ | MemberOf _ -> true
-    | TupleOf types | JoinOf types -> List.exists dependsOnParameter types
-    | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> dependsOnParameter t
-    | NamedStruct id | NamedEnum id -> List.exists dependsOnParameter id.Args
-    | CFunction(parameters, result) -> List.exists dependsOnParameter (result :: parameters)
-    | DynOf(bound, _) -> bound.Interface.Args @ List.map snd bound.Members |> List.exists dependsOnParameter
-    | _ -> false
+let dependsOnParameter t = t |> containsType (function Parameter _ | MemberOf _ -> true | _ -> false)
 
-let rec mentionsNever t =
-    match t with
-    | NeverType -> true
-    | TupleOf types | JoinOf types -> List.exists mentionsNever types
-    | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> mentionsNever t
-    | NamedStruct id | NamedEnum id -> List.exists mentionsNever id.Args
-    | CFunction(parameters, result) -> List.exists mentionsNever (result :: parameters)
-    | DynOf(bound, _) -> bound.Interface.Args @ List.map snd bound.Members |> List.exists mentionsNever
-    | _ -> false
+let mentionsNever t = containsType ((=) NeverType) t
+
+let mentionsMemberType t = t |> containsType _.IsMemberOf
 
 /// The number of parts of a type. It stops at 10000, because a type can double with each step.
 let countParts t =
@@ -431,8 +446,8 @@ let countParts t =
             | TupleOf types | JoinOf types -> all types
             | PointerTo(t, _) | SliceOf(t, _) | ArrayOf(t, _) | Const t -> count (left - 1) t
             | NamedStruct id | NamedEnum id -> all id.Args
-            | MemberOf(t, id, _) -> all (t :: id.Args)
-            | DynOf(bound, _) -> all (bound.Interface.Args @ List.map snd bound.Members)
+            | MemberOf(t, id, _, args) -> all (t :: id.Args @ args)
+            | DynOf(bound, _) -> all (typesIn bound)
             | CFunction(parameters, result) -> all (result :: parameters)
             | _ -> left - 1
 
@@ -443,8 +458,27 @@ let isHuge t = countParts t = 10000
 type Endless =
     | ContainsItself of Type
     | HasTooManyTypes
+    /// The meaning of this member type always leads to another one.
+    | HasNoMeaning of Type
 
-/// Finds a struct or an enum in a type that contains itself without a pointer, so that it has no size. With other type
+/// Finds a member type without an end in a type, also behind a pointer. One that depends on a type parameter does not count,
+/// because the type arguments can give it an end.
+let findEndlessMember (layouts: Layouts) t : Type option =
+    if layouts.Endless.Count = 0 then
+        None
+    else
+        let mutable found = None
+
+        t
+        |> containsType (fun t ->
+            if layouts.Endless.Contains t && not (containsType _.IsParameter t) then found <- Some t
+            found.IsSome)
+        |> ignore
+
+        found
+
+/// Finds a struct or an enum in a type that contains itself without a pointer, so that it has no size, or one with a member
+/// type that has no end. With other type
 /// arguments, it can do so without repeating a type, so there are limits.
 /// `wanted` is the id of the only one to look for, whatever its type arguments are.
 let findEndless (layouts: Layouts) (wanted: int option) t : Endless option =
@@ -476,7 +510,18 @@ let findEndless (layouts: Layouts) (wanted: int option) t : Endless option =
                     | NamedStruct _ -> layouts.Struct id
                     | _ -> layouts.Enum id |> List.collect _.Fields
 
-                let found = contents |> List.tryPick (fun f -> visit ((id, t, parts) :: path) f.Type)
+                let withoutMeaning (f: FieldLayout) =
+                    if wanted.IsSome then None
+                    else
+                        findEndlessMember layouts f.Type
+                        // The type of the field became too large, because each version leads to a larger one.
+                        |> Option.map (fun t -> match List.tryLast versions with Some(_, first, _) -> ContainsItself first | None -> HasNoMeaning t)
+
+                let found =
+                    contents
+                    |> List.tryPick withoutMeaning
+                    |> Option.orElseWith (fun () -> contents |> List.tryPick (fun f -> visit ((id, t, parts) :: path) f.Type))
+
                 if found.IsNone then finished.Add id |> ignore
                 found
         | _ -> None

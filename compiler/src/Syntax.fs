@@ -43,8 +43,10 @@ type BinaryOp =
 type TypeExpr = { Kind: TypeKind; Pos: Pos }
 
 and TypeKind =
-    | PathType of Name list * TypeArg list
-    | SelfType of Name list
+    /// `List<i32>`, or `S.Of<i32>`. `Modules` replaces the modules at the start, so that only the first part names a type.
+    | PathType of PathPart list
+    /// The names after `Self`.
+    | SelfType of PathPart list
     | PointerType of TypeExpr
     | ConstType of TypeExpr
     | DynType of TypeExpr
@@ -55,8 +57,11 @@ and TypeKind =
     | FunctionType of abi: string option * parameters: TypeExpr list * result: TypeExpr option
     | JoinType of TypeExpr list
 
-/// `T`, or `Item = T` as a requirement on a member type.
-and TypeArg = { Member: Name option; Type: TypeExpr }
+/// A name in a type, with the type arguments after it.
+and PathPart = { Part: Name; Args: TypeArg list }
+
+/// `T`, or `Item = T` or `Of<i32> = T` as a requirement on a member type.
+and TypeArg = { Member: PathPart option; Type: TypeExpr }
 
 and Expr = { Kind: ExprKind; Pos: Pos }
 
@@ -191,7 +196,7 @@ and VariantPayload =
 
 type Member =
     | FunctionMember of Annotation list * isPrivate: bool * Function
-    | TypeMember of Name * requires: TypeExpr list * TypeExpr option
+    | TypeMember of Name * TypeParam list * requires: TypeExpr list * TypeExpr option
 
 type Item =
     { Annotations: Annotation list

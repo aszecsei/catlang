@@ -1,6 +1,6 @@
 # RFC 0001: Member Type Parameters
 
-**Status:** Accepted
+**Status:** Implemented
 
 A [member type](../spec.md#member-types) of an interface can have type parameters of its own. An implementation can then choose a whole family of types, such as `List<T>` for every `T`, instead of a single type:
 
