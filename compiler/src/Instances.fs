@@ -376,6 +376,8 @@ type Instances(rules: Rules) =
     let mutable caller = 0
     /// Where code without type parameters leads to each copy, which is the place of a mistake in its types.
     let places = Dictionary<int, Pos>()
+    /// The function that first needed each copy.
+    let parents = Dictionary<int, int>()
     /// The functions that the program needs, in the order in which they are found.
     let needed = ResizeArray<int>()
     let isNeeded = HashSet<int>()
@@ -393,6 +395,7 @@ type Instances(rules: Rules) =
         // The ids of the checker are positive.
         makers.Add((typeArgs, make))
         places[-makers.Count] <- placeOf pos
+        parents[-makers.Count] <- caller
         need -makers.Count
 
     /// The function with the types of a copy. `args` are the type arguments.
@@ -610,20 +613,47 @@ type Instances(rules: Rules) =
 
         for id in forC do need id |> ignore
         let result = ResizeArray<TypedFunction>()
-        let mutable next = 0
         let mutable endless = None
+        let waiting = Stack<int>()
+        let mutable found = 0
 
-        // Finishing a function can add others to `needed`, at the end.
-        while next < needed.Count && endless.IsNone do
-            let id = needed[next]
+        /// Adds the new functions in `needed`, so that the first one is the next.
+        let wait () =
+            for i in needed.Count - 1 .. -1 .. found do waiting.Push needed[i]
+            found <- needed.Count
+
+        /// The innermost function that calls itself on the way to a copy.
+        let recursiveOn id =
+            let rec path id =
+                match parents.TryGetValue id with
+                | true, parent -> id :: path parent
+                | _ -> []
+
+            let rec search originals =
+                match originals with
+                | [] -> None
+                | first :: rest when List.contains first rest -> rules.Find first
+                | _ :: rest -> search rest
+
+            path id
+            |> List.choose (fun id -> match origins.TryGetValue id with | true, (original, _) -> Some original | _ -> None)
+            |> search
+
+        wait ()
+
+        // The functions that a function needs come before the others that wait. If each copy needs two larger ones, making
+        // all copies of one size first would take forever before a type is too large.
+        while waiting.Count > 0 && endless.IsNone do
+            let id = waiting.Pop()
             let f = (this.Function id).Value
             result.Add f
             if f.IsShared then addShared id
 
             if id < 0 && fst makers[-1 - id] |> List.exists (fun t -> isHuge t || depthOf t > 64) then
-                endless <- Some { Pos = places[id]; Message = $"`{f.Name}` calls itself with ever larger type arguments, so it would need copies without end" }
+                let name = (recursiveOn id |> Option.defaultValue f).Name
+                endless <- Some { Pos = places[id]; Message = $"`{name}` calls itself with ever larger type arguments, so it would need copies without end" }
 
-            next <- next + 1
+            wait ()
 
         /// Whether a function calls itself, even through others.
         let isRecursive id =

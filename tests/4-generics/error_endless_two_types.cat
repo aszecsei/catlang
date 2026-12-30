@@ -1,0 +1,7 @@
+// Each step needs two more copies, so making all copies of one size before the larger ones would take forever.
+struct A<T> { x: T }
+struct B<T> { x: T }
+fn grow<T>(n: i32, x: T) -> i32 {
+    if n == 0 { 0 } else { grow(n - 1, A { x }) + grow(n - 1, B { x }) }
+}
+fn main() { _ = grow(3, 1) }            // error: `grow` calls itself with ever larger type arguments
