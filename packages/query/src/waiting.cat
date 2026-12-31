@@ -1,0 +1,95 @@
+// Threads that need a result on which another thread works.
+//
+// A thread that waits sleeps. It does not run other jobs: such a job would be above the queries that wait on this stack, and
+// could need the result of one of them, which cannot go on before the job ends. Computing that result a second time is
+// correct, but it happens so often that 32 threads needed a thousand times as long as one.
+//
+// So everything on the stack of a thread waits for the one result that the thread waits for. Threads can then block each other
+// only if their queries need each other. The last one of them finds this before it sleeps.
+
+import nodes.{Node}
+import std.{Condition, Mutex}
+
+/// The bits of `Node.owner`: whether another thread waits, and the number of the thread that works on the node. 0 means that
+/// nobody does.
+private let AWAITED: u64 = 1
+private let THREAD_BIT: u32 = 1
+
+private struct Waiter { thread: u64, node: *Node, is_finished: bool, wake: Condition, next: ?*Waiter }
+
+// These are for all engines together. The lock is only for threads that wait, and for those that wake them.
+private global var thread_count = Atomic<u64>.init(0)
+private global var waiters_lock = Mutex.init()
+private global var waiters: ?*Waiter = .None
+
+private global thread var thread_number: u64 = 0  // 0 until the thread needs one
+private global thread var depth: usize = 0        // the number of queries on the stack of this thread
+
+private fn this_thread() -> u64 {
+    if thread_number == 0 { thread_number = thread_count.add(1, .Relaxed) + 1 }
+    thread_number
+}
+
+fn is_in_query() -> bool { depth != 0 }
+/// Around everything that works on a node.
+fn enter_query() { depth += 1 }
+fn leave_query() { depth -= 1 }
+
+implement Node {
+    /// Gives the node to this thread, unless one has it already, which can be this one.
+    fn claim(self: *Self) -> bool { self.owner.compare_swap(0, this_thread() << THREAD_BIT, .Acquire) }
+    fn release(self: *Self) { if self.owner.swap(0, .AcquireRelease) & AWAITED != 0 { self.wake_waiters() } }
+
+    /// For a result that somebody else than the owner has stored.
+    fn wake_waiters(self: *Self) {
+        waiters_lock.lock()
+        defer waiters_lock.unlock()
+        var place = &waiters
+        while let waiter = *place {
+            if waiter.node == self {
+                *place = waiter.next
+                waiter.is_finished = true
+                // The waiter needs the lock to go on, so it is still there.
+                waiter.wake.wake_one()
+            } else {
+                place = &waiter.next
+            }
+        }
+    }
+
+    /// Returns after the owner has released the node, or for no reason. Gives `false` at once if this would never happen.
+    fn wait(self: *Self) -> bool {
+        waiters_lock.lock()
+        defer waiters_lock.unlock()
+        let owner = self.owner.load(.Acquire)
+        if owner == 0 { return true }
+        if self.leads_to(this_thread()) { return false }
+        // From now on, the owner takes the lock when it is finished.
+        if !self.owner.compare_swap(owner, owner | AWAITED, .Relaxed) { return true }
+        var waiter = Waiter { thread: this_thread(), node: self, is_finished: false, wake: Condition.init(), next: waiters }
+        waiters = &waiter
+        while !waiter.is_finished { waiter.wake.wait(&waiters_lock) }
+        true
+    }
+
+    /// Whether the node cannot be finished before this thread goes on. The threads that wait never form a circle, because each one
+    /// asks this first, so the search ends.
+    private fn leads_to(self: *const Self, thread: u64) -> bool {
+        var node = self
+        while true {
+            let owner = node.owner.load(.Acquire) >> THREAD_BIT
+            if owner == thread { return true }
+            node = node_awaited_by(owner) ?? { return false }
+        }
+        false
+    }
+}
+
+private fn node_awaited_by(thread: u64) -> ?*const Node {
+    var next = waiters
+    while let waiter = next {
+        if waiter.thread == thread { return waiter.node }
+        next = waiter.next
+    }
+    return .None
+}

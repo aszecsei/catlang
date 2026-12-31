@@ -1,0 +1,452 @@
+// The store on disk: what is damaged or missing is computed again, and nothing else is.
+
+import base.{Decoder, Fingerprint, Interner, crc32}
+import jobs.{JobSystem}
+import query.{Context, Engine, Query, QueryInfo}
+import sheets.{
+    Folder, Formula, IDENTITY, LIBRARY, Lines, NamesOf, Report, Shared, Text, ValueOf, add_queries, delete_files, report_of,
+    with_folder
+}
+import std.{
+    GrowingArena, List, StringBuilder, Random, RandomSource, Thread, delete_file, file_extension, join_paths, max, read_file,
+    read_folder, unix_time, write_file
+}
+import std.testing.{equal}
+import std.text
+
+/// What a run of a program does. Gives the report, whether there was a graph, which queries ran, and how
+/// many values were read.
+private fn run(
+    folder: *const Folder, path: string, identity: Fingerprint, a: dyn Allocator, now: i64 = unix_time()
+) -> (string, bool, string, usize) {
+    let jobs = JobSystem.init(1)
+    defer jobs.free()
+    var shared = Shared { names: Interner.init() }
+    defer shared.names.free()
+    var engine = Engine<Shared>.init(&shared, &jobs)
+    defer engine.free()
+    add_queries(&engine)
+    let is_open = engine.open_store(path, identity)
+    folder.load(&engine)
+    let report = report_of(&engine, a)
+    engine.save(now)!
+    var ran = StringBuilder.init(a)
+    var loaded: usize = 0
+    for number in usize(0)..8 {
+        let counts = engine.counts(number)
+        if counts.ran > 0 { f"{number}:{counts.ran} ".display(&ran) }
+        loaded += counts.loaded
+    }
+    (report, is_open, ran.text(), loaded)
+}
+
+private fn example(a: dyn Allocator) -> Folder {
+    var folder = Folder.init(a)
+    folder.write(1, "a = 1 + b\nb = 2\nq = q")
+    folder.write(2, "c = a + b\nd = 5")
+    folder.write(LIBRARY, "x = 1\ny = x + 1")
+    folder
+}
+
+private fn paths_of(path: string, a: dyn Allocator) -> List<string> {
+    var paths = List<string>.init(a)
+    let entries = read_folder(path, a)!
+    for entry in entries.items() { if entry.name != "lock" { paths.push(join_paths(path, entry.name, a)) } }
+    paths
+}
+private fn count_packs(path: string, a: dyn Allocator) -> usize {
+    var count: usize = 0
+    for p in paths_of(path, a) { if file_extension(p) == ".values" { count += 1 } }
+    count
+}
+
+@test
+fn a_second_run_does_nothing() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    with_folder([&arena] path => {
+        var folder = example(&arena)
+        let (expected, is_first_open, _, _) = run(&folder, path, IDENTITY, &arena)
+        assert(!is_first_open, "there is nothing yet")
+        let (report, is_open, ran, _) = run(&folder, path, IDENTITY, &arena)
+        assert(is_open, "the first run has saved its results")
+        equal(report, expected)
+        // `q` needs itself, so its value is always computed again. That needs its formula and the lines of a sheet, whose values
+        // the store does not have.
+        equal(ran, "2:1 5:1 6:1 ")
+
+        // Without a circle, only the value of the report is read.
+        folder.write(1, "a = 1 + b\nb = 2")
+        let (without, _, _, _) = run(&folder, path, IDENTITY, &arena)
+        let (again, _, count, loaded) = run(&folder, path, IDENTITY, &arena)
+        equal(again, without)
+        equal((count, loaded), ("", 1))
+        let before = read_file(join_paths(path, "graph", &arena), &arena)!
+        _ = run(&folder, path, IDENTITY, &arena)
+        equal(read_file(join_paths(path, "graph", &arena), &arena)! == before, true)
+
+        // Another version of the program does not use the results.
+        let (other, is_other_open, _, _) = run(&folder, path, Fingerprint { low: 9, high: 9 }, &arena)
+        assert(!is_other_open, "the identity is another one")
+        equal(other, without)
+    })
+}
+
+@test
+fn damaged_files_count_as_missing() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    with_folder([&arena] path => {
+        let folder = example(a)
+        let (expected, _, _, _) = run(&folder, path, IDENTITY, a)
+        let paths = paths_of(path, a)
+        equal(paths.len(), 2)
+        let contents = a.create_slice_uninit<[]u8>(paths.len())
+        for (i, p) in paths.items().iter().enumerate() { contents[i] = read_file(p, a)! }
+
+        var random = Random.from_seed(1)
+        var scratch = GrowingArena.init()
+        defer scratch.free_all()
+        for i in 0..paths.len() {
+            let is_graph = file_extension(paths[i]) != ".values"
+            for n in usize(0)..150 {
+                scratch.reset()
+                delete_files(path)
+                for (k, p) in paths.items().iter().enumerate() { write_file(p, contents[k])! }
+                let size = contents[i].len()
+                match n % 5 {
+                    case 0 => delete_file(paths[i])!
+                    case 1 => write_file(paths[i], contents[i][..random.range(0..size)])!
+                    case 2 => {
+                        let longer = scratch.create_slice(size + 1 + n, u8(0))
+                        for (k, b) in contents[i].iter().enumerate() { longer[k] = b }
+                        write_file(paths[i], longer)!
+                    }
+                    default => {
+                        let changed = scratch.create_slice_uninit<u8>(size)
+                        for (k, b) in contents[i].iter().enumerate() { changed[k] = b }
+                        for _ in 0..random.range(1..4) { changed[random.range(0..size)] = u8.wrap(random.next_bits()) }
+                        write_file(paths[i], changed)!
+                    }
+                }
+                let is_same = if let .Ok(bytes) = read_file(paths[i], &scratch) { bytes == contents[i] } else { false }
+                let (report, is_open, _, _) = run(&folder, path, IDENTITY, &scratch)
+                equal(report, expected)
+                if is_graph { equal(is_open, is_same) }
+                // This run has repaired the files.
+                let (repaired, is_repaired, ran, _) = run(&folder, path, IDENTITY, &scratch)
+                equal((repaired, is_repaired), (expected, true))
+                equal(ran, "2:1 5:1 6:1 ")
+            }
+        }
+    })
+}
+
+/// The checksum is right, so only the reader can find what is wrong. This looks only at opening: a graph with another key or
+/// fingerprint can be one that some other inputs would give, and then nothing shows that it is wrong.
+@test
+fn an_impossible_graph_does_no_harm() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    with_folder([&arena] path => {
+        let folder = example(a)
+        _ = run(&folder, path, IDENTITY, a)
+        let graph_path = join_paths(path, "graph", a)
+        let graph = read_file(graph_path, a)!
+        let content = graph.len() - 4
+        var random = Random.from_seed(2)
+        for n in usize(0)..600 {
+            let changed = a.create_slice_uninit<u8>(graph.len())
+            for (k, b) in graph.iter().enumerate() { changed[k] = b }
+            // The start and every place after it, and then several places at once.
+            if n < content { changed[n] = u8.wrap(random.next_bits()) } else {
+                for _ in 0..3 { changed[random.range(0..content)] = u8.wrap(random.next_bits()) }
+            }
+            let checksum = crc32(changed[..content])
+            for k in u32(0)..4 { changed[content + k] = u8.wrap(checksum >> (8 * k)) }
+            write_file(graph_path, changed)!
+
+            let jobs = JobSystem.init(1)
+            defer jobs.free()
+            var shared = Shared { names: Interner.init() }
+            defer shared.names.free()
+            var engine = Engine<Shared>.init(&shared, &jobs)
+            defer engine.free()
+            add_queries(&engine)
+            _ = engine.open_store(path, IDENTITY)
+        }
+    })
+}
+
+@test
+fn files_with_values_do_not_pile_up() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    with_folder([&arena] path => {
+        var folder = example(a)
+        let start = unix_time()
+        var most: usize = 0
+        for i in 0..60 {
+            folder.write(3, f"e = {i} + c".to_string(a))
+            // Each run comes two days after the one before, so nobody else can still use its files.
+            let (_, _, _, _) = run(&folder, path, IDENTITY, a, start + i64(i) * 2 * 24 * 60 * 60)
+            most = max(most, count_packs(path, a))
+        }
+        assert(most > 1 && most <= 17, f"there were up to {most} files")
+
+        // Without the two days, the files of another run stay.
+        let before = count_packs(path, a)
+        for i in 0..20 {
+            folder.write(3, f"e = {i} + d".to_string(a))
+            _ = run(&folder, path, IDENTITY, a, start)
+        }
+        assert(count_packs(path, a) >= before + 20, "another run can still use the old files")
+    })
+}
+
+/// Only what this package writes is ever deleted, although other files do not belong into the folder.
+@test
+fn files_of_others_stay() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    with_folder([&arena] path => {
+        var folder = example(a)
+        _ = run(&folder, path, IDENTITY, a)
+        let others = [
+            "notes.new", "photo.values", "2024.values", "graph.new", "graph.old.new", "graph.7.new.txt", "graph.values",
+            "00000000000000CD.values", "00000000000000ab.values.new", "00000000000000ab.7.new", "x.00000000000000ab.values"
+        ]
+        let left_behind = ["graph.7.new", "00000000000000ab.values", "00000000000000ab.values.18446744073709551615.new"]
+        for name in others { write_file(join_paths(path, name, a), name.bytes())! }
+        for name in left_behind { write_file(join_paths(path, name, a), name.bytes())! }
+        let exists = [&arena] (name: string) => {
+            if let .Ok(_) = read_file(join_paths(path, name, &arena), &arena) { true } else { false }
+        }
+
+        folder.write(3, "e = 1")
+        _ = run(&folder, path, IDENTITY, a)
+        for name in left_behind { assert(exists(name), f"{name} is new, so another run can still use it") }
+        folder.write(3, "e = 2")
+        _ = run(&folder, path, IDENTITY, a, unix_time() + 2 * 24 * 60 * 60)
+        for name in left_behind { assert(!exists(name), f"{name} is still there") }
+        for name in others { assert(exists(name), f"{name} was deleted") }
+    })
+}
+
+/// What a program does not need any more leaves the graph after some runs.
+@test
+fn old_results_are_left_out() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    with_folder([&arena] path => {
+        var folder = example(a)
+        let graph = join_paths(path, "graph", a)
+        _ = run(&folder, path, IDENTITY, a)
+        let size = read_file(graph, a)!.len()
+        for i in 0..30 {
+            folder.write(3, f"e{i} = 1".to_string(a))
+            _ = run(&folder, path, IDENTITY, a)
+        }
+        folder.delete(3)
+        for i in 0..10 {
+            folder.write(2, f"c = a + b\nd = {i}".to_string(a))
+            _ = run(&folder, path, IDENTITY, a)
+        }
+        let last = read_file(graph, a)!.len()
+        assert(last <= size + 100, f"the graph had {size} bytes at first and has {last} now")
+    })
+}
+
+@test
+fn several_programs_use_one_folder() {
+    with_folder(path => {
+        let work = (first: u32) => {
+            var arena = GrowingArena.init()
+            defer arena.free_all()
+            var folder = example(&arena)
+            for i in u32(0)..25 {
+                let value = first + i
+                folder.write(3, f"e = {value}".to_string(&arena))
+                let (report, _, _, _) = run(&folder, path, IDENTITY, &arena)
+                var parts = report.split('\n')
+                var is_there = false
+                for line in parts { if line.trim() == f"e = {value}".to_string(&arena) { is_there = true } }
+                assert(is_there, f"the report of this program is wrong: {report}")
+            }
+        }
+        let threads = [Thread.start(() => work(100)), Thread.start(() => work(200)), Thread.start(() => work(300))]
+        work(400)
+        for thread in threads { thread.join() }
+    })
+}
+
+// --- Small queries ---
+
+private struct Nothing {}
+
+private struct Source {}
+implement Query<Nothing> for Source {
+    type Key = u32
+    type Value = u32
+    fn info() -> QueryInfo { QueryInfo { number: 0, name: "source" } }
+    fn show_key(key: *const u32, shared: *Nothing, out: dyn Writer) { key.display(out) }
+}
+/// The source 0 plus the key.
+private struct Above {}
+implement Query<Nothing> for Above {
+    type Key = u32
+    type Value = u32
+    fn info() -> QueryInfo { QueryInfo { number: 1, name: "above", is_kept: true } }
+    fn show_key(key: *const u32, shared: *Nothing, out: dyn Writer) { key.display(out) }
+}
+private fn find_above(context: *Context<Nothing>, key: u32) -> ?u32 {
+    if key == 0 { return *context.ask<Source>(0)? }
+    *context.ask<Above>(key - 1)? + 1
+}
+/// A value without any bytes.
+private struct Check {}
+implement Query<Nothing> for Check {
+    type Key = u32
+    type Value = ()
+    fn info() -> QueryInfo { QueryInfo { number: 2, name: "check", is_kept: true } }
+    fn show_key(key: *const u32, shared: *Nothing, out: dyn Writer) { key.display(out) }
+}
+private fn find_check(context: *Context<Nothing>, key: u32) -> ?() {
+    _ = context.ask<Source>(key)?
+    return .Some(())
+}
+
+/// Calls `body` with a new engine, and with whether the folder had a graph for it.
+private fn with_engine<F: fn(*Engine<Nothing>, bool)>(path: ?string, body: F) {
+    let jobs = JobSystem.init(1)
+    defer jobs.free()
+    var shared = Nothing {}
+    var engine = Engine<Nothing>.init(&shared, &jobs)
+    defer engine.free()
+    engine.add_input<Source>()
+    engine.add_query<Above>(find_above)
+    engine.add_query<Check>(find_check)
+    var is_open = false
+    if let p = path { is_open = engine.open_store(p, IDENTITY) }
+    body(&engine, is_open)
+}
+private fn set_source(engine: *Engine<Nothing>, key: u32, value: u32) {
+    let edit = engine.edit()
+    defer edit.free()
+    edit.set<Source>(key, value)
+}
+private fn above(engine: *Engine<Nothing>, key: u32) -> u32 {
+    let reading = engine.read()
+    defer reading.free()
+    *reading.ask<Above>(key)!
+}
+
+@test
+fn values_without_bytes_are_kept() {
+    with_folder(path => {
+        for i in u32(0)..5 {
+            with_engine(path, (engine, is_open) => {
+                equal(is_open, i != 0)
+                set_source(engine, 0, 1)
+                // This changes nothing for the check, but the graph has to be saved again.
+                set_source(engine, 1, i)
+                {
+                    let reading = engine.read()
+                    defer reading.free()
+                    _ = reading.ask<Check>(0)!
+                }
+                let counts = engine.counts<Check>()
+                equal((counts.ran, counts.loaded), if i == 0 { (usize(1), usize(0)) } else { (0, 1) })
+                engine.save()!
+            })
+        }
+    })
+}
+
+private fn u32_at(bytes: []const u8, place: usize) -> u32 {
+    var from = Decoder.init(bytes[place..])
+    from.read_u32()!
+}
+
+/// Where a graph of these small queries has the number of a revision. The first place is that of the last revision.
+private fn places_of_revisions(graph: []const u8, a: dyn Allocator) -> List<usize> {
+    var places = List<usize>.init(a)
+    // The start is 24 bytes long. Then come the last revision, the one of the fixed inputs, and 7 earlier runs.
+    for i in usize(0)..9 { places.push(24 + 4 * i) }
+    var next: usize = 64 + 16 * usize(u32_at(graph, 60))
+    let count = u32_at(graph, next)
+    next += 4
+    for _ in 0..count {
+        // The query, the key, three times yes or no, and the fingerprint.
+        next += 27
+        places.push(next)
+        places.push(next + 4)
+        next += 8
+        next += if graph[next] != 0 { 21 } else { 1 }
+        next += 4 + 4 * usize(u32_at(graph, next))
+    }
+    equal(next, graph.len() - 4)
+    places
+}
+
+/// The checksum is right, but a revision is one that the graph cannot have. Every later result still has to be right.
+@test
+fn impossible_revisions_give_no_old_results() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    with_folder([&arena] path => {
+        with_engine(path, (engine, _) => {
+            for value in [u32(1), 2, 3] {
+                set_source(engine, 0, value)
+                equal(above(engine, 3), value + 3)
+            }
+            engine.save()!
+        })
+        let graph_path = join_paths(path, "graph", a)
+        let graph = read_file(graph_path, a)!
+        let content = graph.len() - 4
+        let places = places_of_revisions(graph, a)
+        equal(places.len(), 9 + 2 * 5)
+        let last = u32_at(graph, places[0])
+        equal(last, 4)
+
+        for (i, place) in places.items().iter().enumerate() {
+            for revision in [0, last + 1, last + 2, last + 3, last + 4, u32.MAX / 2, u32.MAX - 1, u32.MAX] {
+                let changed = a.create_slice_uninit<u8>(graph.len())
+                for (k, b) in graph.iter().enumerate() { changed[k] = b }
+                for k in u32(0)..4 { changed[place + k] = u8.wrap(revision >> (8 * k)) }
+                let checksum = crc32(changed[..content])
+                for k in u32(0)..4 { changed[content + k] = u8.wrap(checksum >> (8 * k)) }
+                write_file(graph_path, changed)!
+
+                with_engine(path, (engine, is_open) => {
+                    if i != 0 && revision > last || revision >= u32.MAX / 2 {
+                        assert(!is_open, f"the revision {revision} at {place} is not possible")
+                    }
+                    // Asking earlier would correct the revision, so the first question comes when the engine has reached it.
+                    let silent = if revision > last && revision <= last + 4 { revision - last - 1 } else { 0 }
+                    for k in 1..=silent { set_source(engine, 0, 100 + k) }
+                    if silent > 0 { equal(above(engine, 3), 100 + silent + 3) }
+                    for value in [u32(3), 4, 5, 5, 3, 6] {
+                        set_source(engine, 0, value)
+                        equal(above(engine, 3), value + 3)
+                    }
+                    engine.save()!
+                })
+                with_engine(path, (engine, is_open) => {
+                    assert(is_open, "the run before has saved a graph without mistakes")
+                    for value in [u32(6), 7, 8] {
+                        set_source(engine, 0, value)
+                        equal(above(engine, 3), value + 3)
+                    }
+                })
+            }
+        }
+    })
+}

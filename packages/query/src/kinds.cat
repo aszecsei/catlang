@@ -1,0 +1,144 @@
+// What the engine does with the results of one query. The engine itself does not know the types of keys and values.
+
+import base.{Decoder, Encoder, Fingerprint}
+import circles.{Circle}
+import engine.{Context, Counts}
+import memory.{ResultMemory}
+import nodes.{Node}
+import queries.{Query, QueryInfo}
+import std.{HashMap, List, Mutex}
+import stored.{Stored}
+
+/// `value` is a `*Q.Value`.
+struct Output { value: *(), fingerprint: Fingerprint }
+
+struct Tally {
+    ran: Atomic<usize>
+    reused: Atomic<usize>
+    loaded: Atomic<usize>
+    nanoseconds: Atomic<i64>
+}
+implement Tally {
+    fn init() -> Tally {
+        Tally {
+            ran: Atomic<usize>.init(0), reused: Atomic<usize>.init(0), loaded: Atomic<usize>.init(0)
+            nanoseconds: Atomic<i64>.init(0)
+        }
+    }
+    fn add_time(self: *Self, seconds: f64) { _ = self.nanoseconds.add((seconds * 1.0e9) as! i64, .Relaxed) }
+    fn counts(self: *const Self) -> Counts {
+        Counts {
+            ran: self.ran.load(.Relaxed), reused: self.reused.load(.Relaxed), loaded: self.loaded.load(.Relaxed)
+            seconds: self.nanoseconds.load(.Relaxed) as! f64 / 1.0e9
+        }
+    }
+}
+
+interface AnyKind<S> {
+    fn info(self: *const Self) -> QueryInfo
+    fn is_input(self: *const Self) -> bool
+    fn tally(self: *Self) -> *Tally
+
+    /// Runs the query. `.None` if it gave none, or if it has to stop.
+    fn find(self: *Self, node: *Node, context: *Context<S>, memory: *ResultMemory) -> ?Output
+    fn find_in_circle(self: *Self, node: *Node, circle: *const Circle, shared: *S, memory: *ResultMemory) -> ?Output
+
+    fn encode(self: *const Self, value: *(), shared: *S, out: *Encoder)
+    fn decode(self: *const Self, bytes: []const u8, shared: *S, memory: *ResultMemory) -> ?*()
+    fn write_key(self: *const Self, node: *const Node, shared: *S, out: *Encoder)
+    fn show_key(self: *const Self, node: *const Node, shared: *S, out: dyn Writer)
+    /// The node with the key that `from` has next. `.None` if the bytes are damaged.
+    fn read_node(self: *Self, from: *Decoder, shared: *S) -> ?*Node
+
+    /// These are only for a time in which nobody reads.
+    fn add_nodes(self: *const Self, nodes: *List<*Node>)
+    fn remove_nodes(self: *Self)
+    fn destroy(self: *Self, a: dyn Allocator)
+}
+
+struct Kind<S, Q: Query<S>> {
+    private query: ?dyn fn(*Context<S>, Q.Key) -> ?Q.Value  // `.None` for an input
+    private lock: Mutex
+    private entries: HashMap<Q.Key, *Entry<Q.Key>>  // the lock protects this
+    private key_memory: ResultMemory                // of the keys that the store had
+    private counted: Tally
+    private allocator: dyn Allocator
+}
+
+private struct Entry<K> { node: Node, key: K }
+
+implement<S, Q: Query<S>> Kind<S, Q> {
+    fn create(query: ?dyn fn(*Context<S>, Q.Key) -> ?Q.Value, a: dyn Allocator) -> *Kind<S, Q> {
+        a.create(Kind<S, Q> {
+            query, lock: Mutex.init(), entries: HashMap<Q.Key, *Entry<Q.Key>>.init(a)
+            key_memory: ResultMemory.init(a), counted: Tally.init(), allocator: a
+        })
+    }
+
+    fn node_of(self: *Self, key: Q.Key) -> *Node {
+        self.lock.lock()
+        defer self.lock.unlock()
+        if let entry = self.entries[key] { return &entry.node }
+        let entry = self.allocator.create_uninit<Entry<Q.Key>>()
+        entry.key = key
+        entry.node = Node.init(Q.info().number, self.query == .None, &entry.key as! *const (), self.allocator)
+        self.entries[key] = entry
+        &entry.node
+    }
+
+    private fn output_of(self: *const Self, value: Q.Value, shared: *S, memory: *ResultMemory) -> Output {
+        var out = Encoder.init(self.allocator)
+        defer out.free()
+        value.write(shared, &out)
+        Output { value: memory.create(value) as! *(), fingerprint: out.fingerprint() }
+    }
+}
+
+implement<S, Q: Query<S>> AnyKind<S> for Kind<S, Q> {
+    fn info(self: *const Self) -> QueryInfo { Q.info() }
+    fn is_input(self: *const Self) -> bool { self.query == .None }
+    fn tally(self: *Self) -> *Tally { &self.counted }
+
+    fn find(self: *Self, node: *Node, context: *Context<S>, memory: *ResultMemory) -> ?Output {
+        let query = self.query!
+        let value = query(context.with_allocator(memory), *(node.key as! *const Q.Key))?
+        self.output_of(value, context.shared, memory)
+    }
+    fn find_in_circle(self: *Self, node: *Node, circle: *const Circle, shared: *S, memory: *ResultMemory) -> ?Output {
+        let value = Q.in_circle(*(node.key as! *const Q.Key), circle, shared, memory)?
+        self.output_of(value, shared, memory)
+    }
+
+    fn encode(self: *const Self, value: *(), shared: *S, out: *Encoder) { (value as! *const Q.Value).write(shared, out) }
+    fn decode(self: *const Self, bytes: []const u8, shared: *S, memory: *ResultMemory) -> ?*() {
+        var from = Decoder.init(bytes)
+        let value = Q.Value.read(&from, shared, memory)?
+        if !from.is_complete() { return .None }
+        memory.create(value) as! *()
+    }
+    fn write_key(self: *const Self, node: *const Node, shared: *S, out: *Encoder) {
+        (node.key as! *const Q.Key).write(shared, out)
+    }
+    fn show_key(self: *const Self, node: *const Node, shared: *S, out: dyn Writer) {
+        Q.show_key(node.key as! *const Q.Key, shared, out)
+    }
+    fn read_node(self: *Self, from: *Decoder, shared: *S) -> ?*Node {
+        self.node_of(Q.Key.read(from, shared, &self.key_memory)?)
+    }
+
+    fn add_nodes(self: *const Self, nodes: *List<*Node>) { for (_, entry) in self.entries { nodes.push(&entry.node) } }
+    fn remove_nodes(self: *Self) {
+        for (_, entry) in self.entries {
+            entry.node.memory.free_all()
+            self.allocator.free_slice(entry.node.dependencies)
+            self.allocator.free(entry)
+        }
+        self.entries.clear()
+        self.key_memory.free_all()
+    }
+    fn destroy(self: *Self, a: dyn Allocator) {
+        self.remove_nodes()
+        self.entries.free()
+        a.free(self)
+    }
+}

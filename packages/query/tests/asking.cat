@@ -1,0 +1,410 @@
+// Circles, threads that wait for each other, edits that interrupt, and mistakes in a query.
+
+import base.{Interner, Name}
+import jobs.{JobSystem}
+import query.{Circle, Context, Engine, EngineOptions, Query, QueryInfo}
+import sheets.{Folder, Formula, NamesOf, Shared, ValueOf, add_queries, clean_report, with_large_stack}
+import std.{Duration, GrowingArena, Instant, List, StringBuilder, Thread, sleep}
+import std.testing.{equal}
+import std.text
+
+@test
+fn a_circle_has_one_result() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let jobs = JobSystem.init(1)
+    defer jobs.free()
+    var folder = Folder.init(&arena)
+    folder.write(1, "a = b\nb = c + 1\nc = d + b\nd = 1\ne = e\nf = a")
+    let first = clean_report(&folder, &jobs, 0, 0, &arena)
+    for seed in u64(1)..30 { equal(clean_report(&folder, &jobs, seed, 0, &arena), first) }
+    assert(first.contains("b = -1 circle b c") || first.contains("b = -1 circle c b"), f"`b` and `c` need each other: {first}")
+    assert(first.contains("e = -1 circle e"), "`e` needs itself")
+    assert(first.contains("a = -1 b: circle"), "`a` needs a circle, but is not in it")
+}
+implement string {
+    private fn contains(self, part: string) -> bool {
+        let (all, wanted) = (self.bytes(), part.bytes())
+        var start: usize = 0
+        while start + wanted.len() <= all.len() {
+            if all[start..start + wanted.len()] == wanted { return true }
+            start += 1
+        }
+        false
+    }
+}
+
+/// Many names that need each other, so that threads meet in every possible way.
+@test
+fn threads_enter_circles_at_every_place() {
+    with_large_stack(() => {
+        var arena = GrowingArena.init()
+        defer arena.free_all()
+        var folder = Folder.init(&arena)
+        folder.write(1, "a = b + e\nb = c + f\nc = d + g\nd = a + h\ne = f + i\nf = g + j\ng = h + k\nh = e + l")
+        folder.write(2, "i = j\nj = k\nk = l\nl = 1\nm = a + e + i\nn = h + d\no = m + n\np = o + a\nq = p + b\nr = q + c")
+        let alone = JobSystem.init(1)
+        defer alone.free()
+        let expected = clean_report(&folder, &alone, 0, 0, &arena)
+        for threads in [usize(2), 3, 8, 16] {
+            let jobs = JobSystem.init(threads, default(), 64 * 1024 * 1024)
+            defer jobs.free()
+            for seed in u64(0)..150 { equal(clean_report(&folder, &jobs, seed, 1000, &arena), expected) }
+        }
+    })
+}
+
+@test
+fn a_long_chain_of_queries() {
+    with_large_stack(() => {
+        var arena = GrowingArena.init()
+        defer arena.free_all()
+        var text = StringBuilder.init(&arena)
+        for i in 0..3000 { f"n{i} = 1 + n{i + 1}\n".display(&text) }
+        text.write("n3000 = 1\n")
+        var shared = Shared { names: Interner.init() }
+        defer shared.names.free()
+        let jobs = JobSystem.init(1)
+        defer jobs.free()
+        var engine = Engine<Shared>.init(&shared, &jobs)
+        defer engine.free()
+        add_queries(&engine)
+        var folder = Folder.init(&arena)
+        folder.write(1, text.text())
+        folder.load(&engine)
+        let reading = engine.read()
+        defer reading.free()
+        equal(reading.ask<ValueOf>(shared.names.intern("n0"))!.0, 3001)
+    })
+}
+
+// --- Several threads in one circle ---
+
+private struct Meeting { size: u32, started: Atomic<u32> }
+
+private fn wait_until<F: fn() -> bool>(condition: F) -> bool {
+    let start = Instant.now()
+    while !condition() { if (Instant.now() - start).seconds() > 5.0 { return false } }
+    true
+}
+
+/// Each member of the circle needs the next one.
+struct Member {}
+implement Query<Meeting> for Member {
+    type Key = u32
+    type Value = i32
+    fn info() -> QueryInfo { QueryInfo { number: 0, name: "member" } }
+    fn show_key(key: *const u32, shared: *Meeting, out: dyn Writer) { key.display(out) }
+    fn in_circle(key: u32, circle: *const Circle, shared: *Meeting, a: dyn Allocator) -> ?i32 {
+        (circle.key<Meeting, Member>(0)! * 10) as! i32 + circle.len() as! i32
+    }
+}
+private fn find_member(context: *Context<Meeting>, key: u32) -> ?i32 {
+    let meeting = context.shared
+    _ = meeting.started.add(1)
+    // Each query now has a thread of its own.
+    if !wait_until(() => meeting.started.load() >= meeting.size) { return 0 }
+    *context.ask<Member>((key + 1) % meeting.size)? + 100
+}
+
+@test
+fn several_threads_are_in_one_circle() {
+    let keys: [6]u32 = [0, 1, 2, 3, 4, 5]
+    for size in [u32(2), 3, 6] {
+        let jobs = JobSystem.init(size)
+        defer jobs.free()
+        var first: ?i32 = .None
+        for _ in 0..30 {
+            var meeting = Meeting { size, started: Atomic<u32>.init(0) }
+            var engine = Engine<Meeting>.init(&meeting, &jobs)
+            defer engine.free()
+            engine.add_query<Member>(find_member)
+            let reading = engine.read()
+            defer reading.free()
+            assert(reading.ask_all<Member>(keys[..size]), "nobody edits")
+            for key in 0..size {
+                let result = *reading.ask<Member>(key)!
+                equal(result, first ?? result)
+                first = result
+            }
+            // The last thread computes the queries of all others again, and no other one does.
+            equal(engine.counts<Member>().ran, usize(size) * 2 - 1)
+        }
+    }
+}
+
+private let PAUSE: f32 = 0.03
+
+private struct First {}
+implement Query<Meeting> for First {
+    type Key = ()
+    type Value = i32
+    fn info() -> QueryInfo { QueryInfo { number: 0, name: "first" } }
+    fn show_key(key: *const (), shared: *Meeting, out: dyn Writer) {}
+    fn in_circle(key: (), circle: *const Circle, shared: *Meeting, a: dyn Allocator) -> ?i32 { 1 }
+}
+private struct Second {}
+implement Query<Meeting> for Second {
+    type Key = ()
+    type Value = i32
+    fn info() -> QueryInfo { QueryInfo { number: 1, name: "second" } }
+    fn show_key(key: *const (), shared: *Meeting, out: dyn Writer) {}
+    fn in_circle(key: (), circle: *const Circle, shared: *Meeting, a: dyn Allocator) -> ?i32 { 2 }
+}
+private fn meet(meeting: *Meeting) {
+    _ = meeting.started.add(1)
+    _ = wait_until(() => meeting.started.load() >= meeting.size)
+    sleep(Duration.from_seconds(PAUSE))
+}
+private fn find_first(context: *Context<Meeting>, _: ()) -> ?i32 {
+    meet(context.shared)
+    *context.ask<Second>(())?
+}
+private fn find_second(context: *Context<Meeting>, _: ()) -> ?i32 {
+    meet(context.shared)
+    *context.ask<First>(())?
+}
+
+/// One of the threads computes the query of the other one again. That time belongs only to the query that runs.
+@test
+fn threads_in_a_circle_measure_each_query_once() {
+    let jobs = JobSystem.init(1)
+    defer jobs.free()
+    for _ in 0..5 {
+        var meeting = Meeting { size: 2, started: Atomic<u32>.init(0) }
+        var engine = Engine<Meeting>.init(&meeting, &jobs, EngineOptions { measures: true })
+        defer engine.free()
+        engine.add_query<First>(find_first)
+        engine.add_query<Second>(find_second)
+        let thread = Thread.start([&engine] () => {
+            let reading = engine.read()
+            defer reading.free()
+            *reading.ask<First>(())!
+        })
+        {
+            let reading = engine.read()
+            defer reading.free()
+            equal(*reading.ask<Second>(())!, 2)
+        }
+        equal(thread.join(), 1)
+        let (first, second) = (engine.counts<First>(), engine.counts<Second>())
+        equal(first.ran + second.ran, 3)
+        for counts in [first, second] {
+            assert(counts.seconds >= counts.ran as! f64 * f64(PAUSE) * 0.8, f"{counts.ran} runs took {counts.seconds} s")
+        }
+    }
+}
+
+/// Without a circle, no thread computes what another one does. This would only be slow, and not wrong.
+@test
+fn threads_compute_everything_once() {
+    with_large_stack(() => {
+        var arena = GrowingArena.init()
+        defer arena.free_all()
+        var text = StringBuilder.init(&arena)
+        text.write("n0 = 1\nn1 = 1\nn2 = 1\n")
+        // With more names, the numbers would be too large.
+        for i in 3..60 { f"n{i} = n{i - 1} + n{i - 3} + n{i / 2}\n".display(&text) }
+        var folder = Folder.init(&arena)
+        folder.write(1, text.text())
+        folder.write(2, "a = n59 + n58\nb = n57 + a\nc = n40 + b")
+        for threads in [usize(2), 8, 16] {
+            let jobs = JobSystem.init(threads, default(), 64 * 1024 * 1024)
+            defer jobs.free()
+            for _ in 0..30 {
+                var shared = Shared { names: Interner.init(), delay: 1000 }
+                defer shared.names.free()
+                var engine = Engine<Shared>.init(&shared, &jobs)
+                defer engine.free()
+                add_queries(&engine)
+                folder.load(&engine)
+                let reading = engine.read()
+                defer reading.free()
+                var names = List<Name>.init(&arena)
+                for sheet in [u32(2), 1] { for name in *reading.ask<NamesOf>(sheet)! { names.push(name) } }
+                assert(reading.ask_all<ValueOf>(names.items()), "nobody edits")
+                equal(engine.counts<ValueOf>().ran, names.len())
+                equal(engine.counts<Formula>().ran, names.len())
+            }
+        }
+    })
+}
+
+// --- Edits ---
+
+struct Pause { has_started: Atomic<bool>, is_open: Atomic<bool> }
+struct Number {}
+implement Query<Pause> for Number {
+    type Key = u32
+    type Value = i32
+    fn info() -> QueryInfo { QueryInfo { number: 0, name: "number" } }
+    fn show_key(key: *const u32, shared: *Pause, out: dyn Writer) { key.display(out) }
+}
+struct Sum {}
+implement Query<Pause> for Sum {
+    type Key = u32
+    type Value = i32
+    fn info() -> QueryInfo { QueryInfo { number: 1, name: "sum" } }
+    fn show_key(key: *const u32, shared: *Pause, out: dyn Writer) { key.display(out) }
+}
+/// Asks for itself with a smaller key, so that there are many places to stop.
+private fn find_sum(context: *Context<Pause>, key: u32) -> ?i32 {
+    let first = *context.ask<Number>(0)?
+    context.shared.has_started.store(true)
+    if key == 0 { return first }
+    if !context.shared.is_open.load() { sleep(Duration.from_seconds(0.002)) }
+    *context.ask<Sum>(key - 1)? + 1
+}
+
+@test
+fn an_edit_stops_the_queries() {
+    with_large_stack(() => {
+        let jobs = JobSystem.init(1)
+        defer jobs.free()
+        var pause = Pause { has_started: Atomic<bool>.init(false), is_open: Atomic<bool>.init(false) }
+        var engine = Engine<Pause>.init(&pause, &jobs)
+        defer engine.free()
+        engine.add_input<Number>()
+        engine.add_query<Sum>(find_sum)
+        let set = [&engine] (value: i32) => {
+            let edit = engine.edit()
+            defer edit.free()
+            edit.set<Number>(0, value)
+        }
+        set(1)
+        let thread = Thread.start([&engine] () => {
+            let reading = engine.read()
+            defer reading.free()
+            reading.ask<Sum>(1000) == .None
+        }, default(), 64 * 1024 * 1024)
+        assert(wait_until([&pause] () => pause.has_started.load()), "the thread starts")
+        set(100)
+        assert(thread.join(), "the edit does not wait for all 1000 queries")
+        assert(engine.counts<Sum>().ran < 1000, "most of them never ran")
+
+        pause.is_open.store(true)
+        let reading = engine.read()
+        defer reading.free()
+        equal(*reading.ask<Sum>(1000)!, 1100)
+    })
+}
+
+/// The queries behind a result that depends only on fixed inputs are not even looked at.
+@test
+fn fixed_results_are_not_checked_again() {
+    let jobs = JobSystem.init(1)
+    defer jobs.free()
+    var pause = Pause { has_started: Atomic<bool>.init(false), is_open: Atomic<bool>.init(true) }
+    var engine = Engine<Pause>.init(&pause, &jobs)
+    defer engine.free()
+    engine.add_input<Number>()
+    engine.add_query<Sum>(find_sum)
+    // What happens to the 51 results for `Sum` if these numbers change.
+    let check = [&engine] (number: i32, is_fixed: bool, other: i32, ran: usize, reused: usize) => {
+        let before = engine.counts<Sum>()
+        let edit = engine.edit()
+        edit.set<Number>(0, number, is_fixed)
+        edit.set<Number>(1, other)
+        edit.free()
+        let reading = engine.read()
+        defer reading.free()
+        equal(*reading.ask<Sum>(50)!, number + 50)
+        let now = engine.counts<Sum>()
+        equal((now.ran - before.ran, now.reused - before.reused), (ran, reused))
+    }
+    check(1, true, 1, 51, 0)
+    check(1, true, 2, 0, 1)
+    check(1, true, 2, 0, 0)
+    check(2, true, 2, 51, 0)
+    check(2, false, 2, 0, 51)
+    check(2, false, 3, 0, 51)
+    check(3, false, 3, 51, 0)
+}
+
+// --- A query that goes on although it has to stop ---
+
+struct Careless {}
+implement Query<Pause> for Careless {
+    type Key = u32
+    type Value = i32
+    fn info() -> QueryInfo { QueryInfo { number: 2, name: "careless" } }
+    fn show_key(key: *const u32, shared: *Pause, out: dyn Writer) { key.display(out) }
+    fn in_circle(key: u32, circle: *const Circle, shared: *Pause, a: dyn Allocator) -> ?i32 { -1 }
+}
+/// 1 and 2 need each other, and 3 waits for an edit.
+private fn find_careless(context: *Context<Pause>, key: u32) -> ?i32 {
+    if key != 3 { return if let value = context.ask<Careless>(3 - key) { *value } else { 100 } }
+    context.shared.has_started.store(true)
+    if !context.shared.is_open.load() { sleep(Duration.from_seconds(0.2)) }
+    if let value = context.ask<Sum>(0) { *value } else { 100 }
+}
+
+@test
+fn a_careless_query_stores_nothing_wrong() {
+    let jobs = JobSystem.init(1)
+    defer jobs.free()
+    var pause = Pause { has_started: Atomic<bool>.init(false), is_open: Atomic<bool>.init(false) }
+    var engine = Engine<Pause>.init(&pause, &jobs)
+    defer engine.free()
+    engine.add_input<Number>()
+    engine.add_query<Sum>(find_sum)
+    engine.add_query<Careless>(find_careless)
+    let set = [&engine] (key: u32) => {
+        let edit = engine.edit()
+        defer edit.free()
+        edit.set<Number>(key, 7)
+    }
+    set(0)
+    {
+        let reading = engine.read()
+        defer reading.free()
+        equal((*reading.ask<Careless>(1)!, *reading.ask<Careless>(2)!), (-1, -1))
+    }
+    let thread = Thread.start([&engine] () => {
+        let reading = engine.read()
+        defer reading.free()
+        reading.ask<Careless>(3) == .None
+    })
+    assert(wait_until([&pause] () => pause.has_started.load()), "the thread starts")
+    set(1)
+    assert(thread.join(), "the edit stops the query")
+    pause.is_open.store(true)
+    let reading = engine.read()
+    defer reading.free()
+    equal(*reading.ask<Careless>(3)!, 7)
+}
+
+// --- A query that uses something that the engine does not know ---
+
+private global var hidden = 1
+private fn find_hidden(context: *Context<Pause>, key: u32) -> ?i32 { *context.ask<Number>(0)? * hidden }
+
+@test
+fn a_hidden_input_is_found() {
+    let jobs = JobSystem.init(1)
+    defer jobs.free()
+    var pause = Pause { has_started: Atomic<bool>.init(false), is_open: Atomic<bool>.init(true) }
+    for verifies in [false, true] {
+        hidden = 1
+        var engine = Engine<Pause>.init(&pause, &jobs, EngineOptions { verifies })
+        defer engine.free()
+        engine.add_input<Number>()
+        engine.add_query<Sum>(find_hidden)
+        for other in [i32(1), 2] {
+            let edit = engine.edit()
+            // Another input changes, so the result is looked at again.
+            edit.set<Number>(0, 5)
+            edit.set<Number>(1, other)
+            edit.free()
+            let reading = engine.read()
+            defer reading.free()
+            _ = reading.ask<Sum>(7)!
+            hidden = 3
+        }
+        equal(engine.mistakes().len(), if verifies { 1 } else { 0 })
+        if verifies {
+            equal(engine.mistakes()[0].query, "sum")
+            equal(engine.mistakes()[0].key, "7")
+        }
+    }
+}

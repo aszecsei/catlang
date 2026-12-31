@@ -1,0 +1,114 @@
+import base.{Decoder, Encoder, Fingerprint}
+import std.text
+
+/// A value that can be written as bytes and read again. Two values count as equal if their bytes are, so everything that matters
+/// has to be written, and nothing that can differ between two runs, such as an address or the number of a `Name`.
+interface Stored<S> {
+    fn write(self: *const Self, shared: *S, out: *Encoder)
+
+    /// `.None` if the bytes are damaged. The value can refer only to memory from `a`, and not to the bytes that are read.
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ?Self
+}
+
+implement<S> Stored<S> for () {
+    fn write(self: *const Self, shared: *S, out: *Encoder) {}
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ?() { return .Some(()) }
+}
+implement<S> Stored<S> for bool {
+    fn write(self: *const Self, shared: *S, out: *Encoder) { out.write_bool(*self) }
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ?bool { from.read_bool() }
+}
+implement<S> Stored<S> for u8 {
+    fn write(self: *const Self, shared: *S, out: *Encoder) { out.write_u8(*self) }
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ?u8 { from.read_u8() }
+}
+implement<S> Stored<S> for u32 {
+    fn write(self: *const Self, shared: *S, out: *Encoder) { out.write_u32(*self) }
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ?u32 { from.read_u32() }
+}
+implement<S> Stored<S> for u64 {
+    fn write(self: *const Self, shared: *S, out: *Encoder) { out.write_u64(*self) }
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ?u64 { from.read_u64() }
+}
+implement<S> Stored<S> for i32 {
+    fn write(self: *const Self, shared: *S, out: *Encoder) { out.write_i32(*self) }
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ?i32 { from.read_i32() }
+}
+implement<S> Stored<S> for i64 {
+    fn write(self: *const Self, shared: *S, out: *Encoder) { out.write_i64(*self) }
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ?i64 { from.read_i64() }
+}
+implement<S> Stored<S> for Fingerprint {
+    fn write(self: *const Self, shared: *S, out: *Encoder) { out.write_fingerprint(*self) }
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ?Fingerprint { from.read_fingerprint() }
+}
+implement<S> Stored<S> for string {
+    fn write(self: *const Self, shared: *S, out: *Encoder) { out.write_text(*self) }
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ?string { from.read_text()?.to_string(a) }
+}
+implement<S, T: Stored<S>> Stored<S> for ?T {
+    fn write(self: *const Self, shared: *S, out: *Encoder) {
+        match *self {
+            case .Some(value) => {
+                out.write_bool(true)
+                value.write(shared, out)
+            }
+            case .None => out.write_bool(false)
+        }
+    }
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ??T {
+        if from.read_bool()? { return .Some(.Some(T.read(from, shared, a)?)) }
+        return .Some(.None)
+    }
+}
+implement<S, A: Stored<S>, B: Stored<S>> Stored<S> for (A, B) {
+    fn write(self: *const Self, shared: *S, out: *Encoder) {
+        self.0.write(shared, out)
+        self.1.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ?(A, B) {
+        let first = A.read(from, shared, a)?
+        (first, B.read(from, shared, a)?)
+    }
+}
+/// The elements have to write at least one byte each, because a damaged length could otherwise ask for a huge amount of memory.
+implement<S, T: Stored<S>> Stored<S> for []const T {
+    fn write(self: *const Self, shared: *S, out: *Encoder) {
+        out.write_length(self.len())
+        for &item in *self { item.write(shared, out) }
+    }
+    fn read(from: *Decoder, shared: *S, a: dyn Allocator) -> ?[]const T {
+        let items = a.create_slice_uninit<T>(from.read_length(1)?)
+        for &item in items { *item = T.read(from, shared, a)? }
+        items
+    }
+}
+
+module tests {
+    import std.{GrowingArena}
+    import std.testing.{equal}
+
+    private type Row = (string, []const ?(u32, i64))
+
+    @test
+    fn reads_what_was_written() {
+        var arena = GrowingArena.init()
+        defer arena.free_all()
+        var out = Encoder.init()
+        defer out.free()
+        var shared = ()
+        let numbers: [2]?(u32, i64) = [.Some((7, -1)), .None]
+        let row: Row = ("caf\u{E9}", numbers[..])
+        row.write(&shared, &out)
+
+        var from = Decoder.init(out.bytes())
+        let result = Row.read(&from, &shared, &arena)!
+        assert(from.is_complete(), "nothing is left")
+        equal(result.0, row.0)
+        equal(result.1, row.1)
+        for length in 0..out.bytes().len() {
+            var part = Decoder.init(out.bytes()[..length])
+            assert(Row.read(&part, &shared, &arena) == .None, "something is missing")
+        }
+    }
+}

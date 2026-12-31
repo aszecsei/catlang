@@ -1,0 +1,270 @@
+// A small language for the tests. A sheet is a text with lines such as `a = 3 + b`, and `#` starts a comment. A formula adds
+// numbers and names, which can be in any sheet. If two lines have the same name, the one in the sheet with the smaller number
+// counts.
+
+import base.{Decoder, Encoder, Fingerprint, Interner, Name}
+import jobs.{JobSystem}
+import query.{Circle, Context, Edit, Engine, EngineOptions, Query, QueryInfo, Reading, Stored}
+import std.{
+    List, Random, RandomSource, StringBuilder, Thread, create_folder, delete_file, delete_folder, join_paths, read_folder,
+    temp_folder
+}
+import std.iterators
+import std.sorting
+import std.testing.{equal}
+import std.text
+
+/// The sheets from this number on are fixed.
+let LIBRARY: u32 = 1000
+
+struct Shared {
+    names: Interner
+    /// How long a query takes, so that threads meet more often.
+    delay: usize = 0
+}
+
+implement Stored<Shared> for Name {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_text(shared.names.text(*self)) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Name { shared.names.intern(from.read_text()?) }
+}
+
+/// The numbers of all sheets.
+struct Sheets {}
+implement Query<Shared> for Sheets {
+    type Key = ()
+    type Value = []const u32
+    fn info() -> QueryInfo { QueryInfo { number: 0, name: "sheets" } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+
+struct Text {}
+implement Query<Shared> for Text {
+    type Key = u32
+    type Value = string
+    fn info() -> QueryInfo { QueryInfo { number: 1, name: "text" } }
+    fn show_key(key: *const u32, shared: *Shared, out: dyn Writer) { key.display(out) }
+}
+
+/// The names and formulas of a sheet, without comments and blank space.
+struct Lines {}
+implement Query<Shared> for Lines {
+    type Key = u32
+    type Value = []const (Name, string)
+    fn info() -> QueryInfo { QueryInfo { number: 2, name: "lines" } }
+    fn show_key(key: *const u32, shared: *Shared, out: dyn Writer) { key.display(out) }
+}
+
+/// The names of a sheet, without the formulas.
+struct NamesOf {}
+implement Query<Shared> for NamesOf {
+    type Key = u32
+    type Value = []const Name
+    fn info() -> QueryInfo { QueryInfo { number: 3, name: "names of", is_kept: true } }
+    fn show_key(key: *const u32, shared: *Shared, out: dyn Writer) { key.display(out) }
+}
+
+/// The formula of a name, if there is one.
+struct Formula {}
+implement Query<Shared> for Formula {
+    type Key = Name
+    type Value = ?string
+    fn info() -> QueryInfo { QueryInfo { number: 5, name: "formula" } }
+    fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.names.text(*key)) }
+}
+
+/// The value of a name, and what is wrong with it.
+struct ValueOf {}
+implement Query<Shared> for ValueOf {
+    type Key = Name
+    type Value = (i64, string)
+    fn info() -> QueryInfo { QueryInfo { number: 6, name: "value", is_kept: true } }
+    fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.names.text(*key)) }
+    fn in_circle(key: Name, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?(i64, string) {
+        var text = StringBuilder.init(a)
+        text.write("circle")
+        for i in 0..circle.len() {
+            if let name = circle.key<Shared, ValueOf>(i) { f" {shared.names.text(name)}".display(&text) }
+        }
+        (-1, text.text())
+    }
+}
+
+/// Every name with its value, as a text.
+struct Report {}
+implement Query<Shared> for Report {
+    type Key = ()
+    type Value = string
+    fn info() -> QueryInfo { QueryInfo { number: 7, name: "report", is_kept: true } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+
+@noinline
+private fn wait_a_little(shared: *Shared) {
+    var bits = Atomic<usize>.init(0)
+    for i in 0..shared.delay { _ = bits.add(i, .Relaxed) }
+}
+
+private fn find_lines(context: *Context<Shared>, sheet: u32) -> ?[]const (Name, string) {
+    let text = context.ask<Text>(sheet)?
+    wait_a_little(context.shared)
+    var lines = List<(Name, string)>.init(context.allocator)
+    for line in text.lines() {
+        var halves = line.split('#')
+        let code = halves.next() ?? ""
+        var parts = code.split('=')
+        let name = (parts.next() ?? "").trim()
+        if name == "" { continue }
+        let formula = StringBuilder.init(context.allocator)
+        var out = formula
+        for c in (parts.next() ?? "").chars() { if c != ' ' { f"{c}".display(&out) } }
+        lines.push((context.shared.names.intern(name), out.text()))
+    }
+    lines.items()
+}
+private fn find_names_of(context: *Context<Shared>, sheet: u32) -> ?[]const Name {
+    let lines = context.ask<Lines>(sheet)?
+    let names = context.allocator.create_slice_uninit<Name>(lines.len())
+    for i in 0..lines.len() { names[i] = (*lines)[i].0 }
+    names
+}
+private fn find_formula(context: *Context<Shared>, name: Name) -> ?(?string) {
+    for sheet in *context.ask<Sheets>(())? {
+        for other in *context.ask<NamesOf>(sheet)? {
+            if other != name { continue }
+            for (found, formula) in *context.ask<Lines>(sheet)? {
+                if found == name { return .Some(.Some(formula.to_string(context.allocator))) }
+            }
+        }
+    }
+    return .Some(.None)
+}
+private fn find_value(context: *Context<Shared>, name: Name) -> ?(i64, string) {
+    let formula = *context.ask<Formula>(name)?
+    wait_a_little(context.shared)
+    let text = formula ?? { return (0, "missing") }
+    var sum: i64 = 0
+    var problem = ""
+    for term in text.split('+') {
+        if let number = i64.parse(term) {
+            sum += number
+            continue
+        }
+        let (value, wrong) = *context.ask<ValueOf>(context.shared.names.intern(term))?
+        sum += value
+        if wrong != "" && problem == "" { problem = f"{term}: {wrong}".to_string(context.allocator) }
+    }
+    (sum, problem)
+}
+private fn find_report(context: *Context<Shared>, _: ()) -> ?string {
+    var text = StringBuilder.init(context.allocator)
+    for sheet in *context.ask<Sheets>(())? {
+        for name in *context.ask<NamesOf>(sheet)? {
+            let (value, problem) = *context.ask<ValueOf>(name)?
+            f"{context.shared.names.text(name)} = {value} {problem}\n".display(&text)
+        }
+    }
+    text.text()
+}
+
+fn add_queries(engine: *Engine<Shared>) {
+    engine.add_input<Sheets>()
+    engine.add_input<Text>()
+    engine.add_query<Lines>(find_lines)
+    engine.add_query<NamesOf>(find_names_of)
+    engine.add_query<Formula>(find_formula)
+    engine.add_query<ValueOf>(find_value)
+    engine.add_query<Report>(find_report)
+}
+
+let IDENTITY = Fingerprint { low: 1, high: 2 }
+
+/// The sheets as an editor or a disk would have them. The engine gets copies.
+struct Folder { sheets: List<(u32, string)>, allocator: dyn Allocator }
+
+implement Folder {
+    fn init(a: dyn Allocator) -> Folder { Folder { sheets: List.init(a), allocator: a } }
+
+    /// Adds a sheet or replaces its text.
+    fn write(self: *Self, number: u32, text: string) {
+        let copy = text.to_string(self.allocator)
+        for &sheet in self.sheets {
+            if sheet.0 == number {
+                sheet.1 = copy
+                return
+            }
+        }
+        self.sheets.push((number, copy))
+        self.sheets.items().sort_by(sheet => sheet.0)
+    }
+    fn delete(self: *Self, number: u32) { self.sheets.keep_if(sheet => sheet.0 != number) }
+
+    /// Gives the engine everything, as a program does when it starts, and also after an edit if it does not know what changed.
+    fn load(self: *const Self, engine: *Engine<Shared>) {
+        let numbers = self.allocator.create_slice_uninit<u32>(self.sheets.len())
+        let edit = engine.edit()
+        defer edit.free()
+        for i in 0..self.sheets.len() {
+            let (number, text) = self.sheets[i]
+            numbers[i] = number
+            edit.set<Text>(number, text, number >= LIBRARY)
+        }
+        edit.set<Sheets>((), numbers)
+    }
+}
+
+/// The report, copied so that it stays valid.
+fn report_of(engine: *Engine<Shared>, a: dyn Allocator) -> string {
+    let reading = engine.read()
+    defer reading.free()
+    reading.ask<Report>(())!.to_string(a)
+}
+
+/// The report of an engine that knows nothing yet. It asks for the values in another order first, so that it enters circles at
+/// other places.
+fn clean_report(folder: *const Folder, jobs: *const JobSystem, seed: u64, delay: usize, a: dyn Allocator) -> string {
+    var shared = Shared { names: Interner.init(), delay }
+    defer shared.names.free()
+    var engine = Engine<Shared>.init(&shared, jobs)
+    defer engine.free()
+    add_queries(&engine)
+    folder.load(&engine)
+    var names = List<Name>.init(a)
+    {
+        let reading = engine.read()
+        defer reading.free()
+        for (number, _) in folder.sheets { for name in *reading.ask<NamesOf>(number)! { names.push(name) } }
+        var random = Random.from_seed(seed)
+        random.shuffle(names.items())
+        assert(reading.ask_all<ValueOf>(names.items()), "nobody edits")
+    }
+    report_of(&engine, a)
+}
+
+/// Runs a test on a thread with a large stack, as the compiler does.
+fn with_large_stack<F: fn()>(body: F) { Thread.start(body, default(), 256 * 1024 * 1024).join() }
+
+/// Calls `body` with the path of a new folder, and deletes the folder and its files afterwards.
+fn with_folder<F: fn(string)>(body: F) {
+    let a: dyn Allocator = default()
+    let temp = temp_folder(a)!
+    defer a.free_slice(temp.bytes())
+    var random = Random.from_system()
+    let name = f"catlang-query-{random.next_bits()}".to_string(a)
+    defer a.free_slice(name.bytes())
+    let path = join_paths(temp, name, a)
+    defer a.free_slice(path.bytes())
+    create_folder(path)!
+    body(path)
+    delete_files(path)
+    _ = delete_folder(path)
+}
+fn delete_files(folder: string) {
+    var entries = read_folder(folder)!
+    defer entries.free()
+    let a: dyn Allocator = default()
+    for entry in entries.items() {
+        let path = join_paths(folder, entry.name, a)
+        defer a.free_slice(path.bytes())
+        delete_file(path)!
+    }
+}
