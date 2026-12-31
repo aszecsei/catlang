@@ -96,6 +96,8 @@ implement<S> Engine<S> {
     /// Uses the results that an earlier run has saved in this folder. This comes after the functions that add queries, and before
     /// the first edit. `identity` stands for everything that results depend on besides the inputs, such as the version of the
     /// program. Gives `false` if there is nothing that can be used, which is no mistake.
+    ///
+    /// The folder belongs to the engine, which replaces and deletes files there. Nothing else should be in it.
     fn open_store(self: *Self, folder: string, identity: Fingerprint) -> bool {
         assert(self.revision == 1, "the store has to be opened before anything else")
         self.store.open(self, folder, identity)
@@ -198,10 +200,13 @@ implement<S> Engine<S> {
                 self.close_circle(parent, node)
             } else {
                 let started = self.start_time()
-                // If waiting would never end, the queries of several threads need each other. This thread then goes on alone, and
-                // finds the circle.
-                if !node.wait() { self.compute_again(node, parent) }
-                if let asking = parent { asking.inner_seconds += self.seconds_since(started) }
+                if node.wait() {
+                    if let asking = parent { asking.inner_seconds += self.seconds_since(started) }
+                } else {
+                    // Waiting would never end, so the queries of several threads need each other. This thread goes on alone, and
+                    // finds the circle. The time of this counts as that of every other query.
+                    self.compute_again(node, parent)
+                }
             }
         }
         false

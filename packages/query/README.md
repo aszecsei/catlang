@@ -78,6 +78,7 @@ fn main() {
 - **It can use only its key, `context.ask`, and what never changes.** The engine does not see anything else, and would keep an old result. `verifies` finds such a mistake.
 - **`context.ask` can give `.None`.** The query then has to return `.None` too, which `?` does. This happens if somebody wants to edit, and if the queries need each other.
 - **A value refers only to memory from `context.allocator`**, or to memory that stays valid as long as the engine. Another result can be replaced while this one stays.
+- **What a key refers to stays valid as long as the engine.** The engine copies the key itself, but not a text or a slice in it, and keeps it until the engine is freed. A key can therefore not refer to `context.allocator` or to another result. A `Name` or a number is always safe.
 - What matters in a value has to be in its bytes, because two values with the same bytes are equal. Nothing that can differ between two runs can be there, such as the number of a `Name`.
 - A query must not use the job system. Its thread would run other jobs, and one of them could need the query itself.
 
@@ -101,14 +102,29 @@ Only one thread works on a result, and others that need it sleep until it is fin
 
 A thread that waits could also run other jobs. This was the first design, and it was much slower. The other jobs are above the queries that wait on the stack, and often need one of their results, which then has to be computed a second time.
 
+### The size of the stack
+
+A query that asks another one stays on the stack, and so does the check of a result whose dependencies are checked. The deepest chain of queries therefore decides how large the stack has to be, for the threads that read and for those of the `JobSystem`. On Windows, each query in a chain needs at least this much, and its own variables come on top:
+
+| Build | while it runs | while it is checked |
+| --- | --- | --- |
+| debug | 4.0 KB | 1.7 KB |
+| release | 1.2 KB | 0.6 KB |
+
+A stack of 1 MB, which is usual on Windows, is thus full after about 250 queries in a debug build. If the inputs decide how long a chain is, use a thread with a large stack, and give `JobSystem.init` a `stack_size`.
+
 ## The folder on disk
 
-The file `graph` has everything except the values. The files that end with `.values` have those, and never change. Each `save` with new values adds one of them. When there are too many, all values move to a new one. Thousands of files with one value each would be much slower: on Windows, 10,000 of them took 2.3 seconds to write and 3.6 seconds to read, and one file with the same contents took 2 and 4 milliseconds.
+**The folder belongs to the engine.** Give it one that has nothing else in it. The engine replaces `graph`, locks `lock`, and deletes files with the names that it gives to its own.
+
+The file `graph` has everything except the values. The files `<16 digits>.values` have those, and never change. Each `save` with new values adds one of them. When there are too many, all values move to a new one. Thousands of files with one value each would be much slower: on Windows, 10,000 of them took 2.3 seconds to write and 3.6 seconds to read, and one file with the same contents took 2 and 4 milliseconds.
 
 - A damaged or missing file is never a mistake. What it had is computed again.
+- The checksum of the graph finds damage, but it is no protection against somebody who writes a wrong graph on purpose. The engine refuses one with impossible numbers, and cannot notice every other lie.
 - `identity` stands for everything besides the inputs that results depend on, such as the version of the compiler and its options. A graph with another one counts as missing.
 - Several programs can use the same folder. The last one that saves wins, and nobody waits to read.
-- A result that nobody needed in the last 8 runs that saved something is left out. A file that the graph does not name is deleted after a day.
+- A result that nobody needed in the last 8 runs that saved something is left out. A file of the engine that the graph does not name is deleted after a day.
+- Revisions are numbers with 32 bits. A graph that has reached half of them is not used any more, and the next run starts again at 1.
 
 ## Speed
 

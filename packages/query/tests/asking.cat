@@ -133,6 +133,68 @@ fn several_threads_are_in_one_circle() {
     }
 }
 
+private let PAUSE: f32 = 0.03
+
+private struct First {}
+implement Query<Meeting> for First {
+    type Key = ()
+    type Value = i32
+    fn info() -> QueryInfo { QueryInfo { number: 0, name: "first" } }
+    fn show_key(key: *const (), shared: *Meeting, out: dyn Writer) {}
+    fn in_circle(key: (), circle: *const Circle, shared: *Meeting, a: dyn Allocator) -> ?i32 { 1 }
+}
+private struct Second {}
+implement Query<Meeting> for Second {
+    type Key = ()
+    type Value = i32
+    fn info() -> QueryInfo { QueryInfo { number: 1, name: "second" } }
+    fn show_key(key: *const (), shared: *Meeting, out: dyn Writer) {}
+    fn in_circle(key: (), circle: *const Circle, shared: *Meeting, a: dyn Allocator) -> ?i32 { 2 }
+}
+private fn meet(meeting: *Meeting) {
+    _ = meeting.started.add(1)
+    _ = wait_until(() => meeting.started.load() >= meeting.size)
+    sleep(Duration.from_seconds(PAUSE))
+}
+private fn find_first(context: *Context<Meeting>, _: ()) -> ?i32 {
+    meet(context.shared)
+    *context.ask<Second>(())?
+}
+private fn find_second(context: *Context<Meeting>, _: ()) -> ?i32 {
+    meet(context.shared)
+    *context.ask<First>(())?
+}
+
+/// One of the threads computes the query of the other one again. That time belongs only to the query that runs.
+@test
+fn threads_in_a_circle_measure_each_query_once() {
+    let jobs = JobSystem.init(1)
+    defer jobs.free()
+    for _ in 0..5 {
+        var meeting = Meeting { size: 2, started: Atomic<u32>.init(0) }
+        var engine = Engine<Meeting>.init(&meeting, &jobs, EngineOptions { measures: true })
+        defer engine.free()
+        engine.add_query<First>(find_first)
+        engine.add_query<Second>(find_second)
+        let thread = Thread.start([&engine] () => {
+            let reading = engine.read()
+            defer reading.free()
+            *reading.ask<First>(())!
+        })
+        {
+            let reading = engine.read()
+            defer reading.free()
+            equal(*reading.ask<Second>(())!, 2)
+        }
+        equal(thread.join(), 1)
+        let (first, second) = (engine.counts<First>(), engine.counts<Second>())
+        equal(first.ran + second.ran, 3)
+        for counts in [first, second] {
+            assert(counts.seconds >= counts.ran as! f64 * f64(PAUSE) * 0.8, f"{counts.ran} runs took {counts.seconds} s")
+        }
+    }
+}
+
 /// Without a circle, no thread computes what another one does. This would only be slow, and not wrong.
 @test
 fn threads_compute_everything_once() {

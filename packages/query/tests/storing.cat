@@ -1,16 +1,15 @@
 // The store on disk: what is damaged or missing is computed again, and nothing else is.
 
-import base.{Fingerprint, Interner, crc32}
+import base.{Decoder, Fingerprint, Interner, crc32}
 import jobs.{JobSystem}
-import query.{Counts, Engine, EngineOptions}
+import query.{Context, Engine, Query, QueryInfo}
 import sheets.{
     Folder, Formula, IDENTITY, LIBRARY, Lines, NamesOf, Report, Shared, Text, ValueOf, add_queries, delete_files, report_of,
     with_folder
 }
 import std.{
     GrowingArena, List, StringBuilder, Random, RandomSource, Thread, delete_file, file_extension, join_paths, max, read_file,
-    read_folder, unix_time,
-    write_file
+    read_folder, unix_time, write_file
 }
 import std.testing.{equal}
 import std.text
@@ -144,7 +143,8 @@ fn damaged_files_count_as_missing() {
     })
 }
 
-/// The checksum is right, so only the reader can find what is wrong.
+/// The checksum is right, so only the reader can find what is wrong. This looks only at opening: a graph with another key or
+/// fingerprint can be one that some other inputs would give, and then nothing shows that it is wrong.
 @test
 fn an_impossible_graph_does_no_harm() {
     var arena = GrowingArena.init()
@@ -207,6 +207,36 @@ fn files_with_values_do_not_pile_up() {
     })
 }
 
+/// Only what this package writes is ever deleted, although other files do not belong into the folder.
+@test
+fn files_of_others_stay() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    with_folder([&arena] path => {
+        var folder = example(a)
+        _ = run(&folder, path, IDENTITY, a)
+        let others = [
+            "notes.new", "photo.values", "2024.values", "graph.new", "graph.old.new", "graph.7.new.txt", "graph.values",
+            "00000000000000CD.values", "00000000000000ab.values.new", "00000000000000ab.7.new", "x.00000000000000ab.values"
+        ]
+        let left_behind = ["graph.7.new", "00000000000000ab.values", "00000000000000ab.values.18446744073709551615.new"]
+        for name in others { write_file(join_paths(path, name, a), name.bytes())! }
+        for name in left_behind { write_file(join_paths(path, name, a), name.bytes())! }
+        let exists = [&arena] (name: string) => {
+            if let .Ok(_) = read_file(join_paths(path, name, &arena), &arena) { true } else { false }
+        }
+
+        folder.write(3, "e = 1")
+        _ = run(&folder, path, IDENTITY, a)
+        for name in left_behind { assert(exists(name), f"{name} is new, so another run can still use it") }
+        folder.write(3, "e = 2")
+        _ = run(&folder, path, IDENTITY, a, unix_time() + 2 * 24 * 60 * 60)
+        for name in left_behind { assert(!exists(name), f"{name} is still there") }
+        for name in others { assert(exists(name), f"{name} was deleted") }
+    })
+}
+
 /// What a program does not need any more leaves the graph after some runs.
 @test
 fn old_results_are_left_out() {
@@ -252,5 +282,171 @@ fn several_programs_use_one_folder() {
         let threads = [Thread.start(() => work(100)), Thread.start(() => work(200)), Thread.start(() => work(300))]
         work(400)
         for thread in threads { thread.join() }
+    })
+}
+
+// --- Small queries ---
+
+private struct Nothing {}
+
+private struct Source {}
+implement Query<Nothing> for Source {
+    type Key = u32
+    type Value = u32
+    fn info() -> QueryInfo { QueryInfo { number: 0, name: "source" } }
+    fn show_key(key: *const u32, shared: *Nothing, out: dyn Writer) { key.display(out) }
+}
+/// The source 0 plus the key.
+private struct Above {}
+implement Query<Nothing> for Above {
+    type Key = u32
+    type Value = u32
+    fn info() -> QueryInfo { QueryInfo { number: 1, name: "above", is_kept: true } }
+    fn show_key(key: *const u32, shared: *Nothing, out: dyn Writer) { key.display(out) }
+}
+private fn find_above(context: *Context<Nothing>, key: u32) -> ?u32 {
+    if key == 0 { return *context.ask<Source>(0)? }
+    *context.ask<Above>(key - 1)? + 1
+}
+/// A value without any bytes.
+private struct Check {}
+implement Query<Nothing> for Check {
+    type Key = u32
+    type Value = ()
+    fn info() -> QueryInfo { QueryInfo { number: 2, name: "check", is_kept: true } }
+    fn show_key(key: *const u32, shared: *Nothing, out: dyn Writer) { key.display(out) }
+}
+private fn find_check(context: *Context<Nothing>, key: u32) -> ?() {
+    _ = context.ask<Source>(key)?
+    return .Some(())
+}
+
+/// Calls `body` with a new engine, and with whether the folder had a graph for it.
+private fn with_engine<F: fn(*Engine<Nothing>, bool)>(path: ?string, body: F) {
+    let jobs = JobSystem.init(1)
+    defer jobs.free()
+    var shared = Nothing {}
+    var engine = Engine<Nothing>.init(&shared, &jobs)
+    defer engine.free()
+    engine.add_input<Source>()
+    engine.add_query<Above>(find_above)
+    engine.add_query<Check>(find_check)
+    var is_open = false
+    if let p = path { is_open = engine.open_store(p, IDENTITY) }
+    body(&engine, is_open)
+}
+private fn set_source(engine: *Engine<Nothing>, key: u32, value: u32) {
+    let edit = engine.edit()
+    defer edit.free()
+    edit.set<Source>(key, value)
+}
+private fn above(engine: *Engine<Nothing>, key: u32) -> u32 {
+    let reading = engine.read()
+    defer reading.free()
+    *reading.ask<Above>(key)!
+}
+
+@test
+fn values_without_bytes_are_kept() {
+    with_folder(path => {
+        for i in u32(0)..5 {
+            with_engine(path, (engine, is_open) => {
+                equal(is_open, i != 0)
+                set_source(engine, 0, 1)
+                // This changes nothing for the check, but the graph has to be saved again.
+                set_source(engine, 1, i)
+                {
+                    let reading = engine.read()
+                    defer reading.free()
+                    _ = reading.ask<Check>(0)!
+                }
+                let counts = engine.counts<Check>()
+                equal((counts.ran, counts.loaded), if i == 0 { (usize(1), usize(0)) } else { (0, 1) })
+                engine.save()!
+            })
+        }
+    })
+}
+
+private fn u32_at(bytes: []const u8, place: usize) -> u32 {
+    var from = Decoder.init(bytes[place..])
+    from.read_u32()!
+}
+
+/// Where a graph of these small queries has the number of a revision. The first place is that of the last revision.
+private fn places_of_revisions(graph: []const u8, a: dyn Allocator) -> List<usize> {
+    var places = List<usize>.init(a)
+    // The start is 24 bytes long. Then come the last revision, the one of the fixed inputs, and 7 earlier runs.
+    for i in usize(0)..9 { places.push(24 + 4 * i) }
+    var next: usize = 64 + 16 * usize(u32_at(graph, 60))
+    let count = u32_at(graph, next)
+    next += 4
+    for _ in 0..count {
+        // The query, the key, three times yes or no, and the fingerprint.
+        next += 27
+        places.push(next)
+        places.push(next + 4)
+        next += 8
+        next += if graph[next] != 0 { 21 } else { 1 }
+        next += 4 + 4 * usize(u32_at(graph, next))
+    }
+    equal(next, graph.len() - 4)
+    places
+}
+
+/// The checksum is right, but a revision is one that the graph cannot have. Every later result still has to be right.
+@test
+fn impossible_revisions_give_no_old_results() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    with_folder([&arena] path => {
+        with_engine(path, (engine, _) => {
+            for value in [u32(1), 2, 3] {
+                set_source(engine, 0, value)
+                equal(above(engine, 3), value + 3)
+            }
+            engine.save()!
+        })
+        let graph_path = join_paths(path, "graph", a)
+        let graph = read_file(graph_path, a)!
+        let content = graph.len() - 4
+        let places = places_of_revisions(graph, a)
+        equal(places.len(), 9 + 2 * 5)
+        let last = u32_at(graph, places[0])
+        equal(last, 4)
+
+        for (i, place) in places.items().iter().enumerate() {
+            for revision in [0, last + 1, last + 2, last + 3, last + 4, u32.MAX / 2, u32.MAX - 1, u32.MAX] {
+                let changed = a.create_slice_uninit<u8>(graph.len())
+                for (k, b) in graph.iter().enumerate() { changed[k] = b }
+                for k in u32(0)..4 { changed[place + k] = u8.wrap(revision >> (8 * k)) }
+                let checksum = crc32(changed[..content])
+                for k in u32(0)..4 { changed[content + k] = u8.wrap(checksum >> (8 * k)) }
+                write_file(graph_path, changed)!
+
+                with_engine(path, (engine, is_open) => {
+                    if i != 0 && revision > last || revision >= u32.MAX / 2 {
+                        assert(!is_open, f"the revision {revision} at {place} is not possible")
+                    }
+                    // Asking earlier would correct the revision, so the first question comes when the engine has reached it.
+                    let silent = if revision > last && revision <= last + 4 { revision - last - 1 } else { 0 }
+                    for k in 1..=silent { set_source(engine, 0, 100 + k) }
+                    if silent > 0 { equal(above(engine, 3), 100 + silent + 3) }
+                    for value in [u32(3), 4, 5, 5, 3, 6] {
+                        set_source(engine, 0, value)
+                        equal(above(engine, 3), value + 3)
+                    }
+                    engine.save()!
+                })
+                with_engine(path, (engine, is_open) => {
+                    assert(is_open, "the run before has saved a graph without mistakes")
+                    for value in [u32(6), 7, 8] {
+                        set_source(engine, 0, value)
+                        equal(above(engine, 3), value + 3)
+                    }
+                })
+            }
+        }
     })
 }
