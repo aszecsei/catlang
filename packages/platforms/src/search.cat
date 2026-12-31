@@ -1,0 +1,37 @@
+// Searches for a text in another one.
+
+import std.iterators
+
+fn starts_with(text: string, part: string) -> bool { is_at(text.bytes(), part.bytes(), 0) }
+
+fn ends_with(text: string, part: string) -> bool {
+    let (all, wanted) = (text.bytes(), part.bytes())
+    wanted.len() <= all.len() && is_at(all, wanted, all.len() - wanted.len())
+}
+
+fn contains(text: string, part: string) -> bool {
+    for start in 0..=text.bytes().len() {
+        if is_at(text.bytes(), part.bytes(), start) { return true }
+    }
+    false
+}
+
+private fn is_at(all: []const u8, wanted: []const u8, start: usize) -> bool {
+    if all.len() - start < wanted.len() { return false }
+    for (i, b) in wanted.iter().enumerate() {
+        if all[start + i] != b { return false }
+    }
+    true
+}
+
+module tests {
+    import search.{contains, ends_with, starts_with}
+
+    @test
+    fn finds_parts() {
+        assert(starts_with("thumbv4t", "thumb") && !starts_with("arm", "armv") && starts_with("arm", ""), "the start")
+        assert(ends_with("armeb", "eb") && !ends_with("b", "eb") && !ends_with("armv", "arm"), "the end")
+        assert(contains("windows", "win") && contains("windows", "ows") && contains("windows", "do"), "a part")
+        assert(!contains("windows", "wsx") && !contains("", "a") && contains("", ""), "no part")
+    }
+}

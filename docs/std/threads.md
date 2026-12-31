@@ -67,8 +67,8 @@ A thread that locks a `Mutex` that it already holds waits forever. Debug builds 
 struct Thread<R> { ... }
 
 implement<R> Thread<R> {
-    fn start<F: fn() -> R>(body: F, a: dyn Allocator = default()) -> Thread<R>
-    fn try_start<F: fn() -> R>(body: F, a: dyn Allocator = default()) -> Result<Thread<R>, ThreadError>
+    fn start<F: fn() -> R>(body: F, a: dyn Allocator = default(), stack_size: usize = 0) -> Thread<R>
+    fn try_start<F: fn() -> R>(body: F, a: dyn Allocator = default(), stack_size: usize = 0) -> Result<Thread<R>, ThreadError>
     fn join(self) -> R
     fn detach(self)
     fn is_finished(self: *const Self) -> bool
@@ -93,6 +93,12 @@ let level = loader.join()?
 `is_finished` does not wait. After it returns `true`, `join` returns at once.
 
 `detach` lets the thread run without anything waiting for it. A program must call either `join` or `detach` once for each thread. Otherwise the memory of the thread is never freed, and debug builds report it as a [leak](../spec.md#memory-management) at the line that started the thread.
+
+`stack_size` is the size in bytes that the stack of the thread can grow to. A function that calls itself very often can need more than the size that the system chooses, which 0 stands for. The system rounds up a size that it does not support:
+
+```
+let parser = Thread.start(() => parse(text), default(), 64 * 1024 * 1024)
+```
 
 If the system cannot start a thread, `start` stops the program, and `try_start` returns the failure.
 

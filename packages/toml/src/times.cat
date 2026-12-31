@@ -1,0 +1,75 @@
+// The three types that TOML has for dates and times.
+
+/// A day of the Gregorian calendar.
+struct Date { year: u16, month: u8, day: u8 }
+
+/// A time of the day. The second can be 60, for a leap second.
+struct Time { hour: u8, minute: u8 = 0, second: u8 = 0, nanosecond: u32 = 0 }
+
+/// A date and a time. Without an offset, it is a local time, and the file does not say in which time zone.
+struct DateTime {
+    date: Date
+    time: Time
+    offset: ?i16 = .None  // the minutes that the time is ahead of UTC
+}
+
+implement Equal for Date
+implement Equal for Time
+implement Equal for DateTime
+implement Comparable for Date
+implement Comparable for Time
+
+implement Date {
+    fn is_valid(self) -> bool {
+        self.year <= 9999 && self.month >= 1 && self.month <= 12 && self.day >= 1
+            && self.day <= days_in_month(self.year, self.month)
+    }
+}
+implement Time {
+    fn is_valid(self) -> bool {
+        self.hour < 24 && self.minute < 60 && self.second <= 60 && self.nanosecond < 1000000000
+    }
+}
+implement DateTime {
+    fn is_valid(self) -> bool {
+        let offset = self.offset ?? 0
+        self.date.is_valid() && self.time.is_valid() && offset > -1440 && offset < 1440
+    }
+}
+
+private fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        case 2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+        case 4 | 6 | 9 | 11 => 30
+        default => 31
+    }
+}
+
+// The texts are the ones of TOML.
+
+implement Display for Date {
+    fn display(self: *const Self, out: dyn Writer) { f"{self.year:04}-{self.month:02}-{self.day:02}".display(out) }
+}
+implement Display for Time {
+    fn display(self: *const Self, out: dyn Writer) {
+        f"{self.hour:02}:{self.minute:02}:{self.second:02}".display(out)
+        if self.nanosecond == 0 { return }
+        if self.nanosecond % 1000000 == 0 {
+            f".{self.nanosecond / 1000000:03}".display(out)
+        } else if self.nanosecond % 1000 == 0 {
+            f".{self.nanosecond / 1000:06}".display(out)
+        } else {
+            f".{self.nanosecond:09}".display(out)
+        }
+    }
+}
+implement Display for DateTime {
+    fn display(self: *const Self, out: dyn Writer) {
+        f"{self.date}T{self.time}".display(out)
+        if let offset = self.offset {
+            if offset == 0 { return out.write("Z") }
+            let size = if offset < 0 { -offset } else { offset }
+            f"{if offset < 0 { "-" } else { "+" }}{size / 60:02}:{size % 60:02}".display(out)
+        }
+    }
+}

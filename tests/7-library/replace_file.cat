@@ -1,0 +1,134 @@
+// options: -- {temp}
+import std.build
+import std.{
+    Duration, FileLock, Instant, IoError, Thread, args, create_folder, delete_file, file_info, join_paths, print, read_file,
+    read_folder, replace_file, sleep, unix_time, write_file
+}
+
+let a: dyn Allocator = default()
+
+fn show(result: Result<(), IoError>) {
+    match result {
+        case .Ok(_) => print("ok")
+        case .Err(.Other(_)) => print("another error")
+        case .Err(e) => print(e)
+    }
+}
+
+/// Every reader gets a whole text, although other threads replace the file all the time.
+fn read_while_replacing(path: string) -> Result<(), IoError> {
+    var is_done = Atomic<bool>.init(false)
+    let write = [&is_done] (b: u8) => {
+        let bytes = a.create_slice<u8>(100000, b)
+        defer a.free_slice(bytes)
+        var failures = 0
+        while !is_done.load() { if let .Err(_) = replace_file(path, bytes) { failures += 1 } }
+        failures
+    }
+    replace_file(path, "start".bytes())?
+    let first = Thread.start(() => write(1))
+    let second = Thread.start(() => write(2))
+    // The threads use `is_done`, so nothing can leave the function before they end.
+    var broken = 0
+    var count = 0
+    while count < 100 {
+        match read_file(path) {
+            case .Ok(bytes) => {
+                if bytes.len() != 100000 && bytes.len() != 5 { broken += 1 }
+                for b in bytes { if b != bytes[0] && bytes.len() == 100000 { broken += 1 } }
+                a.free_slice(bytes)
+            }
+            case .Err(e) => {
+                // Windows can refuse to open the file for a moment while it gets the new name.
+                let is_moment = match e {
+                    case .NotFound | .AccessDenied => build.WINDOWS
+                    default => false
+                }
+                if is_moment { continue }
+                broken += 1
+            }
+        }
+        count += 1
+    }
+    is_done.store(true)
+    print(f"{first.join()} {second.join()} {broken}")
+}
+
+fn main() -> Result<(), IoError> {
+    var words = args()
+    let root = words.next()!
+    let folder = join_paths(root, "f\u{F6}lder")
+    defer a.free_slice(folder.bytes())
+    create_folder(folder)?
+    let path = join_paths(folder, "file.txt")
+    defer a.free_slice(path.bytes())
+    let missing = join_paths(root, "missing/file.txt")
+    defer a.free_slice(missing.bytes())
+
+    show(replace_file(path, "first".bytes()))             //> ok
+    show(replace_file(path, "the second".bytes()))        //> ok
+    let info = file_info(path)?
+    print(info.size)                                      //> 10
+    let age = unix_time() - info.changed / 1000000000
+    print(age >= -5 && age < 60)                          //> true
+    print(file_info(path)? == info)                       //> true
+    sleep(Duration.from_seconds(0.05))
+    write_file(path, "the third!".bytes())?
+    print(file_info(path)?.changed > info.changed)        //> true
+
+    show(file_info(missing).map(_ => ()))                 //> the file does not exist
+    show(file_info(folder).map(_ => ()))                  //> another error
+    show(replace_file(missing, "x".bytes()))              //> the file does not exist
+    show(replace_file(folder, "x".bytes()))               //> another error
+
+    read_while_replacing(path)?                           //> 0 0 0
+
+    // A failure leaves no other file behind.
+    var entries = read_folder(folder)?
+    for entry in entries.items() { print(entry.name) }    //> file.txt
+    entries.free()
+    var around = read_folder(root)?
+    print(around.items().len())                           //> 1
+    around.free()
+
+    // Another thread waits for the lock.
+    let lock_path = join_paths(folder, "lock")
+    defer a.free_slice(lock_path.bytes())
+    let lock = FileLock.acquire(lock_path)?
+    match FileLock.try_acquire(lock_path) {
+        case .Ok(.Some(other)) => {
+            print("locked twice")
+            other.free()
+        }
+        case .Ok(.None) => print("held")                  //> held
+        case .Err(e) => print(e)
+    }
+    var is_free = Atomic<bool>.init(false)
+    let thread = Thread.start([&is_free] () => {
+        match FileLock.acquire(lock_path) {
+            case .Ok(mine) => {
+                let result = is_free.load()
+                mine.free()
+                result
+            }
+            case .Err(_) => false
+        }
+    })
+    sleep(Duration.from_seconds(0.05))
+    is_free.store(true)
+    lock.free()
+    print(thread.join())                                  //> true
+    match FileLock.try_acquire(lock_path)? {
+        case .Some(again) => {
+            print("free")                                 //> free
+            again.free()
+        }
+        case .None => print("held")
+    }
+    delete_file(lock_path)?
+    match FileLock.try_acquire(missing) {
+        case .Ok(.Some(lock)) => lock.free()
+        case .Ok(.None) => print("held")
+        case .Err(e) => print(e)                          //> the file does not exist
+    }
+}

@@ -64,20 +64,61 @@ fn delete_folder(path: string) -> Result<(), IoError>
 
 ```
 fn move_file(from: string, to: string) -> Result<(), IoError>
+fn replace_file(path: string, bytes: []const u8) -> Result<(), IoError>
 ```
 
 `move_file` gives a file a new name, which can be in another folder. **It replaces an existing file at `to`.** If it fails, both files stay as they were. The folder of `to` must exist.
 
-It fails if `to` is on another disk, because it never copies the contents. It also fails if one of the two paths is a folder. On Windows, it can fail with `AccessDenied` while a program has one of the files open.
+It fails if `to` is on another disk, because it never copies the contents. It also fails if one of the two paths is a folder. On Windows, it can fail with `AccessDenied` while a program has one of the files open. `read_file` does not cause this on a disk with NTFS.
 
-`write_file` empties an existing file before it writes the new contents. If the program is stopped at that moment, or the disk is full, both the old and the new contents are lost. For a file that matters, write a second file in the same folder, and then move it to the place of the first one:
+`write_file` empties an existing file before it writes the new contents. If the program is stopped at that moment, or the disk is full, both the old and the new contents are lost. For a file that matters, use `replace_file`:
 
 ```
-write_file("saved_game.new", text.bytes())?
-move_file("saved_game.new", "saved_game.txt")?
+replace_file("saved_game.txt", text.bytes())?
 ```
 
-`saved_game.txt` then has either the old contents or the new ones, even if the program is stopped. This does not protect against a power failure, because the system can write the new contents to the disk later than the new name.
+It writes a second file in the same folder, and then moves it to the place of the first one. `saved_game.txt` then has either the old contents or the new ones, even if the program is stopped, and another program that reads it at the same time never finds a part of them. If several programs replace the file at once, the last one wins.
+
+- If the program is stopped, the second file can stay behind. Its name is the one of the first file with a number and `.new`.
+- On Windows, opening the file can very rarely fail while it is replaced, with `NotFound` or `AccessDenied`. This usually lasts less than a millisecond. A program that knows that the file exists has to try again. `replace_file` itself waits up to 0.13 seconds if another program is in the way.
+- This does not protect against a power failure, because the system can write the new contents to the disk later than the new name.
+
+## Information about a file
+
+```
+struct FileInfo { size: u64, changed: i64 }
+implement Equal for FileInfo
+
+fn file_info(path: string) -> Result<FileInfo, IoError>
+```
+
+`size` is in bytes. `changed` is the time of the last change, in nanoseconds since the start of 1970 in UTC, so `changed / 1000000000` compares with [`unix_time`](time.md). `file_info` follows links, and fails for a folder.
+
+If both numbers are the same as before, the file has probably not changed, and a program can skip reading it. This is not certain: many disks store the time less exactly, and a program can set it to any value.
+
+## Locks
+
+```
+owned struct FileLock { ... }
+
+implement FileLock {
+    fn acquire(path: string) -> Result<FileLock, IoError>
+    fn try_acquire(path: string) -> Result<?FileLock, IoError>
+}
+implement Free for FileLock
+```
+
+A `FileLock` is a lock that only one program at a time can hold. The file at `path` stands for whatever the lock protects. It is created if it does not exist, and stays when the lock is freed:
+
+```
+let lock = FileLock.acquire("cache/lock")?
+defer lock.free()
+update_cache("cache")?
+```
+
+`acquire` waits until nobody else holds the lock. `try_acquire` does not wait, and gives `.None` if somebody does. The system frees the lock when the program ends, also after a crash. Two threads of a program exclude each other too, but a thread that acquires a lock that it already holds waits forever. For threads alone, a [`Mutex`](threads.md#mutex) is much faster.
+
+The lock does not stop a program that ignores it. Use a file that has no other purpose, because Windows does not let other programs read the first byte of a locked file. On a network drive, a lock may not work between computers.
 
 ## Folders
 

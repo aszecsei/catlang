@@ -1,0 +1,21 @@
+import std.{Mutex}
+
+/// Makes any allocator safe to use from several threads, such as an arena for the results of many jobs. All threads have
+/// to use it through a pointer to the same `LockedAllocator`, because a copy has a lock of its own.
+struct LockedAllocator { private lock: Mutex, private backing: dyn Allocator }
+
+implement LockedAllocator {
+    fn init(backing: dyn Allocator) -> LockedAllocator { LockedAllocator { lock: Mutex.init(), backing } }
+}
+implement Allocator for LockedAllocator {
+    fn alloc(self: *Self, size: usize, align: usize) -> ?*u8 {
+        self.lock.lock()
+        defer self.lock.unlock()
+        self.backing.alloc(size, align)
+    }
+    fn free_bytes(self: *Self, ptr: *u8, size: usize) {
+        self.lock.lock()
+        defer self.lock.unlock()
+        self.backing.free_bytes(ptr, size)
+    }
+}

@@ -1,0 +1,451 @@
+import fast_text.{copy_bytes, first_mark, load, load_short, require_little_endian, shortest, store, text_from}
+import marks.{mark_special}
+import std.{List}
+import std.math.{max, min}
+
+/// A type that can be written as JSON.
+interface ToJson {
+    /// Writes exactly one value.
+    fn to_json(self: *const Self, out: *Builder)
+}
+
+/// Writes JSON piece by piece. It adds the commas, the colons, and the escape sequences itself.
+struct Builder {
+    private storage: []u8
+    private length: usize
+    private depth: usize
+    private needs_comma: bool
+    private follows_key: bool
+    private is_pretty: bool
+    private keeps_parts: bool  // `write` sets full parts aside. `text` needs all of the text in one place
+    private parts: List<Part>  // the text before the one in `storage`
+    private allocator: dyn Allocator
+}
+
+private struct Part { storage: []u8, length: usize }
+
+private let INDENT: usize = 4
+
+/// The size of the parts of a long text. Of the sizes from 8 KB to 1 MB, this one was the fastest for most files.
+private let PART_SIZE: usize = 32768
+
+implement Builder {
+    /// Text without any white space.
+    fn init(a: dyn Allocator = default()) -> Builder { Builder.with_layout(false, a) }
+
+    /// Text with a line for each element, for people.
+    fn pretty(a: dyn Allocator = default()) -> Builder { Builder.with_layout(true, a) }
+
+    private fn with_layout(is_pretty: bool, a: dyn Allocator) -> Builder {
+        require_little_endian()
+        Builder {
+            storage: a.create_slice_uninit<u8>(0), length: 0, depth: 0, needs_comma: false, follows_key: false,
+            is_pretty, keeps_parts: false, parts: List.init(a), allocator: a
+        }
+    }
+
+    /// The text dangles when the builder changes. A `to_json` cannot use this, because `write` has the text in parts.
+    fn text(self: *const Self) -> string {
+        assert(!self.keeps_parts, "`write` gives the text only at its end")
+        text_from(self.storage.ptr(), self.length)
+    }
+
+    /// Removes the text, and keeps the memory for the next one.
+    fn clear(self: *Self) {
+        self.free_parts()
+        self.parts.clear()
+        self.length = 0
+        self.depth = 0
+        self.needs_comma = false
+        self.follows_key = false
+    }
+
+    fn begin_object(self: *Self) { self.begin(123) }
+    fn end_object(self: *Self) { self.end(125) }
+    fn begin_array(self: *Self) { self.begin(91) }
+    fn end_array(self: *Self) { self.end(93) }
+
+    /// Starts a member of an object. Its value has to follow.
+    fn key(self: *Self, name: string) {
+        self.write_string(name)  // also reserves the space for the rest
+        self.add(58)
+        if self.is_pretty { self.add(32) }
+        self.follows_key = true
+    }
+
+    /// Writes an element of an array, the value after a key, or the only value of the text.
+    fn value<T: ToJson>(self: *Self, value: T) { value.to_json(self) }
+
+    /// Writes a key and its value.
+    fn member<T: ToJson>(self: *Self, name: string, value: T) {
+        self.key(name)
+        value.to_json(self)
+    }
+
+    fn null(self: *Self) { self.write_plain("null") }
+
+    private fn begin(self: *Self, bracket: u8) {
+        self.start_value()
+        self.reserve(1)
+        self.add(bracket)
+        self.depth += 1
+        self.needs_comma = false
+    }
+    private fn end(self: *Self, bracket: u8) {
+        assert(self.depth > 0, "there is no array or object to end")
+        assert(!self.follows_key, "the last key has no value")
+        self.depth -= 1
+        if self.is_pretty && self.needs_comma { self.start_line() }
+        self.reserve(1)
+        self.add(bracket)
+        self.needs_comma = true
+    }
+
+    /// Writes what separates a value or a key from what is before it.
+    @inline
+    private fn start_value(self: *Self) {
+        if self.follows_key {
+            self.follows_key = false
+            return
+        }
+        if self.needs_comma {
+            assert(self.depth > 0, "a JSON text has only one value")
+            self.reserve(1)
+            self.add(44)
+        }
+        self.needs_comma = true
+        if self.is_pretty && self.depth > 0 { self.start_line() }
+    }
+    private fn start_line(self: *Self) {
+        let spaces = self.depth * INDENT
+        self.reserve(spaces + 1)
+        self.add(10)
+        for _ in 0..spaces { self.add(32) }
+    }
+
+    private fn free_parts(self: *const Self) {
+        for part in self.parts.items() { self.allocator.free_slice(part.storage) }
+    }
+
+    /// Makes space for this many more bytes. `add` needs it.
+    @inline
+    private fn reserve(self: *Self, size: usize) {
+        if self.storage.len() - self.length < size { self.grow(size) }
+    }
+    @noinline
+    private fn grow(self: *Self, size: usize) {
+        if self.keeps_parts && self.length > 0 {
+            self.parts.push(Part { storage: self.storage, length: self.length })
+            self.storage = self.allocator.create_slice_uninit<u8>(max(size, min(self.storage.len() * 2, PART_SIZE)))
+            self.length = 0
+            return
+        }
+        let larger = self.allocator.create_slice_uninit<u8>(max(self.length + size, max(self.storage.len() * 2, 256)))
+        copy_bytes(larger.ptr(), self.storage.ptr(), self.length)
+        self.allocator.free_slice(self.storage)
+        self.storage = larger
+    }
+    @inline
+    private fn end_ptr(self: *Self) -> *u8 { self.storage.ptr().offset(self.length) }
+    @inline
+    private fn add(self: *Self, b: u8) {
+        *self.end_ptr() = b
+        self.length += 1
+    }
+
+    private fn write_plain(self: *Self, text: string) {
+        self.start_value()
+        let bytes = text.bytes()
+        self.reserve(bytes.len())
+        copy_bytes(self.end_ptr(), bytes.ptr(), bytes.len())
+        self.length += bytes.len()
+    }
+
+    private fn write_string(self: *Self, text: string) {
+        self.start_value()
+        let bytes = text.bytes()
+        // Both quotes, the colon and the space after a key, and the bytes that `store` can write after the end.
+        self.reserve(bytes.len() + 12)
+
+        // The place is a variable, because changing `length` for each byte is slow.
+        var to = self.end_ptr()
+        *to = 34
+        to = to.offset(1)
+        var from = bytes.ptr()
+        var left = bytes.len()
+        while left > 0 {
+            // The zero bytes above a short rest count as marks, so the first mark is also where the rest ends.
+            let word = if left >= 8 { load(from) }
+                else if bytes.len() >= 8 { load(from.offset(left).offset(-8)) >> (64 - 8 * left) }
+                else { load_short(from, left) }
+            let marks = mark_special(word)
+            store(to, word)
+            if marks == 0 {
+                to = to.offset(8)
+                from = from.offset(8)
+                left -= 8
+                continue
+            }
+            let count = first_mark(marks)
+            to = to.offset(count)
+            if count == left { break }
+            self.end_at(to)
+            self.write_escaped(*from.offset(count))
+            from = from.offset(count + 1)
+            left -= count + 1
+            self.reserve(left + 12)
+            to = self.end_ptr()
+        }
+        *to = 34
+        self.end_at(to.offset(1))
+    }
+    @inline
+    private fn end_at(self: *Self, end: *u8) { self.length = end.address() - self.storage.ptr().address() }
+    @noinline
+    private fn write_escaped(self: *Self, b: u8) {
+        self.reserve(6)
+        self.add(92)
+        let short: u8 = match b {
+            case 34 | 92 => b
+            case 8 => 98
+            case 9 => 116
+            case 10 => 110
+            case 12 => 102
+            case 13 => 114
+            default => 0
+        }
+        if short != 0 {
+            self.add(short)
+            return
+        }
+        let digit = b & 15
+        self.add(117)
+        self.add(48)
+        self.add(48)
+        self.add(48 + (b >> 4))
+        self.add(if digit < 10 { 48 + digit } else { 87 + digit })
+    }
+
+    private fn write_integer(self: *Self, is_negative: bool, size: u64) {
+        self.start_value()
+        self.reserve(21)
+        if is_negative { self.add(45) }
+        self.add_digits(size, digit_count(size))
+    }
+
+    /// Writes the lowest digits of a number, from the last one to the first.
+    @inline
+    private fn add_digits(self: *Self, number: u64, count: usize) {
+        let start = self.end_ptr()
+        var rest = number
+        var i = count
+        while i >= 8 {
+            i -= 8
+            store(start.offset(i), eight_digits(rest % 100000000))
+            rest = rest / 100000000
+        }
+        while i >= 2 {
+            i -= 2
+            let pair = rest % 100
+            rest = rest / 100
+            *start.offset(i) = u8.wrap(48 + pair / 10)
+            *start.offset(i + 1) = u8.wrap(48 + pair % 10)
+        }
+        if i == 1 { *start = u8.wrap(48 + rest % 10) }
+        self.length += count
+    }
+
+    /// Writes digits * 10^exponent. It looks like the text of `Display`, such as 1.0, 0.25, or 1.5e-7.
+    private fn write_decimal(self: *Self, is_negative: bool, digits: u64, exponent: i32) {
+        self.start_value()
+        self.reserve(32)
+        if is_negative { self.add(45) }
+
+        let count = digit_count(digits)
+        let first = exponent + (count as! i32) - 1  // the exponent of the first digit
+        if first < -5 || first > 15 {
+            // The digits move by one place, so that the point fits after the first one.
+            let start = self.end_ptr()
+            self.length += 1
+            self.add_digits(digits, count)
+            *start = *start.offset(1)
+            *start.offset(1) = 46
+            if count == 1 { self.add(48) }
+            self.add(101)
+            if first < 0 { self.add(45) }
+            let size = u64.wrap(if first < 0 { -first } else { first })
+            self.add_digits(size, digit_count(size))
+        } else if exponent >= 0 {
+            self.add_digits(digits, count)
+            for _ in 0..exponent { self.add(48) }
+            self.add(46)
+            self.add(48)
+        } else if first < 0 {
+            self.add(48)
+            self.add(46)
+            for _ in first + 1..0 { self.add(48) }
+            self.add_digits(digits, count)
+        } else {
+            let whole = usize(1) + (first as! usize)
+            let start = self.end_ptr()
+            self.length += 1
+            self.add_digits(digits, count)
+            for i in 0..whole { *start.offset(i) = *start.offset(i + 1) }
+            *start.offset(whole) = 46
+        }
+    }
+}
+implement Free for Builder {
+    fn free(self) {
+        self.free_parts()
+        self.parts.free()
+        self.allocator.free_slice(self.storage)
+    }
+}
+
+/// The text of eight digits. It splits the number in halves three times, and works on all parts at once.
+@inline
+private fn eight_digits(number: u64) -> u64 {
+    let fours = number / 10000 | (number % 10000) << 32
+    let hundreds = fours *% 10486 >> 20 & 0x0000007F0000007F
+    let pairs = hundreds | (fours - hundreds *% 100) << 16
+    let tens = pairs *% 103 >> 10 & 0x000F000F000F000F
+    (tens | (pairs - tens *% 10) << 8) + 0x3030303030303030
+}
+
+private fn digit_count(number: u64) -> usize {
+    var count: usize = 1
+    var rest = number
+    while true {
+        if rest < 10 { return count }
+        if rest < 100 { return count + 1 }
+        if rest < 1000 { return count + 2 }
+        if rest < 10000 { return count + 3 }
+        rest = rest / 10000
+        count += 4
+    }
+    count
+}
+
+/// The text of a value, in memory of its own. The caller frees `text.bytes()`.
+fn write<T: ToJson>(value: T, a: dyn Allocator = default()) -> string { write_with(Builder.init(), value, a) }
+
+/// The same, with a line for each element.
+fn write_pretty<T: ToJson>(value: T, a: dyn Allocator = default()) -> string { write_with(Builder.pretty(), value, a) }
+
+private fn write_with<T: ToJson>(builder: Builder, value: T, a: dyn Allocator) -> string {
+    var builder = builder
+    defer builder.free()
+    builder.keeps_parts = true
+    value.to_json(&builder)
+
+    var length = builder.length
+    for part in builder.parts.items() { length += part.length }
+    let copy = a.create_slice_uninit<u8>(length)
+    var to = copy.ptr()
+    for part in builder.parts.items() {
+        copy_bytes(to, part.storage.ptr(), part.length)
+        to = to.offset(part.length)
+    }
+    copy_bytes(to, builder.storage.ptr(), builder.length)
+    text_from(copy.ptr(), copy.len())
+}
+
+// --- Implementations ---
+
+implement ToJson for bool {
+    fn to_json(self: *const Self, out: *Builder) { out.write_plain(if *self { "true" } else { "false" }) }
+}
+implement ToJson for string {
+    fn to_json(self: *const Self, out: *Builder) { out.write_string(*self) }
+}
+implement ToJson for char {
+    fn to_json(self: *const Self, out: *Builder) {
+        let heap: dyn Allocator = default()
+        let text = self.to_string(heap)
+        defer heap.free_slice(text.bytes())
+        out.write_string(text)
+    }
+}
+
+implement ToJson for i64 {
+    fn to_json(self: *const Self, out: *Builder) {
+        out.write_integer(*self < 0, if *self < 0 { 0 -% u64.wrap(*self) } else { u64.wrap(*self) })
+    }
+}
+implement ToJson for u64 {
+    fn to_json(self: *const Self, out: *Builder) { out.write_integer(false, *self) }
+}
+implement ToJson for i8 { fn to_json(self: *const Self, out: *Builder) { i64(*self).to_json(out) } }
+implement ToJson for i16 { fn to_json(self: *const Self, out: *Builder) { i64(*self).to_json(out) } }
+implement ToJson for i32 { fn to_json(self: *const Self, out: *Builder) { i64(*self).to_json(out) } }
+implement ToJson for isize { fn to_json(self: *const Self, out: *Builder) { i64(*self).to_json(out) } }
+implement ToJson for u8 { fn to_json(self: *const Self, out: *Builder) { u64(*self).to_json(out) } }
+implement ToJson for u16 { fn to_json(self: *const Self, out: *Builder) { u64(*self).to_json(out) } }
+implement ToJson for u32 { fn to_json(self: *const Self, out: *Builder) { u64(*self).to_json(out) } }
+implement ToJson for usize { fn to_json(self: *const Self, out: *Builder) { u64(*self).to_json(out) } }
+
+/// JSON has no infinity and no NaN, so both become `null`.
+implement ToJson for f64 {
+    fn to_json(self: *const Self, out: *Builder) {
+        let size = if *self < 0.0 { -*self } else { *self }
+        if !(size <= f64.MAX) { return out.null() }
+        let is_negative = *self < 0.0 || *self == 0.0 && 1.0 / *self < 0.0
+        let decimal = shortest(if size == 0.0 { 0.0 } else { size })
+        out.write_decimal(is_negative, decimal.digits, decimal.exponent)
+    }
+}
+/// The digits are the shortest ones for an `f32`, so 0.1 stays 0.1.
+implement ToJson for f32 {
+    fn to_json(self: *const Self, out: *Builder) {
+        let size = if *self < 0.0 { -*self } else { *self }
+        if !(size <= f32.MAX) { return out.null() }
+        let is_negative = *self < 0.0 || *self == 0.0 && 1.0 / *self < 0.0
+        let decimal = shortest(if size == 0.0 { 0.0 } else { size })
+        out.write_decimal(is_negative, decimal.digits, decimal.exponent)
+    }
+}
+
+/// A missing value is `null`.
+implement<T: ToJson> ToJson for ?T {
+    fn to_json(self: *const Self, out: *Builder) {
+        match *self {
+            case .Some(&value) => value.to_json(out)
+            case .None => out.null()
+        }
+    }
+}
+implement<T: ToJson> ToJson for []const T {
+    fn to_json(self: *const Self, out: *Builder) {
+        out.begin_array()
+        for &element in *self { element.to_json(out) }
+        out.end_array()
+    }
+}
+implement<T: ToJson> ToJson for []T {
+    fn to_json(self: *const Self, out: *Builder) {
+        let elements: []const T = *self
+        elements.to_json(out)
+    }
+}
+implement<T: ToJson> ToJson for List<T> {
+    fn to_json(self: *const Self, out: *Builder) { self.items().to_json(out) }
+}
+
+module tests {
+    import std.testing.{equal}
+
+    @test
+    fn splits_every_part_into_digits() {
+        // Each half and each pair is computed on its own, so these cover all of their values.
+        for n in u64(0)..10000 {
+            var word = eight_digits(n * 10000 + (9999 - n))
+            var back: u64 = 0
+            for _ in 0..8 {
+                back = back * 10 + ((word & 0xFF) - 48)
+                word = word >> 8
+            }
+            equal(back, n * 10000 + (9999 - n))
+        }
+    }
+}

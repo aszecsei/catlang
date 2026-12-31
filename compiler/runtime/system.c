@@ -22,6 +22,7 @@ __declspec(dllimport) wchar_t **__stdcall CommandLineToArgvW(const wchar_t *, in
 __declspec(dllimport) void *__stdcall GetStdHandle(unsigned long);
 __declspec(dllimport) int __stdcall GetConsoleMode(void *, unsigned long *);
 __declspec(dllimport) int __stdcall ReadConsoleW(void *, void *, unsigned long, unsigned long *, void *);
+__declspec(dllimport) void *__stdcall CreateFileW(const wchar_t *, unsigned long, unsigned long, void *, unsigned long, unsigned long, void *);
 errno_t rand_s(unsigned *);
 
 static void cat_wait(uint32_t *address, uint32_t old) { WaitOnAddress(address, &old, sizeof old, 0xFFFFFFFF); }
@@ -62,13 +63,28 @@ bool cat_sys_secure_random(uint64_t *result) {
     return true;
 }
 
+/* Opens a file for reading. Unlike `_wfopen`, this lets other programs replace the file or delete it in the meantime. */
+static FILE *cat_open_shared(const wchar_t *path) {
+    void *handle = CreateFileW(path, 0x80000000 /* GENERIC_READ */, 7 /* share everything */, NULL, 3 /* OPEN_EXISTING */, 0x80, NULL);
+    /* The function of C knows the number of every error. */
+    if (handle == (void *)(intptr_t)-1) return _wfopen(path, L"rb");
+    int number = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY);
+    if (number < 0) {
+        CloseHandle(handle);
+        return NULL;
+    }
+    FILE *file = _fdopen(number, "rb");
+    if (!file) _close(number);
+    return file;
+}
+
 static FILE *cat_open(const char *path, bool is_for_writing) {
     int length = MultiByteToWideChar(65001 /* CP_UTF8 */, 0, path, -1, NULL, 0);
     wchar_t *wide = malloc((length + 1) * sizeof(wchar_t));
     if (!wide) return NULL;
     wide[0] = 0;
     MultiByteToWideChar(65001, 0, path, -1, wide, length);
-    FILE *file = _wfopen(wide, is_for_writing ? L"wb" : L"rb");
+    FILE *file = is_for_writing ? _wfopen(wide, L"wb") : cat_open_shared(wide);
     int error = errno;
     free(wide);
     errno = error;
@@ -115,8 +131,9 @@ static unsigned long __stdcall cat_run_thread(void *argument) {
     return 0;
 }
 
-static bool cat_start_thread(cat_thread_start *start) {
-    void *thread = CreateThread(NULL, 0, cat_run_thread, start, 0, NULL);
+static bool cat_start_thread(cat_thread_start *start, size_t stack_size) {
+    /* The size is what the stack can grow to. Without the flag, Windows would reserve this much memory at once. */
+    void *thread = CreateThread(NULL, stack_size, cat_run_thread, start, stack_size ? 0x10000 : 0, NULL);
     if (thread) CloseHandle(thread);
     return thread != NULL;
 }
@@ -139,6 +156,7 @@ const uint8_t *cat_sys_argument(size_t index) {
 
 #else
 
+#include <limits.h>
 #include <pthread.h>
 #include <sys/random.h>
 #include <unistd.h>
@@ -214,11 +232,22 @@ static void *cat_run_thread(void *argument) {
     return NULL;
 }
 
-static bool cat_start_thread(cat_thread_start *start) {
+static bool cat_start_thread(cat_thread_start *start, size_t stack_size) {
+    pthread_attr_t attributes;
+    if (pthread_attr_init(&attributes) != 0) return false;
+    int error = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    if (stack_size) {
+        /* macOS accepts only whole pages, and every system has a smallest size. */
+        size_t page = (size_t)sysconf(_SC_PAGESIZE), smallest = (size_t)PTHREAD_STACK_MIN;
+        if (stack_size < smallest) stack_size = smallest;
+        if (stack_size > SIZE_MAX - page) error = ENOMEM;
+        else stack_size = (stack_size + page - 1) / page * page;
+        if (!error) error = pthread_attr_setstacksize(&attributes, stack_size);
+    }
     pthread_t thread;
-    if (pthread_create(&thread, NULL, cat_run_thread, start) != 0) return false;
-    pthread_detach(thread);
-    return true;
+    if (!error) error = pthread_create(&thread, &attributes, cat_run_thread, start);
+    pthread_attr_destroy(&attributes);
+    return error == 0;
 }
 
 const uint8_t *cat_sys_argument(size_t index) {
@@ -249,11 +278,12 @@ int32_t cat_sys_error_kind(int32_t error) { return error == ENOENT ? 1 : error =
 
 /* --- Threads --- */
 
-bool cat_sys_start_thread(void (*body)(void *), void *data) {
+/* A stack size of 0 is the one that the system chooses. */
+bool cat_sys_start_thread(void (*body)(void *), void *data, size_t stack_size) {
     cat_thread_start *start = malloc(sizeof *start);
     if (!start) return false;
     *start = (cat_thread_start){body, data};
-    if (cat_start_thread(start)) return true;
+    if (cat_start_thread(start, stack_size)) return true;
     free(start);
     return false;
 }
@@ -327,10 +357,22 @@ typedef struct {
     wchar_t name[260], short_name[14];
 } cat_find_data;
 
+typedef struct {
+    uint32_t attributes, created[2], accessed[2], changed[2], volume, size_high, size_low, links, index[2];
+} cat_file_data;
+typedef struct {
+    uintptr_t internal[2];
+    uint32_t offset[2];
+    void *event;
+} cat_overlapped;
+
 __declspec(dllimport) unsigned long __stdcall GetLastError(void);
 __declspec(dllimport) void __stdcall SetLastError(unsigned long);
 __declspec(dllimport) uint32_t __stdcall GetFileAttributesW(const wchar_t *);
 __declspec(dllimport) int __stdcall MoveFileExW(const wchar_t *, const wchar_t *, unsigned long);
+__declspec(dllimport) int __stdcall GetFileInformationByHandle(void *, cat_file_data *);
+__declspec(dllimport) int __stdcall SetFileInformationByHandle(void *, int, void *, unsigned long);
+__declspec(dllimport) int __stdcall LockFileEx(void *, unsigned long, unsigned long, unsigned long, unsigned long, cat_overlapped *);
 __declspec(dllimport) void *__stdcall FindFirstFileW(const wchar_t *, cat_find_data *);
 __declspec(dllimport) int __stdcall FindNextFileW(void *, cat_find_data *);
 __declspec(dllimport) int __stdcall FindClose(void *);
@@ -384,14 +426,76 @@ int32_t cat_sys_create_folder(const uint8_t *path) { return cat_change(path, _wm
 int32_t cat_sys_delete_file(const uint8_t *path) { return cat_change(path, _wunlink); }
 int32_t cat_sys_delete_folder(const uint8_t *path) { return cat_change(path, _wrmdir); }
 
+/* Replaces a file even while programs read it, if they opened it as `cat_open_shared` does. They keep the old contents. Only
+   Windows 10 and later can do this, and not on every disk. */
+static bool cat_rename_open(const wchar_t *from, const wchar_t *to) {
+    typedef struct {
+        uint32_t flags;
+        void *root;
+        uint32_t size;
+        wchar_t name[1];
+    } cat_new_name;
+    unsigned long length = GetFullPathNameW(to, 0, NULL, NULL);
+    cat_new_name *name = length ? calloc(1, sizeof *name + length * sizeof(wchar_t)) : NULL;
+    if (!name) return false;
+    unsigned long written = GetFullPathNameW(to, length, name->name, NULL);
+    name->flags = 3; /* replace the file, as POSIX describes it */
+    name->size = written * sizeof(wchar_t);
+    void *file = written && written < length ? CreateFileW(from, 0x110000 /* DELETE, SYNCHRONIZE */, 7, NULL, 3, 0x200000 /* not what a link leads to */, NULL) : CAT_NO_HANDLE;
+    bool is_done = file != CAT_NO_HANDLE
+        && SetFileInformationByHandle(file, 22 /* FileRenameInfoEx */, name, (unsigned long)(sizeof *name + length * sizeof(wchar_t)));
+    if (file != CAT_NO_HANDLE) CloseHandle(file);
+    free(name);
+    return is_done;
+}
+
 static int32_t cat_rename(const uint8_t *from, const uint8_t *to) {
     wchar_t *wide_from = cat_to_wide((const char *)from), *wide_to = cat_to_wide((const char *)to);
-    int32_t error = !wide_from || !wide_to ? ENOMEM
+    int32_t error = !wide_from || !wide_to ? ENOMEM : cat_rename_open(wide_from, wide_to) ? 0
         : MoveFileExW(wide_from, wide_to, 1 /* MOVEFILE_REPLACE_EXISTING */) ? 0 : cat_last_error();
     free(wide_from);
     free(wide_to);
     return error;
 }
+
+int32_t cat_sys_file_info(const uint8_t *path, uint64_t *size, int64_t *changed) {
+    wchar_t *wide = cat_to_wide((const char *)path);
+    if (!wide) return ENOMEM;
+    /* Opening the file follows links. The flag 0x02000000 lets it open a folder too, which gives a better error. */
+    void *file = CreateFileW(wide, 0x80 /* FILE_READ_ATTRIBUTES */, 7, NULL, 3, 0x02000000, NULL);
+    int32_t error = file == CAT_NO_HANDLE ? cat_last_error() : 0;
+    free(wide);
+    if (error) return error;
+    cat_file_data data;
+    if (!GetFileInformationByHandle(file, &data)) error = cat_last_error();
+    else if (data.attributes & 0x10) error = EISDIR;
+    CloseHandle(file);
+    if (error) return error;
+    *size = (uint64_t)data.size_high << 32 | data.size_low;
+    /* Windows counts steps of 100 nanoseconds since 1601. */
+    *changed = ((int64_t)((uint64_t)data.changed[1] << 32 | data.changed[0]) - 116444736000000000) * 100;
+    return 0;
+}
+
+int32_t cat_sys_lock_file(const uint8_t *path, bool waits, intptr_t *lock) {
+    *lock = -1;
+    wchar_t *wide = cat_to_wide((const char *)path);
+    if (!wide) return ENOMEM;
+    void *file = CreateFileW(wide, 0xC0000000 /* read and write */, 7, NULL, 4 /* OPEN_ALWAYS */, 0x80, NULL);
+    int32_t error = file == CAT_NO_HANDLE ? cat_last_error() : 0;
+    free(wide);
+    if (error) return error;
+    cat_overlapped start = {0};
+    if (LockFileEx(file, waits ? 2 : 3 /* exclusive, and at once */, 0, 1, 0, &start)) {
+        *lock = (intptr_t)file;
+        return 0;
+    }
+    /* 33: another one holds the lock. */
+    error = !waits && GetLastError() == 33 ? 0 : cat_last_error();
+    CloseHandle(file);
+    return error;
+}
+void cat_sys_unlock_file(intptr_t lock) { CloseHandle((void *)lock); }
 
 int32_t cat_sys_read_folder(const uint8_t *path, uint8_t **entries, size_t *length) {
     if (!*path) return ENOENT;
@@ -489,6 +593,7 @@ int32_t cat_sys_variable(const uint8_t *name, uint8_t **result) {
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 
 int32_t cat_sys_path_kind(const uint8_t *path) {
@@ -501,6 +606,37 @@ int32_t cat_sys_delete_folder(const uint8_t *path) { return rmdir((const char *)
 static int32_t cat_rename(const uint8_t *from, const uint8_t *to) {
     return rename((const char *)from, (const char *)to) == 0 ? 0 : errno;
 }
+
+int32_t cat_sys_file_info(const uint8_t *path, uint64_t *size, int64_t *changed) {
+    struct stat found;
+    if (stat((const char *)path, &found) != 0) return errno;
+    if (S_ISDIR(found.st_mode)) return EISDIR;
+#ifdef __APPLE__
+    struct timespec time = found.st_mtimespec;
+#else
+    struct timespec time = found.st_mtim;
+#endif
+    *size = (uint64_t)found.st_size;
+    *changed = (int64_t)time.tv_sec * 1000000000 + time.tv_nsec;
+    return 0;
+}
+
+/* The lock belongs to the open file and not to the process, so threads can exclude each other too. */
+int32_t cat_sys_lock_file(const uint8_t *path, bool waits, intptr_t *lock) {
+    *lock = -1;
+    int file = open((const char *)path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (file < 0) return errno;
+    int result;
+    do result = flock(file, waits ? LOCK_EX : LOCK_EX | LOCK_NB); while (result != 0 && errno == EINTR);
+    if (result == 0) {
+        *lock = file;
+        return 0;
+    }
+    int32_t error = !waits && errno == EWOULDBLOCK ? 0 : errno;
+    close(file);
+    return error;
+}
+void cat_sys_unlock_file(intptr_t lock) { close((int)lock); }
 
 int32_t cat_sys_read_folder(const uint8_t *path, uint8_t **entries, size_t *length) {
     DIR *folder = opendir((const char *)path);
@@ -617,7 +753,6 @@ __declspec(dllimport) unsigned long __stdcall SearchPathW(const wchar_t *, const
 __declspec(dllimport) int __stdcall CreateProcessW(const wchar_t *, wchar_t *, void *, void *, int, unsigned long, void *, const wchar_t *, cat_startup *, cat_process *);
 __declspec(dllimport) int __stdcall CreatePipe(void **, void **, void *, unsigned long);
 __declspec(dllimport) int __stdcall SetHandleInformation(void *, unsigned long, unsigned long);
-__declspec(dllimport) void *__stdcall CreateFileW(const wchar_t *, unsigned long, unsigned long, void *, unsigned long, unsigned long, void *);
 __declspec(dllimport) int __stdcall ReadFile(void *, void *, unsigned long, unsigned long *, void *);
 __declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
 __declspec(dllimport) int __stdcall GetExitCodeProcess(void *, unsigned long *);

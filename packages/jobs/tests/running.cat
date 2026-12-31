@@ -1,0 +1,304 @@
+import jobs.{Event, JobSystem, LockedAllocator}
+import std.{Condition, Duration, GrowingArena, List, Mutex, Thread, sleep}
+import std.testing.{equal}
+
+let THREAD_COUNTS: [4]usize = [1, 2, 4, 16]
+let COUNTS: [6]usize = [0, 1, 2, 3, 100, 10000]
+let GRAINS: [3]usize = [1, 7, 20000]
+
+@test
+fn parallel_for_calls_every_number_once() {
+    let a: dyn Allocator = default()
+    for threads in THREAD_COUNTS {
+        let jobs = JobSystem.init(threads)
+        defer jobs.free()
+        equal(jobs.thread_count(), threads)
+        for count in COUNTS {
+            for grain in GRAINS {
+                let calls = a.create_slice(count, 0)
+                defer a.free_slice(calls)
+                jobs.parallel_for(0..count, grain, i => { calls[i] += 1 })
+                jobs.parallel_for(0..count, i => { calls[i] += 1 })
+                for n in calls { equal(n, 2) }
+            }
+        }
+    }
+}
+
+@test
+fn parallel_for_accepts_every_range() {
+    let jobs = JobSystem.init(4)
+    defer jobs.free()
+    fn sum_of(jobs: *const JobSystem, range: Range<usize>) -> usize {
+        var sum = Atomic<usize>.init(0)
+        jobs.parallel_for(range, 1, [&sum] i => { _ = sum.add(i, .Relaxed) })
+        sum.load(.Relaxed)
+    }
+    equal(sum_of(&jobs, 5..8), 18)
+    equal(sum_of(&jobs, 5..=8), 26)
+    equal(sum_of(&jobs, 5..=5), 5)
+    equal(sum_of(&jobs, 8..5), 0)
+}
+
+@test
+fn calls_can_be_nested() {
+    for threads in THREAD_COUNTS {
+        let system = JobSystem.init(threads)
+        defer system.free()
+        let jobs = &system
+        var count = Atomic<usize>.init(0)
+        jobs.parallel_for(0..20, 1, [&count] _ => {
+            jobs.parallel_for(0..20, 1, [&count] _ => {
+                jobs.scope([&count] s => {
+                    for _ in 0..5 { s.spawn([&count] () => { _ = count.add(1, .Relaxed) }) }
+                })
+            })
+        })
+        equal(count.load(.Relaxed), 2000)
+    }
+}
+
+private fn fibonacci(jobs: *const JobSystem, n: u32) -> u64 {
+    if n < 2 { return u64(n) }
+    let (a, b) = jobs.join(() => fibonacci(jobs, n - 1), () => fibonacci(jobs, n - 2))
+    a + b
+}
+
+@test
+fn join_gives_both_results() {
+    for threads in THREAD_COUNTS {
+        let jobs = JobSystem.init(threads)
+        defer jobs.free()
+        equal(fibonacci(&jobs, 20), 6765)
+        let (number, text) = jobs.join(() => 7, () => "seven")
+        equal(number, 7)
+        equal(text, "seven")
+    }
+}
+
+/// There are more jobs than a queue can hold.
+@test
+fn a_scope_waits_for_all_jobs() {
+    for threads in THREAD_COUNTS {
+        let jobs = JobSystem.init(threads)
+        defer jobs.free()
+        var count = Atomic<usize>.init(0)
+        let result = jobs.scope([&count] s => {
+            for i in usize(0)..5000 {
+                s.spawn([&count] () => {
+                    _ = count.add(i, .Relaxed)
+                    // A job can add more jobs to its scope.
+                    if i % 10 == 0 { s.spawn([&count] () => { _ = count.add(1, .Relaxed) }) }
+                })
+            }
+            "done"
+        })
+        equal(count.load(.Relaxed), 5000 * 4999 / 2 + 500)
+        equal(result, "done")
+    }
+}
+
+/// The first half of a `join` leaves jobs in the queue, above the second half.
+@test
+fn a_join_can_add_jobs_to_a_scope_around_it() {
+    for threads in THREAD_COUNTS {
+        let system = JobSystem.init(threads)
+        defer system.free()
+        let jobs = &system
+        var count = Atomic<usize>.init(0)
+        for _ in 0..200 {
+            jobs.scope([&count] s => {
+                let add = [&count] () => { for _ in 0..3 { s.spawn([&count] () => { _ = count.add(1, .Relaxed) }) } }
+                _ = jobs.join(add, add)
+            })
+        }
+        equal(count.load(.Relaxed), 1200)
+    }
+}
+
+/// Both jobs can only end if they run at the same time.
+@test
+fn jobs_run_at_the_same_time() {
+    let jobs = JobSystem.init(2)
+    defer jobs.free()
+    for _ in 0..200 {
+        var arrived = Atomic<u32>.init(0)
+        let meet = [&arrived] () => {
+            _ = arrived.add(1)
+            while arrived.load() < 2 {}
+        }
+        _ = jobs.join(meet, meet)
+    }
+}
+
+/// The threads fall asleep between the rounds, and have to be woken again.
+@test
+fn sleeping_threads_wake_up() {
+    let jobs = JobSystem.init(4)
+    defer jobs.free()
+    for round in 0..50 {
+        if round % 5 == 0 { sleep(Duration.from_seconds(0.01)) }
+        var lock = Mutex.init()
+        var changed = Condition.init()
+        var arrived = 0
+        // Every thread waits for the other three, without using its processor.
+        jobs.parallel_for(0..4, 1, [&lock, &changed, &arrived] _ => {
+            lock.lock()
+            defer lock.unlock()
+            arrived += 1
+            changed.wake_all()
+            while arrived < 4 { changed.wait(&lock) }
+        })
+        equal(arrived, 4)
+    }
+}
+
+/// The thread that waits falls asleep, and the job that another thread has stolen wakes it.
+@test
+fn a_long_job_wakes_the_thread_that_waits() {
+    let jobs = JobSystem.init(2)
+    defer jobs.free()
+    for _ in 0..10 {
+        var is_stolen = Atomic<bool>.init(false)
+        let (_, result) = jobs.join([&is_stolen] () => { while !is_stolen.load(.Acquire) {} }, [&is_stolen] () => {
+            is_stolen.store(true, .Release)
+            sleep(Duration.from_seconds(0.02))
+            5
+        })
+        equal(result, 5)
+    }
+}
+
+@test
+fn several_threads_share_a_job_system() {
+    let system = JobSystem.init(4)
+    defer system.free()
+    let jobs = &system
+    var count = Atomic<usize>.init(0)
+    let use_jobs = [&count] () => {
+        for _ in 0..200 { jobs.parallel_for(0..100, 5, [&count] _ => { _ = count.add(1, .Relaxed) }) }
+    }
+    let threads = [Thread.start(use_jobs), Thread.start(use_jobs), Thread.start(use_jobs)]
+    use_jobs()
+    for thread in threads { thread.join() }
+    equal(count.load(.Relaxed), 80000)
+}
+
+/// The arena is not safe to use from several threads, but the job system and all jobs share it through the lock.
+@test
+fn jobs_share_an_arena() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var locked = LockedAllocator.init(&arena)
+    let a: dyn Allocator = &locked
+    let jobs = JobSystem.init(4, a)
+    defer jobs.free()
+
+    let lists = a.create_slice(500, List<usize>.init(a))
+    jobs.scope(s => {
+        for i in 0..lists.len() { s.spawn(() => { for n in 0..i { lists[i].push(i * n) } }) }
+    })
+    for (i, list) in lists.iter().enumerate() {
+        equal(list.len(), i)
+        for (n, value) in list.items().iter().enumerate() { equal(value, i * n) }
+    }
+}
+
+/// The jobs that wait start first, and run the ones that they wait for if no other thread does.
+@test
+fn jobs_wait_for_events() {
+    for threads in THREAD_COUNTS {
+        let system = JobSystem.init(threads)
+        defer system.free()
+        let jobs = &system
+        for _ in 0..20 {
+            var events: [50]Event = uninit
+            for &event in events { *event = Event.init() }
+            var numbers: [50]usize = default()
+            var sum = Atomic<usize>.init(0)
+            jobs.scope([&events, &numbers, &sum] s => {
+                for i in usize(0)..50 {
+                    s.spawn([&events, &numbers] () => {
+                        numbers[i] = i
+                        jobs.signal(&events[i])
+                    })
+                }
+                for i in usize(0)..100 {
+                    s.spawn([&events, &numbers, &sum] () => {
+                        jobs.wait_for(&events[i % 50])
+                        _ = sum.add(numbers[i % 50], .Relaxed)
+                    })
+                }
+            })
+            equal(sum.load(.Relaxed), 2450)
+        }
+    }
+}
+
+/// The thread that waits is asleep, and the one that signals does not belong to the job system.
+@test
+fn a_thread_from_outside_signals_an_event() {
+    let system = JobSystem.init(2)
+    defer system.free()
+    let jobs = &system
+    for _ in 0..10 {
+        var event = Event.init()
+        var number = 0
+        let thread = Thread.start([&event, &number] () => {
+            sleep(Duration.from_seconds(0.01))
+            number = 7
+            jobs.signal(&event)
+        })
+        assert(!event.has_happened(), "the thread sleeps first")
+        let (first, second) = jobs.join([&event, &number] () => {
+            jobs.wait_for(&event)
+            number
+        }, [&event, &number] () => {
+            jobs.wait_for(&event)
+            number
+        })
+        equal((first, second), (7, 7))
+        // This returns at once.
+        jobs.wait_for(&event)
+        thread.join()
+    }
+}
+
+/// The thread is a worker of both systems, and still finds its place in the first one. With more threads, the systems could
+/// wait for each other.
+@test
+fn a_job_uses_another_job_system() {
+    let first = JobSystem.init(1)
+    defer first.free()
+    let second = JobSystem.init(1)
+    defer second.free()
+    let (outer, inner) = (&first, &second)
+    var count = Atomic<usize>.init(0)
+    outer.parallel_for(0..8, 1, [&count] _ => {
+        inner.parallel_for(0..8, 1, [&count] _ => {
+            outer.parallel_for(0..8, 1, [&count] _ => { _ = count.add(1, .Relaxed) })
+        })
+    })
+    equal(count.load(.Relaxed), 512)
+}
+
+@noinline
+private fn dig(depth: usize) -> usize {
+    var space: [32]usize = uninit
+    for i in usize(0)..32 { space[i] = depth }
+    if depth == 0 { 0 } else { dig(depth - 1) + space[depth % 32] - depth + 1 }
+}
+
+/// Without `stack_size`, this would overflow the stack of a thread.
+@test
+fn threads_get_a_large_stack() {
+    let system = JobSystem.init(2, default(), 256 * 1024 * 1024)
+    defer system.free()
+    let jobs = &system
+    var is_stolen = Atomic<bool>.init(false)
+    let (_, depth) = jobs.join([&is_stolen] () => { while !is_stolen.load(.Acquire) {} }, [&is_stolen] () => {
+        is_stolen.store(true, .Release)
+        dig(200000)
+    })
+    equal(depth, 200000)
+}

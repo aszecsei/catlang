@@ -1,0 +1,266 @@
+import builder.{Builder, ToJson}
+import errors.{ParseError, error_at}
+import fast_text.{find_invalid_utf8, text_from}
+import nodes.{Node, Tag, after}
+import parser.{MAX_DEPTH, parse_nodes}
+
+/// A parsed text. It owns the memory of every value and every string in it.
+struct Document {
+    private text: []u8
+    private nodes: []Node
+    private allocator: dyn Allocator
+}
+
+implement Document {
+    fn root(self: *const Self) -> Value { Value { node: self.nodes.ptr() } }
+}
+implement Free for Document {
+    fn free(self) {
+        self.allocator.free_slice(self.nodes)
+        self.allocator.free_slice(self.text)
+    }
+}
+
+/// Reads one JSON value. The document has a copy of the text, so the text does not have to stay alive.
+fn parse(text: string, a: dyn Allocator = default()) -> Result<Document, ParseError> {
+    let parsed = parse_nodes(text.bytes(), a)?
+    Document { text: parsed.text, nodes: parsed.nodes, allocator: a }
+}
+
+/// The same for bytes, such as the ones of a file. They have to be valid UTF-8.
+fn parse(bytes: []const u8, a: dyn Allocator = default()) -> Result<Document, ParseError> {
+    if let offset = find_invalid_utf8(bytes) { return .Err(error_at(bytes, offset, .NotUtf8)) }
+    parse(text_from(bytes.ptr(), bytes.len()), a)
+}
+
+enum Kind { Null, Bool, Number, String, Array, Object }
+implement Equal for Kind
+implement Display for Kind
+
+/// A value in a document. It is only a reference, and dangles when the document is freed.
+struct Value { private node: *const Node }
+
+implement Value {
+    fn kind(self) -> Kind {
+        match self.node.header.tag {
+            case .Null => .Null
+            case .Bool => .Bool
+            case .Integer | .Unsigned | .Float => .Number
+            case .String => .String
+            case .Array => .Array
+            case .Object => .Object
+        }
+    }
+    fn is_null(self) -> bool { self.node.header.tag == Tag.Null }
+
+    /// The value as another type, or `.None` if it is something else or does not fit.
+    fn to<T: FromJson>(self) -> ?T { T.from_json(self) }
+
+    /// The member of an object as another type. It is also `.None` if there is no such member.
+    fn get<T: FromJson>(self, key: string) -> ?T { T.from_json(self[key]?) }
+
+    /// The number of elements or members. Every other value has none.
+    fn len(self) -> usize {
+        match self.node.header.tag {
+            case .Array | .Object => self.length()
+            default => 0
+        }
+    }
+
+    /// The elements of an array. Every other value has none.
+    fn elements(self) -> Elements {
+        Elements { next_node: self.node.offset(1), left: if self.node.header.tag == Tag.Array { self.length() } else { 0 } }
+    }
+    /// The keys and values of an object, in the order of the text. Every other value has none.
+    fn members(self) -> Members {
+        Members { next_node: self.node.offset(1), left: if self.node.header.tag == Tag.Object { self.length() } else { 0 } }
+    }
+
+    @inline
+    private fn length(self) -> usize { unchecked { self.node.header.length as! usize } }
+    @inline
+    private fn text(self) -> string { text_from(self.node.payload.text, self.length()) }
+}
+
+/// The member of an object. If the text has the key more than once, this is the first one.
+implement Lookup<string> for Value {
+    type Element = Value
+    fn lookup(self: *const Self, key: string) -> ?Value {
+        for (name, value) in self.members() {
+            if name == key { return value }
+        }
+        return .None
+    }
+}
+/// The element of an array.
+implement Lookup<usize> for Value {
+    type Element = Value
+    fn lookup(self: *const Self, key: usize) -> ?Value {
+        if self.node.header.tag != Tag.Array || key >= self.length() { return .None }
+        // Without arrays and objects inside, every element is a single node.
+        if self.node.payload.size == self.length() + 1 { return Value { node: self.node.offset(key + 1) } }
+        var node = self.node.offset(1)
+        for _ in 0..key { node = after(node) }
+        Value { node }
+    }
+}
+
+struct Elements { private next_node: *const Node, private left: usize }
+struct Members { private next_node: *const Node, private left: usize }
+
+implement Iterator for Elements {
+    type Item = Value
+    fn next(self: *Self) -> ?Value {
+        if self.left == 0 { return .None }
+        self.left -= 1
+        let node = self.next_node
+        self.next_node = after(node)
+        Value { node }
+    }
+}
+implement Iterator for Members {
+    type Item = (string, Value)
+    fn next(self: *Self) -> ?(string, Value) {
+        if self.left == 0 { return .None }
+        self.left -= 1
+        let key = self.next_node
+        self.next_node = after(key.offset(1))
+        (Value { node: key }.text(), Value { node: key.offset(1) })
+    }
+}
+
+implement ToJson for Value {
+    // One loop over the nodes. Recursion needs almost 1 MB of the stack in debug builds for the deepest documents.
+    fn to_json(self: *const Self, out: *Builder) {
+        // The arrays and objects that did not end yet.
+        var open: [MAX_DEPTH]*const Node = uninit
+        var depth: usize = 0
+        var is_object = false
+
+        let last = after(self.node)
+        var end = last  // of the innermost one
+        var node = self.node
+        while true {
+            while node == end {
+                if depth == 0 { return }
+                if is_object { out.end_object() } else { out.end_array() }
+                depth -= 1
+                if depth == 0 {
+                    is_object = false
+                    end = last
+                } else {
+                    let outer = open[depth - 1]
+                    is_object = outer.header.tag == Tag.Object
+                    end = after(outer)
+                }
+            }
+            if is_object {
+                out.key(Value { node }.text())
+                node = node.offset(1)
+            }
+            match node.header.tag {
+                case .Null => out.null()
+                case .Bool => out.value(node.payload.truth)
+                case .Integer => out.value(node.payload.integer)
+                case .Unsigned => out.value(node.payload.unsigned)
+                case .Float => out.value(node.payload.float)
+                case .String => out.value(Value { node }.text())
+                case .Array | .Object => {
+                    is_object = node.header.tag == Tag.Object
+                    if is_object { out.begin_object() } else { out.begin_array() }
+                    open[depth] = node
+                    depth += 1
+                    end = after(node)
+                }
+            }
+            node = node.offset(1)
+        }
+    }
+}
+/// The value as JSON, without white space.
+implement Display for Value {
+    fn display(self: *const Self, out: dyn Writer) {
+        var builder = Builder.init()
+        defer builder.free()
+        self.to_json(&builder)
+        out.write(builder.text())
+    }
+}
+
+// --- Conversions ---
+
+/// A type that can be read from JSON.
+interface FromJson {
+    /// `.None` if the value is something else. Strings refer to the memory of the document.
+    fn from_json(value: Value) -> ?Self
+}
+
+implement FromJson for Value {
+    fn from_json(value: Value) -> ?Value { value }
+}
+implement FromJson for bool {
+    fn from_json(value: Value) -> ?bool {
+        if value.node.header.tag == Tag.Bool { value.node.payload.truth } else { .None }
+    }
+}
+implement FromJson for string {
+    fn from_json(value: Value) -> ?string {
+        if value.node.header.tag == Tag.String { value.text() } else { .None }
+    }
+}
+
+/// JSON does not distinguish 1 and 1.0, so a number with a point can be an integer too.
+implement FromJson for i64 {
+    fn from_json(value: Value) -> ?i64 {
+        let payload = value.node.payload
+        match value.node.header.tag {
+            case .Integer => payload.integer
+            case .Float => {
+                let whole = (payload.float as i64)?
+                if f64(whole) == payload.float { whole } else { .None }
+            }
+            default => .None
+        }
+    }
+}
+implement FromJson for u64 {
+    fn from_json(value: Value) -> ?u64 {
+        let payload = value.node.payload
+        match value.node.header.tag {
+            case .Integer => payload.integer as u64
+            case .Unsigned => payload.unsigned
+            case .Float => {
+                let whole = (payload.float as u64)?
+                if f64(whole) == payload.float { whole } else { .None }
+            }
+            default => .None
+        }
+    }
+}
+implement FromJson for i8 { fn from_json(value: Value) -> ?i8 { i64.from_json(value)? as i8 } }
+implement FromJson for i16 { fn from_json(value: Value) -> ?i16 { i64.from_json(value)? as i16 } }
+implement FromJson for i32 { fn from_json(value: Value) -> ?i32 { i64.from_json(value)? as i32 } }
+implement FromJson for isize { fn from_json(value: Value) -> ?isize { i64.from_json(value)? as isize } }
+implement FromJson for u8 { fn from_json(value: Value) -> ?u8 { u64.from_json(value)? as u8 } }
+implement FromJson for u16 { fn from_json(value: Value) -> ?u16 { u64.from_json(value)? as u16 } }
+implement FromJson for u32 { fn from_json(value: Value) -> ?u32 { u64.from_json(value)? as u32 } }
+implement FromJson for usize { fn from_json(value: Value) -> ?usize { u64.from_json(value)? as usize } }
+
+/// The nearest value of the type, so digits can be lost.
+implement FromJson for f64 {
+    fn from_json(value: Value) -> ?f64 {
+        let payload = value.node.payload
+        match value.node.header.tag {
+            case .Integer => f64(payload.integer)
+            case .Unsigned => f64(payload.unsigned)
+            case .Float => payload.float
+            default => .None
+        }
+    }
+}
+implement FromJson for f32 {
+    fn from_json(value: Value) -> ?f32 {
+        let result = f32(f64.from_json(value)?)
+        if result > f32.MAX || result < f32.MIN { .None } else { result }
+    }
+}

@@ -1,0 +1,46 @@
+// CRC-32, the checksum of PNG and of zip files. It finds damage by accident, and is no protection against people.
+
+import fast_text.{load}
+
+/// `TABLES[n][b]` is the effect of the byte `b` with `n` more bytes after it.
+private let TABLES: [8][256]u32 = make_tables()
+
+private fn make_tables() -> [8][256]u32 {
+    var tables: [8][256]u32 = uninit
+    for b in u32(0)..256 {
+        var crc = b
+        for _ in 0..8 { crc = if crc & 1 != 0 { crc >> 1 ^ 0xEDB88320 } else { crc >> 1 } }
+        tables[0][b] = crc
+    }
+    for n in usize(1)..8 {
+        for b in usize(0)..256 {
+            let crc = tables[n - 1][b]
+            tables[n][b] = crc >> 8 ^ tables[0][crc & 0xFF]
+        }
+    }
+    tables
+}
+
+fn crc32(bytes: []const u8) -> u32 {
+    var crc = u32.MAX
+    var i: usize = 0
+    while bytes.len() - i >= 8 {
+        let word = load(bytes.ptr().offset(i)) ^ u64(crc)
+        crc = 0
+        for n in u32(0)..8 { crc = crc ^ TABLES[7 - n][u8.wrap(word >> (8 * n))] }
+        i += 8
+    }
+    for b in bytes[i..] { crc = crc >> 8 ^ TABLES[0][u8.wrap(crc) ^ b] }
+    ~crc
+}
+
+module tests {
+    import std.testing.{equal}
+
+    @test
+    fn known_checksums() {
+        equal(crc32([]), 0)
+        equal(crc32("123456789".bytes()), 0xCBF43926)
+        equal(crc32("The quick brown fox jumps over the lazy dog".bytes()), 0x414FA339)
+    }
+}

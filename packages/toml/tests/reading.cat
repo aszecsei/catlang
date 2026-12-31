@@ -1,0 +1,371 @@
+import std.{GrowingArena, StringBuilder}
+import std.testing.{equal, shows}
+import toml
+import toml.{Date, DateTime, FromToml, MAX_DEPTH, ParseError, Position, Problem, Time, Value}
+
+let PLAYER = "name = \"Mia\"\nhealth = 80\nitems = [\"key\", [1, 2], { count = 7 }]\n\n[position]\nx = 1.5\ny = -2\n"
+
+/// The whole document in one line. This goes through every part of it.
+private fn reads(text: string, expected: string) {
+    match toml.parse(text) {
+        case .Ok(document) => {
+            defer document.free()
+            shows(document.root(), expected)
+        }
+        case .Err(error) => panic(f"{text}: {error}")
+    }
+}
+
+private fn fails(text: string, problem: Problem, line: usize, column: usize) {
+    match toml.parse(text) {
+        case .Ok(document) => {
+            document.free()
+            panic(f"accepted {text}")
+        }
+        case .Err(error) => equal((error.problem, error.line, error.column), (problem, line, column))
+    }
+}
+
+@test
+fn finds_values() -> Result<(), ParseError> {
+    let document = toml.parse(PLAYER)?
+    defer document.free()
+    let player = document.root()
+
+    equal(player.kind(), .Table)
+    equal(player.len(), 4)
+    equal(player.get<string>("name"), "Mia")
+    equal(player.get<i32>("health") ?? 100, 80)
+    equal(player.get<i32>("armor") ?? 5, 5)
+    equal(player["position"]!.get<f32>("x"), 1.5)
+    equal(player["position"]!["y"]!.to<f64>(), -2.0)
+
+    let items = player["items"]!
+    equal(items.kind(), .Array)
+    equal(items.len(), 3)
+    equal(items[0]!.to<string>(), "key")
+    equal(items[1]![1]!.to<u8>(), 2)
+    equal(items[2]!.get<i32>("count"), 7)
+    assert(items[3] == .None, "there are only three items")
+    assert(items["key"] == .None, "an array has no keys")
+    assert(player[0] == .None, "a table has no indexes")
+}
+
+@test
+fn goes_through_arrays_and_tables() -> Result<(), ParseError> {
+    let document = toml.parse("a = [1, [2, 3], { x = 4 }, 5]\nb = {}\nc = 6")?
+    defer document.free()
+
+    var text = StringBuilder.init()
+    defer text.free()
+    for (key, value) in document.root().members() { f"{key}={value};".display(&text) }
+    equal(text.text(), "a=[1, [2, 3], { x = 4 }, 5];b={};c=6;")
+
+    text.clear()
+    for value in document.root()["a"]!.elements() { f"{value};".display(&text) }
+    equal(text.text(), "1;[2, 3];{ x = 4 };5;")
+
+    equal(document.root().elements().count(), 0)
+    equal(document.root()["b"]!.members().count(), 0)
+    equal(document.root()["c"]!.members().count(), 0)
+}
+
+@test
+fn converts_only_what_fits() -> Result<(), ParseError> {
+    let document = toml.parse("v = [300, -1, 1.0, 18446744073709551615, 1e300, '1', true, inf, 3]")?
+    defer document.free()
+    let v = document.root()["v"]!
+    equal(v[0]!.to<u8>(), .None)
+    equal(v[0]!.to<i16>(), 300)
+    equal(v[1]!.to<u64>(), .None)
+    equal(v[1]!.to<i64>(), -1)
+    equal(v[2]!.to<i32>(), .None)
+    equal(v[3]!.to<i64>(), .None)
+    equal(v[3]!.to<u64>(), u64.MAX)
+    equal(v[4]!.to<f32>(), .None)
+    equal(v[5]!.to<i32>(), .None)
+    equal(v[6]!.to<bool>(), true)
+    equal(v[7]!.to<f32>(), f32.INFINITY)
+    equal(v[8]!.to<f32>(), 3.0)
+}
+
+struct Item { name: string, count: i32 }
+implement FromToml for Item {
+    fn from_toml(value: Value) -> ?Item {
+        Item { name: value.get<string>("name")?, count: value.get<i32>("count") ?? 1 }
+    }
+}
+
+@test
+fn reads_types_of_the_program() -> Result<(), ParseError> {
+    let document = toml.parse("[[item]]\nname = 'rope'\ncount = 3\n[[item]]\nname = 'lamp'\n[[item]]\ncount = 3")?
+    defer document.free()
+    let items = document.root()["item"]!
+    let rope = items[0]!.to<Item>()!
+    equal((rope.name, rope.count), ("rope", 3))
+    let lamp = items[1]!.to<Item>()!
+    equal((lamp.name, lamp.count), ("lamp", 1))
+    assert(items[2]!.to<Item>() == .None, "an item needs a name")
+}
+
+@test
+fn reads_keys() {
+    reads("", "{}")
+    reads("a-b_1 = 1\n1234 = 2\n\"a b\" = 3\n'c\"' = 4\n\"\" = 5", "{ a-b_1 = 1, 1234 = 2, \"a b\" = 3, \"c\\\"\" = 4, \"\" = 5 }")
+    reads("a.b = 1\na . 'c.d' = 2\n3.1 = 3", "{ a = { b = 1, \"c.d\" = 2 }, 3 = { 1 = 3 } }")
+    reads("\"\\u00e9\" = 1", "{ \"é\" = 1 }")
+}
+
+@test
+fn reads_tables() {
+    reads("[a]\nx = 1\n[b]\n[a.c]\ny = 2", "{ a = { x = 1, c = { y = 2 } }, b = {} }")
+    reads("[a.b]\nx = 1\n[a]\ny = 2", "{ a = { y = 2, b = { x = 1 } } }")
+    reads("[ a . \"b\" ] # comment\nx = 1", "{ a = { b = { x = 1 } } }")
+    reads("[[a]]\nx = 1\n[a.b]\ny = 2\n[[a]]\n[[a.c]]\n[[a.c]]", "{ a = [{ x = 1, b = { y = 2 } }, { c = [{}, {}] }] }")
+    // A header can go into a table that a key with dots made, but not back to it.
+    reads("[a]\nb.x = 1\n[a.b.c]\ny = 2", "{ a = { b = { x = 1, c = { y = 2 } } } }")
+}
+
+@test
+fn reads_arrays_and_inline_tables() {
+    reads("a = []\nb = [ 1, 2, ]\nc = [\n  1, # one\n\n  2\n  # end\n]", "{ a = [], b = [1, 2], c = [1, 2] }")
+    reads("a = { b.c = 1, b.d = 2 }", "{ a = { b = { c = 1, d = 2 } } }")
+    reads("a = {\n  b = 1, # one\n  c = 2,\n}", "{ a = { b = 1, c = 2 } }")
+}
+
+@test
+fn reads_strings() {
+    reads("a = \"\\b\\t\\n\\f\\r\\e\\\"\\\\\\x41\\u00e9\\U0001F431\"", "{ a = \"\\b\\t\\n\\f\\r\\u001b\\\"\\\\Aé🐱\" }")
+    reads("a = 'C:\\new\\'", "{ a = \"C:\\\\new\\\\\" }")
+    reads("a = \"\"\"\none\ntwo\"\"\"", "{ a = \"one\\ntwo\" }")
+    reads("a = '''\none\\\ntwo'''", "{ a = \"one\\\\\\ntwo\" }")
+    reads("a = \"\"\"one \\  \n\n   two\"\"\"", "{ a = \"one two\" }")
+    reads("a = \"\"\"\"\"two\"\" and \"\"\"\"\"", "{ a = \"\\\"\\\"two\\\"\\\" and \\\"\\\"\" }")
+    reads("a = ''''one''''\nb = ''''''\nc = ''", "{ a = \"'one'\", b = \"\", c = \"\" }")
+    reads("a = \"tab\there and a longer end\"", "{ a = \"tab\\there and a longer end\" }")
+}
+
+/// The text of a string moves toward its start at every distance, next to all block sizes of the reader.
+@test
+fn reads_escapes_at_every_place() -> Result<(), ParseError> {
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    for before in usize(0)..20 {
+        for after in usize(0)..20 {
+            var text = StringBuilder.init()
+            defer text.free()
+            var expected = StringBuilder.init()
+            defer expected.free()
+            let first = string.from_utf8(letters.bytes()[..before])!
+            let second = string.from_utf8(letters.bytes()[..after])!
+            f"a = \"{first}\\n{second}\\u00e9{first}\"".display(&text)
+            f"{first}\n{second}é{first}".display(&expected)
+            let document = toml.parse(text.text())?
+            defer document.free()
+            equal(document.root().get<string>("a")!, expected.text())
+        }
+    }
+}
+
+@test
+fn reads_numbers() {
+    reads("a = [0, +0, -0, +99, -17, 1_000, 5_3_4]", "{ a = [0, 0, 0, 99, -17, 1000, 534] }")
+    reads("a = [0xDEAD_beef, 0o755, 0b1101, 0x0001]", "{ a = [3735928559, 493, 13, 1] }")
+    reads("a = [-9223372036854775808, 9223372036854775807, 0xFFFFFFFFFFFFFFFF]", "{ a = [-9223372036854775808, 9223372036854775807, 18446744073709551615] }")
+    reads("a = [+1.0, 3.1415, -0.01, 5e+22, 1e06, -2E-2, 6.626e-34, -0.0]", "{ a = [1.0, 3.1415, -0.01, 5.0e22, 1000000.0, -0.02, 6.626e-34, -0.0] }")
+    reads("a = [224_617.445_991_228, 1_0e1_0, 0.1234567890123456789012345]", "{ a = [224617.445991228, 100000000000.0, 0.12345678901234568] }")
+    reads("a = [inf, +inf, -inf, nan, +nan]", "{ a = [inf, inf, -inf, nan, nan] }")
+}
+
+/// The bytes after a short number can look like the rest of a date or a time.
+@test
+fn does_not_mistake_a_number_for_a_date() {
+    reads("a = 19#7-07-05\nb = 1#:00\nc = [42]\n-d = 1", "{ a = 19, b = 1, c = [42], -d = 1 }")
+    reads("a = 100e-5", "{ a = 0.001 }")
+}
+
+@test
+fn reads_dates_and_times() -> Result<(), ParseError> {
+    let document = toml.parse("a = 1979-05-27T07:32:00.5-07:30\nb = 1979-05-27 07:32\nc = 1979-05-27 # day\nd = 07:32:00.123456789123\ne = 2000-02-29t00:00:60z")?
+    defer document.free()
+    let root = document.root()
+    let date = Date { year: 1979, month: 5, day: 27 }
+    let a = root.get<DateTime>("a")!
+    equal(a.date, date)
+    equal(a.time, Time { hour: 7, minute: 32, nanosecond: 500000000 })
+    equal(a.offset, -450)
+    equal(root.get<DateTime>("b"), DateTime { date, time: Time { hour: 7, minute: 32 } })
+    equal(root.get<Date>("c"), date)
+    equal(root.get<Time>("d"), Time { hour: 7, minute: 32, nanosecond: 123456789 })
+    equal(root.get<DateTime>("e")!.offset, 0)
+    assert(root.get<Date>("a") == .None, "a date with a time is not a date")
+    shows(root, "{ a = 1979-05-27T07:32:00.500-07:30, b = 1979-05-27T07:32:00, c = 1979-05-27, d = 07:32:00.123456789, e = 2000-02-29T00:00:60Z }")
+}
+
+@test
+fn reports_where_a_text_is_wrong() {
+    fails("a", .EndOfText, 1, 2)
+    fails("a = ", .EndOfText, 1, 5)
+    fails("a = \"cat", .EndOfText, 1, 9)
+    fails("a = [1, 2", .EndOfText, 1, 10)
+    fails("a = 1\n= 2", .ExpectedKey, 2, 1)
+    fails("a 1", .ExpectedEquals, 1, 3)
+    fails("a = \nb = 1", .ExpectedValue, 1, 5)
+    fails("a = [\"é\", x]", .ExpectedValue, 1, 11)
+    fails("a = [1 2]", .ExpectedCommaOrEnd, 1, 8)
+    fails("a = { b = 1 c = 2 }", .ExpectedCommaOrEnd, 1, 13)
+    fails("[a\nb = 1", .ExpectedEndOfHeader, 1, 3)
+    fails("[[a]\nb = 1", .ExpectedEndOfHeader, 1, 5)
+    fails("a = 1 b = 2", .ExpectedEndOfLine, 1, 7)
+    fails("a = truefalse", .ExpectedEndOfLine, 1, 9)
+    fails("a = \"cat\nb = 1", .UnclosedString, 1, 9)
+    fails("a = '\u{1}'", .ControlCharacter, 1, 6)
+    fails("# \u{7F}", .ControlCharacter, 1, 3)
+    fails("a = 1\u{D}b = 1", .ControlCharacter, 1, 6)
+    fails("a = 1\u{0}", .ExpectedEndOfLine, 1, 6)
+    fails("a = \"\\q\"", .InvalidEscape, 1, 6)
+    fails("a = \"\\uD83D\"", .InvalidEscape, 1, 6)
+    fails("a = \"\\U00110000\"", .InvalidEscape, 1, 6)
+}
+
+@test
+fn rejects_wrong_numbers_and_times() {
+    for value in ["01", "+", "-a", "1.", "1.e1", "1e", "1__0", "1_", "1_.5", "1._5", "0x", "0x_1", "+0x1", "0b", "00.5"] {
+        var text = StringBuilder.init()
+        defer text.free()
+        f"a = {value}".display(&text)
+        match toml.parse(text.text()) {
+            case .Ok(_) => panic(f"accepted {value}")
+            case .Err(error) => equal(error.problem, .InvalidNumber)
+        }
+    }
+    for value in ["1979-02-29", "1979-13-01", "1979-5-27", "24:00:00", "07:60", "07:3", "07:32:61", "07:32:00.", "1979-05-27T07:32+24:00"] {
+        var text = StringBuilder.init()
+        defer text.free()
+        f"a = {value}".display(&text)
+        match toml.parse(text.text()) {
+            case .Ok(_) => panic(f"accepted {value}")
+            case .Err(error) => equal(error.problem, .InvalidTime)
+        }
+    }
+    fails("a = 18446744073709551616", .NumberTooLarge, 1, 5)
+    fails("a = -9223372036854775809", .NumberTooLarge, 1, 5)
+    fails("a = 0x1_0000_0000_0000_0000", .NumberTooLarge, 1, 5)
+    fails("a = 1e309", .NumberTooLarge, 1, 5)
+}
+
+@test
+fn rejects_keys_that_are_defined_twice() {
+    fails("a = 1\n\"a\" = 2", .DuplicateKey, 2, 1)
+    fails("a.b = 1\na.b = 2", .DuplicateKey, 2, 3)
+    fails("a = { b = 1, b = 2 }", .DuplicateKey, 1, 14)
+    fails("[a]\n[a]", .DuplicateKey, 2, 2)
+    fails("[[a]]\n[a]", .DuplicateKey, 2, 2)
+    fails("a = []\n[[a]]", .DuplicateKey, 2, 3)
+    fails("[a]\nb.c = 1\n[a.b]", .DuplicateKey, 3, 4)
+    fails("a = 1\na.b = 2", .NotExtendable, 2, 1)
+    fails("a = {}\n[a.b]", .NotExtendable, 2, 2)
+    fails("[a.b]\n[a]\nb.c = 1", .NotExtendable, 3, 1)
+}
+
+/// Large tables find their keys in another way than small ones.
+@test
+fn finds_equal_keys_in_tables_of_every_size() {
+    for size in 1..40 {
+        for repeated in 0..size {
+            var text = StringBuilder.init()
+            defer text.free()
+            for i in 0..size { f"some_long_key_{i} = {i}\nother.{i} = 1\n".display(&text) }
+            let document = toml.parse(text.text())!
+            defer document.free()
+            equal(document.root().get<i32>(if repeated == 0 { "some_long_key_0" } else { "other" }) ?? 0, 0)
+            equal(document.root()["other"]!.len(), size as! usize)
+            f"some_long_key_{repeated} = 1".display(&text)
+            fails(text.text(), .DuplicateKey, (size as! usize) * 2 + 1, 1)
+        }
+    }
+}
+
+@test
+fn checks_utf8_in_bytes() -> Result<(), ParseError> {
+    let document = toml.parse("a = 'é€🐱'".bytes())?
+    defer document.free()
+    equal(document.root().get<string>("a"), "é€🐱")
+
+    let wrong: []const u8 = [97, 61, 34, 0xC3, 34]
+    match toml.parse(wrong) {
+        case .Ok(_) => panic("accepted wrong UTF-8")
+        case .Err(error) => shows(error, "line 1, column 4: the text is not valid UTF-8")
+    }
+}
+
+private fn repeated(start: string, count: usize, part: string, end: string) -> StringBuilder {
+    var text = StringBuilder.init()
+    text.write(start)
+    for _ in 0..count { text.write(part) }
+    text.write(end)
+    text
+}
+
+@test
+fn limits_the_depth() {
+    // Each case: what is before the repeated part, the part, what is after it, and how many other levels there are.
+    let cases: []const (string, string, string, usize) = [
+        ("a = ", "[", "", 0), ("a = ", "{ a = ", "1", 0), ("", "a.", "a = 1", 0), ("[", "a.", "a]", 1), ("[[", "a.", "a]]", 2)
+    ]
+    for (start, part, end, others) in cases {
+        let allowed = repeated(start, MAX_DEPTH - others, part, end)
+        defer allowed.free()
+        if let .Err(error) = toml.parse(allowed.text()).map(document => document.free()) {
+            assert(error.problem == Problem.EndOfText, "the depth is allowed, although some of these texts end too early")
+        }
+        let too_deep = repeated(start, MAX_DEPTH - others + 1, part, end)
+        defer too_deep.free()
+        match toml.parse(too_deep.text()) {
+            case .Ok(_) => panic(f"accepted {too_deep.text()}")
+            case .Err(error) => equal(error.problem, .TooDeep)
+        }
+    }
+}
+
+@test
+fn works_with_an_arena() -> Result<(), ParseError> {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let document = toml.parse(PLAYER, &arena)?
+    equal(document.root().get<string>("name"), "Mia")
+}
+
+/// Marks in the text show where each value has to be: `^` for a key, and `~` for a value.
+@test
+fn values_know_their_place() -> Result<(), toml.ParseError> {
+    let text = "# caf\u{E9}\nname = 'x'\n'k\u{E9}y' . \"b\"= [1,  {c = 2}]\ntext = \"\"\"\\\n  a\\n\"\"\"\nlast = true\n[ t.u ]\nz=3\n[[list]]\n[[ list ]]\ny = 1.5\n"
+    let document = toml.parse(text)?
+    defer document.free()
+    let root = document.root()
+
+    fn check(text: string, value: Value, key: (usize, usize), place: (usize, usize)) {
+        let found = Position.in_text(text, value.key_offset())
+        equal((found.line, found.column), key)
+        let found = Position.in_text(text, value.offset())
+        equal((found.line, found.column), place)
+    }
+    check(text, root, (1, 1), (1, 1))
+    check(text, root["name"]!, (2, 1), (2, 8))
+    let dotted = root["k\u{E9}y"]!
+    check(text, dotted, (3, 1), (3, 1))
+    let list = dotted["b"]!
+    check(text, list, (3, 9), (3, 14))
+    equal(Position.in_text(text, list[0]!.offset()), Position { line: 3, column: 15 })
+    equal(Position.in_text(text, list[1]!.offset()), Position { line: 3, column: 19 })
+    check(text, list[1]!["c"]!, (3, 20), (3, 24))
+    check(text, root["text"]!, (4, 1), (4, 8))
+    // The document has made the text before this shorter.
+    check(text, root["last"]!, (6, 1), (6, 8))
+    check(text, root["t"]!, (7, 3), (7, 3))
+    check(text, root["t"]!["u"]!, (7, 5), (7, 5))
+    check(text, root["t"]!["u"]!["z"]!, (8, 1), (8, 3))
+    check(text, root["list"]!, (9, 3), (9, 3))
+    equal(Position.in_text(text, root["list"]![0]!.offset()), Position { line: 9, column: 3 })
+    equal(Position.in_text(text, root["list"]![1]!.offset()), Position { line: 10, column: 4 })
+    check(text, root["list"]![1]!["y"]!, (11, 1), (11, 5))
+}

@@ -20,7 +20,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import install
-from lsp_client import CATC, ROOT, Client
+import make_program
+from compilers import ROOT, command
+from lsp_client import Client
+from test_packages import hidden_imports
 
 IS_WINDOWS = os.name == "nt"
 SUFFIX = ".exe" if IS_WINDOWS else ""
@@ -38,7 +41,7 @@ def contains(what, text, part):
     check(what, part if part in text else text, part)
 
 
-def catc(*args, folder, program=("dotnet", str(CATC)), **more):
+def catc(*args, folder, program=command(), **more):
     done = subprocess.run([*program, *args], cwd=folder, capture_output=True, text=True, encoding="utf-8", **more)
     return done.returncode, done.stdout, done.stderr
 
@@ -720,15 +723,42 @@ def stand_ins(folder):
         winreg.DeleteKey(winreg.HKEY_CURRENT_USER, install.ENVIRONMENT)
 
 
+def test_generated_program(folder):
+    """The program of make_program.py does the same in both kinds of builds, and is the same every time."""
+    lines = make_program.make(folder / "program", 3000)
+    check("the lines of the generated program", 2900 <= lines <= 3100, True)
+    make_program.make(folder / "again", 3000)
+    texts = [{path.name: path.read_text(encoding="utf-8") for path in (folder / name).iterdir()} for name in ("program", "again")]
+    check("the generated program again", texts[0] == texts[1], True)
+    debug, release = (catc("run", "program", *options, folder=folder) for options in (["--check-overflow"], ["--release"]))
+    check("the generated program", (debug[0], debug[1].strip().isdigit(), debug[2]), (0, True, ""))
+    check("the generated program, release build", release, debug)
+
+
+def test_hidden_imports(folder):
+    """Only the root of another package can be imported."""
+    files = {"names/src/index.cat": "export import scopes.{Scope}\n", "names/src/scopes.cat": "", "names/src/parts/tree.cat": "",
+             "names/tests/all.cat": "import names.{Scope}\nimport names.scopes\n",
+             "check/src/index.cat": "import names\nimport names.{Scope}\nimport names.Scope\nimport std.text\nimport own.scopes\n",
+             "check/src/own.cat": "import names.scopes.{Scope}\n    export import names.parts.tree\n// import names.scopes\n"}
+    for name, text in files.items():
+        (folder / "packages" / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / "packages" / name).write_text(text, encoding="utf-8")
+    names = {name: folder / "packages" / name for name in ("names", "check")}
+    names["own"] = names["names"]
+    found = [problem.split(": ")[0] for problem in hidden_imports([names["names"], names["check"]], names)]
+    check("imports of hidden modules", found, ["packages/names/tests/all.cat:2", "packages/check/src/own.cat:1", "packages/check/src/own.cat:2"])
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="catlang-tools-", ignore_cleanup_errors=True) as temporary:
-        first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh = (Path(temporary).resolve() / name for name in "abcdefghijk")
-        for folder in (first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh):
+        first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh, twelfth, last = (Path(temporary).resolve() / name for name in "abcdefghijklm")
+        for folder in (first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh, twelfth, last):
             folder.mkdir()
         with stand_ins(second), ThreadPoolExecutor() as pool:
             jobs = [pool.submit(test_command_line, first), pool.submit(test_readme, third), pool.submit(test_tests, fourth), pool.submit(test_libraries, fifth),
                     pool.submit(test_platforms, sixth), pool.submit(test_without_system, seventh), pool.submit(test_no_console, eighth), pool.submit(test_debug, ninth),
-                    pool.submit(test_vectorized, tenth), pool.submit(test_lines, eleventh),
+                    pool.submit(test_vectorized, tenth), pool.submit(test_lines, eleventh), pool.submit(test_generated_program, twelfth), pool.submit(test_hidden_imports, last),
                     pool.submit(test_install, second, "--all" in sys.argv)]
             for job in jobs:
                 if problem := job.exception():

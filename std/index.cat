@@ -25,8 +25,8 @@ export import system.{
     read_line, read_char, read_input
 }
 export import files.{
-    file_exists, folder_exists, delete_file, delete_folder, move_file, create_folder, FolderEntry, FolderEntries, read_folder,
-    full_path, temp_folder, environment_variable
+    file_exists, folder_exists, delete_file, delete_folder, move_file, replace_file, FileInfo, file_info, FileLock,
+    create_folder, FolderEntry, FolderEntries, read_folder, full_path, temp_folder, environment_variable
 }
 export import paths.{file_name, file_stem, file_extension, parent_folder, is_full_path, join_paths}
 export import processes.{ProcessOutput, run_process, read_process, exit}

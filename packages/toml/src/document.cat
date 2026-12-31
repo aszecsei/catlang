@@ -1,0 +1,252 @@
+import builder.{Builder, ToToml}
+import errors.{ParseError, error_at}
+import fast_text.{find_invalid_utf8, text_from}
+import nodes.{Form, Node, Tag}
+import parser.{parse_nodes}
+import times.{Date, DateTime, Time}
+
+/// A parsed text. It owns the memory of every value and every string in it.
+struct Document {
+    private text: []u8
+    private nodes: []Node
+    private allocator: dyn Allocator
+}
+
+implement Document {
+    /// The table that has everything in the text.
+    fn root(self: *const Self) -> Value { Value { node: self.nodes.ptr() } }
+}
+implement Free for Document {
+    fn free(self) {
+        self.allocator.free_slice(self.nodes)
+        self.allocator.free_slice(self.text)
+    }
+}
+
+/// Reads a TOML text. The document has a copy of the text, so the text does not have to stay alive.
+fn parse(text: string, a: dyn Allocator = default()) -> Result<Document, ParseError> {
+    let parsed = parse_nodes(text.bytes(), a)?
+    Document { text: parsed.text, nodes: parsed.nodes, allocator: a }
+}
+
+/// The same for bytes, such as the ones of a file. They have to be valid UTF-8.
+fn parse(bytes: []const u8, a: dyn Allocator = default()) -> Result<Document, ParseError> {
+    if let offset = find_invalid_utf8(bytes) { return .Err(error_at(bytes, offset, .NotUtf8)) }
+    parse(text_from(bytes.ptr(), bytes.len()), a)
+}
+
+enum Kind { Bool, Integer, Float, String, DateTime, Date, Time, Array, Table }
+implement Equal for Kind
+implement Display for Kind
+
+/// A value in a document. It is only a reference, and dangles when the document is freed.
+struct Value { private node: *const Node }
+
+implement Value {
+    fn kind(self) -> Kind {
+        match self.node.tag {
+            case .Bool => .Bool
+            case .Integer | .Unsigned => .Integer
+            case .Float => .Float
+            case .String => .String
+            case .DateTime => .DateTime
+            case .Date => .Date
+            case .Time => .Time
+            case .Array => .Array
+            case .Table => .Table
+        }
+    }
+
+    /// The value as another type, or `.None` if it is something else or does not fit.
+    fn to<T: FromToml>(self) -> ?T { T.from_toml(self) }
+
+    /// The member of a table as another type. It is also `.None` if there is no such member.
+    fn get<T: FromToml>(self, key: string) -> ?T { T.from_toml(self[key]?) }
+
+    /// Where the value starts in the text, in bytes. For a table that starts with a header or a key such as `a.b`, this is
+    /// where the text names it first. `Position.in_text` gives the line and the column.
+    fn offset(self) -> usize { self.node.at }
+
+    /// Where the key of a member starts in the text, in bytes. Only the members of a table have a key.
+    fn key_offset(self) -> usize { self.node.key_at }
+
+    /// The number of elements or members. Every other value has none.
+    fn len(self) -> usize { if self.is(.Array) || self.is(.Table) { self.node.length } else { 0 } }
+
+    /// The elements of an array. Every other value has none.
+    fn elements(self) -> Elements { Elements { nodes: self.children(.Array) } }
+
+    /// The keys and values of a table, in the order in which the text first has them. Every other value has none.
+    fn members(self) -> Members { Members { nodes: self.children(.Table) } }
+
+    @inline
+    private fn is(self, tag: Tag) -> bool { self.node.tag == tag }
+    @inline
+    private fn text(self) -> string { text_from(self.node.payload.text, self.node.length) }
+
+    private fn children(self, tag: Tag) -> Nodes {
+        if !self.is(tag) || self.node.length == 0 { return Nodes { next_node: self.node, left: 0 } }
+        Nodes { next_node: self.node.offset(self.node.payload.children.first), left: self.node.length }
+    }
+
+    /// Whether the text has this in lines of its own after a header, and not in the line of a key.
+    private fn is_section(self) -> bool { self.node.form != Form.Closed }
+}
+
+/// The member of a table.
+implement Lookup<string> for Value {
+    type Element = Value
+    fn lookup(self: *const Self, key: string) -> ?Value {
+        for (name, value) in self.members() {
+            if name == key { return value }
+        }
+        return .None
+    }
+}
+/// The element of an array.
+implement Lookup<usize> for Value {
+    type Element = Value
+    fn lookup(self: *const Self, key: usize) -> ?Value {
+        if !self.is(.Array) || key >= self.node.length { return .None }
+        let children = self.node.payload.children
+        // Without arrays and tables inside, the nodes are next to each other.
+        if children.last - children.first == self.node.length - 1 {
+            return Value { node: self.node.offset(children.first + key) }
+        }
+        var node = self.node.offset(children.first)
+        for _ in 0..key { node = node.offset(node.next) }
+        Value { node }
+    }
+}
+
+private struct Nodes { next_node: *const Node, left: u32 }
+struct Elements { private nodes: Nodes }
+struct Members { private nodes: Nodes }
+
+implement Nodes {
+    @inline
+    fn next(self: *Self) -> ?*const Node {
+        if self.left == 0 { return .None }
+        self.left -= 1
+        let node = self.next_node
+        self.next_node = node.offset(node.next)
+        node
+    }
+}
+implement Iterator for Elements {
+    type Item = Value
+    fn next(self: *Self) -> ?Value { Value { node: self.nodes.next()? } }
+}
+implement Iterator for Members {
+    type Item = (string, Value)
+    fn next(self: *Self) -> ?(string, Value) {
+        let node = self.nodes.next()?
+        (text_from(node.key, node.key_length), Value { node })
+    }
+}
+
+/// Tables with a header in the text get a header again, and inline tables stay inline.
+implement ToToml for Value {
+    fn to_toml(self: *const Self, out: *Builder) {
+        let node = self.node
+        match node.tag {
+            case .Bool => out.value(node.payload.truth)
+            case .Integer => out.value(node.payload.integer)
+            case .Unsigned => out.value(node.payload.unsigned)
+            case .Float => out.value(node.payload.float)
+            case .String => out.value(self.text())
+            case .DateTime => out.value(node.date_time())
+            case .Date => out.value(node.date())
+            case .Time => out.value(node.time())
+            case .Array => {
+                if self.is_section() { out.begin_array() } else { out.begin_inline_array() }
+                for element in self.elements() { element.to_toml(out) }
+                out.end_array()
+            }
+            case .Table => {
+                if self.is_section() { out.begin_table() } else { out.begin_inline_table() }
+                // The builder would move values that come after a section, but this is faster.
+                for (key, value) in self.members() { if !value.is_section() { out.member(key, value) } }
+                for (key, value) in self.members() { if value.is_section() { out.member(key, value) } }
+                out.end_table()
+            }
+        }
+    }
+}
+/// The value in one line, as it could be after a key. `toml.write` gives the text of a file.
+implement Display for Value {
+    fn display(self: *const Self, out: dyn Writer) {
+        var builder = Builder.for_one_value()
+        defer builder.free()
+        self.to_toml(&builder)
+        out.write(builder.text())
+    }
+}
+
+// --- Conversions ---
+
+/// A type that can be read from TOML.
+interface FromToml {
+    /// `.None` if the value is something else. Strings refer to the memory of the document.
+    fn from_toml(value: Value) -> ?Self
+}
+
+implement FromToml for Value {
+    fn from_toml(value: Value) -> ?Value { value }
+}
+implement FromToml for bool {
+    fn from_toml(value: Value) -> ?bool { if value.is(.Bool) { value.node.payload.truth } else { .None } }
+}
+implement FromToml for string {
+    fn from_toml(value: Value) -> ?string { if value.is(.String) { value.text() } else { .None } }
+}
+implement FromToml for Date {
+    fn from_toml(value: Value) -> ?Date { if value.is(.Date) { value.node.date() } else { .None } }
+}
+implement FromToml for Time {
+    fn from_toml(value: Value) -> ?Time { if value.is(.Time) { value.node.time() } else { .None } }
+}
+implement FromToml for DateTime {
+    fn from_toml(value: Value) -> ?DateTime { if value.is(.DateTime) { value.node.date_time() } else { .None } }
+}
+
+implement FromToml for i64 {
+    fn from_toml(value: Value) -> ?i64 { if value.is(.Integer) { value.node.payload.integer } else { .None } }
+}
+implement FromToml for u64 {
+    fn from_toml(value: Value) -> ?u64 {
+        match value.node.tag {
+            case .Integer => value.node.payload.integer as u64
+            case .Unsigned => value.node.payload.unsigned
+            default => .None
+        }
+    }
+}
+implement FromToml for i8 { fn from_toml(value: Value) -> ?i8 { i64.from_toml(value)? as i8 } }
+implement FromToml for i16 { fn from_toml(value: Value) -> ?i16 { i64.from_toml(value)? as i16 } }
+implement FromToml for i32 { fn from_toml(value: Value) -> ?i32 { i64.from_toml(value)? as i32 } }
+implement FromToml for isize { fn from_toml(value: Value) -> ?isize { i64.from_toml(value)? as isize } }
+implement FromToml for u8 { fn from_toml(value: Value) -> ?u8 { u64.from_toml(value)? as u8 } }
+implement FromToml for u16 { fn from_toml(value: Value) -> ?u16 { u64.from_toml(value)? as u16 } }
+implement FromToml for u32 { fn from_toml(value: Value) -> ?u32 { u64.from_toml(value)? as u32 } }
+implement FromToml for usize { fn from_toml(value: Value) -> ?usize { u64.from_toml(value)? as usize } }
+
+/// The nearest value of the type, so digits can be lost. People write `1` for `1.0`, so an integer works too.
+implement FromToml for f64 {
+    fn from_toml(value: Value) -> ?f64 {
+        match value.node.tag {
+            case .Integer => f64(value.node.payload.integer)
+            case .Unsigned => f64(value.node.payload.unsigned)
+            case .Float => value.node.payload.float
+            default => .None
+        }
+    }
+}
+implement FromToml for f32 {
+    fn from_toml(value: Value) -> ?f32 {
+        let double = f64.from_toml(value)?
+        let result = f32(double)
+        let became_infinite = (result > f32.MAX || result < f32.MIN) && double >= f64.MIN && double <= f64.MAX
+        if became_infinite { .None } else { result }
+    }
+}

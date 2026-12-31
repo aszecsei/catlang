@@ -12,7 +12,8 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from lsp_client import CATC_WITH_PURR, ROOT, Client
+from compilers import CATC_WITH_PURR, ROOT
+from lsp_client import Client
 
 PURR = ROOT / "purr/bin/Release/net10.0/purr.dll"
 SUFFIX = ".exe" if os.name == "nt" else ""

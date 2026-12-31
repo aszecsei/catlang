@@ -1,0 +1,474 @@
+// The parser reads a copy of the text that ends with zero bytes. A zero byte is not valid anywhere in TOML, so every
+// loop stops there, and nothing has to compare a position with the end.
+
+import bytes.{
+    APOSTROPHE, BACKSLASH, CARRIAGE_RETURN, CLOSE_BRACE, CLOSE_BRACKET, COMMA, DELETE, EQUALS, HASH, LINE_FEED, NINE,
+    OPEN_BRACE, OPEN_BRACKET, POINT, QUOTE, SPACE, TAB, ZERO, is_bare, mark_basic, mark_controls, mark_literal
+}
+import errors.{ParseError, Problem, error_at}
+import fast_text.{copy_bytes, first_mark, load, require_little_endian, store, write_utf8}
+import nodes.{Form, Node, Payload, Tag}
+import scalars.{read_scalar}
+import tree.{Key, Tree}
+
+/// Arrays and tables inside each other. The limit protects programs that go through a document with recursion.
+let MAX_DEPTH: usize = 128
+
+/// `load` can read this many bytes from the end of the text.
+private let PADDING: usize = 8
+
+struct Parsed { text: []u8, nodes: []Node }
+
+struct Failure { problem: Problem, at: *const u8 }
+
+/// The source has to be valid UTF-8.
+fn parse_nodes(source: []const u8, a: dyn Allocator) -> Result<Parsed, ParseError> {
+    // The nodes have distances with 32 bits. There are fewer nodes than bytes.
+    if source.len() >= u32.MAX { return .Err(error_at(source, 0, .TooLong)) }
+    require_little_endian()
+    let text = a.create_slice_uninit<u8>(source.len() + PADDING)
+    errdefer a.free_slice(text)
+    copy_bytes(text.ptr(), source.ptr(), source.len())
+    for i in source.len()..text.len() { text[i] = 0 }
+
+    // This is enough for most texts.
+    var tree = Tree.init(text.ptr(), source.len() / 16 + 16, a)
+    errdefer tree.free_nodes()
+    defer tree.free_index()
+    read_document(&tree, text.ptr(), source.len()).map_error(failure => {
+        error_at(source, failure.at.address() - text.ptr().address(), failure.problem)
+    })?
+    Parsed { text, nodes: tree.nodes }
+}
+
+@inline
+private fn fail<T>(problem: Problem, at: *const u8) -> Result<T, Failure> { .Err(Failure { problem, at }) }
+
+/// A table to which the text adds members, and the number of tables and arrays around them.
+private struct Place { table: usize, depth: usize }
+
+private fn read_document(tree: *Tree, text: *u8, length: usize) -> Result<(), Failure> {
+    let root = Place { table: tree.add(Key { text, length: 0, at: text }), depth: 0 }
+    tree.at(root.table).form = .Section
+    var section = root
+    // A byte order mark is allowed at the start.
+    var p = if load(text) & 0xFFFFFF == 0xBFBBEF { text.offset(3) } else { text }
+    while true {
+        p = skip_lines(p)?
+        match *p {
+            case OPEN_BRACKET => { p = read_header(tree, root, p, &section)? }
+            case 0 if p.address() - text.address() == length => return .Ok(())
+            default => { p = read_member(tree, section, p)? }
+        }
+        p = skip_blank(p)
+        match *p {
+            case LINE_FEED | CARRIAGE_RETURN | HASH => {}
+            case 0 if p.address() - text.address() == length => return .Ok(())
+            default => return fail(.ExpectedEndOfLine, p)
+        }
+    }
+}
+
+/// Reads `[a.b]` or `[[a.b]]`, and stores the table that it starts.
+private fn read_header(tree: *Tree, root: Place, start: *u8, section: *Place) -> Result<*u8, Failure> {
+    let is_array = *start.offset(1) == OPEN_BRACKET
+    var p = skip_blank(start.offset(if is_array { 2 } else { 1 }))
+    var place = root
+    var at = p
+    var key = read_key(&p)?
+    while *p == POINT {
+        place = enter(tree, place, key, at, .Implicit)?
+        p = skip_blank(p.offset(1))
+        at = p
+        key = read_key(&p)?
+    }
+    if *p != CLOSE_BRACKET { return fail(.ExpectedEndOfHeader, p) }
+    if is_array {
+        p = p.offset(1)
+        if *p != CLOSE_BRACKET { return fail(.ExpectedEndOfHeader, p) }
+    }
+
+    let found = tree.find(place.table, key)
+    var table: usize = 0
+    if is_array {
+        var array: usize = 0
+        if let found = found {
+            let node = tree.at(found)
+            if node.tag != Tag.Array || node.form != Form.Section { return fail(.DuplicateKey, at) }
+            array = found
+        } else {
+            array = tree.add_member(place.table, key)
+            tree.at(array).tag = .Array
+            tree.at(array).form = .Section
+        }
+        table = tree.add_element(array, Key { text: start, length: 0, at })
+        place.depth += 1
+    } else if let found = found {
+        if tree.at(found).form != Form.Implicit { return fail(.DuplicateKey, at) }
+        table = found
+    } else {
+        table = tree.add_member(place.table, key)
+    }
+    tree.at(table).form = .Section
+    if place.depth >= MAX_DEPTH { return fail(.TooDeep, at) }
+    *section = Place { table, depth: place.depth + 1 }
+    p.offset(1)
+}
+
+/// The table before a `.` in a header (`form` is `.Implicit`) or in the key of a member (`form` is `.Dotted`).
+@inline
+private fn enter(tree: *Tree, place: Place, key: Key, at: *const u8, form: Form) -> Result<Place, Failure> {
+    if place.depth >= MAX_DEPTH { return fail(.TooDeep, at) }
+    let table = tree.find(place.table, key) ?? {
+        let table = tree.add_member(place.table, key)
+        tree.at(table).form = form
+        return Place { table, depth: place.depth + 1 }
+    }
+    let node = tree.at(table)
+    if form == Form.Dotted {
+        // Only a header can go back to a table with a header.
+        if node.form != Form.Dotted && node.form != Form.Implicit { return fail(.NotExtendable, at) }
+        node.form = .Dotted
+    } else if node.form == Form.Closed {
+        return fail(.NotExtendable, at)
+    } else if node.tag == Tag.Array {
+        if place.depth + 1 >= MAX_DEPTH { return fail(.TooDeep, at) }
+        return Place { table: table + node.payload.children.last, depth: place.depth + 2 }
+    }
+    Place { table, depth: place.depth + 1 }
+}
+
+/// Reads `a.b = 1`, and gives the place after the value.
+private fn read_member(tree: *Tree, section: Place, start: *u8) -> Result<*u8, Failure> {
+    let member = start_member(tree, section, start)?
+    read_value(tree, member.node, member.depth, member.value)
+}
+
+private struct Member { node: usize, depth: usize, value: *u8 }
+
+// `read_member`, `read_value`, `read_array`, and `read_inline_table` call each other. In debug builds, every inlined
+// function makes the stack of its caller larger, so the work that needs no recursion is in functions like this one.
+
+/// Reads `a.b =`, and adds the node for the value.
+private fn start_member(tree: *Tree, section: Place, start: *u8) -> Result<Member, Failure> {
+    var p = start
+    var place = section
+    var at = p
+    var key = read_key(&p)?
+    while *p == POINT {
+        place = enter(tree, place, key, at, .Dotted)?
+        p = skip_blank(p.offset(1))
+        at = p
+        key = read_key(&p)?
+    }
+    if *p != EQUALS { return fail(.ExpectedEquals, p) }
+    if tree.find(place.table, key) != .None { return fail(.DuplicateKey, at) }
+    Member { node: tree.add_member(place.table, key), depth: place.depth, value: skip_blank(p.offset(1)) }
+}
+
+/// Reads one part of a key, and moves the pointer to what follows it and the space after it.
+@inline
+private fn read_key(p: **u8) -> Result<Key, Failure> {
+    let start = *p
+    if is_bare(*start) {
+        var end = start.offset(1)
+        while is_bare(*end) { end = end.offset(1) }
+        *p = skip_blank(end)
+        return Key { text: start, length: u32.wrap(end.address() - start.address()), at: start }
+    }
+    read_quoted_key(p)
+}
+@noinline
+private fn read_quoted_key(p: **u8) -> Result<Key, Failure> {
+    let at = *p
+    let start = at.offset(1)
+    let string = match **p {
+        case QUOTE => read_basic(start)?
+        case APOSTROPHE => read_literal(start, false)?
+        default => return fail(.ExpectedKey, at)
+    }
+    *p = skip_blank(string.next)
+    Key { text: start, length: u32.wrap(string.length), at }
+}
+
+/// Stores a value in a node, and gives the place after it.
+private fn read_value(tree: *Tree, node: usize, depth: usize, p: *u8) -> Result<*u8, Failure> {
+    tree.at(node).at = tree.offset_of(p)
+    match *p {
+        case QUOTE | APOSTROPHE => read_string(tree, node, p)
+        case OPEN_BRACKET => read_array(tree, node, depth, p)
+        case OPEN_BRACE => read_inline_table(tree, node, depth, p)
+        default => read_other(tree, node, p)
+    }
+}
+
+private fn read_string(tree: *Tree, node: usize, p: *u8) -> Result<*u8, Failure> {
+    let is_basic = *p == QUOTE
+    let is_long = *p.offset(1) == *p && *p.offset(2) == *p
+    let start = if is_long { skip_first_line_end(p.offset(3)) } else { p.offset(1) }
+    let string = if !is_basic { read_literal(start, is_long)? }
+        else if is_long { read_slowly(start, start, true)? }
+        else { read_basic(start)? }
+    tree.at(node).set(.String, Payload { text: start }, u32.wrap(string.length))
+    string.next
+}
+
+private fn read_other(tree: *Tree, node: usize, p: *u8) -> Result<*u8, Failure> { read_scalar(p, tree.at(node)) }
+
+private fn read_array(tree: *Tree, array: usize, depth: usize, start: *u8) -> Result<*u8, Failure> {
+    if depth >= MAX_DEPTH { return fail(.TooDeep, start) }
+    tree.at(array).tag = .Array
+    var p = skip_lines(start.offset(1))?
+    while *p != CLOSE_BRACKET {
+        let element = tree.add_element(array, Key { text: start, length: 0, at: p })
+        p = skip_lines(read_value(tree, element, depth + 1, p)?)?
+        if *p == COMMA { p = skip_lines(p.offset(1))? }
+            else if *p != CLOSE_BRACKET { return fail(.ExpectedCommaOrEnd, p) }
+    }
+    p.offset(1)
+}
+
+private fn read_inline_table(tree: *Tree, table: usize, depth: usize, start: *u8) -> Result<*u8, Failure> {
+    if depth >= MAX_DEPTH { return fail(.TooDeep, start) }
+    var p = skip_lines(start.offset(1))?
+    while *p != CLOSE_BRACE {
+        p = skip_lines(read_member(tree, Place { table, depth: depth + 1 }, p)?)?
+        if *p == COMMA { p = skip_lines(p.offset(1))? }
+            else if *p != CLOSE_BRACE { return fail(.ExpectedCommaOrEnd, p) }
+    }
+    p.offset(1)
+}
+
+// --- White space ---
+
+/// Skips spaces and tabs.
+@inline
+private fn skip_blank(start: *u8) -> *u8 {
+    var p = start
+    while *p == SPACE || *p == TAB { p = p.offset(1) }
+    p
+}
+
+/// Skips spaces, ends of lines, and comments.
+@inline
+private fn skip_lines(start: *u8) -> Result<*u8, Failure> {
+    if *start > HASH { return start }
+    skip_many_lines(start)
+}
+
+private fn skip_many_lines(start: *u8) -> Result<*u8, Failure> {
+    var p = start
+    while true {
+        match *p {
+            case SPACE | TAB | LINE_FEED => { p = p.offset(1) }
+            case CARRIAGE_RETURN if *p.offset(1) == LINE_FEED => { p = p.offset(2) }
+            case CARRIAGE_RETURN => return fail(.ControlCharacter, p)
+            case HASH => {
+                p = p.offset(1)
+                while true {
+                    let marks = mark_controls(load(p))
+                    if marks == 0 {
+                        p = p.offset(8)
+                        continue
+                    }
+                    p = p.offset(first_mark(marks))
+                    match *p {
+                        case TAB => { p = p.offset(1) }
+                        case LINE_FEED | CARRIAGE_RETURN | 0 => break  // the outer loop or the caller checks these
+                        default => return fail(.ControlCharacter, p)
+                    }
+                }
+            }
+            default => return p
+        }
+    }
+    p
+}
+
+// --- Strings ---
+
+/// The length is in bytes, after the escape sequences were replaced. `next` is after the closing quotes.
+private struct StringEnd { length: usize, next: *u8 }
+
+@inline
+private fn distance(start: *const u8, end: *const u8) -> usize { end.address() - start.address() }
+
+/// A line end right after the opening quotes is not a part of the string.
+@inline
+private fn skip_first_line_end(p: *u8) -> *u8 {
+    if *p == LINE_FEED { return p.offset(1) }
+    if *p == CARRIAGE_RETURN && *p.offset(1) == LINE_FEED { p.offset(2) } else { p }
+}
+
+/// The number of quotes at `p` that belong to a string with three quotes at each end, or `.None` if it does not end
+/// here. Up to two quotes can be right before the end.
+private fn quotes_before_end(p: *const u8) -> ?usize {
+    var count: usize = 1
+    while count < 5 && *p.offset(count) == *p { count += 1 }
+    if count < 3 { .None } else { count - 3 }
+}
+
+/// Reads a string in single quotes. Nothing in it has to be replaced.
+private fn read_literal(start: *u8, is_long: bool) -> Result<StringEnd, Failure> {
+    var p = start
+    while true {
+        let marks = mark_literal(load(p))
+        if marks == 0 {
+            p = p.offset(8)
+            continue
+        }
+        p = p.offset(first_mark(marks))
+        if *p == APOSTROPHE {
+            if !is_long { return StringEnd { length: distance(start, p), next: p.offset(1) } }
+            if let count = quotes_before_end(p) {
+                return StringEnd { length: distance(start, p) + count, next: p.offset(count + 3) }
+            }
+            p = p.offset(1)
+        } else {
+            p = p.offset(control_size(p, is_long)?)
+        }
+    }
+    panic("a string always ends at a zero byte")
+}
+
+/// The size of a control character that is allowed in a string: a tab, or a line end in a long string.
+private fn control_size(p: *const u8, is_long: bool) -> Result<usize, Failure> {
+    match *p {
+        case TAB => 1
+        case LINE_FEED if is_long => 1
+        case CARRIAGE_RETURN if is_long && *p.offset(1) == LINE_FEED => 2
+        case LINE_FEED => fail(.UnclosedString, p)
+        case CARRIAGE_RETURN if *p.offset(1) == LINE_FEED => fail(.UnclosedString, p)
+        default => fail(.ControlCharacter, p)
+    }
+}
+
+/// Reads a string in one pair of double quotes.
+@inline
+private fn read_basic(start: *u8) -> Result<StringEnd, Failure> {
+    var p = start
+    while true {
+        let marks = mark_basic(load(p))
+        if marks != 0 {
+            p = p.offset(first_mark(marks))
+            break
+        }
+        p = p.offset(8)
+    }
+    if *p == QUOTE { return StringEnd { length: distance(start, p), next: p.offset(1) } }
+    read_slowly(start, p, false)
+}
+
+/// Replaces the escape sequences from `first` on. The result is never longer than the text, so it fits in its place.
+@noinline
+private fn read_slowly(start: *u8, first: *u8, is_long: bool) -> Result<StringEnd, Failure> {
+    var p = first
+    var to = first
+    while true {
+        // `to` is never after `p`, so the word has to be read before it is stored.
+        let word = load(p)
+        let marks = mark_basic(word)
+        if marks == 0 {
+            store(to, word)
+            p = p.offset(8)
+            to = to.offset(8)
+            continue
+        }
+        let count = first_mark(marks)
+        for i in 0..count { *to.offset(i) = *p.offset(i) }
+        p = p.offset(count)
+        to = to.offset(count)
+
+        match *p {
+            case QUOTE => {
+                if !is_long { return StringEnd { length: distance(start, to), next: p.offset(1) } }
+                if let count = quotes_before_end(p) {
+                    for _ in 0..count {
+                        *to = QUOTE
+                        to = to.offset(1)
+                    }
+                    return StringEnd { length: distance(start, to), next: p.offset(count + 3) }
+                }
+                *to = QUOTE
+                p = p.offset(1)
+                to = to.offset(1)
+            }
+            case BACKSLASH => {
+                if is_long {
+                    if let next = skip_escaped_line_end(p.offset(1)) {
+                        p = next
+                        continue
+                    }
+                }
+                let at = p
+                let code = read_escape(&p) ?? return fail(.InvalidEscape, at)
+                to = write_utf8(to, code)
+            }
+            default => {
+                for _ in 0..control_size(p, is_long)? {
+                    *to = *p
+                    p = p.offset(1)
+                    to = to.offset(1)
+                }
+            }
+        }
+    }
+    panic("a string always ends at a zero byte")
+}
+
+/// A backslash at the end of a line removes all white space up to the next character.
+private fn skip_escaped_line_end(start: *u8) -> ?*u8 {
+    var p = skip_blank(start)
+    if *p != LINE_FEED && *p != CARRIAGE_RETURN { return .None }
+    while true {
+        match *p {
+            case SPACE | TAB | LINE_FEED => { p = p.offset(1) }
+            case CARRIAGE_RETURN if *p.offset(1) == LINE_FEED => { p = p.offset(2) }
+            default => return p
+        }
+    }
+    p
+}
+
+/// Reads an escape sequence, and moves the pointer after it.
+private fn read_escape(p: **u8) -> ?u32 {
+    let start = *p
+    var digits: usize = 0
+    var code: u32 = match *start.offset(1) {
+        case QUOTE => 34
+        case BACKSLASH => 92
+        case 98 => 8     // b
+        case 101 => 27   // e
+        case 102 => 12   // f
+        case 110 => 10   // n
+        case 114 => 13   // r
+        case 116 => 9    // t
+        case 120 => {    // x
+            digits = 2
+            0
+        }
+        case 117 => {    // u
+            digits = 4
+            0
+        }
+        case 85 => {     // U
+            digits = 8
+            0
+        }
+        default => return .None
+    }
+    for i in 0..digits {
+        let b = *start.offset(i + 2)
+        let digit = match b {
+            case ZERO..=NINE => b - 48
+            case 65..=70 => b - 55
+            case 97..=102 => b - 87
+            default => return .None
+        }
+        code = code << 4 | digit
+    }
+    // Half of a surrogate pair is not a character.
+    if code > 0x10FFFF || code >= 0xD800 && code < 0xE000 { return .None }
+    *p = start.offset(digits + 2)
+    code
+}

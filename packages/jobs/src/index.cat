@@ -1,0 +1,114 @@
+//! Runs many small jobs on all processors. Each thread has a queue of its own, and steals from the others when it is empty.
+
+export import locked.{LockedAllocator}
+import latch.{Latch}
+import pool.{Pool, Worker}
+import std.{cpu_count}
+
+/// `parallel_for` without `grain` makes about this many parts for each thread. More than one is necessary, because some
+/// parts can take longer than others.
+private let PARTS_PER_THREAD: usize = 8
+
+owned struct JobSystem { private pool: *Pool }
+
+implement JobSystem {
+    /// `threads` includes the thread that calls the job system, so there is one new thread less. `a` has to be safe to use
+    /// from several threads, as the heap is. Any other allocator needs a `LockedAllocator`. `stack_size` is for
+    /// the new threads, in bytes. 0 is the size that the system chooses.
+    fn init(threads: usize = cpu_count(), a: dyn Allocator = default(), stack_size: usize = 0) -> JobSystem {
+        assert(threads > 0, "a job system needs at least one thread")
+        JobSystem { pool: Pool.create(threads, a, stack_size) }
+    }
+
+    fn thread_count(self: *const Self) -> usize { self.pool.workers.len() }
+
+    /// Calls `body` for every number in the range, in any order and at the same time, and returns after the last call.
+    fn parallel_for<F: fn(usize)>(self: *const Self, range: Range<usize>, body: F) {
+        let count = if range.end > range.start { range.end - range.start } else { usize(0) }
+        self.parallel_for(range, count / (self.thread_count() * PARTS_PER_THREAD) + 1, body)
+    }
+
+    /// `grain` is how many numbers a thread takes at most at once. The calls for them follow one another in order.
+    fn parallel_for<F: fn(usize)>(self: *const Self, range: Range<usize>, grain: usize, body: F) {
+        assert(grain > 0, "the grain of a `parallel_for` has to be at least 1")
+        let end = if range.includes_end { range.end + 1 } else { range.end }
+        if range.start >= end { return }
+        let shared = &body
+        self.enter(worker => { run_range(worker, range.start, end, grain, shared) })
+    }
+
+    /// Runs both closures, possibly at the same time, and gives both results.
+    fn join<A, B, F: fn() -> A, G: fn() -> B>(self: *const Self, first: F, second: G) -> (A, B) {
+        self.enter(worker => worker.join(_ => first(), _ => second()))
+    }
+
+    /// Runs `body`, which can start any number of jobs with `Scope.spawn`, and returns after the last of them.
+    fn scope<R, F: fn(*Scope) -> R>(self: *const Self, body: F) -> R {
+        self.enter(worker => {
+            var scope = Scope { jobs: self, latch: Latch.init(0) }
+            let result = body(&scope)
+            worker.work_until(&scope.latch)
+            result
+        })
+    }
+
+    /// Reports that `event` has happened, which may be only once. Every thread can do this, also one that runs no jobs.
+    /// The threads that wait for the event see everything that this thread wrote before.
+    fn signal(self: *const Self, event: *Event) { self.pool.finish(&event.latch) }
+
+    /// Returns after somebody has called `signal` for this event, and runs other jobs until then.
+    ///
+    /// Such a job runs on top of the one that waits, which cannot go on before it ends. It must therefore never wait for
+    /// something that only the job below it can do.
+    fn wait_for(self: *const Self, event: *Event) {
+        if event.has_happened() { return }
+        self.enter(worker => worker.work_until(&event.latch))
+    }
+
+    /// Calls `body` with the worker of this thread. A thread from outside becomes the first worker until `body` returns,
+    /// and has to wait if another one is that already.
+    private fn enter<R, F: fn(*Worker) -> R>(self: *const Self, body: F) -> R {
+        if let worker = self.pool.find_worker() { return body(worker) }
+        self.pool.entrance.lock()
+        defer self.pool.entrance.unlock()
+        self.pool.workers[0].with(body)
+    }
+}
+implement Free for JobSystem {
+    /// Ends the threads. No other thread can be using the job system.
+    fn free(self) {
+        let JobSystem { pool } = self
+        pool.destroy()
+    }
+}
+
+/// Something that happens once, such as a result that one job computes and others need. It must stay where it is, and be
+/// there until all threads that wait for it have returned.
+struct Event { private latch: Latch }
+
+implement Event {
+    fn init() -> Event { Event { latch: Latch.init(1) } }
+    fn has_happened(self: *const Self) -> bool { self.latch.is_done() }
+}
+
+/// Jobs that end before the call of `JobSystem.scope` that made this.
+struct Scope { private jobs: *const JobSystem, private latch: Latch }
+
+implement Scope {
+    /// Copies the closure into memory from the allocator of the job system, and runs it at some time on any of its threads.
+    /// Only the body of the scope and its jobs can call this. What the closure captures by reference has to stay valid
+    /// until the scope ends.
+    fn spawn<F: fn()>(self: *Self, body: F) {
+        self.jobs.enter(worker => { worker.spawn(&self.latch, body) })
+    }
+}
+
+/// Halves the range until a part is small enough. A thief gets the largest half that is left, so stealing is rare.
+private fn run_range<F: fn(usize)>(worker: *Worker, start: usize, end: usize, grain: usize, body: *const F) {
+    if end - start <= grain {
+        for i in start..end { (*body)(i) }
+        return
+    }
+    let middle = start + (end - start) / 2
+    _ = worker.join(w => run_range(w, start, middle, grain, body), w => run_range(w, middle, end, grain, body))
+}

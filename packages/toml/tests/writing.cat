@@ -1,0 +1,152 @@
+import std.{List}
+import std.testing.{equal}
+import std.text
+import toml
+import toml.{Builder, Date, DateTime, Time, ToToml}
+
+/// The text of a table with the value as its only member.
+private fn writes<T: ToToml>(value: T, expected: string) {
+    var out = Builder.init()
+    defer out.free()
+    out.begin_table()
+    out.member("a", value)
+    out.end_table()
+    equal(out.text(), expected)
+}
+
+/// Reads a text and writes it again.
+private fn rewrites(text: string, expected: string) {
+    let a: dyn Allocator = default()
+    let document = toml.parse(text, a)!
+    defer document.free()
+    let written = toml.write(document.root(), a)
+    defer a.free_slice(written.bytes())
+    equal(written, expected)
+}
+
+@test
+fn writes_numbers() {
+    writes(0, "a = 0\n")
+    writes(-10, "a = -10\n")
+    writes(i64.MIN, "a = -9223372036854775808\n")
+    writes(u64.MAX, "a = 18446744073709551615\n")
+    writes(u8(200), "a = 200\n")
+    writes(0.1, "a = 0.1\n")
+    writes(1.0, "a = 1.0\n")
+    writes(-0.0, "a = -0.0\n")
+    writes(-123.456, "a = -123.456\n")
+    writes(f64.MAX, "a = 1.7976931348623157e308\n")
+    writes(f32.MAX, "a = 3.4028235e38\n")
+    writes(f64(0.00000015), "a = 1.5e-7\n")
+    writes(-f32.INFINITY, "a = -inf\n")
+    writes(f64.INFINITY - f64.INFINITY, "a = nan\n")
+}
+
+@test
+fn writes_strings() {
+    writes("", "a = \"\"\n")
+    writes("a \"quoted\" word and a \\", "a = \"a \\\"quoted\\\" word and a \\\\\"\n")
+    writes("\n\u{D}\t\u{8}\u{C}\u{1}\u{1F}\u{7F}é🐱", "a = \"\\n\\r\\t\\b\\f\\u0001\\u001f\\u007fé🐱\"\n")
+    writes('é', "a = \"é\"\n")
+}
+
+@test
+fn writes_dates_and_times() {
+    let date = Date { year: 987, month: 5, day: 7 }
+    let time = Time { hour: 7, minute: 32, nanosecond: 120000000 }
+    writes(date, "a = 0987-05-07\n")
+    writes(time, "a = 07:32:00.120\n")
+    writes(DateTime { date, time }, "a = 0987-05-07T07:32:00.120\n")
+    writes(DateTime { date, time, offset: 0 }, "a = 0987-05-07T07:32:00.120Z\n")
+    writes(DateTime { date, time, offset: -90 }, "a = 0987-05-07T07:32:00.120-01:30\n")
+}
+
+struct Item { name: string, tags: []const string = [], count: ?i32 = .None }
+implement ToToml for Item {
+    fn to_toml(self: *const Self, out: *Builder) {
+        out.begin_table()
+        out.member("name", self.name)
+        out.member("tags", self.tags)
+        out.member("count", self.count)
+        out.end_table()
+    }
+}
+
+@test
+fn writes_types_of_the_program() {
+    writes(Item { name: "rope", count: 3 }, "[a]\nname = \"rope\"\ntags = []\ncount = 3\n")
+
+    var items = List<Item>.init()
+    defer items.free()
+    writes(items, "a = []\n")
+    items.push(Item { name: "rope", tags: ["long", "old"] })
+    items.push(Item { name: "lamp" })
+    writes(items, "[[a]]\nname = \"rope\"\ntags = [\"long\", \"old\"]\n\n[[a]]\nname = \"lamp\"\ntags = []\n")
+
+    let missing: ?i32 = .None
+    writes(missing, "")
+    let rows: []const []const i32 = [[1, 2], []]
+    writes(rows, "a = [[1, 2], []]\n")
+}
+
+/// A value after an inner table still belongs to the outer one.
+@test
+fn members_can_come_in_any_order() {
+    var out = Builder.init()
+    defer out.free()
+    for _ in 0..2 {
+        out.clear()
+        out.begin_table()
+        out.key("a")
+        out.begin_table()
+        out.key("b")
+        out.begin_table()
+        out.member("x", 1)
+        out.end_table()
+        out.member("y", 2)
+        let numbers: []const i32 = [3, 4]
+        out.member("z", numbers)
+        out.end_table()
+        out.member("title", "late")
+        out.key("c d")
+        out.begin_array()
+        out.begin_table()
+        out.end_table()
+        out.end_array()
+        out.member("last", true)
+        out.end_table()
+        equal(out.text(), "title = \"late\"\nlast = true\n\n[a]\ny = 2\nz = [3, 4]\n\n[a.b]\nx = 1\n\n[[\"c d\"]]\n")
+    }
+}
+
+@test
+fn writes_inline_values() {
+    var out = Builder.init()
+    defer out.free()
+    out.begin_table()
+    out.key("point")
+    out.begin_inline_table()
+    out.member("x", 1)
+    let missing: ?i32 = .None
+    out.member("missing", missing)
+    out.member("inner", Item { name: "rope" })
+    out.end_table()
+    out.key("mixed")
+    out.begin_inline_array()
+    out.value(1)
+    out.value(Item { name: "lamp" })
+    out.begin_inline_table()
+    out.end_table()
+    out.end_array()
+    out.end_table()
+    equal(out.text(), "point = { x = 1, inner = { name = \"rope\", tags = [] } }\nmixed = [1, { name = \"lamp\", tags = [] }, {}]\n")
+}
+
+@test
+fn a_document_keeps_its_form() {
+    let text = "x = 1\np = { x = 1, y = [{ z = 2 }] }\n\n[a]\ny = 2\n\n[a.b]\n\n[[c]]\n\n[[c.d]]\nz = 3\n\n[[c]]\n\n[e.f]\nw = 1\n"
+    rewrites(text, text)
+    rewrites("", "")
+    // Tables that keys with dots made get headers.
+    rewrites("a.b = 1\nc = 2", "c = 2\n\n[a]\nb = 1\n")
+}

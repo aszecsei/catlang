@@ -1,0 +1,38 @@
+// How a document is stored: one array of nodes in the order of the text. The nodes of an array or an object follow
+// its own node, and each member of an object is the node of the key and then the nodes of the value.
+
+enum Tag: u8 { Null, Bool, Integer, Unsigned, Float, String, Array, Object }
+implement Equal for Tag
+
+/// The length is the number of bytes in a string, elements in an array, or members in an object.
+bits Header: u64 {
+    tag: Tag at 0..=2
+    length: u64 at 8..=63
+}
+
+extern union Payload {
+    truth: bool
+    integer: i64
+    unsigned: u64  // only for numbers that do not fit in an i64
+    float: f64
+    text: *const u8
+    size: usize    // of an array or an object: the number of its nodes, including this one
+}
+
+struct Node { header: Header, payload: Payload }
+
+implement Node {
+    @inline
+    fn init(tag: Tag, length: usize, payload: Payload) -> Node {
+        unchecked { Node { header: Header { tag, length }, payload } }
+    }
+}
+
+/// The node after a value and everything in it.
+@inline
+fn after(node: *const Node) -> *const Node {
+    match node.header.tag {
+        case .Array | .Object => node.offset(node.payload.size)
+        default => node.offset(1)
+    }
+}

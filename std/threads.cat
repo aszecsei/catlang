@@ -2,7 +2,7 @@
 @link("cat_system")
 extern "C" {
     private fn cat_sys_cpu_count() -> i32
-    private fn cat_sys_start_thread(body: extern "C" fn(*()), data: *()) -> bool
+    private fn cat_sys_start_thread(body: extern "C" fn(*()), data: *(), stack_size: usize) -> bool
     private fn cat_sys_wait(address: *Atomic<u32>, old: u32)
     private fn cat_sys_wake_one(address: *Atomic<u32>)
     private fn cat_sys_wake_all(address: *Atomic<u32>)
@@ -75,13 +75,14 @@ implement<R> ThreadState<R> {
 struct Thread<R> { private state: *ThreadState<R> }
 
 implement<R> Thread<R> {
-    fn start<F: fn() -> R>(body: F, a: dyn Allocator = default()) -> Thread<R> {
-        match Thread<R>.try_start(body, a) {
+    /// `stack_size` is in bytes, and 0 is the size that the system chooses. The system can round it up.
+    fn start<F: fn() -> R>(body: F, a: dyn Allocator = default(), stack_size: usize = 0) -> Thread<R> {
+        match Thread<R>.try_start(body, a, stack_size) {
             case .Ok(thread) => thread
             case .Err(_) => panic("the system could not start a thread")
         }
     }
-    fn try_start<F: fn() -> R>(body: F, a: dyn Allocator = default()) -> Result<Thread<R>, ThreadError> {
+    fn try_start<F: fn() -> R>(body: F, a: dyn Allocator = default(), stack_size: usize = 0) -> Result<Thread<R>, ThreadError> {
         let start = a.create_uninit<ThreadStart<R, F>>()
         start.body = body
         start.state.phase = Atomic<u32>.init(RUNNING)
@@ -99,7 +100,7 @@ implement<R> Thread<R> {
                 cat_sys_wake_all(&start.state.phase)
             }
         }
-        if !cat_sys_start_thread(run, start as! *()) {
+        if !cat_sys_start_thread(run, start as! *(), stack_size) {
             a.free(start)
             return .Err(ThreadError {})
         }

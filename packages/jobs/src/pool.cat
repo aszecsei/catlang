@@ -1,0 +1,226 @@
+// The workers, and how they find jobs, sleep, and wake each other. Everything here is for the thread of a worker.
+// `index.cat` finds the worker of a thread.
+
+import deque.{Deque}
+import latch.{Latch}
+import std.{Condition, Mutex, Thread}
+
+/// A worker with this many waiting jobs runs new ones at once, instead of adding them.
+let QUEUE_SIZE: usize = 1024
+
+/// How often a worker looks for a job before it sleeps. Waking a thread takes much longer than looking a few times.
+private let ATTEMPTS = 200
+
+/// The worker that this thread is at the moment. A job of one job system can use another one, and is then a worker of both.
+/// `Worker.outer` leads to the others.
+private global thread var current: ?*Worker = .None
+
+private interface Task { fn execute(self: *Self, worker: *Worker) }
+
+/// What a deque refers to. It is a part of the value that its `task` points to, so it needs no memory of its own.
+struct Job { private task: dyn Task }
+
+struct Pool {
+    workers: []Worker  // the first one belongs to the thread that calls the job system from outside
+    entrance: Mutex    // held by that thread
+    allocator: dyn Allocator
+    private threads: []Thread<()>  // for the other workers
+    private end: Latch             // done when the threads should end
+    private sleep_lock: Mutex
+    private wake: Condition
+    private sleeping: Atomic<u32>
+}
+
+implement Pool {
+    /// A pool stays where it is, because its workers refer to it.
+    fn create(thread_count: usize, a: dyn Allocator, stack_size: usize) -> *Pool {
+        let pool = a.create(Pool {
+            workers: a.create_slice_uninit<Worker>(thread_count)
+            entrance: Mutex.init()
+            allocator: a
+            threads: a.create_slice_uninit<Thread<()>>(thread_count - 1)
+            end: Latch.init(1)
+            sleep_lock: Mutex.init()
+            wake: Condition.init()
+            sleeping: Atomic<u32>.init(0)
+        })
+        // Every worker has to be ready before the first thread starts to steal.
+        for i in 0..thread_count {
+            pool.workers[i] = Worker {
+                deque: Deque<Job>.init(QUEUE_SIZE, a)
+                random: u64(i) + 1
+                outer: .None
+                pool
+            }
+        }
+        for i in 1..thread_count {
+            let worker = &pool.workers[i]
+            pool.threads[i - 1] = Thread.start(() => {
+                current = worker
+                worker.work_until(&worker.pool.end)
+            }, a, stack_size)
+        }
+        pool
+    }
+
+    fn destroy(self: *Self) {
+        if self.end.finish() { self.wake_all() }
+        for thread in self.threads { thread.join() }
+        let a = self.allocator
+        for &worker in self.workers { worker.deque.free() }
+        a.free_slice(self.threads)
+        a.free_slice(self.workers)
+        a.free(self)
+    }
+
+    /// The worker of this pool that the current thread is, if it is one.
+    fn find_worker(self: *Self) -> ?*Worker {
+        var next = current
+        while let worker = next {
+            if worker.pool == self { return worker }
+            next = worker.outer
+        }
+        return .None
+    }
+
+    /// Reports that a job is finished. The latch can be gone after this, but not the pool.
+    fn finish(self: *Self, latch: *Latch) { if latch.finish() { self.wake_all() } }
+
+    /// Wakes a worker for a job that was just added.
+    ///
+    /// This thread adds a job and then reads `sleeping`. A worker that is about to sleep changes `sleeping` and then looks
+    /// for jobs. All four steps are `.Sequential`, so at least one of the two threads sees what the other one did.
+    private fn notify(self: *Self) {
+        if self.sleeping.load(.Sequential) == 0 { return }
+        self.wait_for_sleepers()
+        self.wake.wake_one()
+    }
+
+    private fn wake_all(self: *Self) {
+        self.wait_for_sleepers()
+        self.wake.wake_all()
+    }
+
+    /// A worker holds the lock from its last look until it sleeps. After this, it either sleeps, so that it can be woken,
+    /// or has not looked yet.
+    private fn wait_for_sleepers(self: *Self) {
+        self.sleep_lock.lock()
+        self.sleep_lock.unlock()
+    }
+
+    /// Sleeps until there may be a job, or until `latch` may be done. It can also return without a reason.
+    private fn sleep(self: *Self, latch: *Latch) {
+        self.sleep_lock.lock()
+        defer self.sleep_lock.unlock()
+        _ = self.sleeping.add(1, .Sequential)
+        if !self.has_job() && latch.request_wake() { self.wake.wait(&self.sleep_lock) }
+        _ = self.sleeping.sub(1, .Relaxed)
+    }
+
+    private fn has_job(self: *const Self) -> bool {
+        for &worker in self.workers { if !worker.deque.is_empty() { return true } }
+        false
+    }
+}
+
+struct Worker {
+    pool: *Pool
+    private deque: Deque<Job>
+    // Only for the thread of the worker, like the bottom of the deque.
+    private random: u64
+    private outer: ?*Worker
+}
+
+/// A job in the variables of the thread that waits for it.
+private struct ForkedJob<R, F> { job: Job, latch: Latch, body: F, result: R }
+
+implement<R, F: fn(*Worker) -> R> Task for ForkedJob<R, F> {
+    fn execute(self: *Self, worker: *Worker) {
+        self.result = (self.body)(worker)
+        // `self` can be gone after `finish`.
+        worker.pool.finish(&self.latch)
+    }
+}
+
+/// A job in memory of its own, which it frees itself.
+private struct SpawnedJob<F> { job: Job, latch: *Latch, body: F }
+
+implement<F: fn()> Task for SpawnedJob<F> {
+    fn execute(self: *Self, worker: *Worker) {
+        let a = worker.pool.allocator
+        let latch = self.latch
+        (self.body)()
+        // The caller can free the allocator as soon as all jobs are finished, so this comes first.
+        a.free(self)
+        worker.pool.finish(latch)
+    }
+}
+
+implement Worker {
+    /// Calls `body` while the current thread is this worker.
+    fn with<R, F: fn(*Worker) -> R>(self: *Self, body: F) -> R {
+        self.outer = current
+        current = self
+        defer current = self.outer
+        body(self)
+    }
+
+    /// Runs both closures, and lets another worker have the second one if it wants to.
+    fn join<A, B, F: fn(*Worker) -> A, G: fn(*Worker) -> B>(self: *Self, first: F, second: G) -> (A, B) {
+        var forked = ForkedJob<B, G> { job: uninit, latch: Latch.init(1), body: second, result: uninit }
+        forked.job = Job { task: &forked }
+        if !self.deque.push(&forked.job) {
+            let a = first(self)
+            return (a, second(self))
+        }
+        self.pool.notify()
+        let a = first(self)
+        while let job = self.deque.pop() {
+            // Usually, nobody has stolen the job, and nothing else has to know that it is finished.
+            if job == &forked.job { return (a, second(self)) }
+            // `first` can leave jobs behind that it added to a scope around this call.
+            job.task.execute(self)
+        }
+        self.work_until(&forked.latch)
+        (a, forked.result)
+    }
+
+    /// Adds a job that `latch` counts.
+    fn spawn<F: fn()>(self: *Self, latch: *Latch, body: F) {
+        latch.add()
+        let spawned = self.pool.allocator.create(SpawnedJob<F> { job: uninit, latch, body })
+        spawned.job = Job { task: spawned }
+        if self.deque.push(&spawned.job) { self.pool.notify() } else { spawned.execute(self) }
+    }
+
+    /// Runs any jobs until the latch is done.
+    fn work_until(self: *Self, latch: *Latch) {
+        var attempts = 0
+        while !latch.is_done() {
+            if let job = self.deque.pop() ?? self.steal() {
+                job.task.execute(self)
+                attempts = 0
+            } else if attempts < ATTEMPTS {
+                attempts += 1
+            } else {
+                self.pool.sleep(latch)
+                attempts = 0
+            }
+        }
+    }
+
+    /// Asks every other worker once, starting with a random one so that the thieves do not all want the same job.
+    private fn steal(self: *Self) -> ?*Job {
+        self.random = self.random ^ self.random << 13
+        self.random = self.random ^ self.random >> 7
+        self.random = self.random ^ self.random << 17
+        let workers = self.pool.workers
+        let start = (self.random % u64(workers.len())) as! usize
+        for i in 0..workers.len() {
+            let victim = &workers[(start + i) % workers.len()]
+            if victim == self { continue }
+            if let job = victim.deque.steal() { return job }
+        }
+        return .None
+    }
+}

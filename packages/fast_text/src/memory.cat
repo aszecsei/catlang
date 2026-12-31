@@ -1,0 +1,119 @@
+// Reading, writing, and searching eight bytes at once, at any address. The lowest byte comes first, as on x64 and ARM.
+
+extern "C" { private fn memcpy(to: *(), from: *const (), size: usize) -> ?*() }
+
+/// Stops the program on a platform that stores the highest byte of a number first, where the functions below would find the
+/// wrong bytes without any other sign. The compiler removes the check on every other platform.
+@inline
+fn require_little_endian() {
+    let number: u16 = 1
+    assert(*(&number as! *const u8) == 1, "`fast_text` needs a platform that stores the lowest byte of a number first")
+}
+
+@inline
+fn copy_bytes(to: *u8, from: *const u8, size: usize) {
+    unchecked { _ = memcpy(to as! *(), from as! *const (), size) }
+}
+
+// Clang turns a copy of eight bytes into a single instruction, even in the loops that call this.
+@inline
+fn load(from: *const u8) -> u64 {
+    var word: u64 = uninit
+    unchecked { _ = memcpy(&word as! *(), from as! *const (), 8) }
+    word
+}
+@inline
+fn store(to: *u8, word: u64) {
+    var word = word
+    unchecked { _ = memcpy(to as! *(), &word as! *const (), 8) }
+}
+
+@inline
+private fn load_half(from: *const u8) -> u64 {
+    var word: u32 = uninit
+    unchecked { _ = memcpy(&word as! *(), from as! *const (), 4) }
+    u64(word)
+}
+/// One to seven bytes, with zero bytes above them.
+@inline
+fn load_short(from: *const u8, size: usize) -> u64 {
+    if size >= 4 { return load_half(from) | load_half(from.offset(size - 4)) << (8 * size - 32) }
+    let middle = size / 2
+    u64(*from) | u64(*from.offset(middle)) << (8 * middle) | u64(*from.offset(size - 1)) << (8 * size - 8)
+}
+
+/// The caller knows that the bytes are valid UTF-8.
+@inline
+fn text_from(start: *const u8, length: usize) -> string {
+    let bytes: []const u8 = slice_from(start, length)
+    unchecked { *(&bytes as! *const string) }
+}
+
+private let ONES: u64 = 0x0101010101010101
+private let HIGH_BITS: u64 = 0x8080808080808080
+
+// The functions below mark bytes of a word by their highest bit. Marks can be combined with `|`. The lowest mark is
+// exact, but the ones above it can be wrong.
+
+/// Marks the bytes that are equal to `b`, which has to be ASCII.
+@inline
+fn mark_byte(word: u64, b: u8) -> u64 {
+    let difference = word ^ ONES *% b
+    (difference -% ONES) & ~difference & HIGH_BITS
+}
+/// Marks the bytes below a space.
+@inline
+fn mark_below_space(word: u64) -> u64 { (word -% ONES *% 32) & ~word & HIGH_BITS }
+
+/// The index of the lowest byte with a mark. There has to be one.
+@inline
+fn first_mark(marks: u64) -> usize {
+    let lowest = marks & (0 -% marks)
+    // The factor has the number of each byte at the place to which that byte's bit moves it.
+    let index = (lowest >> 7) *% 0x0001020304050607 >> 56
+    unchecked { index as! usize }
+}
+
+module tests {
+    import std.testing.{equal}
+
+    @test
+    fn the_lowest_byte_comes_first() {
+        require_little_endian()
+        let bytes: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+        equal(load(&bytes[0]), 0x0807060504030201)
+        var copy: [8]u8 = default()
+        store(&copy[0], 0x0807060504030201)
+        equal(copy, bytes)
+    }
+
+    @test
+    fn finds_the_first_byte() {
+        for place in usize(0)..8 {
+            // Each of the others differs from the bytes to find in a single bit, or is above ASCII.
+            var bytes: [8]u8 = [43, 107, 32, 171, 59, 47, 159, 255]
+            bytes[place] = 42
+            bytes[7] = 42
+            equal(first_mark(mark_byte(load(&bytes[0]), 42)), place)
+            bytes[7] = 0
+            bytes[place] = 31
+            equal(first_mark(mark_below_space(load(&bytes[0]))), place)
+        }
+    }
+
+    @test
+    fn other_bytes_have_no_mark() {
+        for b in 0..256 {
+            let word = (b as! u64) *% ONES
+            equal(mark_byte(word, 42) != 0, b == 42)
+            equal(mark_below_space(word) != 0, b < 32)
+        }
+    }
+
+    @test
+    fn loads_the_end_of_a_text() {
+        let bytes: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+        let word = load(&bytes[0])
+        for size in usize(1)..8 { equal(load_short(&bytes[0], size), word & ((u64(1) << (8 * size)) - 1)) }
+    }
+}

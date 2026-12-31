@@ -13,8 +13,9 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from compilers import command
+
 ROOT = Path(__file__).resolve().parent.parent
-CATC = ROOT / "compiler/bin/Release/net10.0/catc.dll"
 SECONDS = 60
 # The starts of the lines in docs/ that show mistakes which the parser reports.
 MISTAKES = ("case .Bow(_) => 1", "var a: [4096]u8 ")
@@ -24,7 +25,7 @@ PROGRAM = re.compile(r"^```(?:catlang)?\n((?:(?!```).*\n)*)```\n\s*^```text\n((?
 
 def parse_errors(files):
     """The place and the message of each mistake that the parser finds, except for the ones that the documents show on purpose."""
-    done = subprocess.run(["dotnet", str(CATC), "parse", *map(str, files)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    done = subprocess.run([*command(), "parse", *map(str, files)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, timeout=SECONDS)
     errors = done.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
     found = re.findall(r"^(.*?:\d+):\d+: error: (.*)\n    (.*)$", errors, re.M)
@@ -45,7 +46,7 @@ def problem(program):
     with tempfile.TemporaryDirectory() as folder:
         file = Path(folder) / "program.cat"
         file.write_text(code, encoding="utf-8")
-        done = subprocess.run(["dotnet", str(CATC), "run", str(file)], cwd=folder, stdin=subprocess.DEVNULL,
+        done = subprocess.run([*command(), "run", str(file)], cwd=folder, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=SECONDS)
     output, errors = (s.decode("utf-8", "replace").replace("\r\n", "\n") for s in (done.stdout, done.stderr))
     if done.returncode or errors:

@@ -1,0 +1,92 @@
+// Lists whose elements are found with an index of a type of their own, so that the number of a type cannot be used to look
+// up a function. An index has 32 bits, which is half of a pointer.
+
+import std.{List}
+
+/// The number of something in an `IdList<K, T>`. `K` only tells the lists apart, and is usually the type of the elements.
+struct Id<K> { private number: u32 }
+
+implement<K> Equal for Id<K>
+implement<K> Hash for Id<K>
+/// The order in which the elements were added.
+implement<K> Comparable for Id<K>
+implement<K> Display for Id<K> {
+    fn display(self: *const Self, out: dyn Writer) { f"#{self.number}".display(out) }
+}
+
+implement<K> Id<K> {
+    fn from_number(number: usize) -> Id<K> {
+        Id { number: number as u32 ?? panic("a list has more elements than an `Id` can count") }
+    }
+    fn number(self) -> usize { self.number }
+}
+
+/// A list that gives an `Id<K>` for each element. Several lists can have the same `K`, such as one with the names of all
+/// functions and one with their types.
+struct IdList<K, T> { private items: List<T> }
+
+implement<K, T> IdList<K, T> {
+    fn init(a: dyn Allocator = default()) -> IdList<K, T> { IdList { items: List<T>.init(a) } }
+
+    fn len(self: *const Self) -> usize { self.items.len() }
+    fn items(self: *Self) -> []T { self.items.items() }
+    fn items(self: *const Self) -> []const T { self.items.items() }
+
+    fn push(self: *Self, value: T) -> Id<K> {
+        let id = Id<K>.from_number(self.items.len())
+        self.items.push(value)
+        id
+    }
+
+    /// The ids of all elements that are in the list now, in order.
+    fn ids(self: *const Self) -> IdIter<K> { IdIter { next_number: 0, count: self.items.len() as! u32 } }
+
+    /// Removes all elements, and keeps the memory. The ids of the removed elements will mean other ones.
+    fn clear(self: *Self) { self.items.clear() }
+}
+implement<K, T> Free for IdList<K, T> { fn free(self) { self.items.free() } }
+implement<K, T> Index<Id<K>> for IdList<K, T> {
+    type Element = T
+    fn index(self: *Self, key: Id<K>) -> *T { &self.items[key.number()] }
+}
+implement<K, T> IndexConst<Id<K>> for IdList<K, T> {
+    type Element = T
+    fn index_const(self: *const Self, key: Id<K>) -> *const T { &self.items[key.number()] }
+}
+
+struct IdIter<K> { private next_number: u32, private count: u32 }
+implement<K> Iterator for IdIter<K> {
+    type Item = Id<K>
+    fn next(self: *Self) -> ?Id<K> {
+        if self.next_number == self.count { return .None }
+        self.next_number += 1
+        Id<K> { number: self.next_number - 1 }
+    }
+}
+
+module tests {
+    import std.testing.{equal, shows}
+
+    struct Function {}
+
+    @test
+    fn finds_what_was_added() {
+        var names = IdList<Function, string>.init()
+        defer names.free()
+        var sizes = IdList<Function, i32>.init()
+        defer sizes.free()
+        let first = names.push("first")
+        let second = names.push("second")
+        _ = sizes.push(1)
+        _ = sizes.push(2)
+        equal(names[second], "second")
+        sizes[first] = 10
+        equal(sizes[first] + sizes[second], 12)
+        assert(first < second && first != second, "ids have the order of the elements")
+        shows(second, "#1")
+
+        var count = 0
+        for id in names.ids() { count += sizes[id] }
+        equal(count, 12)
+    }
+}

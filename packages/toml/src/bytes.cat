@@ -1,0 +1,74 @@
+// The bytes that have a meaning in TOML, and searches for them in eight bytes at a time.
+
+import fast_text.{mark_below_space, mark_byte}
+
+let TAB: u8 = 9
+let LINE_FEED: u8 = 10
+let CARRIAGE_RETURN: u8 = 13
+let SPACE: u8 = 32
+let QUOTE: u8 = 34
+let HASH: u8 = 35
+let APOSTROPHE: u8 = 39
+let PLUS: u8 = 43
+let COMMA: u8 = 44
+let MINUS: u8 = 45
+let POINT: u8 = 46
+let ZERO: u8 = 48
+let NINE: u8 = 57
+let COLON: u8 = 58
+let EQUALS: u8 = 61
+let OPEN_BRACKET: u8 = 91
+let BACKSLASH: u8 = 92
+let CLOSE_BRACKET: u8 = 93
+let UNDERSCORE: u8 = 95
+let OPEN_BRACE: u8 = 123
+let CLOSE_BRACE: u8 = 125
+let DELETE: u8 = 127
+
+/// Marks the control characters, which include the tab, the ends of lines, and the zero byte after the text.
+@inline
+fn mark_controls(word: u64) -> u64 { mark_below_space(word) | mark_byte(word, DELETE) }
+/// Marks what is special in a basic string: `"`, `\`, and the control characters.
+@inline
+fn mark_basic(word: u64) -> u64 { mark_byte(word, QUOTE) | mark_byte(word, BACKSLASH) | mark_controls(word) }
+/// Marks what is special in a literal string: `'` and the control characters.
+@inline
+fn mark_literal(word: u64) -> u64 { mark_byte(word, APOSTROPHE) | mark_controls(word) }
+
+@inline
+fn is_digit(b: u8) -> bool { b -% ZERO <= 9 }
+
+/// Letters and digits of ASCII, `-`, and `_`.
+@inline
+fn is_bare(b: u8) -> bool { is_digit(b) || (b | 32) -% 97 < 26 || b == MINUS || b == UNDERSCORE }
+
+module tests {
+    import fast_text.{first_mark, load}
+    import std.testing.{equal}
+
+    @test
+    fn finds_the_first_special_byte() {
+        for special in [0, 9, 10, 31, 34, 39, 92, 127] {
+            for place in usize(0)..8 {
+                // Each of the others differs from a special byte in a single bit, or is above ASCII.
+                var bytes: [8]u8 = [255, 33, 32, 128, 35, 93, 126, 162]
+                bytes[place] = special as! u8
+                let word = load(&bytes[0])
+                if special != 39 { equal(first_mark(mark_basic(word)), place) }
+                if special != 34 && special != 92 { equal(first_mark(mark_literal(word)), place) }
+                if special != 34 && special != 92 && special != 39 { equal(first_mark(mark_controls(word)), place) }
+            }
+        }
+    }
+
+    @test
+    fn ordinary_bytes_have_no_mark() {
+        for b in 32..256 {
+            if b == 127 { continue }
+            let word = (b as! u64) *% 0x0101010101010101
+            equal(mark_controls(word), 0)
+            if b != 34 && b != 92 { equal(mark_basic(word), 0) }
+            if b != 39 { equal(mark_literal(word), 0) }
+        }
+    }
+}

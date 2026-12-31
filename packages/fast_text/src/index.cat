@@ -1,0 +1,5 @@
+//! Fast parts for libraries that read and write text formats. Most of them work on pointers without checks.
+
+export import memory.{copy_bytes, first_mark, load, load_short, mark_below_space, mark_byte, require_little_endian, store, text_from}
+export import numbers.{Decimal, shortest, to_double}
+export import utf8.{find_invalid_utf8, write_utf8}

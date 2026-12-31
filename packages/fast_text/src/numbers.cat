@@ -1,0 +1,221 @@
+// Floating-point numbers in both directions. Both need a product of 64 and 128 bits with a power of ten.
+//
+// Reading uses the algorithm of Eisel and Lemire: "Number Parsing at a Gigabyte per Second", 2021.
+// Writing uses Schubfach: Raffaello Giulietti, "The Schubfach way to render doubles", 2021.
+
+import powers.{HIGHEST_POWER, LOWEST_POWER, POWERS}
+
+extern union DoubleBits { value: f64, bits: u64 }
+extern union SingleBits { value: f32, bits: u32 }
+
+private let FRACTION_MASK: u64 = 0xFFFFFFFFFFFFF
+private let LOW_HALF: u64 = 0xFFFFFFFF
+
+/// These powers of ten are exact as an `f64`.
+private let EXACT_POWERS: [23]f64 = [
+    1.0e0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13,
+    1.0e14, 1.0e15, 1.0e16, 1.0e17, 1.0e18, 1.0e19, 1.0e20, 1.0e21, 1.0e22
+]
+
+/// The high and the low half of a product.
+@inline
+private fn multiply(a: u64, b: u64) -> (u64, u64) {
+    let a_low = a & LOW_HALF
+    let a_high = a >> 32
+    let b_low = b & LOW_HALF
+    let b_high = b >> 32
+    let low = a_low *% b_low
+    let middle = a_high *% b_low +% (low >> 32)
+    let other = a_low *% b_high +% (middle & LOW_HALF)
+    (a_high *% b_high +% (middle >> 32) +% (other >> 32), a *% b)
+}
+
+@inline
+private fn power(exponent: i32) -> (u64, u64) {
+    unchecked {
+        let i = 2 * ((exponent - LOWEST_POWER) as! usize)
+        (POWERS[i], POWERS[i + 1])
+    }
+}
+
+/// The largest n with 2^n <= 10^exponent.
+@inline
+private fn power_exponent(exponent: i32) -> i32 { exponent * 1741647 >> 19 }
+
+/// The f64 that is nearest to digits * 10^exponent, or `.None` in the rare cases that this method cannot decide.
+@inline
+fn to_double(digits: u64, exponent: i32) -> ?f64 {
+    // One operation on two exact numbers rounds correctly.
+    if digits <= 1 << 53 && exponent >= -22 && exponent <= 22 {
+        unchecked {
+            return if exponent < 0 { f64(digits) / EXACT_POWERS[-exponent as! usize] }
+                else { f64(digits) * EXACT_POWERS[exponent as! usize] }
+        }
+    }
+    to_double_wide(digits, exponent)
+}
+
+private fn to_double_wide(digits: u64, exponent: i32) -> ?f64 {
+    if digits == 0 { return 0.0 }
+    if exponent < LOWEST_POWER || exponent > HIGHEST_POWER { return .None }
+
+    // Without a 1 after the highest one, the conversion cannot round up to the next power of two.
+    let leading = 1086 - u64_to_exponent(digits & ~(digits >> 1))
+    let number = digits << leading
+    let (power_high, power_low) = power(exponent)
+
+    var (high, low) = multiply(number, power_high)
+    if high & 0x1FF == 0x1FF && low +% number < number {
+        // The rest of the power can still change the bits that decide.
+        let (more_high, more_low) = multiply(number, power_low)
+        let sum = low +% more_high
+        if sum < low { high += 1 }
+        low = sum
+        if high & 0x1FF == 0x1FF && low == u64.MAX && more_low +% number < number { return .None }
+    }
+
+    let top = high >> 63
+    var fraction = high >> (top + 9)
+    if low == 0 && high & 0x1FF == 0 && fraction & 3 == 1 { return .None }  // maybe in the middle of two numbers
+    fraction = fraction + (fraction & 1) >> 1
+    var binary = power_exponent(exponent) + 1086 - (leading as! i32) + (top as! i32)
+    if fraction >> 53 != 0 {
+        fraction = fraction >> 1
+        binary += 1
+    }
+    if binary < 1 || binary > 2046 { return .None }
+    DoubleBits { bits: (binary as! u64) << 52 | fraction & FRACTION_MASK }.value
+}
+
+@inline
+private fn u64_to_exponent(n: u64) -> u64 { DoubleBits { value: f64(n) }.bits >> 52 }
+
+/// A number that is digits * 10^exponent.
+struct Decimal { digits: u64, exponent: i32 }
+
+/// The shortest digits that lead back to a number that is not negative, infinite, or NaN. They do not end with a zero.
+fn shortest(value: f64) -> Decimal {
+    let bits = DoubleBits { value }.bits
+    let exponent = (bits >> 52) as! i32
+    without_zeros(shortest_of(bits & FRACTION_MASK, exponent, 1 << 52, 1075))
+}
+fn shortest(value: f32) -> Decimal {
+    let bits = SingleBits { value }.bits
+    let exponent = (bits >> 23) as! i32
+    let result = without_zeros(shortest_of(bits & 0x7FFFFF, exponent, 1 << 23, 150))
+    // Most programs read an f64 first and then round it to an f32. For 7.038531e-26 alone, this gives a
+    // neighbor, so it gets the digits of the f64.
+    if let double = to_double(result.digits, result.exponent) {
+        if f32(double) != value { return shortest(f64(value)) }
+    }
+    result
+}
+
+private fn without_zeros(number: Decimal) -> Decimal {
+    var Decimal { digits, exponent } = number
+    if digits == 0 || digits % 10 != 0 { return number }
+    if digits % 100000000 == 0 {
+        digits = digits / 100000000
+        exponent += 8
+    }
+    if digits % 10000 == 0 {
+        digits = digits / 10000
+        exponent += 4
+    }
+    while digits % 10 == 0 {
+        digits = digits / 10
+        exponent += 1
+    }
+    Decimal { digits, exponent }
+}
+
+private fn shortest_of(fraction: u64, exponent: i32, hidden_bit: u64, bias: i32) -> Decimal {
+    if fraction == 0 && exponent == 0 { return Decimal { digits: 0, exponent: 0 } }
+    let number = if exponent == 0 { fraction } else { fraction | hidden_bit }
+    let binary = (if exponent == 0 { 1 } else { exponent }) - bias
+
+    // A whole number without rounding.
+    if binary <= 0 && binary > -53 && number & ((u64(1) << -binary) - 1) == 0 {
+        return Decimal { digits: number >> -binary, exponent: 0 }
+    }
+
+    // The numbers from `low` to `high` lead back to `value`. All of these are multiplied by 4 * 10^-k. A number in
+    // the middle of two others becomes the one whose fraction is even.
+    let is_closer_below = fraction == 0 && exponent > 1
+    let k = binary * 1262611 - (if is_closer_below { 524031 } else { 0 }) >> 22
+    let shift = binary + power_exponent(-k) + 1
+    var (power_high, power_low) = power(-k)
+    if k > 0 || k < -55 { power_low += 1 }  // rounded up, unless the power is exact
+
+    let edge = number & 1
+    let low = scale(power_high, power_low, 4 * number - (if is_closer_below { 1 } else { 2 }) << shift) + edge
+    let middle = scale(power_high, power_low, 4 * number << shift)
+    let high = scale(power_high, power_low, 4 * number + 2 << shift) - edge
+
+    let digits = middle / 4
+    if digits >= 10 {
+        let shorter = digits / 10
+        let is_down_inside = low <= 40 * shorter
+        let is_up_inside = 40 * shorter + 40 <= high
+        if is_down_inside != is_up_inside {
+            return Decimal { digits: if is_up_inside { shorter + 1 } else { shorter }, exponent: k + 1 }
+        }
+    }
+    let is_down_inside = low <= 4 * digits
+    let is_up_inside = 4 * digits + 4 <= high
+    let rounds_up = if is_down_inside != is_up_inside { is_up_inside }
+        else { middle > 4 * digits + 2 || middle == 4 * digits + 2 && digits & 1 == 1 }
+    Decimal { digits: if rounds_up { digits + 1 } else { digits }, exponent: k }
+}
+
+/// The highest 64 bits of a product. The lowest one is also 1 if there is a rest, so that comparisons are right.
+@inline
+private fn scale(power_high: u64, power_low: u64, number: u64) -> u64 {
+    let (carry, _) = multiply(power_low, number)
+    let (high, low) = multiply(power_high, number)
+    let sum = low +% carry
+    let result = if sum < low { high + 1 } else { high }
+    if sum > 1 { result | 1 } else { result }
+}
+
+module tests {
+    import std.testing.{equal}
+
+    @test
+    fn multiplies_to_128_bits() {
+        equal(multiply(u64.MAX, u64.MAX), (u64.MAX - 1, 1))
+        equal(multiply(0x123456789ABCDEF0, 0xFEDCBA9876543210), (0x121FA00AD77D7422, 0x236D88FE5618CF00))
+    }
+
+    @test
+    fn reads_numbers_that_need_rounding() {
+        equal(to_double(12345678901234567, -10), 1234567.8901234567)
+        equal(to_double(17976931348623157, 292), f64.MAX)
+        equal(to_double(9007199254740993, 5), 900719925474099300000.0)
+        equal(to_double(18, 307), .None)
+        equal(to_double(1, 400), .None)
+    }
+
+    @test
+    fn finds_the_shortest_digits() {
+        fn check(value: f64, digits: u64, exponent: i32) {
+            let found = shortest(value)
+            equal((found.digits, found.exponent), (digits, exponent))
+        }
+        check(0.0, 0, 0)
+        check(0.1, 1, -1)
+        check(3.0, 3, 0)
+        check(f64.MAX, 17976931348623157, 292)
+        check(DoubleBits { bits: 1 }.value, 5, -324)
+        check(2.2250738585072014e-308, 22250738585072014, -324)
+        let single = shortest(f32(0.1))
+        equal((single.digits, single.exponent), (1, -1))
+    }
+
+    @test
+    fn an_f32_comes_back_through_an_f64() {
+        let value = SingleBits { bits: 363742205 }.value
+        let found = shortest(value)
+        equal(f32(to_double(found.digits, found.exponent)!), value)
+    }
+}

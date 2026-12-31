@@ -1,0 +1,391 @@
+import buffer.{Buffer}
+import bytes.{CLOSE_BRACE, CLOSE_BRACKET, LINE_FEED, OPEN_BRACE, OPEN_BRACKET, POINT}
+import fast_text.{copy_bytes, shortest, text_from}
+import std.{List}
+import times.{Date, DateTime, Time}
+
+/// A type that can be written as TOML.
+interface ToToml {
+    /// Writes exactly one value.
+    fn to_toml(self: *const Self, out: *Builder)
+}
+
+/// Writes TOML piece by piece. It writes the headers, the commas, and the escape sequences itself.
+///
+/// The outermost value is a table. The members of a table can come in any order: values that follow an inner table
+/// move to a place before its header.
+struct Builder {
+    private out: Buffer
+    private path: Buffer  // the keys in the header of the innermost section
+    private frames: List<Frame>
+    private key_text_start: usize = 0  // the last key itself, after the header or the comma before it
+    private follows_key: bool = false
+    private is_for_one_value: bool = false
+}
+
+implement Free for Builder
+
+private enum Shape {
+    Section        // a table whose members have lines of their own
+    Sections       // an array with a header `[[a]]` for each table
+    Undecided      // an array that has no elements yet, so it can still become either kind
+    InlineTable
+    InlineArray
+}
+implement Equal for Shape
+
+/// A table or an array that did not end yet.
+private struct Frame {
+    shape: Shape
+    count: usize = 0
+    key_start: usize = 0        // where the text of the last key starts, with everything that is before it in its line
+    path_length: usize = 0      // of the path around it, which comes back at its end
+    needs_header: bool = false  // `[a]` can be left out if there are only tables in it
+    values_end: ?usize = .None  // where the first section in this one starts
+}
+
+implement Builder {
+    fn init(a: dyn Allocator = default()) -> Builder {
+        Builder { out: Buffer.init(a), path: Buffer.init(a), frames: List.init(a) }
+    }
+    /// A builder for a value as it is after a key, and not for the text of a file.
+    fn for_one_value(a: dyn Allocator = default()) -> Builder {
+        Builder { out: Buffer.init(a), path: Buffer.init(a), frames: List.init(a), is_for_one_value: true }
+    }
+
+    /// The text dangles when the builder changes.
+    fn text(self: *const Self) -> string {
+        assert(self.frames.len() == 0, "a table or an array did not end yet")
+        let bytes = self.out.bytes()
+        text_from(bytes.ptr(), bytes.len())
+    }
+
+    /// Removes the text, and keeps the memory for the next one.
+    fn clear(self: *Self) {
+        self.out.length = 0
+        self.path.length = 0
+        self.frames.clear()
+        self.follows_key = false
+    }
+
+    /// Starts a table. It gets a header, unless it is inside something inline.
+    fn begin_table(self: *Self) {
+        if self.frames.len() == 0 && !self.is_for_one_value {
+            assert(self.out.length == 0, "a TOML text has only one outermost table")
+            return self.frames.push(Frame { shape: .Section })
+        }
+        if self.frames.len() == 0 { return self.begin_inline_table() }
+
+        let frame = self.top()
+        match frame.shape {
+            case .Section => {
+                assert(self.follows_key, "a value in a table needs a key")
+                let path_length = self.enter_path(self.frames.len() - 1)
+                self.frames.push(Frame { shape: .Section, path_length, needs_header: true })
+            }
+            case .Undecided => {
+                // The key of the array is the last text, and belongs to the table around the array.
+                frame.path_length = self.enter_path(self.frames.len() - 2)
+                frame.shape = .Sections
+                self.begin_element()
+            }
+            case .Sections => self.begin_element()
+            case .InlineTable | .InlineArray => self.begin_inline_table()
+        }
+    }
+
+    /// Starts a table in braces, in the line of its key. Everything in it is inline too.
+    fn begin_inline_table(self: *Self) {
+        self.start_value()
+        self.out.add(OPEN_BRACE)
+        self.frames.push(Frame { shape: .InlineTable })
+    }
+
+    fn end_table(self: *Self) {
+        assert(!self.follows_key, "the last key has no value")
+        let frame = self.end_frame()
+        match frame.shape {
+            case .Section => {
+                if frame.needs_header && frame.count == 0 { self.write_header("[", "]", self.out.length) }
+                self.path.length = frame.path_length
+            }
+            case .InlineTable => {
+                self.out.add_text(if frame.count == 0 { "}" } else { " }" })
+                self.finish_value()
+            }
+            default => panic("the innermost value is an array, and not a table")
+        }
+    }
+
+    /// Starts an array. If its first element is a table, each element has to be one, and gets a header `[[key]]`.
+    fn begin_array(self: *Self) {
+        if self.frames.len() > 0 && self.top().shape == Shape.Section {
+            assert(self.follows_key, "a value in a table needs a key")
+            self.follows_key = false
+            return self.frames.push(Frame { shape: .Undecided })
+        }
+        self.begin_inline_array()
+    }
+
+    /// Starts an array in brackets, in the line of its key. Everything in it is inline too, including tables.
+    fn begin_inline_array(self: *Self) {
+        self.start_value()
+        self.out.add(OPEN_BRACKET)
+        self.frames.push(Frame { shape: .InlineArray })
+    }
+
+    fn end_array(self: *Self) {
+        if self.frames.len() > 0 && self.top().shape == Shape.Undecided { self.make_inline() }
+        let frame = self.end_frame()
+        match frame.shape {
+            case .Sections => { self.path.length = frame.path_length }
+            case .InlineArray => {
+                self.out.add(CLOSE_BRACKET)
+                self.finish_value()
+            }
+            default => panic("the innermost value is a table, and not an array")
+        }
+    }
+
+    /// Starts a member of a table. Its value has to follow.
+    fn key(self: *Self, name: string) {
+        assert(!self.follows_key, "the last key has no value")
+        assert(self.frames.len() > 0, "a key has to be in a table")
+        let frame = self.top()
+        frame.key_start = self.out.length
+        match frame.shape {
+            // If a table follows, `enter_path` removes this header again.
+            case .Section => if frame.needs_header { self.write_header("[", "]", frame.values_end ?? self.out.length) }
+            case .InlineTable => self.out.add_text(if frame.count == 0 { " " } else { ", " })
+            default => panic("an element of an array has no key")
+        }
+        self.key_text_start = self.out.length
+        self.out.add_key(name)
+        self.follows_key = true
+    }
+
+    /// Writes an element of an array, or the value after a key.
+    fn value<T: ToToml>(self: *Self, value: T) { value.to_toml(self) }
+
+    /// Writes a key and its value.
+    fn member<T: ToToml>(self: *Self, name: string, value: T) {
+        self.key(name)
+        value.to_toml(self)
+    }
+
+    /// Leaves out the last key, because TOML has no null.
+    fn skip(self: *Self) {
+        assert(self.follows_key, "only a member of a table can be left out")
+        self.out.length = self.top().key_start
+        self.follows_key = false
+    }
+
+    private fn top(self: *Self) -> *Frame { &self.frames[self.frames.len() - 1] }
+
+    private fn end_frame(self: *Self) -> Frame {
+        assert(self.frames.len() > 0, "there is no table or array to end")
+        self.frames.pop()!
+    }
+
+    /// Writes what is between a value and the text before it.
+    private fn start_value(self: *Self) {
+        if self.frames.len() == 0 {
+            assert(self.is_for_one_value && self.out.length == 0, "the outermost value of a TOML text has to be a table")
+            return
+        }
+        let frame = self.top()
+        match frame.shape {
+            case .Section | .InlineTable => {
+                assert(self.follows_key, "a value in a table needs a key")
+                self.out.add_text(" = ")
+                self.follows_key = false
+            }
+            case .Undecided => self.make_inline()
+            case .InlineArray => if frame.count > 0 { self.out.add_text(", ") }
+            case .Sections => panic("this array started with a table. Use `begin_inline_array` to mix tables with others")
+        }
+    }
+
+    /// Ends the line of a value, and moves it before the sections of the same table.
+    private fn finish_value(self: *Self) {
+        if self.frames.len() == 0 { return }
+        let frame = self.top()
+        frame.count += 1
+        if frame.shape != Shape.Section { return }
+        frame.needs_header = false
+        self.out.add(LINE_FEED)
+        if let place = frame.values_end {
+            frame.values_end = place + (self.out.length - frame.key_start)
+            if place == 0 { self.out.add(LINE_FEED) }  // the header at the start of the text has no empty line before it
+            self.out.move_back(place, frame.key_start)
+        }
+    }
+
+    private fn make_inline(self: *Self) {
+        self.out.add_text(" = [")
+        self.top().shape = .InlineArray
+    }
+
+    /// Moves the last key from the text to the path of the next headers. Gives the length of the path before that.
+    private fn enter_path(self: *Self, owner: usize) -> usize {
+        let path_length = self.path.length
+        if path_length > 0 { self.path.add(POINT) }
+        self.path.add_bytes(self.out.bytes()[self.key_text_start..])
+        self.follows_key = false
+
+        let frame = &self.frames[owner]
+        frame.count += 1
+        self.out.length = frame.key_start
+        if frame.values_end == .None { frame.values_end = self.out.length }
+        path_length
+    }
+
+    private fn begin_element(self: *Self) {
+        self.top().count += 1
+        self.write_header("[[", "]]", self.out.length)
+        self.frames.push(Frame { shape: .Section, path_length: self.path.length })
+    }
+
+    /// Writes a header that will be at `place`, with an empty line before it.
+    private fn write_header(self: *Self, open: string, close: string, place: usize) {
+        if place > 0 { self.out.add(LINE_FEED) }
+        self.out.add_text(open)
+        self.out.add_bytes(self.path.bytes())
+        self.out.add_text(close)
+        self.out.add(LINE_FEED)
+    }
+
+    private fn write_plain(self: *Self, text: string) {
+        self.start_value()
+        self.out.add_text(text)
+        self.finish_value()
+    }
+    private fn write_string(self: *Self, text: string) {
+        self.start_value()
+        self.out.add_string(text)
+        self.finish_value()
+    }
+    private fn write_integer(self: *Self, is_negative: bool, size: u64) {
+        self.start_value()
+        self.out.add_integer(is_negative, size)
+        self.finish_value()
+    }
+    private fn write_displayed(self: *Self, value: dyn const Display) {
+        self.start_value()
+        value.display(&self.out)
+        self.finish_value()
+    }
+}
+
+/// The text of a value, in memory of its own. The value has to write a table. The caller frees `text.bytes()`.
+fn write<T: ToToml>(value: T, a: dyn Allocator = default()) -> string {
+    var builder = Builder.init()
+    defer builder.free()
+    value.to_toml(&builder)
+    let bytes = builder.text().bytes()
+    let copy = a.create_slice_uninit<u8>(bytes.len())
+    copy_bytes(copy.ptr(), bytes.ptr(), bytes.len())
+    text_from(copy.ptr(), copy.len())
+}
+
+// --- Implementations ---
+
+implement ToToml for bool {
+    fn to_toml(self: *const Self, out: *Builder) { out.write_plain(if *self { "true" } else { "false" }) }
+}
+implement ToToml for string {
+    fn to_toml(self: *const Self, out: *Builder) { out.write_string(*self) }
+}
+implement ToToml for char {
+    fn to_toml(self: *const Self, out: *Builder) {
+        let heap: dyn Allocator = default()
+        let text = self.to_string(heap)
+        defer heap.free_slice(text.bytes())
+        out.write_string(text)
+    }
+}
+
+implement ToToml for Date {
+    fn to_toml(self: *const Self, out: *Builder) {
+        assert(self.is_valid(), "the date does not exist")
+        out.write_displayed(self)
+    }
+}
+implement ToToml for Time {
+    fn to_toml(self: *const Self, out: *Builder) {
+        assert(self.is_valid(), "the time does not exist")
+        out.write_displayed(self)
+    }
+}
+implement ToToml for DateTime {
+    fn to_toml(self: *const Self, out: *Builder) {
+        assert(self.is_valid(), "the date or time does not exist")
+        out.write_displayed(self)
+    }
+}
+
+implement ToToml for i64 {
+    fn to_toml(self: *const Self, out: *Builder) {
+        out.write_integer(*self < 0, if *self < 0 { 0 -% u64.wrap(*self) } else { u64.wrap(*self) })
+    }
+}
+implement ToToml for u64 {
+    fn to_toml(self: *const Self, out: *Builder) { out.write_integer(false, *self) }
+}
+implement ToToml for i8 { fn to_toml(self: *const Self, out: *Builder) { i64(*self).to_toml(out) } }
+implement ToToml for i16 { fn to_toml(self: *const Self, out: *Builder) { i64(*self).to_toml(out) } }
+implement ToToml for i32 { fn to_toml(self: *const Self, out: *Builder) { i64(*self).to_toml(out) } }
+implement ToToml for isize { fn to_toml(self: *const Self, out: *Builder) { i64(*self).to_toml(out) } }
+implement ToToml for u8 { fn to_toml(self: *const Self, out: *Builder) { u64(*self).to_toml(out) } }
+implement ToToml for u16 { fn to_toml(self: *const Self, out: *Builder) { u64(*self).to_toml(out) } }
+implement ToToml for u32 { fn to_toml(self: *const Self, out: *Builder) { u64(*self).to_toml(out) } }
+implement ToToml for usize { fn to_toml(self: *const Self, out: *Builder) { u64(*self).to_toml(out) } }
+
+implement ToToml for f64 {
+    fn to_toml(self: *const Self, out: *Builder) {
+        let size = if *self < 0.0 { -*self } else { *self }
+        if size != size { return out.write_plain("nan") }
+        if size > f64.MAX { return out.write_plain(if *self < 0.0 { "-inf" } else { "inf" }) }
+        let is_negative = *self < 0.0 || *self == 0.0 && 1.0 / *self < 0.0
+        out.start_value()
+        out.out.add_decimal(is_negative, shortest(if size == 0.0 { 0.0 } else { size }))
+        out.finish_value()
+    }
+}
+/// The digits are the shortest ones for an `f32`, so 0.1 stays 0.1.
+implement ToToml for f32 {
+    fn to_toml(self: *const Self, out: *Builder) {
+        let size = if *self < 0.0 { -*self } else { *self }
+        if !(size <= f32.MAX) { return f64(*self).to_toml(out) }
+        let is_negative = *self < 0.0 || *self == 0.0 && 1.0 / *self < 0.0
+        out.start_value()
+        out.out.add_decimal(is_negative, shortest(if size == 0.0 { 0.0 } else { size }))
+        out.finish_value()
+    }
+}
+
+/// A missing value leaves out its key. It cannot be an element of an array.
+implement<T: ToToml> ToToml for ?T {
+    fn to_toml(self: *const Self, out: *Builder) {
+        match *self {
+            case .Some(&value) => value.to_toml(out)
+            case .None => out.skip()
+        }
+    }
+}
+implement<T: ToToml> ToToml for []const T {
+    fn to_toml(self: *const Self, out: *Builder) {
+        out.begin_array()
+        for &element in *self { element.to_toml(out) }
+        out.end_array()
+    }
+}
+implement<T: ToToml> ToToml for []T {
+    fn to_toml(self: *const Self, out: *Builder) {
+        let elements: []const T = *self
+        elements.to_toml(out)
+    }
+}
+implement<T: ToToml> ToToml for List<T> {
+    fn to_toml(self: *const Self, out: *Builder) { self.items().to_toml(out) }
+}

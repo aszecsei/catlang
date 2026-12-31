@@ -1,0 +1,172 @@
+// The hash that stands for a content. Two contents with the same fingerprint count as equal, without another look at them.
+//
+// This is SipHash-1-3 with a result of 128 bits: Jean-Philippe Aumasson and Daniel J. Bernstein, "SipHash: a fast short-input
+// PRF", 2012. It is not made against somebody who looks for two contents with the same hash, because the key is public.
+
+import fast_text.{copy_bytes, load, load_short, require_little_endian, text_from}
+
+struct Fingerprint { low: u64, high: u64 }
+
+implement Equal for Fingerprint
+implement Comparable for Fingerprint
+/// The bits are spread already, so one half is enough.
+implement Hash for Fingerprint {
+    fn hash(self: *const Self, hasher: dyn Hasher) { self.low.hash(hasher) }
+}
+/// 32 hexadecimal digits, which also suit the name of a file.
+implement Display for Fingerprint {
+    fn display(self: *const Self, out: dyn Writer) {
+        var digits: [32]u8 = uninit
+        for i in usize(0)..32 {
+            let word = if i < 16 { self.high } else { self.low }
+            digits[i] = "0123456789abcdef".bytes()[u8.wrap(word >> (60 - 4 * (i % 16) as! u32)) & 15]
+        }
+        out.write(text_from(&digits[0], 32))
+    }
+}
+
+/// Computes a fingerprint from many parts. Only the bytes count, and not how they were divided into parts, so whoever writes
+/// a text or a list also writes its length.
+struct Fingerprinter {
+    private v0: u64
+    private v1: u64
+    private v2: u64
+    private v3: u64
+    private waiting: [8]u8  // the bytes that do not fill a word yet
+    private length: usize   // of everything
+}
+
+implement Fingerprinter {
+    fn init() -> Fingerprinter {
+        require_little_endian()
+        Fingerprinter {
+            v0: 0x736F6D6570736575, v1: 0x646F72616E646F6D ^ 0xEE, v2: 0x6C7967656E657261, v3: 0x7465646279746573
+            waiting: default(), length: 0
+        }
+    }
+
+    fn write_u64(self: *Self, value: u64) {
+        if self.length % 8 == 0 {
+            self.length += 8
+            return self.add_word(value)
+        }
+        var bytes: [8]u8 = uninit
+        for i in u32(0)..8 { bytes[i] = u8.wrap(value >> (8 * i)) }
+        self.write_bytes(bytes[..])
+    }
+
+    /// Everything that was written. More can follow.
+    fn finish(self: *const Self) -> Fingerprint {
+        var last = *self
+        let count = self.length % 8
+        let rest = if count == 0 { u64(0) } else { load_short(&self.waiting[0], count) }
+        last.add_word(u64(self.length) << 56 | rest)
+        last.v2 = last.v2 ^ 0xEE
+        for _ in 0..3 { last.mix() }
+        let low = last.v0 ^ last.v1 ^ last.v2 ^ last.v3
+        last.v1 = last.v1 ^ 0xDD
+        for _ in 0..3 { last.mix() }
+        Fingerprint { low, high: last.v0 ^ last.v1 ^ last.v2 ^ last.v3 }
+    }
+
+    @inline
+    private fn add_word(self: *Self, word: u64) {
+        self.v3 = self.v3 ^ word
+        self.mix()
+        self.v0 = self.v0 ^ word
+    }
+
+    @inline
+    private fn mix(self: *Self) {
+        var Fingerprinter { v0, v1, v2, v3, waiting: _, length: _ } = *self
+        v0 = v0 +% v1
+        v1 = (v1 << 13 | v1 >> 51) ^ v0
+        v0 = v0 << 32 | v0 >> 32
+        v2 = v2 +% v3
+        v3 = (v3 << 16 | v3 >> 48) ^ v2
+        v0 = v0 +% v3
+        v3 = (v3 << 21 | v3 >> 43) ^ v0
+        v2 = v2 +% v1
+        v1 = (v1 << 17 | v1 >> 47) ^ v2
+        v2 = v2 << 32 | v2 >> 32
+        self.v0 = v0
+        self.v1 = v1
+        self.v2 = v2
+        self.v3 = v3
+    }
+}
+/// Values with `Hash` can write themselves. What an automatic implementation writes can depend on the platform, so this is only
+/// for fingerprints that stay in memory. The ones on disk come from an `Encoder`.
+implement Hasher for Fingerprinter {
+    fn write_bytes(self: *Self, bytes: []const u8) {
+        var start: usize = 0
+        let count = self.length % 8
+        self.length += bytes.len()
+        if count != 0 {
+            while count + start < 8 {
+                if start == bytes.len() { return }
+                self.waiting[count + start] = bytes[start]
+                start += 1
+            }
+            self.add_word(load(&self.waiting[0]))
+        }
+        while bytes.len() - start >= 8 {
+            self.add_word(load(bytes.ptr().offset(start)))
+            start += 8
+        }
+        copy_bytes(&self.waiting[0], bytes.ptr().offset(start), bytes.len() - start)
+    }
+}
+
+fn fingerprint_of(bytes: []const u8) -> Fingerprint {
+    var all = Fingerprinter.init()
+    all.write_bytes(bytes)
+    all.finish()
+}
+
+module tests {
+    import std.testing.{equal, shows}
+
+    private fn check(text: string, low: u64, high: u64) {
+        equal(fingerprint_of(text.bytes()), Fingerprint { low, high })
+    }
+
+    /// The numbers come from another implementation, which also gives the published results for SipHash-2-4.
+    @test
+    fn known_fingerprints() {
+        check("", 0x2134935D61D9B40D, 0xB91C5ED031FB3303)
+        check("a", 0x3710B5E872FBF647, 0x5FCD71C255370408)
+        check("abcdefg", 0x06AC7E9A58066532, 0x980E108B8227826A)
+        check("abcdefgh", 0xDC89567D86F9A2C5, 0xEF9855EF7188184F)
+        check("The quick brown fox jumps over the lazy dog", 0x7D3DC76F96EADBA7, 0x95BCE62AA742131B)
+        shows(fingerprint_of([]), "b91c5ed031fb33032134935d61d9b40d")
+    }
+
+    @test
+    fn parts_make_no_difference() {
+        var bytes: [1280]u8 = uninit
+        for i in usize(0)..1280 { bytes[i] = u8.wrap(i) }
+        let expected = Fingerprint { low: 0xDFDAFD36C66F23EE, high: 0x10FA64ADAB27CF26 }
+        equal(fingerprint_of(bytes[..]), expected)
+        for size in usize(1)..40 {
+            var all = Fingerprinter.init()
+            var i: usize = 0
+            while i < 1280 {
+                let end = if i + size < 1280 { i + size } else { 1280 }
+                all.write_bytes(bytes[i..end])
+                i = end
+            }
+            equal(all.finish(), expected)
+        }
+        // A number is the same as its bytes, wherever it starts.
+        for start in usize(0)..8 {
+            var numbers = Fingerprinter.init()
+            var all = Fingerprinter.init()
+            numbers.write_bytes(bytes[..start])
+            numbers.write_u64(0x1716151413121110)
+            all.write_bytes(bytes[..start])
+            all.write_bytes(bytes[16..24])
+            equal(numbers.finish(), all.finish())
+        }
+    }
+}

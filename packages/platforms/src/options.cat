@@ -1,0 +1,113 @@
+// The options of Clang for a platform.
+
+import search.{starts_with}
+import std.{List}
+import std.text
+import targets.{Platform, architecture_of, is_mingw}
+
+/// How Clang turns C into a program for a platform. A package describes this, and `purr` passes it on.
+struct Tools {
+    cpu: ?string = .None       // the processor, as Clang calls it
+    sysroot: ?string = .None   // the folder with the headers and the libraries of the system
+    script: ?string = .None    // tells the linker where each part of the program belongs in memory
+}
+
+// Each function adds to a list. New texts have their memory from the allocator `a`, which should be an arena.
+
+/// The options that every C file of a program needs.
+fn compiler_options(platform: *const Platform, tools: *const Tools, options: *List<string>, a: dyn Allocator) {
+    let architecture = architecture_of(platform.target ?? "")
+    if let target = platform.target { options.push(f"--target={target}".to_string(a)) }
+    // Clang ignores `thumb` in the target of some processors, and would use the longer instructions.
+    if starts_with(architecture, "thumb") { options.push("-mthumb") }
+    if let cpu = tools.cpu {
+        let option = match architecture {
+            case "x86_64" | "amd64" | "i386" | "i486" | "i586" | "i686" => "-march"
+            default => "-mcpu"
+        }
+        options.push(f"{option}={cpu}".to_string(a))
+    }
+    if let folder = tools.sysroot { options.push(f"--sysroot={folder}".to_string(a)) }
+    // The linker can then leave out each function that nothing uses.
+    if !platform.has_system { add(options, ["-ffreestanding", "-ffunction-sections", "-fdata-sections"]) }
+}
+
+/// The options for joining the parts of a program.
+fn linker_options(platform: *const Platform, tools: *const Tools, options: *List<string>) {
+    // The linker of this computer often knows only programs for this computer.
+    if platform.target != .None { options.push("-fuse-ld=lld") }
+    if platform.has_system {
+        // A program can find shared libraries in its own folder. Windows does that by itself.
+        if platform.is("linux") { options.push("-Wl,-rpath,$ORIGIN") }
+        if platform.is("macos") { options.push("-Wl,-rpath,@executable_path") }
+    } else {
+        add(options, ["-nostdlib", "-static", "-Wl,--gc-sections"])
+    }
+    if let path = tools.script { add(options, ["-T", path]) }
+}
+
+/// The options for a program that a debugger can show the lines of.
+fn line_options(platform: *const Platform, options: *List<string>) {
+    options.push("-g")
+    // The linker of Visual Studio would otherwise keep all functions that nothing uses.
+    if platform.has_system && platform.is("windows") && !is_mingw(platform.target ?? "") { options.push("-Wl,/OPT:REF") }
+}
+
+/// The options for a program that opens no console window. Only Windows opens one, so other platforms need none.
+fn no_console_options(platform: *const Platform, options: *List<string>) {
+    if !platform.has_system || !platform.is("windows") { return }
+    // The runtime then writes to the debugger, and shows the last message of the program in a window.
+    options.push("-DCAT_NO_CONSOLE")
+    if is_mingw(platform.target ?? "") {
+        options.push("-mwindows")
+    } else {
+        // Without the entry point, the linker would look for `WinMain`.
+        add(options, ["-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup", "-luser32"])
+    }
+}
+
+private fn add(options: *List<string>, more: []const string) { for option in more { options.push(option) } }
+
+module tests {
+    import options.{Tools, compiler_options, line_options, linker_options, no_console_options}
+    import std.{GrowingArena, List}
+    import std.testing.{equal}
+    import targets.{Platform}
+
+    /// The options of all four functions, each with `|` after it.
+    private fn check(platform: Platform, tools: Tools, compiler: string, linker: string, lines: string, no_console: string) {
+        var arena = GrowingArena.init()
+        defer arena.free_all()
+        for (i, expected) in [compiler, linker, lines, no_console].iter().enumerate() {
+            var options = List<string>.init(&arena)
+            defer options.free()
+            match i {
+                case 0 => compiler_options(&platform, &tools, &options, &arena)
+                case 1 => linker_options(&platform, &tools, &options)
+                case 2 => line_options(&platform, &options)
+                default => no_console_options(&platform, &options)
+            }
+            var all = ""
+            for option in options.items() { all = f"{all}{option}|".to_string(&arena) }
+            equal(all, expected)
+        }
+    }
+
+    @test
+    fn this_kind_of_computer() {
+        check(Platform { name: "linux" }, Tools {}, "", "-Wl,-rpath,$ORIGIN|", "-g|", "")
+        check(Platform { name: "macos" }, Tools {}, "", "-Wl,-rpath,@executable_path|", "-g|", "")
+        check(Platform { name: "windows" }, Tools {}, "", "", "-g|-Wl,/OPT:REF|",
+            "-DCAT_NO_CONSOLE|-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup|-luser32|")
+    }
+
+    @test
+    fn other_platforms() {
+        check(Platform { name: "windows", target: "x86_64-w64-mingw32" }, Tools { cpu: "x86-64-v3", sysroot: "sdk" },
+            "--target=x86_64-w64-mingw32|-march=x86-64-v3|--sysroot=sdk|", "-fuse-ld=lld|", "-g|", "-DCAT_NO_CONSOLE|-mwindows|")
+        check(Platform { name: "handheld", target: "thumbv4t-none-eabi", has_system: false },
+            Tools { cpu: "arm7tdmi", script: "game.ld" },
+            "--target=thumbv4t-none-eabi|-mthumb|-mcpu=arm7tdmi|-ffreestanding|-ffunction-sections|-fdata-sections|",
+            "-fuse-ld=lld|-nostdlib|-static|-Wl,--gc-sections|-T|game.ld|", "-g|", "")
+    }
+}

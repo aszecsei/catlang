@@ -1,0 +1,4 @@
+//! The platforms that a program can be compiled for, and what the compiler and `purr` have to know about them.
+
+export import options.{Tools, compiler_options, line_options, linker_options, no_console_options}
+export import targets.{Platform, Sizes, is_mingw, is_windows, sizes_of, this_computer}

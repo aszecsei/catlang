@@ -1,0 +1,78 @@
+// How a document is stored: one array of nodes. The members of a table can be anywhere in the text, so each node has
+// the distance to the next one in the same table or array. Distances stay right when the array of nodes moves.
+
+import times.{Date, DateTime, Time}
+
+enum Tag: u8 { Bool, Integer, Unsigned, Float, String, DateTime, Date, Time, Array, Table }
+implement Equal for Tag
+
+/// How the text defines a table or an array. This decides what can be added to it later.
+enum Form: u8 {
+    Closed    // `[1, 2]`, `{ a = 1 }`, and values: nothing can be added
+    Section   // a table with a header `[a]`, or an array whose tables have headers `[[a]]`
+    Implicit  // the table `a` of a header `[a.b]`, which can still get a header of its own
+    Dotted    // the table `a` of a key `a.b = 1`
+}
+implement Equal for Form
+
+/// The distances from an array or a table to its first and last node.
+@layout(c)
+struct Children { first: u32, last: u32 }
+
+/// Everything in a date and a time except for the nanoseconds.
+bits Stamp: u64 {
+    year: u16 at 0..=13
+    month: u8 at 14..=17
+    day: u8 at 18..=22
+    hour: u8 at 23..=27
+    minute: u8 at 28..=33
+    second: u8 at 34..=39
+    offset: i16 at 40..=51
+    has_offset: bool at 52
+}
+
+extern union Payload {
+    truth: bool
+    integer: i64
+    unsigned: u64  // only for numbers that do not fit in an i64
+    float: f64
+    text: *const u8
+    stamp: Stamp
+    children: Children
+}
+
+struct Node {
+    payload: Payload
+    key: *const u8  // only for the members of a table
+    key_length: u32
+    length: u32     // bytes in a string, elements in an array, members in a table, or the nanoseconds of a time
+    next: u32
+    key_at: u32     // where the key starts in the text, with its quotes
+    at: u32         // where the value starts. For a table without a value of its own, this is its name
+    tag: Tag
+    form: Form
+}
+
+implement Node {
+    @inline
+    fn set(self: *Self, tag: Tag, payload: Payload, length: u32 = 0) {
+        self.tag = tag
+        self.payload = payload
+        self.length = length
+    }
+
+    fn date(self: *const Self) -> Date {
+        let stamp = self.payload.stamp
+        Date { year: stamp.year, month: stamp.month, day: stamp.day }
+    }
+    fn time(self: *const Self) -> Time {
+        let stamp = self.payload.stamp
+        Time { hour: stamp.hour, minute: stamp.minute, second: stamp.second, nanosecond: self.length }
+    }
+    fn date_time(self: *const Self) -> DateTime {
+        let stamp = self.payload.stamp
+        DateTime {
+            date: self.date(), time: self.time(), offset: if stamp.has_offset { .Some(stamp.offset) } else { .None }
+        }
+    }
+}
