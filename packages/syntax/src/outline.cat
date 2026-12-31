@@ -1,0 +1,113 @@
+// What other declarations can see of a file. Most edits change only a body, and then the outline and everything that depends only
+// on it stay the same.
+
+import base.{Encoder, Fingerprint}
+import kinds.{Kind, KindSet}
+import std.{GrowingArena, List}
+import fast_text.{text_from}
+import tree.{Element, SyntaxTree}
+
+/// The declarations of a file, with their names, annotations, and written types.
+///
+/// It is a tree with the same kinds of nodes as the one of the file, and in the same order, so the third declaration here is also
+/// the third one there. These things are different:
+///
+/// - The body of a function is an empty `Block`, which only says that there is one.
+/// - A default value, the value of a variant, and the place of a `bits` field are an empty `LeftOut`. So is the value of a global
+///   variable, unless the condition of an `@only` could need it.
+/// - There are no comments, blank space, commas, and semicolons, no `Mistake`, and no tokens outside of the declarations. The
+///   text has only the tokens that are left, so its places say nothing about the file.
+struct Outline {
+    tree: SyntaxTree
+    private memory: GrowingArena
+}
+implement Free for Outline {
+    fn free(self) {
+        var memory = self.memory
+        memory.free_all()
+    }
+}
+
+implement Outline {
+    /// Two outlines with the same fingerprint are the same.
+    fn fingerprint(self: *const Self) -> Fingerprint {
+        var out = Encoder.init()
+        defer out.free()
+        self.tree.encode(&out)
+        out.fingerprint()
+    }
+}
+
+/// What has no meaning for others.
+private let DROPPED = KindSet.between(.Space, .Unknown).with([.Comma, .Semicolon, .Mistake])
+/// What a condition of `@only` can be made of. The specification has the list under "Declarations for Some Platforms".
+private let IN_CONDITIONS = KindSet.between(.Space, .BlockComment).with([
+    .Name, .String, .True, .False, .Bang, .AndAnd, .OrOr, .Equals, .NotEquals, .Dot, .Comma, .OpenParen, .CloseParen,
+    .Literal, .NameValue, .Group, .Unary, .Binary, .Access, .Call, .Arguments
+])
+
+/// A node whose contents are being copied.
+private struct OpenNode {
+    kind: Kind
+    /// Its place in the outline.
+    at: usize
+    /// The element after it in the tree of the file.
+    end: usize
+    is_fixed: bool
+}
+
+/// The outline does not refer to the memory of the tree.
+fn outline_of(tree: SyntaxTree, a: dyn Allocator = default()) -> Outline {
+    var memory = GrowingArena.init(4096, a)
+    var elements = List<Element>.init(&memory)
+    var text = List<u8>.init(&memory)
+    var open = List<OpenNode>.init(a)
+    defer open.free()
+
+    let (all, bytes) = (tree.elements, tree.text.bytes())
+    var (i, position) = (usize(0), usize(0))
+    while true {
+        while open.len() > 0 && open[open.len() - 1].end == i {
+            let node = open.pop()!
+            elements[node.at].size = u32.wrap(elements.len() - node.at)
+            elements[node.at].length = u32.wrap(text.len()) - elements[node.at].length
+        }
+        if i == all.len() { break }
+
+        let Element { kind, size, length } = all[i]
+        let parent = if open.len() > 0 { open[open.len() - 1] } else { OpenNode { kind: .File, at: 0, end: 0, is_fixed: false } }
+        // After a mistake, a file can also have a `}` or another token outside of the declarations.
+        if DROPPED.contains(kind) || parent.kind == Kind.File && kind.is_token() {
+            i += size
+            position += length
+        } else if let short = shortened(all[i..i + size], &parent) {
+            elements.push(Element { kind: short, size: 1, length: 0 })
+            i += size
+            position += length
+        } else if kind.is_token() {
+            if kind == Kind.Let && open.len() > 0 { open[open.len() - 1].is_fixed = true }
+            for byte in bytes[position..position + length] { text.push(byte) }
+            elements.push(all[i])
+            i += 1
+            position += length
+        } else {
+            open.push(OpenNode { kind, at: elements.len(), end: i + size, is_fixed: false })
+            // Until the node is closed, its length is the place where it starts.
+            elements.push(Element { kind, size: 0, length: u32.wrap(text.len()) })
+            i += 1
+        }
+    }
+    Outline { tree: SyntaxTree { text: text_from(text.items().ptr(), text.len()), elements: elements.items() }, memory }
+}
+
+/// What stands in the outline for a node that others do not see.
+private fn shortened(node: []const Element, parent: *const OpenNode) -> ?Kind {
+    let kind = node[0].kind
+    if !kind.is_expression() { return .None }
+    match parent.kind {
+        case .FunctionItem => .Block
+        case .Parameter | .Field | .Variant | .BitsField => .LeftOut
+        case .GlobalItem if !parent.is_fixed || node.iter().any(element => !IN_CONDITIONS.contains(element.kind)) => .LeftOut
+        default => .None
+    }
+}

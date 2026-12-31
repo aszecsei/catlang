@@ -1,0 +1,7 @@
+// A character that does not fit in 16 bits is one character, also after a `\`.
+fn main() {
+    let a = "🐱"
+    let b = '🐱'
+    let c = 1 🐱               // error: unexpected character '
+    let d = '\🐱'              // error: unknown escape sequence
+}

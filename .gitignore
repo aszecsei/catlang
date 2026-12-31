@@ -8,3 +8,4 @@ node_modules/
 website/build/
 /dist/
 /examples/**/build/
+/build/

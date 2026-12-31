@@ -1,0 +1,96 @@
+// The text of a source file, as every other part of the compiler sees it.
+
+import fast_text.{copy_bytes, find_invalid_utf8, text_from}
+import std.{List}
+
+/// The text of a file without the mark at the start that some editors write, with `\n` for every line end, and with U+FFFD for
+/// what is not UTF-8. Positions in it are the same on every platform. The caller frees its bytes.
+fn read_source(bytes: []const u8, a: dyn Allocator = default()) -> string {
+    let bytes = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { bytes[3..] } else { bytes }
+    if let start = find_invalid_utf8(bytes) {
+        let valid = replace_invalid(bytes, start)
+        defer valid.free()
+        return without_returns(valid.items(), a)
+    }
+    without_returns(bytes, a)
+}
+
+private fn without_returns(bytes: []const u8, a: dyn Allocator) -> string {
+    var count: usize = 0
+    for i in 1..bytes.len() { if bytes[i] == 10 && bytes[i - 1] == 13 { count += 1 } }
+    let copy = a.create_slice_uninit<u8>(bytes.len() - count)
+    if count == 0 {
+        copy_bytes(copy.ptr(), bytes.ptr(), bytes.len())
+    } else {
+        var to: usize = 0
+        for (i, b) in bytes.iter().enumerate() {
+            if b == 13 && i + 1 < bytes.len() && bytes[i + 1] == 10 { continue }
+            copy[to] = b
+            to += 1
+        }
+    }
+    text_from(copy.ptr(), copy.len())
+}
+
+/// Copies bytes, where the first invalid ones are at `start`.
+private fn replace_invalid(bytes: []const u8, start: usize) -> List<u8> {
+    var valid = List<u8>.init()
+    var rest = bytes
+    var next: ?usize = start
+    while let invalid = next {
+        for b in rest[..invalid] { valid.push(b) }
+        for b in [u8(0xEF), 0xBF, 0xBD] { valid.push(b) }
+        rest = rest[invalid + invalid_size(rest[invalid..])..]
+        next = find_invalid_utf8(rest)
+    }
+    for b in rest { valid.push(b) }
+    valid
+}
+/// How many bytes one U+FFFD replaces: the start of a character that could be valid, or a single byte. Unicode recommends this,
+/// in "U+FFFD Substitution of Maximal Subparts".
+private fn invalid_size(bytes: []const u8) -> usize {
+    let first = bytes[0]
+    let size: usize = match first {
+        case 0xC2..=0xDF => 2
+        case 0xE0..=0xEF => 3
+        case 0xF0..=0xF4 => 4
+        default => return 1
+    }
+    // The second byte has a smaller range after some of the first ones.
+    let lowest: u8 = if first == 0xE0 { 0xA0 } else if first == 0xF0 { 0x90 } else { 0x80 }
+    let highest: u8 = if first == 0xED { 0x9F } else if first == 0xF4 { 0x8F } else { 0xBF }
+    if bytes.len() < 2 || bytes[1] < lowest || bytes[1] > highest { return 1 }
+    var count: usize = 2
+    while count < size && count < bytes.len() && bytes[count] & 0xC0 == 0x80 { count += 1 }
+    count
+}
+
+module tests {
+    import std.testing.{equal}
+
+    private fn check(bytes: []const u8, expected: string) {
+        let a: dyn Allocator = default()
+        let text = read_source(bytes, a)
+        defer a.free_slice(text.bytes())
+        equal(text, expected)
+    }
+
+    @test
+    fn makes_line_ends_equal() {
+        check("a\nb".bytes(), "a\nb")
+        check([97, 13, 10, 98, 13, 10], "a\nb\n")
+        check([13, 97, 13, 13, 10, 13], "\u{D}a\u{D}\n\u{D}")
+        check([], "")
+        check([0xEF, 0xBB, 0xBF, 97], "a")
+    }
+
+    @test
+    fn replaces_what_is_not_utf8() {
+        check([97, 0xFF, 98], "a\u{FFFD}b")
+        check([0xE2, 0x82, 98], "\u{FFFD}b")
+        check([0xE2, 0x82], "\u{FFFD}")
+        check([0xED, 0xA0, 0x80], "\u{FFFD}\u{FFFD}\u{FFFD}")
+        check([0xF0, 0x9F, 0x90, 0xF0, 0x9F, 0x90, 0xB1], "\u{FFFD}\u{1F431}")
+        check([0xC0, 0x80, 13, 10], "\u{FFFD}\u{FFFD}\n")
+    }
+}

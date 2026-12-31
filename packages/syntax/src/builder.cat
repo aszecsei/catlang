@@ -1,0 +1,125 @@
+// Makes a tree from the steps of the parser.
+//
+// The parser writes a node after everything inside of it, because it often learns only then what it has read: `a` becomes a part of
+// `a + b` at the `+`. It can also go back to an earlier step, and it reads only the words. `finish` puts the nodes before
+// their contents, and adds the comments and the blank space.
+
+import kinds.{Kind}
+import lexer.{NO_TOKEN, Token}
+import std.{List}
+import tree.{Element}
+
+struct Step {
+    kind: Kind
+    /// The number of steps: this one, and those before it that are inside of the node.
+    size: u32
+    /// The index of a token, or `NO_TOKEN` for a node.
+    token: u32
+}
+
+struct Builder { steps: List<Step> }
+
+implement Builder {
+    fn init(a: dyn Allocator) -> Builder { Builder { steps: List.init(a) } }
+
+    @inline
+    fn len(self: *const Self) -> usize { self.steps.len() }
+
+    fn add_token(self: *Self, kind: Kind, token: u32) { self.steps.push(Step { kind, size: 1, token }) }
+
+    /// Puts all steps since `first` into a node.
+    fn add_node(self: *Self, kind: Kind, first: usize) {
+        self.steps.push(Step { kind, size: u32.wrap(self.steps.len() - first + 1), token: NO_TOKEN })
+    }
+
+    /// Forgets all steps since `first`.
+    fn go_back(self: *Self, first: usize) { while self.steps.len() > first { _ = self.steps.pop() } }
+
+    /// The elements of a tree whose root has the kind `root` and contains all steps. They are in memory from `a`.
+    fn finish(self: *const Self, root: Kind, tokens: []const Token, a: dyn Allocator) -> []const Element {
+        let heap: dyn Allocator = default()
+        let steps = self.nodes_first(heap)
+        defer heap.free_slice(steps)
+        let node_count = steps.iter().filter(step => step.token == NO_TOKEN).count()
+        // Every token is in the tree once, also those that the parser did not read.
+        let elements = a.create_slice_uninit<Element>(1 + node_count + tokens.len())
+        var out = Output { elements, count: 0, tokens, next_token: 0, length: 0 }
+        out.open(root)
+
+        // The nodes around the current step: where they are in `elements`, and the step after them.
+        var open = List<(usize, usize)>.init(heap)
+        defer open.free()
+        var next_word: usize = 0
+        for (i, step) in steps.iter().enumerate() {
+            out.close_until(&open, i)
+            // Blank space before a node is not a part of it, so it comes before the node of the next token.
+            if next_word < i { next_word = i }
+            while next_word < steps.len() && steps[next_word].token == NO_TOKEN { next_word += 1 }
+            if next_word < steps.len() { out.add_tokens(steps[next_word].token) }
+
+            if step.token == NO_TOKEN {
+                open.push((out.count, i + step.size))
+                out.open(step.kind)
+            } else {
+                out.add_tokens(usize(step.token) + 1)
+            }
+        }
+        out.close_until(&open, steps.len())
+        out.add_tokens(tokens.len())
+        out.close(0)
+        elements
+    }
+
+    /// The steps in another order: each node before its contents.
+    private fn nodes_first(self: *const Self, a: dyn Allocator) -> []Step {
+        let steps = self.steps.items()
+        // A free place has the size 0.
+        let ordered = a.create_slice(steps.len(), Step { kind: .File, size: 0, token: 0 })
+        // Everything from here on is filled, or belongs to a node that is in its place already.
+        var end = steps.len()
+        var i = steps.len()
+        while i > 0 {
+            i -= 1
+            while ordered[end - 1].size != 0 { end -= 1 }
+            ordered[end - steps[i].size] = steps[i]
+        }
+        ordered
+    }
+}
+implement Free for Builder
+
+private struct Output {
+    elements: []Element
+    count: usize
+    tokens: []const Token
+    next_token: usize
+    /// The bytes of the text so far.
+    length: usize
+}
+
+implement Output {
+    /// Adds a node. Its length is the place of its start until it is closed.
+    fn open(self: *Self, kind: Kind) {
+        self.elements[self.count] = Element { kind, size: 0, length: u32.wrap(self.length) }
+        self.count += 1
+    }
+    fn close(self: *Self, node: usize) {
+        let element = &self.elements[node]
+        element.size = u32.wrap(self.count - node)
+        element.length = u32.wrap(self.length) - element.length
+    }
+    /// Closes the nodes that end at a step.
+    fn close_until(self: *Self, open: *List<(usize, usize)>, step: usize) {
+        while open.len() > 0 && (*open)[open.len() - 1].1 == step { self.close(open.pop()!.0) }
+    }
+    /// Adds the tokens before `end` that are not there yet.
+    fn add_tokens(self: *Self, end: usize) {
+        while self.next_token < end {
+            let token = self.tokens[self.next_token]
+            self.elements[self.count] = Element { kind: token.kind, size: 1, length: token.length }
+            self.count += 1
+            self.next_token += 1
+            self.length += token.length
+        }
+    }
+}

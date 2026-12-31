@@ -1,0 +1,107 @@
+// `catc parse`
+
+import markdown.{code_blocks}
+import report.{report}
+import std.{IoError, file_extension, print_error, read_file, stdout}
+import syntax.{Mistake, ParsedFile, outline_of, parse_file, parse_snippet, read_source}
+
+/// What `--dump` can write.
+enum Representation {
+    /// A line for each element of the tree.
+    Syntax
+    /// The text of the tree, which is the one of the file.
+    Text
+    /// A line for each element of the outline.
+    Outline
+}
+
+implement Representation {
+    fn named(name: string) -> ?Representation {
+        match name {
+            case "syntax" => .Syntax
+            case "text" => .Text
+            case "outline" => .Outline
+            default => .None
+        }
+    }
+}
+
+/// Reports the mistakes in the syntax of files, and gives the exit code. In a document, only the code blocks count.
+fn parse_files(paths: []const string, dump: ?Representation) -> i32 {
+    var count: usize = 0
+    for path in paths {
+        match parse_one(path, dump) {
+            case .Ok(found) => { count += found }
+            case .Err(error) => {
+                print_error(f"{path}: {error}")
+                count += 1
+            }
+        }
+    }
+    if count > 0 { 1 } else { 0 }
+}
+
+/// Gives the number of mistakes.
+private fn parse_one(path: string, dump: ?Representation) -> Result<usize, IoError> {
+    let a: dyn Allocator = default()
+    let bytes = read_file(path, a)?
+    defer a.free_slice(bytes)
+    let text = read_source(bytes, a)
+    defer a.free_slice(text.bytes())
+
+    if file_extension(path) != ".md" {
+        let file = parse_file(text, a)
+        defer file.free()
+        report(path, text, file.mistakes)
+        write(&file, dump)
+        return file.mistakes.len()
+    }
+    let code = with_names(text, a)
+    defer a.free_slice(code.bytes())
+    var count: usize = 0
+    for block in code_blocks(code) {
+        let file = parse_snippet(block.text, a)
+        defer file.free()
+        write(&file, dump)
+        if file.mistakes.len() == 0 { continue }
+        // The other mistakes in a block are often only consequences.
+        let Mistake { position, message } = file.mistakes[0]
+        report(path, text, [Mistake { position: block.start + position, message }])
+        count += 1
+    }
+    count
+}
+
+/// A copy in which `<unnamed>`, which stands for the interface of an anonymous block, is a name of the same length.
+private fn with_names(text: string, a: dyn Allocator) -> string {
+    let placeholder = "<unnamed>".bytes()
+    let name = "Unnamed  ".bytes()
+    let bytes = text.bytes()
+    let copy = a.create_slice_uninit<u8>(bytes.len())
+    var i: usize = 0
+    while i < bytes.len() {
+        if bytes[i] == 60 && bytes.len() - i >= placeholder.len() && bytes[i..i + placeholder.len()] == placeholder {
+            for b in name {
+                copy[i] = b
+                i += 1
+            }
+        } else {
+            copy[i] = bytes[i]
+            i += 1
+        }
+    }
+    string.from_utf8(copy)!
+}
+
+private fn write(file: *const ParsedFile, dump: ?Representation) {
+    match dump {
+        case .Some(.Syntax) => file.tree.write_lines(stdout())
+        case .Some(.Text) => stdout().write(file.tree.root().text())
+        case .Some(.Outline) => {
+            let outline = outline_of(file.tree)
+            defer outline.free()
+            outline.tree.write_lines(stdout())
+        }
+        case .None => {}
+    }
+}

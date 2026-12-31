@@ -1,0 +1,103 @@
+// An outline must not change with a body, and has to change with everything that other declarations can see.
+
+import base.{Fingerprint}
+import samples.{changed_program, lines_of, program, stored}
+import std.{GrowingArena, Random}
+import std.iterators
+import std.testing.{equal}
+import std.text
+import syntax.{Kind, outline_of, parse_file, read_source}
+
+private fn print_of(text: string) -> Fingerprint {
+    let file = parse_file(text)
+    defer file.free()
+    let outline = outline_of(file.tree)
+    defer outline.free()
+    outline.fingerprint()
+}
+private fn is_same(a: string, b: string) { assert(print_of(a) == print_of(b), f"these need the same outline:\n{a}\n{b}") }
+private fn is_different(a: string, b: string) { assert(print_of(a) != print_of(b), f"these need different outlines:\n{a}\n{b}") }
+
+@test
+fn a_program_has_its_stored_outline() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let file = parse_file(program(&arena), &arena)
+    equal(lines_of(&outline_of(file.tree, &arena).tree, &arena), stored("program.outline.txt", &arena))
+}
+
+@test
+fn bodies_and_comments_do_not_count() {
+    is_same("fn f() -> i32 { 1 }", "fn f() -> i32 { let a = 2; g(a) }")
+    is_same("fn f() { }", "fn f() { fn inner() { } }")
+    is_same("fn f(a: i32, b: i32) { }", "/// new\nfn f(\n    a: i32, // one\n    b: i32,\n) { }")
+    is_same("struct S { a: i32 = 1, b: u8 }", "struct S { a: i32 = 2\n    b: u8 }")
+    is_same("enum E { A = 1, B }", "enum E {\n    A = 3\n    B\n}")
+    is_same("bits B: u8 { a: bool at 0 }", "bits B: u8 { a: bool at 1 }")
+    is_same("let A = 1 + 2", "let A = f(3)")
+    is_same("global var a = true", "global var a = false")
+    is_same("interface I { fn f() { a } }", "interface I { fn f() { b } }")
+    is_same("module m { fn f() { a } }", "module m { fn f() { b } }")
+}
+
+@test
+fn declarations_count() {
+    is_different("fn f() { }", "fn g() { }")
+    is_different("fn f() { }", "private fn f() { }")
+    is_different("fn f() { }", "@inline fn f() { }")
+    is_different("fn f(a: i32) { }", "fn f(a: u32) { }")
+    is_different("fn f(a: i32) { }", "fn f(b: i32) { }")
+    is_different("fn f(a: i32) { }", "fn f(a: i32 = 1) { }")
+    is_different("fn f() { }", "fn f() -> i32 { }")
+    is_different("interface I { fn f() }", "interface I { fn f() { } }")
+    is_different("struct S { a: [3]u8 }", "struct S { a: [4]u8 }")
+    is_different("struct S { a: i32, b: i32 }", "struct S { b: i32, a: i32 }")
+    is_different("import a.{b}", "import a.{c}")
+    is_different("fn f() { }\nfn g() { }", "fn g() { }\nfn f() { }")
+    // The same bytes, but not the same tokens.
+    is_different("type A = Bc", "type Ab = c")
+}
+
+/// `@only` decides which declarations a file has, before anything else is computed.
+@test
+fn values_for_conditions_count() {
+    is_different("let A = true", "let A = false")
+    is_different("let A = is_platform(\"gba\")", "let A = is_platform(\"windows\")")
+    is_different("let A = build.WINDOWS && !B", "let A = build.WINDOWS || !B")
+    is_different("@only(if: A) fn f() { }", "@only(if: B) fn f() { }")
+}
+
+@test
+fn declarations_have_the_same_order_in_both() {
+    var random = Random.from_seed(2)
+    for _ in 0..1000 {
+        var arena = GrowingArena.init()
+        defer arena.free_all()
+        let file = parse_file(read_source(changed_program(&random, &arena), &arena), &arena)
+        let outline = outline_of(file.tree, &arena)
+        assert(outline.tree.is_sound(), "the outline has wrong lengths")
+        let (all, seen) = (file.tree.root().children(), outline.tree.root().children())
+        var others = seen
+        for item in all {
+            if !item.kind().is_declaration() { continue }
+            let other = others.next()!
+            equal(other.kind(), item.kind())
+            if let name = other.name() { equal(name.text(), item.name()!.text()) }
+        }
+        assert(others.next() == .None, "the outline has something else")
+    }
+}
+
+@test
+fn an_outline_outlives_its_file() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let file = parse_file(program(&arena))
+    let outline = outline_of(file.tree)
+    defer outline.free()
+    let before = outline.fingerprint()
+    file.free()
+    equal(outline.fingerprint(), before)
+    let is_dropped = outline.tree.elements.iter().any(element => element.kind.is_trivia() || element.kind == Kind.Mistake)
+    assert(!is_dropped, "an outline has only what means something")
+}

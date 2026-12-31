@@ -1,0 +1,521 @@
+// What the elements of a syntax tree can be: first the tokens, then the nodes, whose names follow the rules of docs/grammar.md.
+
+/// The order matters: the functions below compare the numbers of the variants. The numbers are also part of what is kept on disk,
+/// where the version of the compiler protects them.
+enum Kind: u8 {
+    // Between the tokens that the parser reads
+    Space
+    /// Blank space that contains the end of a line.
+    LineEnd
+    Comment
+    /// `/// text`
+    DocComment
+    BlockComment
+    /// A character that no token begins with.
+    Unknown
+
+    Name
+    Int
+    Float
+    String
+    CString
+    WString
+    Char
+    /// The `f"` of a formatted literal. After it come text and holes, each with `HoleStart`, an expression, and `HoleEnd`.
+    FormatStart
+    FormatText
+    HoleStart
+    /// `:.2`
+    HoleFormat
+    HoleEnd
+    FormatEnd
+
+    // Only the parser sees these two, which have no text
+    /// The end of a line, if it ends a statement.
+    NewLine
+    /// The end of the file, or of the expression in a hole.
+    End
+
+    As
+    AsExact
+    Break
+    Case
+    Const
+    Continue
+    Defer
+    Dyn
+    Else
+    Embed
+    Enum
+    Errdefer
+    Export
+    Extern
+    False
+    Fn
+    For
+    Global
+    If
+    Implement
+    Import
+    In
+    Interface
+    Let
+    Match
+    Module
+    Owned
+    Params
+    Private
+    Return
+    SelfWord
+    SelfTypeWord
+    Struct
+    True
+    Type
+    Unchecked
+    Uninit
+    Union
+    Var
+    Via
+    While
+
+    Assign
+    AddAssign
+    SubtractAssign
+    MultiplyAssign
+    DivideAssign
+    RemainderAssign
+    AndAssign
+    OrAssign
+    XorAssign
+    ShiftLeftAssign
+    WrapAddAssign
+    WrapSubtractAssign
+    WrapMultiplyAssign
+
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Ampersand
+    Bar
+    Caret
+    ShiftLeft
+    Equals
+    NotEquals
+    Less
+    LessEquals
+    Greater
+    GreaterEquals
+    AndAnd
+    OrOr
+    QuestionQuestion
+    DotDot
+    DotDotEquals
+    WrapPlus
+    WrapMinus
+    WrapStar
+
+    Ellipsis
+    FatArrow
+    Arrow
+    Tilde
+    Bang
+    Question
+    Dot
+    Comma
+    Colon
+    Semicolon
+    At
+    OpenParen
+    CloseParen
+    OpenBracket
+    CloseBracket
+    OpenBrace
+    CloseBrace
+
+    // --- Nodes ---
+
+    File
+    /// The tokens of something that could not be read.
+    Mistake
+    /// In an outline, an expression that is not a part of it.
+    LeftOut
+
+    // Declarations, with their annotations and `private` at the start
+    ImportItem
+    ModuleItem
+    FunctionItem
+    StructItem
+    EnumItem
+    BitsItem
+    TypeItem
+    InterfaceItem
+    ImplementItem
+    ExternItem
+    ExternUnionItem
+    GlobalItem
+    /// `type Item = i32` in an `interface` or an `implement` block. Its functions are a `FunctionItem`.
+    MemberTypeItem
+
+    // Parts of declarations
+    Annotation
+    AnnotationName
+    AnnotationOption
+    AnnotationCondition
+    Path
+    ImportNames
+    TypeParameters
+    TypeParameter
+    Requirements
+    Parameters
+    Parameter
+    SelfParameter
+    /// `...` as the last parameter of a C function.
+    OpenParameter
+    Fields
+    Field
+    Variants
+    Variant
+    VariantTypes
+    BitsFields
+    BitsField
+    Members
+    ViaField
+
+    // Types
+    JoinType
+    PointerType
+    ConstType
+    DynType
+    /// `??T` is one node with the token `??`, and means two options.
+    OptionType
+    SliceType
+    ArrayType
+    /// Parentheses around one type.
+    GroupType
+    TupleType
+    FunctionType
+    SelfType
+    PathType
+    ExpansionType
+
+    // Parts of types
+    PathPart
+    TypeArguments
+    /// `Item = T`
+    MemberArgument
+
+    // Patterns
+    EitherPattern
+    LiteralPattern
+    RangePattern
+    GroupPattern
+    TuplePattern
+    VariantPattern
+    PathPattern
+    NamePattern
+
+    // Parts of patterns
+    PatternValues
+    PatternFields
+    PatternField
+
+    // What a declaration of variables has in place of a name
+    NameBinding
+    GroupBinding
+    TupleBinding
+    PackBinding
+    StructBinding
+    BindingField
+
+    // Statements that are not expressions. A function in a block is a `FunctionItem`
+    LocalStatement
+    DeferStatement
+    AssignStatement
+
+    // Expressions
+    Literal
+    FormattedLiteral
+    NameValue
+    SelfValue
+    SelfTypeValue
+    VariantValue
+    /// Parentheses around one expression.
+    Group
+    Tuple
+    Array
+    Expansion
+    Unary
+    Binary
+    Range
+    Fallback
+    Cast
+    Access
+    TupleAccess
+    /// `f<i32>`
+    TypeArgumentsValue
+    StructValue
+    Call
+    Index
+    Propagate
+    Force
+    IfValue
+    MatchValue
+    WhileLoop
+    ForLoop
+    Block
+    UncheckedBlock
+    ReturnValue
+    BreakValue
+    ContinueValue
+    Closure
+    /// `...` in a sample of the documentation, for code that is left out.
+    Elided
+
+    // Parts of expressions
+    Arguments
+    ValueField
+    LetCondition
+    Arm
+    DefaultArm
+    Guard
+    Label
+    Captures
+    ClosureParameters
+    ClosureParameter
+}
+
+implement Equal for Kind
+implement Hash for Kind
+implement Display for Kind
+
+private fn is_between(kind: Kind, first: Kind, last: Kind) -> bool { u8(kind) >= u8(first) && u8(kind) <= u8(last) }
+
+implement Kind {
+    fn is_token(self) -> bool { u8(self) < u8(Kind.File) }
+    /// Whether the parser does not read the token, so that it means nothing.
+    fn is_trivia(self) -> bool { u8(self) <= u8(Kind.Unknown) }
+    fn is_keyword(self) -> bool { is_between(self, .As, .While) }
+    fn is_symbol(self) -> bool { is_between(self, .Assign, .CloseBrace) }
+
+    fn is_declaration(self) -> bool { is_between(self, .ImportItem, .MemberTypeItem) }
+    fn is_type(self) -> bool { is_between(self, .JoinType, .ExpansionType) }
+    fn is_pattern(self) -> bool { is_between(self, .EitherPattern, .NamePattern) }
+    fn is_expression(self) -> bool { is_between(self, .Literal, .Elided) }
+
+    /// How a keyword or a symbol is written. Other tokens do not have a text that is always the same.
+    fn text(self) -> string {
+        match self {
+            case .As => "as"
+            case .AsExact => "as!"
+            case .Break => "break"
+            case .Case => "case"
+            case .Const => "const"
+            case .Continue => "continue"
+            case .Defer => "defer"
+            case .Dyn => "dyn"
+            case .Else => "else"
+            case .Embed => "embed"
+            case .Enum => "enum"
+            case .Errdefer => "errdefer"
+            case .Export => "export"
+            case .Extern => "extern"
+            case .False => "false"
+            case .Fn => "fn"
+            case .For => "for"
+            case .Global => "global"
+            case .If => "if"
+            case .Implement => "implement"
+            case .Import => "import"
+            case .In => "in"
+            case .Interface => "interface"
+            case .Let => "let"
+            case .Match => "match"
+            case .Module => "module"
+            case .Owned => "owned"
+            case .Params => "params"
+            case .Private => "private"
+            case .Return => "return"
+            case .SelfWord => "self"
+            case .SelfTypeWord => "Self"
+            case .Struct => "struct"
+            case .True => "true"
+            case .Type => "type"
+            case .Unchecked => "unchecked"
+            case .Uninit => "uninit"
+            case .Union => "union"
+            case .Var => "var"
+            case .Via => "via"
+            case .While => "while"
+
+            case .Assign => "="
+            case .AddAssign => "+="
+            case .SubtractAssign => "-="
+            case .MultiplyAssign => "*="
+            case .DivideAssign => "/="
+            case .RemainderAssign => "%="
+            case .AndAssign => "&="
+            case .OrAssign => "|="
+            case .XorAssign => "^="
+            case .ShiftLeftAssign => "<<="
+            case .WrapAddAssign => "+%="
+            case .WrapSubtractAssign => "-%="
+            case .WrapMultiplyAssign => "*%="
+
+            case .Plus => "+"
+            case .Minus => "-"
+            case .Star => "*"
+            case .Slash => "/"
+            case .Percent => "%"
+            case .Ampersand => "&"
+            case .Bar => "|"
+            case .Caret => "^"
+            case .ShiftLeft => "<<"
+            case .Equals => "=="
+            case .NotEquals => "!="
+            case .Less => "<"
+            case .LessEquals => "<="
+            case .Greater => ">"
+            case .GreaterEquals => ">="
+            case .AndAnd => "&&"
+            case .OrOr => "||"
+            case .QuestionQuestion => "??"
+            case .DotDot => ".."
+            case .DotDotEquals => "..="
+            case .WrapPlus => "+%"
+            case .WrapMinus => "-%"
+            case .WrapStar => "*%"
+
+            case .Ellipsis => "..."
+            case .FatArrow => "=>"
+            case .Arrow => "->"
+            case .Tilde => "~"
+            case .Bang => "!"
+            case .Question => "?"
+            case .Dot => "."
+            case .Comma => ","
+            case .Colon => ":"
+            case .Semicolon => ";"
+            case .At => "@"
+            case .OpenParen => "("
+            case .CloseParen => ")"
+            case .OpenBracket => "["
+            case .CloseBracket => "]"
+            case .OpenBrace => "{"
+            case .CloseBrace => "}"
+            default => ""
+        }
+    }
+}
+
+/// Facts about each kind that are looked up for every token.
+struct KindSet { private has: [256]bool }
+
+implement KindSet {
+    fn of(kinds: []const Kind) -> KindSet {
+        var set = KindSet { has: default() }
+        for kind in kinds { set.has[u8(kind)] = true }
+        set
+    }
+    fn between(first: Kind, last: Kind) -> KindSet {
+        var set = KindSet { has: default() }
+        for number in u8(first)..=u8(last) { set.has[number] = true }
+        set
+    }
+    fn with(self, others: []const Kind) -> KindSet {
+        var set = self
+        for kind in others { set.has[u8(kind)] = true }
+        set
+    }
+    fn without(self, others: []const Kind) -> KindSet {
+        var set = self
+        for kind in others { set.has[u8(kind)] = false }
+        set
+    }
+    @inline
+    fn contains(self: *const Self, kind: Kind) -> bool { self.has[u8(kind)] }
+}
+
+private let OPERATORS = KindSet.between(.Assign, .WrapStar)
+
+// docs/grammar.md lists both in the part about line ends.
+
+/// A line that ends with one of these continues on the next line.
+let CANNOT_END = OPERATORS.without([.Greater]).with([
+    .OpenParen, .OpenBracket, .OpenBrace, .Comma, .Dot, .Colon, .Semicolon, .FatArrow, .Arrow, .As, .AsExact, .At
+])
+/// A line that begins with one of these continues the line before.
+let CANNOT_BEGIN = OPERATORS.without([.Plus, .Minus, .Star, .Ampersand]).with([
+    .Dot, .Comma, .Colon, .CloseParen, .CloseBracket, .FatArrow, .Arrow, .Question, .As, .AsExact, .Else, .Via
+])
+/// What an operand can follow. `!` is not here, because it can also come after an operand.
+let BEFORE_OPERAND = CANNOT_END.with([.Greater, .Tilde, .If, .Else, .Match, .In, .Return])
+
+// --- Keywords ---
+
+private let SLOTS: usize = 128
+
+@inline
+private fn slot_of(word: []const u8) -> usize {
+    (word.len() * 5 + usize(word[0]) * 3 + usize(word[word.len() - 1]) * 7) % SLOTS
+}
+
+/// A hash table, where `Name` is a free slot.
+private fn keyword_table() -> [SLOTS]Kind {
+    var table: [SLOTS]Kind = uninit
+    for &slot in table { *slot = .Name }
+    for number in u8(Kind.As)..=u8(Kind.While) {
+        let kind = number as! Kind
+        if kind == Kind.AsExact { continue }
+        var slot = slot_of(kind.text().bytes())
+        while table[slot] != Kind.Name { slot = (slot + 1) % SLOTS }
+        table[slot] = kind
+    }
+    table
+}
+private let KEYWORDS = keyword_table()
+
+/// The keyword that a word is, or `Name`.
+fn keyword_or_name(word: []const u8) -> Kind {
+    var slot = slot_of(word)
+    while true {
+        let kind = KEYWORDS[slot]
+        if kind == Kind.Name || kind.text().bytes() == word { return kind }
+        slot = (slot + 1) % SLOTS
+    }
+    return .Name
+}
+
+module tests {
+    import std.testing.{equal}
+
+    @test
+    fn finds_every_keyword() {
+        var count = 0
+        for number in 0..256 {
+            let kind = number as Kind ?? continue
+            if !kind.is_keyword() || kind == Kind.AsExact { continue }
+            equal(keyword_or_name(kind.text().bytes()), kind)
+            count += 1
+        }
+        equal(count, 40)
+        for word in ["default", "bits", "at", "thread", "selfs", "sel", "x", "_"] { equal(keyword_or_name(word.bytes()), Kind.Name) }
+    }
+
+    @test
+    fn only_keywords_and_symbols_have_a_text() {
+        for number in 0..256 {
+            let kind = number as Kind ?? continue
+            equal(kind.text() != "", kind.is_keyword() || kind.is_symbol())
+        }
+    }
+
+    @test
+    fn groups_of_kinds() {
+        assert(Kind.Unknown.is_trivia() && !Kind.Name.is_trivia(), "the first kinds are between the others")
+        assert(Kind.CloseBrace.is_token() && !Kind.File.is_token(), "tokens come before nodes")
+        assert(CANNOT_END.contains(.Arrow) && !CANNOT_END.contains(.Greater), "`>` can end a type")
+        assert(!CANNOT_BEGIN.contains(.Minus) && CANNOT_BEGIN.contains(.Via), "a line can begin with a sign")
+    }
+}

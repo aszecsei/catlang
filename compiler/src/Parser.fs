@@ -1498,7 +1498,8 @@ let parseFile (first: Pos) (src: string) : Item list * Diagnostic list = runFrom
 
 /// Checks a code block of the documentation: a mix of declarations and statements, or the arms of a `match`.
 let checkSnippet (src: string) : Diagnostic list =
-    let src = src.Replace("<unnamed>", "Unnamed")
+    // Both have the same length, so that positions stay correct.
+    let src = src.Replace("<unnamed>", "Unnamed  ")
     let part: Parser<unit> = choice [ item |> map ignore; statement |> map ignore ]
     let errors = run true (items part) src |> snd
     if errors.IsEmpty || (run true (items arm) src |> snd).IsEmpty then [] else errors

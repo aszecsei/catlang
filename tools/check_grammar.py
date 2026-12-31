@@ -4,11 +4,19 @@ Runs the rules in docs/grammar.md directly, and parses every .cat file in
 examples/ and every code block in docs/ that has no language tag. In a code
 block, `...` stands for any omitted code. Only syntax is checked.
 
+`tools/dev.py test` chooses a compiler. Its parser then has to make the same
+decision about each case that is easy to get wrong.
+
 Usage: python tools/check_grammar.py
 """
+import os
 import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+import compilers
 
 sys.setrecursionlimit(20000)
 ROOT = Path(__file__).resolve().parent.parent
@@ -295,6 +303,8 @@ ACCEPT = [
     "let Enemy { position } = enemy",
     "let a: List<List<i32>> = x >> 2",
     "x >>= 2",
+    "let a = value<u8> & c",
+    "let a = (b < c, d > e)",
     "let a = pair.0.1",
     "f(a < b, c > (d))",
     "let b = i as usize < n && c > d",
@@ -319,6 +329,8 @@ REJECT = [
     "match x { case .A => y = 1 }",
     "let x = 1 let y = 2",
     "let a = b < c < d",
+    "let a = b > > 2",
+    "x > >= 2",
     "var a: i32",
     "if (a) go()",
     "let fn = 1",
@@ -337,10 +349,26 @@ ACCEPT_FILES = [
     "fn at(bits: i32) -> i32 { let at = bits\n at }",
     "private global thread var (a, b): (i32, i32) = (1, 2)\nglobal var thread = 1",
     "fn thread(thread: i32) -> i32 { let thread = thread\n thread.thread(thread) }",
+    # The checker refuses this one, with a better message.
+    "bits B: u8 {}",
 ]
-REJECT_FILES = ["var a = 1", "fn f()\n{ }", "bits B: u8 {}", "bits B { a: u8 at 0 }", "bits B: u8 { a: u8\n at 0 }",
+REJECT_FILES = ["var a = 1", "fn f()\n{ }", "bits B { a: u8 at 0 }", "bits B: u8 { a: u8\n at 0 }",
                 "global thread let a = 1", "global thread a = 1", "thread var a = 1", "thread global var a = 1",
                 "fn f() { global thread var a = 1 }"]
+
+
+def accepted_by_compiler(sources):
+    """For each text, whether the compiler that is tested finds no mistake in its syntax."""
+    with tempfile.TemporaryDirectory() as folder:
+        files = [Path(folder) / f"{i}.cat" for i in range(len(sources))]
+        for file, source in zip(files, sources):
+            file.write_text(source, encoding="utf-8", newline="\n")
+        done = subprocess.run([*compilers.command(), "parse", *map(str, files)], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=60)
+    errors = done.stderr.decode("utf-8", "replace")
+    if done.returncode not in (0, 1):
+        sys.exit(f"catc parse ended with {done.returncode}: {errors}")
+    return [f"{file}:" not in errors for file in files]
 
 
 def main():
@@ -373,19 +401,17 @@ def main():
             line = text.count("\n", 0, m.start()) + 1
             check(snippet_parses(m[2]), f"{path.relative_to(ROOT).as_posix()}:{line}: code block does not parse")
 
-    for body in ACCEPT:
-        check(parses("fn t() {\n" + body + "\n}"), f"should parse: {body!r}")
-    for body in REJECT:
-        check(not parses("fn t() {\n" + body + "\n}"), f"should not parse: {body!r}")
-    for src in ACCEPT_FILES:
-        check(parses(src), f"should parse: {src!r}")
-    for src in REJECT_FILES:
-        check(not parses(src), f"should not parse: {src!r}")
+    cases = [("fn t() {\n" + body + "\n}", True) for body in ACCEPT] + [("fn t() {\n" + body + "\n}", False) for body in REJECT]
+    cases += [(src, True) for src in ACCEPT_FILES] + [(src, False) for src in REJECT_FILES]
+    for src, is_valid in cases:
+        check(parses(src) == is_valid, f"should {'' if is_valid else 'not '}parse: {src!r}")
+    if os.environ.get(compilers.VARIABLE):
+        for (src, is_valid), is_accepted in zip(cases, accepted_by_compiler([src for src, _ in cases])):
+            check(is_accepted == is_valid, f"the compiler should {'accept' if is_valid else 'refuse'}: {src!r}")
 
     for failure in failures:
         print("FAIL", failure)
-    cases = len(ACCEPT) + len(REJECT) + len(ACCEPT_FILES) + len(REJECT_FILES)
-    print(f"{len(samples)} sample files, {snippets} code blocks, {cases} cases, {len(failures)} failures")
+    print(f"{len(samples)} sample files, {snippets} code blocks, {len(cases)} cases, {len(failures)} failures")
     return 1 if failures else 0
 
 

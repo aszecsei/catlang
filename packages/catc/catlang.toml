@@ -1,0 +1,2 @@
+name = "catc"
+dependencies = [{ path = "../fast_text" }, { path = "../syntax" }]

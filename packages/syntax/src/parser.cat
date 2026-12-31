@@ -1,0 +1,1319 @@
+// Builds the syntax tree by recursive descent. The rules have the names and the order of docs/grammar.md.
+//
+// A function for a rule gives `true` if it has read the rule. Otherwise it gives `false`, and the parser is where it was before.
+// The parser remembers the furthest word that a rule stopped at and what could have been there, because that is almost always
+// where the mistake is. For this reason, a function also has to mention what it did not find, even if the word can be left out.
+
+import builder.{Builder}
+import fast_text.{text_from}
+import kinds.{Kind}
+import lexer.{Lexed, NO_TOKEN, Word}
+import mistakes.{Mistakes}
+import std.{HashSet}
+import tree.{Element}
+
+/// Expressions, types, patterns, blocks, and modules inside each other. The rules are recursive, so the limit protects the stack.
+/// The tree can have more levels, because `a + b + c + ...` is not nested in the text.
+let MAX_DEPTH: usize = 1000
+
+/// A message lists at most four things that could have been at a place. More would not help.
+private let MOST_EXPECTED: usize = 4
+
+/// The furthest word that a rule stopped at, and what could have been there.
+private struct Furthest {
+    word: usize
+    /// The number of different things. If it is larger than the list, the list does not matter.
+    count: usize
+    expected: [MOST_EXPECTED]string
+}
+
+/// From this many type arguments inside each other on, `Parser` remembers where there are none.
+private let DEEP_ATTEMPTS: usize = 4
+
+struct Parser {
+    private bytes: []const u8
+    private lexed: Lexed
+    private words: []const Word
+    private builder: Builder
+    private mistakes: *Mistakes
+    /// The next word to read.
+    private at: usize
+    private furthest: Furthest
+    /// In the head of an `if`, `match`, or loop, a `{` starts the block, and there are no closures.
+    private is_head: bool
+    /// Whether `...` stands for omitted code, as in the documentation.
+    private can_elide: bool
+    private depth: usize
+    /// Whether `MAX_DEPTH` was reached and reported.
+    private is_too_deep: bool
+    /// How many times the parser is at present trying to read type arguments in an expression.
+    private attempts: usize
+    /// The words `<` of an expression that do not begin type arguments. Without this, the time for `a<[b<[c<[...` would double
+    /// with each level.
+    private no_type_arguments: HashSet<usize>
+    private memory: dyn Allocator
+}
+
+/// A place to go back to.
+private struct Mark { at: usize, step: usize }
+
+implement Parser {
+    /// The memory of the parser and of the messages comes from `a`, which nothing frees one by one.
+    fn init(text: string, lexed: Lexed, can_elide: bool, mistakes: *Mistakes, a: dyn Allocator) -> Parser {
+        Parser {
+            bytes: text.bytes(), lexed, words: lexed.words, builder: Builder.init(a), mistakes, at: 0
+            furthest: Furthest { word: 0, count: 0, expected: default() }
+            is_head: false, can_elide, depth: 0, is_too_deep: false, attempts: 0, no_type_arguments: HashSet.init(a), memory: a
+        }
+    }
+
+    /// Reads the declarations of a file.
+    fn read_file(self: *Self) { self.read_all(Parser.item) }
+    /// Reads a mix of declarations and statements.
+    fn read_snippet(self: *Self) { self.read_all(p => p.item() || p.statement()) }
+    /// Reads the arms of a `match`.
+    fn read_arms(self: *Self) { self.read_all(Parser.arm) }
+
+    /// The elements of the tree, in memory from `a`.
+    fn elements(self: *const Self, a: dyn Allocator) -> []const Element { self.builder.finish(.File, self.lexed.tokens, a) }
+
+    private fn read_all<F: fn(*Parser) -> bool>(self: *Self, item: F) {
+        self.items(item)
+        if self.kind() == Kind.End { return }
+        self.miss("end of file")
+        self.furthest.word = self.at
+        self.report_furthest()
+        let first = self.builder.len()
+        self.add_words(self.words.len())
+        self.builder.add_node(.Mistake, first)
+    }
+
+    // --- Words ---
+
+    @inline
+    private fn kind(self: *const Self) -> Kind { self.words[self.at].kind }
+    /// The kind of a word after the current one, which must not be an `End` or a `FormatStart`.
+    @inline
+    private fn kind_after(self: *const Self, count: usize = 1) -> Kind {
+        let i = self.at + count
+        if i < self.words.len() { self.words[i].kind } else { .End }
+    }
+
+    /// The text of a word, as a message shows it.
+    private fn word_text(self: *const Self, i: usize) -> string {
+        let word = self.words[i]
+        match word.kind {
+            case .NewLine => return "end of line"
+            case .End => return if i + 1 == self.words.len() { "end of file" } else { "end of the expression" }
+            default => {}
+        }
+        // A formatted literal ends where its last word does.
+        let last = if word.kind == Kind.FormatStart { self.words[word.next - 1] } else { word }
+        let end = if last.token == NO_TOKEN { last.start } else { last.start + self.lexed.tokens[last.token].length }
+        text_from(self.bytes.ptr().offset(word.start), end - word.start)
+    }
+    /// Whether a word is this name, which has a meaning only in some places.
+    private fn is_word(self: *const Self, i: usize, name: string) -> bool {
+        i < self.words.len() && self.words[i].kind == Kind.Name && self.word_text(i) == name
+    }
+
+    /// Remembers what could have been at the current word.
+    private fn miss(self: *Self, what: string) {
+        let furthest = &self.furthest
+        if self.at < furthest.word { return }
+        if self.at > furthest.word {
+            furthest.word = self.at
+            furthest.count = 0
+        }
+        if furthest.count > MOST_EXPECTED { return }
+        for i in 0..furthest.count { if furthest.expected[i] == what { return } }
+        if furthest.count < MOST_EXPECTED { furthest.expected[furthest.count] = what }
+        furthest.count += 1
+    }
+    /// The same for more things than a message lists, such as everything that an expression can begin with.
+    private fn miss_many(self: *Self) {
+        if self.at < self.furthest.word { return }
+        self.furthest.word = self.at
+        self.furthest.count = MOST_EXPECTED + 1
+    }
+
+    @inline
+    private fn mark(self: *const Self) -> Mark { Mark { at: self.at, step: self.builder.len() } }
+    /// Goes back, and gives `false`.
+    private fn fail(self: *Self, mark: Mark) -> bool {
+        self.at = mark.at
+        self.builder.go_back(mark.step)
+        false
+    }
+    /// Makes a node from everything since a mark, and gives `true`.
+    @inline
+    private fn finish(self: *Self, kind: Kind, first: Mark) -> bool {
+        self.builder.add_node(kind, first.step)
+        true
+    }
+
+    /// Reads the current word, whatever it is.
+    @inline
+    private fn advance(self: *Self) {
+        let word = self.words[self.at]
+        if word.token != NO_TOKEN { self.builder.add_token(word.kind, word.token) }
+        self.at += 1
+    }
+    /// Reads a word if it has this kind, and mentions nothing otherwise.
+    @inline
+    private fn skip(self: *Self, kind: Kind) -> bool {
+        if self.kind() != kind { return false }
+        self.advance()
+        true
+    }
+    private fn take_or_miss(self: *Self, kind: Kind, what: string) -> bool {
+        if self.skip(kind) { return true }
+        self.miss(what)
+        false
+    }
+    /// Reads a keyword or a symbol.
+    private fn take(self: *Self, kind: Kind) -> bool {
+        if self.skip(kind) { return true }
+        self.miss(kind.text())
+        false
+    }
+    private fn name(self: *Self) -> bool { self.take_or_miss(.Name, "a name") }
+    private fn new_line(self: *Self) -> bool { self.take_or_miss(.NewLine, "end of line") }
+    /// Reads a name that has a meaning only in this place.
+    private fn take_word(self: *Self, name: string) -> bool {
+        if self.is_word(self.at, name) {
+            self.advance()
+            return true
+        }
+        self.miss(name)
+        false
+    }
+
+    /// Runs a rule one level deeper, unless this would be too deep.
+    private fn nested<F: fn(*Parser) -> bool>(self: *Self, rule: F) -> bool {
+        if self.depth == MAX_DEPTH {
+            let position = self.words[self.at].start
+            // Another way to read the same text can reach the limit at another place, up to once for each level.
+            if self.is_too_deep { self.mistakes.ignore(position) } else { self.mistakes.add_first(position, "this is nested too deeply") }
+            self.is_too_deep = true
+            // The parser stopped here, but nothing else is reported at this place.
+            self.miss_many()
+            return false
+        }
+        self.depth += 1
+        let is_read = rule(self)
+        self.depth -= 1
+        is_read
+    }
+
+    /// Runs a rule in the head of an `if`, `match`, or loop.
+    private fn inside_head<F: fn(*Parser) -> bool>(self: *Self, rule: F) -> bool {
+        let old = self.is_head
+        self.is_head = true
+        let is_read = rule(self)
+        self.is_head = old
+        is_read
+    }
+    private fn outside_head<F: fn(*Parser) -> bool>(self: *Self, rule: F) -> bool {
+        let old = self.is_head
+        self.is_head = false
+        let is_read = rule(self)
+        self.is_head = old
+        is_read
+    }
+
+    /// Reads one or more items, with an optional separator after the last one.
+    private fn separated<S: fn(*Parser) -> bool, F: fn(*Parser) -> bool>(self: *Self, separator: S, item: F) -> bool {
+        if !item(self) { return false }
+        while true {
+            let mark = self.mark()
+            if !separator(self) || !item(self) {
+                _ = self.fail(mark)
+                break
+            }
+        }
+        _ = separator(self)
+        true
+    }
+
+    /// `(a, b)`, or another pair of brackets, as one node.
+    private fn list<F: fn(*Parser) -> bool>(self: *Self, node: Kind, open: Kind, close: Kind, can_be_empty: bool, item: F) -> bool {
+        let first = self.mark()
+        if !self.take(open) { return false }
+        if !self.separated(p => p.take(.Comma), item) && !can_be_empty || !self.take(close) { return self.fail(first) }
+        self.finish(node, first)
+    }
+
+    private fn new_lines(self: *Self) { while self.new_line() {} }
+    private fn comma_or_new_line(self: *Self) -> bool {
+        if !self.take(.Comma) && !self.new_line() { return false }
+        self.new_lines()
+        true
+    }
+    /// `{ a, b }`, where a line end can stand for a comma.
+    private fn braced<F: fn(*Parser) -> bool>(self: *Self, item: F) -> bool {
+        let first = self.mark()
+        if !self.take(.OpenBrace) { return false }
+        self.new_lines()
+        _ = self.separated(Parser.comma_or_new_line, item)
+        self.take(.CloseBrace) || self.fail(first)
+    }
+    private fn braced_node<F: fn(*Parser) -> bool>(self: *Self, node: Kind, item: F) -> bool {
+        let first = self.mark()
+        self.braced(item) && self.finish(node, first)
+    }
+
+    /// `...` in a sample of the documentation.
+    private fn elided(self: *Self) -> bool {
+        let first = self.mark()
+        self.can_elide && self.take(.Ellipsis) && self.finish(.Elided, first)
+    }
+
+    // --- Items and mistakes ---
+
+    private fn is_separator(self: *const Self) -> bool { self.kind() == Kind.NewLine || self.kind() == Kind.Semicolon }
+    private fn is_end(self: *const Self) -> bool { self.kind() == Kind.End || self.kind() == Kind.CloseBrace }
+
+    /// Adds the words before `end` without a rule.
+    private fn add_words(self: *Self, end: usize) { while self.at < end { self.advance() } }
+
+    private fn report_furthest(self: *Self) {
+        let furthest = self.furthest
+        let position = self.words[furthest.word].start
+        let found = self.word_text(furthest.word)
+        let expected = furthest.expected[..if furthest.count > MOST_EXPECTED { 0 } else { furthest.count }]
+        let message = UnexpectedWord { found, expected }.to_string(self.memory)
+        self.mistakes.add_first(position, message)
+    }
+
+    /// Reads items separated by line ends or `;`, up to a closing `}` or the end of the file. After a mistake, it reports it and
+    /// continues with the next item, so that one run can report several mistakes.
+    private fn items<F: fn(*Parser) -> bool>(self: *Self, item: F) {
+        while true {
+            if self.is_separator() {
+                self.advance()
+                continue
+            }
+            if self.is_end() { return }
+            let start = self.mark()
+            self.furthest.word = self.at
+            self.furthest.count = 0
+            if item(self) {
+                if self.is_separator() || self.is_end() { continue }
+                self.miss("end of line")
+            }
+            self.report_furthest()
+            _ = self.fail(start)
+            self.skip_item()
+            _ = self.finish(.Mistake, start)
+        }
+    }
+    /// Skips the rest of an item, at least up to the furthest word that was read.
+    private fn skip_item(self: *Self) {
+        while self.kind() != Kind.End && self.kind() != Kind.CloseBrace {
+            if self.is_separator() && self.at >= self.furthest.word { return }
+            // An opening bracket leads to the word after the closing one.
+            let next = self.words[self.at].next
+            self.add_words(next)
+        }
+    }
+
+    // --- Types ---
+
+    private fn type_expr(self: *Self) -> bool { self.joined(.JoinType, Parser.type_unary) }
+    /// Parts with `|` between them. One alone does not become a node.
+    private fn joined<F: fn(*Parser) -> bool>(self: *Self, node: Kind, part: F) -> bool {
+        let first = self.mark()
+        if !part(self) { return false }
+        var is_joined = false
+        while true {
+            let mark = self.mark()
+            if !self.take(.Bar) || !part(self) {
+                _ = self.fail(mark)
+                break
+            }
+            is_joined = true
+        }
+        if is_joined { self.finish(node, first) } else { true }
+    }
+
+    private fn type_unary(self: *Self) -> bool { self.nested(Parser.type_unary_here) }
+    private fn type_unary_here(self: *Self) -> bool {
+        let first = self.mark()
+        let node: Kind = match self.kind() {
+            case .Star => .PointerType
+            case .Const => .ConstType
+            case .Dyn => .DynType
+            case .Question | .QuestionQuestion => .OptionType
+            case .OpenBracket => {
+                self.advance()
+                let has_length = self.outside_head(Parser.expr)
+                if !self.take(.CloseBracket) || !self.type_unary() { return self.fail(first) }
+                return self.finish(if has_length { .ArrayType } else { .SliceType }, first)
+            }
+            default => return self.type_primary()
+        }
+        self.advance()
+        if self.type_unary() { self.finish(node, first) } else { self.fail(first) }
+    }
+
+    private fn type_primary(self: *Self) -> bool {
+        let first = self.mark()
+        match self.kind() {
+            case .Extern | .Fn => {
+                if self.skip(.Extern) && !self.take_or_miss(.String, "a string") || !self.take(.Fn) { return self.fail(first) }
+                if !self.list(.Parameters, .OpenParen, .CloseParen, true, Parser.element_type) { return self.fail(first) }
+                self.result_type()
+                self.finish(.FunctionType, first)
+            }
+            case .OpenParen => self.group(.TupleType, .GroupType, .ExpansionType, true, Parser.element_type)
+            case .SelfTypeWord => {
+                self.advance()
+                self.member_names()
+                self.finish(.SelfType, first)
+            }
+            case .Name => {
+                _ = self.path_part()
+                self.member_names()
+                self.finish(.PathType, first)
+            }
+            default => {
+                self.miss_many()
+                false
+            }
+        }
+    }
+
+    /// Something in parentheses. Around a single part, they only group it, unless it is an expansion.
+    private fn group<F: fn(*Parser) -> bool>(
+        self: *Self, tuple: Kind, single: Kind, expansion: Kind, can_be_empty: bool, part: F
+    ) -> bool {
+        let first = self.mark()
+        var count: usize = 0
+        var is_expansion = false
+        if !self.list(tuple, .OpenParen, .CloseParen, can_be_empty, [&count, &is_expansion] p => {
+            if !part(p) { return false }
+            count += 1
+            is_expansion = p.last_kind() == expansion
+            true
+        }) { return false }
+        if count == 1 && !is_expansion {
+            self.builder.steps[self.builder.len() - 1].kind = single
+        }
+        true
+    }
+    /// The kind of the node that was read last.
+    private fn last_kind(self: *const Self) -> Kind { self.builder.steps[self.builder.len() - 1].kind }
+
+    /// A type, or `...T`.
+    private fn element_type(self: *Self) -> bool {
+        let first = self.mark()
+        if self.take(.Ellipsis) { return if self.type_expr() { self.finish(.ExpansionType, first) } else { self.fail(first) } }
+        self.type_expr()
+    }
+
+    /// A name with its type arguments, as in `Of<i32>`.
+    private fn path_part(self: *Self) -> bool {
+        let first = self.mark()
+        if !self.name() { return false }
+        _ = self.type_args()
+        self.finish(.PathPart, first)
+    }
+    private fn member_names(self: *Self) {
+        while true {
+            let mark = self.mark()
+            if !self.take(.Dot) || !self.path_part() {
+                _ = self.fail(mark)
+                return
+            }
+        }
+    }
+    private fn result_type(self: *Self) {
+        let mark = self.mark()
+        if !self.take(.Arrow) || !self.type_expr() { _ = self.fail(mark) }
+    }
+
+    private fn type_args(self: *Self) -> bool { self.list(.TypeArguments, .Less, .Greater, true, Parser.type_arg) }
+    private fn type_arg(self: *Self) -> bool {
+        let first = self.mark()
+        let is_name = self.kind() == Kind.Name
+        if !self.element_type() { return false }
+        // `Of<i32> = T` starts like a type, which must be a single name with its type arguments. It is then only a `PathPart`
+        // inside of a `PathType`.
+        let count = self.builder.len()
+        if !is_name || self.kind() != Kind.Assign || self.last_kind() != Kind.PathType { return true }
+        let part = self.builder.steps[count - 2]
+        if part.kind != Kind.PathPart || first.step + part.size != count - 1 { return true }
+        self.builder.go_back(count - 1)
+        self.advance()
+        if self.type_expr() { self.finish(.MemberArgument, first) } else { self.fail(first) }
+    }
+
+    private fn requirements(self: *Self) {
+        let first = self.mark()
+        if !self.take(.Colon) { return }
+        if !self.type_unary() {
+            _ = self.fail(first)
+            return
+        }
+        while true {
+            let mark = self.mark()
+            if !self.take(.Plus) || !self.type_unary() {
+                _ = self.fail(mark)
+                break
+            }
+        }
+        _ = self.finish(.Requirements, first)
+    }
+
+    /// `: T`, which can be left out.
+    private fn type_annotation(self: *Self) {
+        let mark = self.mark()
+        if !self.take(.Colon) || !self.type_expr() { _ = self.fail(mark) }
+    }
+
+    private fn path(self: *Self) -> bool {
+        let first = self.mark()
+        if !self.name() { return false }
+        while self.kind() == Kind.Dot && self.kind_after() == Kind.Name {
+            self.advance()
+            self.advance()
+        }
+        self.finish(.Path, first)
+    }
+
+    // --- Patterns ---
+
+    private fn literal(self: *Self, node: Kind) -> bool {
+        let first = self.mark()
+        _ = self.take(.Minus)
+        match self.kind() {
+            case .Int | .Float | .String | .Char | .True | .False => {
+                self.advance()
+                self.finish(node, first)
+            }
+            default => {
+                self.miss("a literal")
+                self.fail(first)
+            }
+        }
+    }
+
+    private fn pattern(self: *Self) -> bool { self.nested(p => p.joined(.EitherPattern, Parser.single_pattern)) }
+
+    private fn payload(self: *Self) -> bool {
+        self.list(.PatternValues, .OpenParen, .CloseParen, false, Parser.pattern) || self.braced_node(.PatternFields, p => {
+            let first = p.mark()
+            if !p.name() { return false }
+            let mark = p.mark()
+            if !p.take(.Colon) || !p.pattern() { _ = p.fail(mark) }
+            p.finish(.PatternField, first)
+        })
+    }
+
+    private fn single_pattern(self: *Self) -> bool {
+        self.range_pattern() || self.literal(.LiteralPattern)
+            || self.group(.TuplePattern, .GroupPattern, .File, false, Parser.pattern)
+            || self.variant_pattern() || self.path_pattern() || self.name_pattern() || {
+                let first = self.mark()
+                self.path() && self.finish(.PathPattern, first)
+            }
+    }
+    private fn range_pattern(self: *Self) -> bool {
+        let first = self.mark()
+        // An end is a literal or a constant.
+        let end = (p: *Parser) => {
+            let first = p.mark()
+            p.literal(.LiteralPattern) || p.path() && p.finish(.PathPattern, first)
+        }
+        if !end(self) { return false }
+        if !self.range_operator() || !end(self) { return self.fail(first) }
+        self.finish(.RangePattern, first)
+    }
+    private fn variant_pattern(self: *Self) -> bool {
+        let first = self.mark()
+        if !self.take(.Dot) { return false }
+        if !self.name() { return self.fail(first) }
+        _ = self.payload()
+        self.finish(.VariantPattern, first)
+    }
+    private fn path_pattern(self: *Self) -> bool {
+        let first = self.mark()
+        if !self.path() { return false }
+        if self.payload() { self.finish(.PathPattern, first) } else { self.fail(first) }
+    }
+    private fn name_pattern(self: *Self) -> bool {
+        if self.kind() != Kind.Ampersand && self.kind_after() == Kind.Dot { return false }
+        let first = self.mark()
+        _ = self.take(.Ampersand)
+        if !self.name() { return self.fail(first) }
+        let mark = self.mark()
+        if !self.take(.Colon) || !self.type_unary() { _ = self.fail(mark) }
+        self.finish(.NamePattern, first)
+    }
+
+    private fn binding(self: *Self) -> bool { self.nested(Parser.binding_here) }
+    private fn binding_here(self: *Self) -> bool {
+        let first = self.mark()
+        if self.group(.TupleBinding, .GroupBinding, .PackBinding, false, Parser.binding_part) { return true }
+        if self.path() && self.braced(p => {
+            let first = p.mark()
+            if !p.name() { return false }
+            let mark = p.mark()
+            if !p.take(.Colon) || !p.binding() { _ = p.fail(mark) }
+            p.finish(.BindingField, first)
+        }) { return self.finish(.StructBinding, first) }
+        _ = self.fail(first)
+        self.name() && self.finish(.NameBinding, first)
+    }
+    /// A part of a tuple in a declaration. The checker says where `...xs` is possible.
+    private fn binding_part(self: *Self) -> bool {
+        let first = self.mark()
+        if self.take(.Ellipsis) { return if self.name() { self.finish(.PackBinding, first) } else { self.fail(first) } }
+        self.binding()
+    }
+
+    // --- Expressions ---
+
+    /// Looks ahead for the `=>` of a closure, so that a parenthesis is read only once.
+    private fn starts_closure(self: *const Self) -> bool {
+        if self.is_head { return false }
+        let starts_parameters = (i: usize) => match self.words[i].kind {
+            case .OpenParen => self.words[self.words[i].next].kind == Kind.FatArrow
+            case .Name => self.words[i + 1].kind == Kind.FatArrow
+            default => false
+        }
+        starts_parameters(self.at)
+            || self.kind() == Kind.OpenBracket && self.kind_after() == Kind.Ampersand && starts_parameters(self.words[self.at].next)
+    }
+
+    private fn expr(self: *Self) -> bool {
+        self.nested(p => if p.starts_closure() { p.closure() } else { p.fallback() })
+    }
+
+    private fn closure(self: *Self) -> bool {
+        let first = self.mark()
+        if self.kind() == Kind.OpenBracket {
+            if !self.list(.Captures, .OpenBracket, .CloseBracket, false, p => {
+                let mark = p.mark()
+                p.take(.Ampersand) && p.name() || p.fail(mark)
+            }) { return self.fail(first) }
+        }
+        if self.kind() == Kind.Name {
+            let parameter = self.mark()
+            self.advance()
+            _ = self.finish(.NameBinding, parameter)
+            _ = self.finish(.ClosureParameter, parameter)
+            _ = self.finish(.ClosureParameters, parameter)
+        } else if !self.list(.ClosureParameters, .OpenParen, .CloseParen, true, p => {
+            let first = p.mark()
+            if !p.binding() { return false }
+            p.type_annotation()
+            p.finish(.ClosureParameter, first)
+        }) {
+            return self.fail(first)
+        }
+        if self.take(.FatArrow) && self.expr() { self.finish(.Closure, first) } else { self.fail(first) }
+    }
+
+    private fn fallback(self: *Self) -> bool {
+        let first = self.mark()
+        if !self.range() { return false }
+        let mark = self.mark()
+        if !self.take(.QuestionQuestion) { return true }
+        if self.nested(Parser.fallback) { return self.finish(.Fallback, first) }
+        _ = self.fail(mark)
+        true
+    }
+
+    private fn range_operator(self: *Self) -> bool { self.take(.DotDotEquals) || self.take(.DotDot) }
+
+    private fn range(self: *Self) -> bool {
+        let first = self.mark()
+        if self.kind() == Kind.DotDotEquals || self.kind() == Kind.DotDot {
+            // `..` alone is the whole sequence. `..=` needs an end that it can include.
+            let needs_end = self.kind() == Kind.DotDotEquals
+            self.advance()
+            if !self.binary(0) && needs_end { return self.fail(first) }
+            return self.finish(.Range, first)
+        }
+        if !self.binary(0) { return false }
+        if !self.range_operator() { return true }
+        _ = self.binary(0)
+        self.finish(.Range, first)
+    }
+
+    /// Reads operators from a level on. Higher levels apply first.
+    private fn binary(self: *Self, lowest: u8) -> bool {
+        let first = self.mark()
+        if !self.cast() { return false }
+        var highest = HIGHEST_LEVEL
+        while true {
+            let (level, count) = self.binary_operator() ?? break
+            if level < lowest || level > highest { break }
+            let mark = self.mark()
+            for _ in 0..count { self.advance() }
+            if !self.binary(level + 1) {
+                // Only a comparison can be left out again, because `x < y` can be followed by something else.
+                if level != COMPARISON_LEVEL { return self.fail(first) }
+                _ = self.fail(mark)
+                break
+            }
+            _ = self.finish(.Binary, first)
+            // Comparisons cannot be chained.
+            highest = if level == COMPARISON_LEVEL { level - 1 } else { level }
+        }
+        // Every binary operator could follow.
+        self.miss_many()
+        true
+    }
+    /// The level of the operator here, and the number of its words.
+    private fn binary_operator(self: *const Self) -> ?(u8, usize) {
+        match self.kind() {
+            case .OrOr => (0, 1)
+            case .AndAnd => (1, 1)
+            // `>>` is two words, so that `List<List<i32>>` needs no space.
+            case .Greater if self.is_shift(.Greater) => (6, 2)
+            case .Equals | .NotEquals | .LessEquals | .GreaterEquals | .Less | .Greater => (COMPARISON_LEVEL, 1)
+            case .Bar => (3, 1)
+            case .Caret => (4, 1)
+            case .Ampersand => (5, 1)
+            case .ShiftLeft => (6, 1)
+            case .WrapPlus | .WrapMinus | .Plus | .Minus => (7, 1)
+            case .WrapStar | .Star | .Slash | .Percent => (HIGHEST_LEVEL, 1)
+            default => .None
+        }
+    }
+    /// Whether a `>` and another word are together `>>` or `>>=`.
+    private fn is_shift(self: *const Self, second: Kind) -> bool {
+        self.kind() == Kind.Greater && self.kind_after() == second
+            && self.words[self.at + 1].start == self.words[self.at].start + 1
+    }
+
+    private fn cast(self: *Self) -> bool {
+        let first = self.mark()
+        if !self.unary() { return false }
+        while true {
+            let mark = self.mark()
+            if !self.take(.AsExact) && !self.take(.As) { break }
+            if !self.type_unary() {
+                _ = self.fail(mark)
+                break
+            }
+            _ = self.finish(.Cast, first)
+        }
+        true
+    }
+
+    private fn unary(self: *Self) -> bool {
+        match self.kind() {
+            case .Minus | .Bang | .Tilde | .Star | .Ampersand | .Const => {
+                let first = self.mark()
+                self.advance()
+                if self.nested(Parser.unary) { self.finish(.Unary, first) } else { self.fail(first) }
+            }
+            default => self.postfix()
+        }
+    }
+
+    private fn arguments(self: *Self) -> bool { self.outside_head(p => p.separated(p => p.take(.Comma), Parser.argument)) }
+    private fn argument(self: *Self) -> bool {
+        let first = self.mark()
+        if self.take(.Ellipsis) {
+            if self.expr() { return self.finish(.Expansion, first) }
+            // In a sample of the documentation, `...` without an expression after it is omitted code.
+            _ = self.fail(first)
+        }
+        self.expr()
+    }
+
+    /// The step of the expression that was read last, without parentheses around it.
+    private fn last_expression(self: *const Self) -> usize {
+        var i = self.builder.len() - 1
+        while self.builder.steps[i].kind == Kind.Group {
+            // Before the `)`, there can be a comma.
+            i -= 2
+            if self.builder.steps[i].kind == Kind.Comma { i -= 1 }
+        }
+        i
+    }
+
+    private fn postfix(self: *Self) -> bool {
+        let first = self.mark()
+        if !self.primary() { return false }
+        while true {
+            let mark = self.mark()
+            match self.kind() {
+                case .Dot => {
+                    self.advance()
+                    if self.name() {
+                        _ = self.finish(.Access, first)
+                        continue
+                    }
+                    if self.kind() == Kind.Int && is_small(self.word_text(self.at)) {
+                        self.advance()
+                        _ = self.finish(.TupleAccess, first)
+                        continue
+                    }
+                    self.miss("a number")
+                }
+                case .Less => {
+                    if self.can_name_type() && self.type_arguments_here() {
+                        _ = self.finish(.TypeArgumentsValue, first)
+                        continue
+                    }
+                }
+                case .OpenBrace => {
+                    if !self.is_head && self.can_name_type() && self.outside_head(p => p.braced(Parser.value_field)) {
+                        _ = self.finish(.StructValue, first)
+                        continue
+                    }
+                }
+                case .OpenParen => {
+                    self.advance()
+                    _ = self.arguments()
+                    if self.take(.CloseParen) {
+                        _ = self.finish(.Arguments, mark)
+                        _ = self.finish(.Call, first)
+                        continue
+                    }
+                }
+                case .OpenBracket => {
+                    self.advance()
+                    if self.outside_head(Parser.expr) && self.take(.CloseBracket) {
+                        _ = self.finish(.Index, first)
+                        continue
+                    }
+                }
+                case .Question => {
+                    self.advance()
+                    _ = self.finish(.Propagate, first)
+                    continue
+                }
+                case .Bang => {
+                    self.advance()
+                    _ = self.finish(.Force, first)
+                    continue
+                }
+                default => {}
+            }
+            _ = self.fail(mark)
+            break
+        }
+        self.miss_many()
+        true
+    }
+    /// Whether the expression that was read last can be the name of a type or of a generic function.
+    private fn can_name_type(self: *const Self) -> bool {
+        match self.builder.steps[self.last_expression()].kind {
+            case .NameValue | .Access | .TypeArgumentsValue | .SelfTypeValue | .VariantValue => true
+            default => false
+        }
+    }
+    /// Reads type arguments in an expression, where the `<` could also be an operator.
+    private fn type_arguments_here(self: *Self) -> bool {
+        let first = self.mark()
+        if self.no_type_arguments.contains(first.at) { return false }
+        self.attempts += 1
+        let is_read = self.type_args() && self.can_follow_type_args()
+        self.attempts -= 1
+        if is_read { return true }
+        if self.attempts >= DEEP_ATTEMPTS { self.no_type_arguments.add(first.at) }
+        self.fail(first)
+    }
+    private fn can_follow_type_args(self: *const Self) -> bool {
+        match self.kind() {
+            case .NewLine | .End | .OpenParen | .CloseParen | .OpenBracket | .CloseBracket | .OpenBrace | .CloseBrace | .Dot
+                | .Comma | .Semicolon | .Colon | .Question | .Equals | .NotEquals | .Bar | .Caret | .AndAnd | .OrOr
+                | .Ampersand => true
+            default => false
+        }
+    }
+    private fn value_field(self: *Self) -> bool {
+        let first = self.mark()
+        if !self.name() { return self.elided() }
+        let mark = self.mark()
+        if !self.take(.Colon) || !self.expr() { _ = self.fail(mark) }
+        self.finish(.ValueField, first)
+    }
+
+    private fn primary(self: *Self) -> bool {
+        let first = self.mark()
+        match self.kind() {
+            case .Int | .Float | .String | .CString | .WString | .Char | .True | .False | .Uninit => {
+                self.advance()
+                self.finish(.Literal, first)
+            }
+            case .FormatStart => self.formatted_literal()
+            case .SelfWord => {
+                self.advance()
+                self.finish(.SelfValue, first)
+            }
+            case .SelfTypeWord => {
+                self.advance()
+                self.finish(.SelfTypeValue, first)
+            }
+            case .Name => {
+                let after_label = if self.kind_after() == Kind.Colon { self.kind_after(2) } else { .End }
+                if after_label == Kind.While || after_label == Kind.For { return self.loop() }
+                self.advance()
+                self.finish(.NameValue, first)
+            }
+            case .If => self.if_expr()
+            case .Match => self.match_expr()
+            case .While | .For => self.loop()
+            case .Return | .Break | .Continue => self.jump()
+            case .Unchecked => {
+                self.advance()
+                if self.block() { self.finish(.UncheckedBlock, first) } else { self.fail(first) }
+            }
+            case .OpenBrace => self.block()
+            case .OpenParen => self.outside_head(p => p.group(.Tuple, .Group, .Expansion, true, Parser.argument))
+            case .OpenBracket => {
+                self.advance()
+                _ = self.arguments()
+                if self.take(.CloseBracket) { self.finish(.Array, first) } else { self.fail(first) }
+            }
+            case .Dot => {
+                self.advance()
+                if self.name() { self.finish(.VariantValue, first) } else { self.fail(first) }
+            }
+            case .Ellipsis if self.can_elide => self.elided()
+            default => {
+                self.miss_many()
+                false
+            }
+        }
+    }
+
+    private fn formatted_literal(self: *Self) -> bool {
+        let first = self.mark()
+        self.advance()
+        while self.kind() != Kind.FormatEnd {
+            // A mistake in a hole does not change what is wrong around the literal.
+            let furthest = self.furthest
+            let hole = self.mark()
+            self.furthest.word = self.at
+            self.furthest.count = 0
+            let is_read = self.outside_head(Parser.expr)
+            if !is_read || self.kind() != Kind.End {
+                if is_read { self.miss("}") }
+                self.report_furthest()
+                _ = self.fail(hole)
+                while self.kind() != Kind.End { self.add_words(self.words[self.at].next) }
+                if self.builder.len() > hole.step { _ = self.finish(.Mistake, hole) }
+            }
+            self.furthest = furthest
+            self.advance()
+        }
+        self.advance()
+        self.finish(.FormattedLiteral, first)
+    }
+
+    private fn condition(self: *Self) -> bool {
+        self.inside_head(p => {
+            let first = p.mark()
+            if p.take(.Let) {
+                return if p.pattern() && p.take(.Assign) && p.expr() { p.finish(.LetCondition, first) } else { p.fail(first) }
+            }
+            p.expr()
+        })
+    }
+
+    private fn if_expr(self: *Self) -> bool {
+        let first = self.mark()
+        self.advance()
+        if !self.condition() || !self.block() { return self.fail(first) }
+        let mark = self.mark()
+        if !self.take(.Else) || !(if self.kind() == Kind.If { self.nested(Parser.if_expr) } else { self.block() }) {
+            _ = self.fail(mark)
+        }
+        self.finish(.IfValue, first)
+    }
+
+    private fn arm(self: *Self) -> bool {
+        let first = self.mark()
+        if self.take(.Case) {
+            if !self.pattern() { return self.fail(first) }
+            let guard = self.mark()
+            if self.take(.If) && self.inside_head(Parser.expr) { _ = self.finish(.Guard, guard) } else { _ = self.fail(guard) }
+            if !self.take(.FatArrow) || !self.outside_head(Parser.expr) { return self.fail(first) }
+            return self.finish(.Arm, first)
+        }
+        if self.take_word("default") {
+            if !self.take(.FatArrow) || !self.outside_head(Parser.expr) { return self.fail(first) }
+            return self.finish(.DefaultArm, first)
+        }
+        self.elided()
+    }
+    private fn match_expr(self: *Self) -> bool {
+        let first = self.mark()
+        self.advance()
+        if self.inside_head(Parser.expr) && self.braced_items(Parser.arm) { self.finish(.MatchValue, first) } else { self.fail(first) }
+    }
+    /// Items in braces, each on a line of its own or after a `;`.
+    private fn braced_items<F: fn(*Parser) -> bool>(self: *Self, item: F) -> bool {
+        let first = self.mark()
+        if !self.take(.OpenBrace) { return false }
+        self.items(item)
+        self.take(.CloseBrace) || self.fail(first)
+    }
+
+    private fn loop(self: *Self) -> bool {
+        let first = self.mark()
+        if self.skip(.Name) {
+            self.advance()
+            _ = self.finish(.Label, first)
+        }
+        if self.skip(.While) {
+            return if self.condition() && self.block() { self.finish(.WhileLoop, first) } else { self.fail(first) }
+        }
+        self.advance()
+        _ = self.take(.Ampersand)
+        if !self.binding() || !self.take(.In) || !self.inside_head(Parser.expr) || !self.block() { return self.fail(first) }
+        self.finish(.ForLoop, first)
+    }
+
+    private fn jump(self: *Self) -> bool {
+        let first = self.mark()
+        let word = self.kind()
+        self.advance()
+        if word != Kind.Return {
+            _ = self.name()
+            return self.finish(if word == Kind.Break { .BreakValue } else { .ContinueValue }, first)
+        }
+        let has_value = match self.kind() {
+            case .NewLine | .End | .Semicolon | .CloseBrace | .CloseParen | .CloseBracket | .Comma => false
+            default => true
+        }
+        if has_value && !self.expr() { return self.fail(first) }
+        self.finish(.ReturnValue, first)
+    }
+
+    // --- Statements ---
+
+    private fn block(self: *Self) -> bool { self.nested(Parser.block_here) }
+    private fn block_here(self: *Self) -> bool {
+        let first = self.mark()
+        self.outside_head(p => p.braced_items(Parser.statement)) && self.finish(.Block, first)
+    }
+
+    private fn assign_operator(self: *Self) -> bool {
+        match self.kind() {
+            case .Assign | .AddAssign | .SubtractAssign | .MultiplyAssign | .DivideAssign | .RemainderAssign | .AndAssign | .OrAssign
+                | .XorAssign | .ShiftLeftAssign | .WrapAddAssign | .WrapSubtractAssign | .WrapMultiplyAssign => self.advance()
+            case .Greater if self.is_shift(.GreaterEquals) => {
+                self.advance()
+                self.advance()
+            }
+            default => return false
+        }
+        true
+    }
+
+    /// Reads an expression once, and then decides whether it is the target of an assignment.
+    private fn assignment_or_expr(self: *Self) -> bool {
+        let first = self.mark()
+        if !self.expr() { return false }
+        let can_be_target = match self.builder.steps[self.last_expression()].kind {
+            case .Binary | .Range | .Fallback | .Cast | .Closure => false
+            default => true
+        }
+        let mark = self.mark()
+        if !can_be_target || !self.assign_operator() { return true }
+        if self.expr() { return self.finish(.AssignStatement, first) }
+        _ = self.fail(mark)
+        true
+    }
+
+    /// `global thread let`, which does not exist.
+    private fn fixed_thread_variable(self: *Self) -> bool {
+        if self.kind() != Kind.Global || !self.is_word(self.at + 1, "thread") || self.kind_after(2) != Kind.Let { return false }
+        let position = self.words[self.at].start
+        self.add_words(self.at + 3)
+        self.mistakes.add_first(position, "`global thread let` is not possible. A fixed variable never changes, so all threads can share it. Write `let`")
+        true
+    }
+
+    private fn statement(self: *Self) -> bool {
+        match self.kind() {
+            case .Let | .Var => self.local()
+            case .Global if self.is_word(self.at + 1, "thread") => self.local()
+            case .Defer | .Errdefer => {
+                let first = self.mark()
+                self.advance()
+                if self.assignment_or_expr() { self.finish(.DeferStatement, first) } else { self.fail(first) }
+            }
+            case .Fn | .At => {
+                let first = self.mark()
+                self.annotations()
+                self.function_declaration(first) || self.fail(first)
+            }
+            default => self.assignment_or_expr()
+        }
+    }
+
+    private fn local(self: *Self) -> bool {
+        let first = self.mark()
+        if !self.skip(.Let) && !self.skip(.Var) && !self.fixed_thread_variable() {
+            // A program could expect that this is possible, as `static` is in C.
+            let position = self.words[self.at].start
+            self.add_words(self.at + 2)
+            if !self.take(.Var) { return self.fail(first) }
+            self.mistakes.add_first(position, "a `global thread var` must be outside of functions. Move it to the module, with `private` if only this file needs it")
+        }
+        if self.variable() { self.finish(.LocalStatement, first) } else { self.fail(first) }
+    }
+    /// The part of a variable after `let` or `var`.
+    private fn variable(self: *Self) -> bool {
+        if !self.binding() { return false }
+        self.type_annotation()
+        self.take(.Assign) && self.expr()
+    }
+
+    // --- Declarations ---
+
+    private fn annotations(self: *Self) { while self.annotation() {} }
+    private fn annotation(self: *Self) -> bool {
+        let first = self.mark()
+        if !self.take(.At) { return false }
+        if !self.name() { return self.fail(first) }
+        _ = self.list(.Arguments, .OpenParen, .CloseParen, false, Parser.annotation_argument)
+        _ = self.finish(.Annotation, first)
+        _ = self.new_line()
+        true
+    }
+    private fn annotation_argument(self: *Self) -> bool {
+        let first = self.mark()
+        if self.take(.If) {
+            return if self.take(.Colon) && self.expr() { self.finish(.AnnotationCondition, first) } else { self.fail(first) }
+        }
+        if self.name() && self.take(.Colon) && self.take_or_miss(.Int, "a number") { return self.finish(.AnnotationOption, first) }
+        _ = self.fail(first)
+        match self.kind() {
+            case .Name | .Int | .String => {
+                self.advance()
+                self.finish(.AnnotationName, first)
+            }
+            default => {
+                self.miss("a name, a number, or a string")
+                false
+            }
+        }
+    }
+
+    private fn type_params(self: *Self) {
+        _ = self.list(.TypeParameters, .Less, .Greater, false, p => {
+            let first = p.mark()
+            _ = p.take(.Ellipsis)
+            if !p.name() { return p.fail(first) }
+            p.requirements()
+            p.finish(.TypeParameter, first)
+        })
+    }
+
+    private fn parameter(self: *Self) -> bool {
+        let first = self.mark()
+        if self.take(.Ellipsis) { return self.finish(.OpenParameter, first) }
+        if self.take(.SelfWord) {
+            self.type_annotation()
+            return self.finish(.SelfParameter, first)
+        }
+        if !self.name() { return false }
+        if !self.take(.Colon) { return self.fail(first) }
+        _ = self.take(.Params)
+        if !self.element_type() { return self.fail(first) }
+        self.default_value()
+        self.finish(.Parameter, first)
+    }
+    /// `= x`, which can be left out.
+    private fn default_value(self: *Self) {
+        let mark = self.mark()
+        if !self.take(.Assign) || !self.expr() { _ = self.fail(mark) }
+    }
+
+    // The functions for declarations get the place where their annotations begin, or `private`. After `false`, the caller goes back.
+
+    private fn function_declaration(self: *Self, first: Mark) -> bool {
+        if !self.take(.Fn) || !self.name() { return false }
+        self.type_params()
+        if !self.list(.Parameters, .OpenParen, .CloseParen, true, Parser.parameter) { return false }
+        self.result_type()
+        _ = self.block()
+        self.finish(.FunctionItem, first)
+    }
+
+    private fn field(self: *Self) -> bool {
+        if self.elided() { return true }
+        let first = self.mark()
+        _ = self.take(.Private)
+        _ = self.take(.Embed)
+        if !self.name() || !self.take(.Colon) || !self.type_expr() { return self.fail(first) }
+        self.default_value()
+        self.finish(.Field, first)
+    }
+    private fn variant(self: *Self) -> bool {
+        let first = self.mark()
+        if !self.name() { return false }
+        _ = self.braced_node(.Fields, Parser.field) || self.list(.VariantTypes, .OpenParen, .CloseParen, false, Parser.type_expr)
+        self.default_value()
+        self.finish(.Variant, first)
+    }
+    private fn bits_field(self: *Self) -> bool {
+        let first = self.mark()
+        _ = self.take(.Private)
+        if !self.name() || !self.take(.Colon) || !self.type_expr() || !self.take_word("at") || !self.expr() { return self.fail(first) }
+        self.finish(.BitsField, first)
+    }
+
+    private fn member(self: *Self) -> bool {
+        let first = self.mark()
+        if self.take(.Type) {
+            if !self.name() { return self.fail(first) }
+            self.type_params()
+            self.requirements()
+            let mark = self.mark()
+            if !self.take(.Assign) || !self.type_expr() { _ = self.fail(mark) }
+            return self.finish(.MemberTypeItem, first)
+        }
+        self.annotations()
+        _ = self.take(.Private)
+        if self.function_declaration(first) { return true }
+        _ = self.fail(first)
+        self.elided()
+    }
+    private fn members(self: *Self) -> bool {
+        let first = self.mark()
+        self.braced_items(Parser.member) && self.finish(.Members, first)
+    }
+
+    private fn implement_declaration(self: *Self, first: Mark) -> bool {
+        self.advance()
+        self.type_params()
+        let mark = self.mark()
+        if self.type_unary() && self.take(.For) && self.type_unary() {
+            if !self.members() {
+                let end = self.mark()
+                if self.take(.Via) && self.name() { _ = self.finish(.ViaField, end) } else { _ = self.fail(end) }
+            }
+            return self.finish(.ImplementItem, first)
+        }
+        _ = self.fail(mark)
+        self.type_unary() && self.members() && self.finish(.ImplementItem, first)
+    }
+
+    private fn extern_declaration(self: *Self, first: Mark) -> bool {
+        self.advance()
+        if self.take(.Union) { return self.name() && self.braced_node(.Fields, Parser.field) && self.finish(.ExternUnionItem, first) }
+        if !self.take_or_miss(.String, "a string") { return false }
+        if self.members() { return self.finish(.ExternItem, first) }
+        let function = self.mark()
+        self.function_declaration(function) && self.finish(.ExternItem, first)
+    }
+
+    private fn global_declaration(self: *Self, first: Mark) -> bool {
+        if !self.fixed_thread_variable() && !self.skip(.Let) {
+            self.advance()
+            _ = self.take_word("thread")
+            if !self.take(.Var) { return false }
+        }
+        self.variable() && self.finish(.GlobalItem, first)
+    }
+
+    private fn import_declaration(self: *Self, first: Mark) -> bool {
+        _ = self.skip(.Export)
+        if !self.take(.Import) || !self.path() { return false }
+        let mark = self.mark()
+        if self.take(.Dot) && self.braced(Parser.name) { _ = self.finish(.ImportNames, mark) } else { _ = self.fail(mark) }
+        self.finish(.ImportItem, first)
+    }
+
+    /// The keyword of a declaration, its name, and its type parameters.
+    private fn named(self: *Self) -> bool {
+        self.advance()
+        if !self.name() { return false }
+        self.type_params()
+        true
+    }
+
+    private fn enum_declaration(self: *Self, first: Mark) -> bool {
+        if !self.named() { return false }
+        self.type_annotation()
+        self.braced_node(.Variants, Parser.variant) && self.finish(.EnumItem, first)
+    }
+
+    private fn item(self: *Self) -> bool {
+        self.nested(p => {
+            let first = p.mark()
+            p.annotations()
+            _ = p.take(.Private)
+            p.declaration(first) || p.fail(first)
+        })
+    }
+    private fn declaration(self: *Self, first: Mark) -> bool {
+        match self.kind() {
+            case .Export | .Import => self.import_declaration(first)
+            case .Module => {
+                self.advance()
+                self.name() && {
+                    let contents = self.mark()
+                    self.braced_items(Parser.item) && self.finish(.Members, contents)
+                } && self.finish(.ModuleItem, first)
+            }
+            case .Fn => self.function_declaration(first)
+            case .Owned | .Struct => {
+                if self.skip(.Owned) && self.kind() != Kind.Struct { return self.take(.Struct) }
+                self.named() && self.braced_node(.Fields, Parser.field) && self.finish(.StructItem, first)
+            }
+            case .Enum => self.enum_declaration(first)
+            case .Name if self.is_word(self.at, "bits") => {
+                self.advance()
+                self.name() && self.take(.Colon) && self.type_expr() && self.braced_node(.BitsFields, Parser.bits_field)
+                    && self.finish(.BitsItem, first)
+            }
+            case .Type => self.named() && self.take(.Assign) && self.type_expr() && self.finish(.TypeItem, first)
+            case .Interface => {
+                if !self.named() { return false }
+                self.requirements()
+                self.members() && self.finish(.InterfaceItem, first)
+            }
+            case .Implement => self.implement_declaration(first)
+            case .Extern => self.extern_declaration(first)
+            case .Global | .Let => self.global_declaration(first)
+            case .Ellipsis if self.can_elide => self.elided()
+            default => {
+                self.miss_many()
+                false
+            }
+        }
+    }
+}
+
+private let COMPARISON_LEVEL: u8 = 2
+private let HIGHEST_LEVEL: u8 = 8
+
+/// Whether an integer is less than 1000, as the number of a part of a tuple has to be.
+private fn is_small(text: string) -> bool {
+    var value: u32 = 0
+    for b in text.bytes() {
+        // After a mistake in the number, the text also has the letters that do not belong to it.
+        if b == 95 { continue }
+        if b < 48 || b > 57 { break }
+        value = value * 10 + u32(b - 48)
+        if value >= 1000 { return false }
+    }
+    true
+}
+
+/// The message about a word that no rule expects.
+private struct UnexpectedWord { found: string, expected: []const string }
+implement Display for UnexpectedWord {
+    fn display(self: *const Self, out: dyn Writer) {
+        out.write("unexpected ")
+        out.write(self.found)
+        for (i, what) in self.expected.iter().enumerate() {
+            out.write(if i == 0 { ", expected " } else if i + 1 == self.expected.len() { " or " } else { ", " })
+            out.write(what)
+        }
+    }
+}

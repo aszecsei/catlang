@@ -1,0 +1,83 @@
+// The messages, and the limits of the parser. tools/test_syntax.py compares far more messages with those of the other compiler.
+
+import samples.{messages, repeat, with_large_stack}
+import std.{Duration, GrowingArena, Instant, StringBuilder}
+import std.testing.{equal}
+import std.text
+import syntax.{MAX_DEPTH, parse_file}
+
+private fn says(text: string, expected: string) {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    equal(messages(text, &arena), expected)
+}
+
+@test
+fn a_message_lists_what_is_possible() {
+    says("fn f(", "5: unexpected end of file, expected ..., self, a name or )\n")
+    says("fn f() { if a { } else b }", "23: unexpected b, expected {\n")
+    says("struct S { a }", "13: unexpected }, expected :\n")
+    says("import", "6: unexpected end of file, expected a name\n")
+    // A long list helps nobody.
+    says("fn f() { let a = }", "17: unexpected }\n")
+}
+
+@test
+fn only_neighbors_make_a_shift() {
+    says("fn f() { a >> b }", "")
+    says("fn f() { a > > b }", "13: unexpected >\n")
+    says("fn f() { a >>= b }", "")
+    says("fn f() { a > >= b }", "13: unexpected >=\n")
+}
+
+@test
+fn every_declaration_reports_its_own_mistake() {
+    says("fn 1() {}\nfn a() {}\nfn 2() {}", "3: unexpected 1, expected a name\n23: unexpected 2, expected a name\n")
+}
+
+@test
+fn a_deep_text_has_a_message() {
+    with_large_stack(() => {
+        for (open, middle, close) in [("(", "1", ")"), ("[", "1", "]"), ("{ ", "1", " }"), ("f(a => ", "1", ")"), ("-", "1", ""),
+                                      ("if a { ", "", " }"), ("match a { case b => ", "1", " }"), ("f<[", "1", "]u8>()")] {
+            var arena = GrowingArena.init()
+            defer arena.free_all()
+            let memory: dyn Allocator = &arena
+            let nested = (count: usize) => {
+                f"fn f() {{ let x = {repeat(open, count, memory)}{middle}{repeat(close, count, memory)} }}".to_string(memory)
+            }
+            equal(messages(nested(300), &arena), "")
+            let deep = parse_file(nested(MAX_DEPTH + 1), &arena)
+            equal(deep.mistakes.len(), 1)
+            equal(deep.mistakes[0].message, "this is nested too deeply")
+            // Far more levels need no more stack.
+            let deeper = parse_file(nested(50 * MAX_DEPTH), &arena)
+            assert(deeper.tree.is_sound(), "the tree has wrong lengths")
+            equal(deeper.mistakes[0].message, "this is nested too deeply")
+        }
+    })
+}
+
+/// A chain is not nested, so it has no limit.
+@test
+fn a_long_chain_is_not_deep() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    equal(messages(f"fn f() {{ {repeat("a + ", 100000, &arena)}a }}".to_string(&arena), &arena), "")
+    equal(messages(f"fn f() {{ a{repeat(".b()", 100000, &arena)} }}".to_string(&arena), &arena), "")
+}
+
+/// Whether a `<` begins type arguments is known only after them. Trying both at each level would double the time with each one.
+@test
+fn many_possible_type_arguments_are_fast() {
+    with_large_stack(() => {
+        let start = Instant.now()
+        for part in ["a<[b<[", "a<(b, ", "a<[1 + b<c, "] {
+            var arena = GrowingArena.init()
+            defer arena.free_all()
+            let text = f"fn f() {{ let x = {repeat(part, 200, &arena)}".to_string(&arena)
+            assert(messages(text, &arena) != "", "the text ends too early")
+        }
+        assert(Instant.now() - start < Duration.from_seconds(20.0), "this takes milliseconds, or longer than anybody can wait")
+    })
+}

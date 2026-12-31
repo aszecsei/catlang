@@ -1,0 +1,185 @@
+// The shape of the trees. tools/test_syntax.py compares the mistakes with those of the other compiler, but only these tests know
+// how the tree has to look.
+
+import base.{Decoder, Encoder}
+import samples.{changed_program, lines_of, program, stored}
+import std.{GrowingArena, List, Random, StringBuilder}
+import std.iterators
+import std.testing.{equal}
+import std.text
+import syntax.{Kind, Node, SyntaxTree, parse_file, parse_snippet, read_source}
+
+/// The names of the nodes with parentheses around their contents, and the text of the tokens that have one of their own.
+private fn write_short(node: Node, out: dyn Writer) -> () {
+    let kind = node.kind()
+    if kind.is_token() { return out.write(node.text()) }
+    kind.display(out)
+    out.write("(")
+    for (i, child) in node.children().enumerate() {
+        if i > 0 { out.write(" ") }
+        write_short(child, out)
+    }
+    out.write(")")
+}
+
+/// Checks the tree of the only expression in a function.
+private fn expression(text: string, expected: string) {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let file = parse_file(f"fn f() {{ {text} }}".to_string(&arena), &arena)
+    equal(file.mistakes.len(), 0)
+    let block = file.tree.root().child(.FunctionItem)!.child(.Block)!
+    var out = StringBuilder.init(&arena)
+    for child in block.children() { if !child.kind().is_token() { write_short(child, &out) } }
+    equal(out.text(), expected)
+}
+
+@test
+fn operators_have_levels() {
+    expression("a + b * c", "Binary(NameValue(a) + Binary(NameValue(b) * NameValue(c)))")
+    expression("a - b - c", "Binary(Binary(NameValue(a) - NameValue(b)) - NameValue(c))")
+    expression("a | b ^ c & d", "Binary(NameValue(a) | Binary(NameValue(b) ^ Binary(NameValue(c) & NameValue(d))))")
+    expression("a || b && c == d", "Binary(NameValue(a) || Binary(NameValue(b) && Binary(NameValue(c) == NameValue(d))))")
+    expression("a >> 1 + b", "Binary(NameValue(a) > > Binary(Literal(1) + NameValue(b)))")
+    expression("-a.b as i32 * c", "Binary(Cast(Unary(- Access(NameValue(a) . b)) as PathType(PathPart(i32))) * NameValue(c))")
+    expression("a ?? b ?? c", "Fallback(NameValue(a) ?? Fallback(NameValue(b) ?? NameValue(c)))")
+}
+
+@test
+fn type_arguments_are_no_comparison() {
+    expression("f<A>(b)", "Call(TypeArgumentsValue(NameValue(f) TypeArguments(< PathType(PathPart(A)) >)) Arguments(( NameValue(b) )))")
+    expression("(a < b, c > d)", "Tuple(( Binary(NameValue(a) < NameValue(b)) , Binary(NameValue(c) > NameValue(d)) ))")
+    // Both are possible here, and the type arguments win.
+    expression("a < b, c > (d)", "Call(TypeArgumentsValue(NameValue(a) TypeArguments(< PathType(PathPart(b)) , PathType(PathPart(c)) >)) Arguments(( NameValue(d) )))")
+}
+
+@test
+fn a_line_can_continue_the_one_before() {
+    expression("a\n    .b\n    == c", "Binary(Access(NameValue(a) . b) == NameValue(c))")
+    expression("a +\n b", "Binary(NameValue(a) + NameValue(b))")
+    expression("a\n-b", "NameValue(a)Unary(- NameValue(b))")
+}
+
+@test
+fn a_program_has_its_stored_tree() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let text = program(&arena)
+    let file = parse_file(text, &arena)
+    equal(file.mistakes.len(), 0)
+    equal(lines_of(&file.tree, &arena), stored("program.syntax.txt", &arena))
+}
+
+@test
+fn a_cursor_finds_places_and_names() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let text = program(&arena)
+    let file = parse_file(text, &arena)
+    equal(file.mistakes.len(), 0)
+    let root = file.tree.root()
+    let item = root.children().find(node => node.kind() == Kind.StructItem)!
+    let name = item.name()!
+    equal(name.text(), "Enemy")
+    equal(text.bytes()[name.start..name.end()], "Enemy".bytes())
+    assert(!item.is_private(), "`Enemy` is not private")
+    let hidden = root.child(.ModuleItem)!.child(.Members)!.child(.FunctionItem)!
+    assert(hidden.is_private(), "`hidden` is private")
+    // A part is a tree too, and does not know where it was.
+    let part = item.tree()
+    assert(part.is_sound(), "the part has wrong lengths")
+    equal(part.root().name()!.text(), "Enemy")
+}
+
+@test
+fn a_mistake_leaves_the_others_complete() {
+    let file = parse_file("fn a() {}\nfn 3() {}\nfn b() { let x = 1; let = 2; let y = 3 }\nfn c() {}")
+    defer file.free()
+    let root = file.tree.root()
+    equal(root.children().filter(node => node.kind() == Kind.FunctionItem).count(), 3)
+    assert(root.has(.Mistake), "`fn 3` is in the tree")
+    let body = root.children().find(node => node.kind() == Kind.FunctionItem && node.name()!.text() == "b")!.child(.Block)!
+    equal(body.children().filter(node => node.kind() == Kind.LocalStatement).count(), 2)
+}
+
+@test
+fn samples_can_leave_out_code() {
+    for text in ["let a = ...\n...", "case .A => 1\ndefault => 2", "fn f() { ... }\nlet x = 1"] {
+        let file = parse_snippet(text)
+        defer file.free()
+        equal(file.mistakes.len(), 0)
+        assert(file.tree.is_sound(), "the tree has wrong lengths")
+    }
+    let file = parse_file("fn f() { let a = ... }")
+    defer file.free()
+    equal(file.mistakes.len(), 1)
+}
+
+/// The most important property of all: nothing is lost, whatever the text is.
+@test
+fn every_text_has_a_sound_tree() {
+    var random = Random.from_seed(1)
+    for _ in 0..3000 {
+        var arena = GrowingArena.init()
+        defer arena.free_all()
+        let text = read_source(changed_program(&random, &arena), &arena)
+        let file = parse_file(text, &arena)
+        assert(file.tree.is_sound(), f"the tree has wrong lengths for\n{text}")
+        equal(file.tree.root().text(), text)
+        assert(file.mistakes.len() > 0 || !file.tree.root().has(.Mistake), "a mistake needs a message")
+        // The leaves have the whole text in its order.
+        var length: usize = 0
+        for element in file.tree.elements { if element.kind.is_token() { length += element.length } }
+        equal(length, text.bytes().len())
+    }
+}
+
+@test
+fn a_tree_survives_the_disk() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let file = parse_file(program(&arena), &arena)
+    var out = Encoder.init()
+    defer out.free()
+    file.tree.encode(&out)
+    var from = Decoder.init(out.bytes())
+    let copy = SyntaxTree.decode(&from, &arena)!
+    assert(from.is_complete() && copy == file.tree, "the copy is different")
+}
+
+/// Whoever reads the disk can meet any bytes. They have to give a sound tree, or none.
+@test
+fn damaged_bytes_give_no_wrong_tree() {
+    let file = parse_file("fn f(a: i32) { a + 1 }")
+    defer file.free()
+    var out = Encoder.init()
+    defer out.free()
+    file.tree.encode(&out)
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var bytes = List<u8>.init(&arena)
+    for byte in out.bytes() { bytes.push(byte) }
+    for i in 0..bytes.len() {
+        for change in [u8(1), 2, 0x80, 0xFF] {
+            bytes[i] = bytes[i] ^ change
+            var from = Decoder.init(bytes.items())
+            if let tree = SyntaxTree.decode(&from, &arena) {
+                assert(tree.is_sound(), "the tree has wrong lengths")
+            }
+            bytes[i] = bytes[i] ^ change
+        }
+        var short = Decoder.init(bytes.items()[..i])
+        assert(SyntaxTree.decode(&short, &arena) == .None, "a part of the bytes is not a tree")
+    }
+}
+
+@test
+fn every_keyword_and_symbol_is_one_token() {
+    for number in u8(Kind.As)..=u8(Kind.CloseBrace) {
+        let kind = number as! Kind
+        let file = parse_file(kind.text())
+        defer file.free()
+        assert(file.tree.elements.iter().any(element => element.kind == kind), f"`{kind.text()}` needs the kind {kind}")
+        equal(file.tree.root().text(), kind.text())
+    }
+}

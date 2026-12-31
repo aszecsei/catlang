@@ -1,0 +1,49 @@
+//! A game
+import std.{List, print,}
+export import game.enemies
+
+/* one /* two */ */
+@only(if: !build.WINDOWS && is_platform("gba"))
+let IS_SMALL = true
+let LIMIT: u8 = 0x1F
+private global thread var (a, b): (i32, i32) = (1, 2)
+
+/// An enemy
+@align(16)
+struct Enemy<T: Hash + Equal, ...Ts> { private embed health: i32 = 3, name: string, hit: fn(i32, *T) -> bool
+    rows: [LIMIT + 1][]const ?*const T }
+owned struct File { handle: usize }
+enum Shape: u8 { Dot = 1, Circle(f32, f32), Box { size: f32 } }
+bits Flags: u16 { a: bool at 0, private b: u8 at 1..=3 }
+type Pair = (i32, dyn const Display)
+extern union Value { i: i32, f: f32 }
+extern "C" { fn printf(format: *const u8, ...) -> i32 }
+extern "C" fn puts(text: *const u8)
+interface Named: Display {
+    type Item: Equal
+    fn name(self: *const Self) -> string
+    fn twice(self: *const Self) { print(self.name()) }
+}
+implement<T: Hash> Named for Enemy<T> via name
+implement Iterator for List<List<i32>> { type Item = i32; fn next(self: *Self) -> ?i32 { .None } }
+module inner { private fn hidden() {} }
+
+fn main<F: fn(i32) -> i32>(self, count: i32 = 2, all: params []const i32) -> Result<i32, Error> {
+    let Enemy { health, name: (x, _) } = enemy; var total: i32 = -1
+    defer free(total)
+    outer: for (i, e) in xs.iter().enumerate() {
+        if i as usize >= 3 || e == .None { continue outer } else if let .Some(n) = next() { total += n } else { break }
+    }
+    for &x in xs { x.y -= 1 }
+    while total << 2 < 100 && !done { total = (total + 1) * 2 % 7 }
+    let t = match total {
+        case 0 | -1..=3 | 'a' => "zero"
+        case .Circle(r, _) if r > 1.5e3 => f"{r:.2} {{and}} {f"{x}"}"
+        case Enemy { health: 3 } => { "three" }
+        default => c"none"
+    }
+    xs.map(x => x * 2).fold(0, (a, b: i32) => a + b)[1..]
+    let all = [1, 2, ...rest].0.1! ?? parse<i32>("12\n")? >> 1
+    unchecked { *p = &q[..n] }
+    return .Ok(Point { x: 1.0, y: const f() })
+}

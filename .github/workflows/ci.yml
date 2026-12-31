@@ -73,6 +73,8 @@ jobs:
           clang --version
       - name: Run the tests
         run: python tools/dev.py test ${{ needs.changes.outputs.is-docs == 'true' && '--docs' || '' }}
+      - name: Run the tests that the compiler in CatLang has to pass
+        run: python tools/dev.py --compiler cat test ${{ needs.changes.outputs.is-docs == 'true' && '--docs' || '' }}
 
   package:
     name: Package

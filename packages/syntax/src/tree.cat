@@ -1,0 +1,190 @@
+// The tree of a text. It contains every byte of the text, so it can be printed back exactly.
+
+import base.{Decoder, Encoder}
+import fast_text.{text_from}
+import kinds.{Kind}
+import std.{List}
+import std.iterators
+import std.text
+
+/// A token, or a node with the elements inside of it. An element is always directly before the first one inside of it, so an
+/// element and everything in it are neighbors in the list.
+struct Element {
+    kind: Kind
+    /// The number of elements: this one, and all that are inside of it at any depth.
+    size: u32
+    /// The number of bytes in the text.
+    length: u32
+}
+implement Equal for Element
+
+/// The text and the elements belong to somebody else.
+///
+/// The number of levels has no limit, because each part of `a + b + c` is a level. Whoever walks through a tree with a recursion
+/// has to count them.
+///
+/// Nothing in here is a position in the file, so a part of a tree is a tree too, and stays the same if the text around it changes.
+struct SyntaxTree {
+    text: string
+    /// The first one contains all others.
+    elements: []const Element
+}
+
+implement Equal for SyntaxTree {
+    fn equal(self: *const Self, other: *const Self) -> bool {
+        self.text == other.text && self.elements == other.elements
+    }
+}
+
+implement SyntaxTree {
+    fn root(self: *const Self) -> Node { Node { elements: self.elements, text: self.text.bytes(), start: 0 } }
+
+    /// Whether the lengths and sizes fit together. The parser only makes such trees.
+    fn is_sound(self: *const Self) -> bool {
+        let elements = self.elements
+        if elements.len() == 0 || usize(elements[0].size) != elements.len() { return false }
+        if usize(elements[0].length) != self.text.bytes().len() { return false }
+        for i in 0..elements.len() {
+            let element = elements[i]
+            if element.kind.is_token() {
+                if element.size != 1 { return false }
+                continue
+            }
+            // Each element is inside of only one other, so this looks at each of them only once.
+            if usize(element.size) > elements.len() - i { return false }
+            let end = i + element.size
+            var length: u64 = 0
+            var inner = i + 1
+            while inner < end {
+                if elements[inner].size == 0 { return false }
+                length += elements[inner].length
+                inner += elements[inner].size
+            }
+            if inner != end || length != element.length { return false }
+        }
+        true
+    }
+
+    /// Writes the tree for the disk.
+    fn encode(self: *const Self, out: *Encoder) {
+        out.write_text(self.text)
+        out.write_length(self.elements.len())
+        for &element in self.elements {
+            out.write_u8(u8(element.kind))
+            out.write_u32(element.size)
+            out.write_u32(element.length)
+        }
+    }
+    /// Reads what `encode` wrote. The elements are in memory from `a`, and the text is a part of the bytes that are read.
+    fn decode(from: *Decoder, a: dyn Allocator) -> ?SyntaxTree {
+        let text = from.read_text()?
+        let count = from.read_length(9)?
+        let elements = a.create_slice_uninit<Element>(count)
+        for &element in elements {
+            let kind = from.read_u8()
+            let size = from.read_u32()
+            let length = from.read_u32()
+            *element = Element { kind: (kind ?? 255) as Kind ?? .Unknown, size: size ?? 0, length: length ?? 0 }
+        }
+        let tree = SyntaxTree { text, elements }
+        if !tree.is_sound() {
+            a.free_slice(elements)
+            return from.fail()
+        }
+        tree
+    }
+
+    /// Writes one line for each element, for tests and for looking for a mistake in the parser. Blank space is left out.
+    fn write_lines(self: *const Self, out: dyn Writer) {
+        // Where the nodes around the element end. `a + b + c + ...` makes a tree of any depth, so this is not a recursion.
+        var ends = List<usize>.init()
+        defer ends.free()
+        var start: usize = 0
+        for (i, element) in self.elements.iter().enumerate() {
+            while ends.len() > 0 && ends[ends.len() - 1] == i { _ = ends.pop() }
+            let depth = ends.len()
+            let text = text_from(self.text.bytes().ptr().offset(start), element.length)
+            if element.kind.is_token() { start += element.length } else { ends.push(i + element.size) }
+            if element.kind == Kind.Space || element.kind == Kind.LineEnd { continue }
+            for _ in 0..depth { out.write("  ") }
+            element.kind.display(out)
+            // The kind of a keyword or of a symbol says everything already.
+            if element.kind.is_token() && element.kind.text() == "" {
+                out.write(" ")
+                write_escaped(text, out)
+            }
+            out.write("\n")
+        }
+    }
+}
+
+/// An element in a tree. It is only a reference, and dangles when the tree is freed.
+struct Node {
+    /// This element, and at least all that are inside of it.
+    private elements: []const Element
+    /// The text of the whole tree.
+    private text: []const u8
+    /// The place in the text.
+    start: usize
+}
+
+implement Node {
+    fn kind(self) -> Kind { self.elements[0].kind }
+    /// The number of bytes in the text.
+    fn length(self) -> usize { self.elements[0].length }
+    fn end(self) -> usize { self.start + self.elements[0].length }
+    fn text(self) -> string { text_from(self.text.ptr().offset(self.start), self.length()) }
+
+    /// Everything directly inside, also comments and blank space.
+    fn all_children(self) -> Children {
+        Children { elements: self.elements[1..self.elements[0].size], text: self.text, start: self.start }
+    }
+    /// The nodes directly inside, and the tokens that mean something.
+    fn children(self) -> MeaningfulChildren { MeaningfulChildren { all: self.all_children() } }
+
+    /// The first child of a kind.
+    fn child(self, kind: Kind) -> ?Node { self.children().find(node => node.kind() == kind) }
+    fn has(self, kind: Kind) -> bool { self.child(kind) != .None }
+
+    /// The name of a declaration, or of another node that contains only one.
+    fn name(self) -> ?Node { self.child(.Name) }
+    fn is_private(self) -> bool { self.has(.Private) }
+
+    /// The same part as a tree of its own.
+    fn tree(self) -> SyntaxTree { SyntaxTree { text: self.text(), elements: self.elements[..self.elements[0].size] } }
+}
+/// Two nodes are equal if they are the same element of the same tree.
+implement Equal for Node {
+    fn equal(self: *const Self, other: *const Self) -> bool { self.elements.ptr().address() == other.elements.ptr().address() }
+}
+
+struct Children { private elements: []const Element, private text: []const u8, private start: usize }
+implement Iterator for Children {
+    type Item = Node
+    fn next(self: *Self) -> ?Node {
+        if self.elements.len() == 0 { return .None }
+        let node = Node { elements: self.elements, text: self.text, start: self.start }
+        self.start = node.end()
+        self.elements = self.elements[self.elements[0].size..]
+        node
+    }
+}
+
+struct MeaningfulChildren { private all: Children }
+implement Iterator for MeaningfulChildren {
+    type Item = Node
+    fn next(self: *Self) -> ?Node {
+        while let node = self.all.next() { if !node.kind().is_trivia() { return node } }
+        return .None
+    }
+}
+
+/// Writes a text with `\n` for the end of a line, so that it needs only one.
+private fn write_escaped(text: string, out: dyn Writer) {
+    var is_first = true
+    for line in text.split('\n') {
+        if !is_first { out.write("\\n") }
+        out.write(line)
+        is_first = false
+    }
+}

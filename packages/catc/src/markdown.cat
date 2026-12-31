@@ -1,0 +1,67 @@
+// The code in a document.
+
+import std.text
+
+/// The place of a code block, and its text.
+struct CodeBlock { start: usize, text: string }
+
+/// The code blocks of a Markdown file that do not name a language. They contain CatLang.
+struct CodeBlocks { private bytes: []const u8, private at: usize }
+
+fn code_blocks(document: string) -> CodeBlocks { CodeBlocks { bytes: document.bytes(), at: 0 } }
+
+implement Iterator for CodeBlocks {
+    type Item = CodeBlock
+    fn next(self: *Self) -> ?CodeBlock {
+        while self.at < self.bytes.len() {
+            let fence = self.at
+            let start = next_line(self.bytes, fence)
+            self.at = start
+            if !is_fence(self.bytes, fence) { continue }
+            let language = self.bytes[fence + 3..start]
+            // Something else after the language does not begin a code block.
+            if !is_word(language) { continue }
+
+            var end = start
+            while end < self.bytes.len() && !is_fence(self.bytes, end) { end = next_line(self.bytes, end) }
+            if end == self.bytes.len() { continue }
+            // Another block can begin only on the next line.
+            self.at = next_line(self.bytes, end)
+            if language.len() == 1 { return CodeBlock { start, text: string.from_utf8(self.bytes[start..end])! } }
+        }
+        return .None
+    }
+}
+
+/// The start of the next line, or the end of the text.
+private fn next_line(bytes: []const u8, start: usize) -> usize {
+    var i = start
+    while i < bytes.len() && bytes[i] != 10 { i += 1 }
+    if i < bytes.len() { i + 1 } else { i }
+}
+private fn is_fence(bytes: []const u8, start: usize) -> bool {
+    bytes.len() - start >= 3 && bytes[start] == 96 && bytes[start + 1] == 96 && bytes[start + 2] == 96
+}
+/// Whether the rest of a line is a word, or nothing. The line has to have an end.
+private fn is_word(line: []const u8) -> bool {
+    if line.len() == 0 || line[line.len() - 1] != 10 { return false }
+    for b in line[..line.len() - 1] {
+        if !(b >= 48 && b <= 57 || (b | 32) >= 97 && (b | 32) <= 122 || b == 95) { return false }
+    }
+    true
+}
+
+module tests {
+    import std.testing.{equal}
+
+    @test
+    fn finds_code_without_a_language() {
+        let document = "text\n```\nfn a() {}\n```\n```text\nno\n```\n``` x y\n```\nlet b = 1\n\n```\n```\nno end\n"
+        var blocks = code_blocks(document)
+        let first = blocks.next()!
+        equal(first.text, "fn a() {}\n")
+        equal(first.start, 9)
+        equal(blocks.next()!.text, "let b = 1\n\n")
+        assert(blocks.next().map(block => block.start) == .None, "the last block has no end")
+    }
+}

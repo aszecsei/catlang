@@ -4,6 +4,7 @@ A program is a code block of CatLang that declares `main`, and that a ```text bl
 contents of that block. Other code blocks are often incomplete, so they must only parse.
 
 Usage: python tools/check_docs.py [part of a path ...]     with a part, it only runs programs
+       python tools/check_docs.py --syntax                 only parses the code blocks
 """
 import os
 import re
@@ -58,10 +59,14 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     documents = sorted((ROOT / "docs").rglob("*.md"))
     files = [ROOT / "README.md", *documents]
-    parts = sys.argv[1:]
+    is_syntax = sys.argv[1:] == ["--syntax"]
+    parts = [] if is_syntax else sys.argv[1:]
     mistakes = [] if parts else parse_errors(documents)
     for place, message in mistakes:
         print(f"FAIL {place}: {message}")
+    if is_syntax:
+        print(f"{len(documents)} documents, {len(mistakes)} code blocks that do not parse")
+        return 1 if mistakes else 0
     found = [p for f in files for p in programs(f) if not parts or any(part in p[0] for part in parts)]
     with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
         results = list(pool.map(problem, found))
