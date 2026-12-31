@@ -1,0 +1,32 @@
+// What is in a file.
+
+import base.{Name}
+import ids.{ModuleId}
+import syntax.{SyntaxTree}
+
+/// The names are exactly as the disk has them, also if it ignores upper and lower case.
+struct FolderEntry { name: Name, is_folder: bool }
+
+struct SyntaxMistake { position: u32, message: string }
+
+struct FileSyntax {
+    tree: SyntaxTree
+    mistakes: []const SyntaxMistake
+    /// The tree of `syntax.Outline`, and the elements of `tree` that its elements stand for.
+    outline: SyntaxTree
+    origins: []const u32
+}
+
+/// A file, and the module that it is as a whole.
+struct SourceFile { path: Name, owner: ModuleId }
+implement Equal for SourceFile
+implement Hash for SourceFile
+
+/// Where a module is. Several modules can be in one file, because they can be inside each other.
+struct ModulePlace {
+    file: SourceFile
+    /// The index in `FileTable.modules`.
+    index: u32
+    /// Other files that claim to be the same module, as they are written below the folder.
+    others: []const Name
+}

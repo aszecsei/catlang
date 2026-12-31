@@ -1,0 +1,1369 @@
+// Finds out what every name in a declaration means, and builds a tree in which the names are replaced by that.
+//
+// If several things are wrong in one statement, only the first mistake is reported. Which one is the first follows the compiler in
+// F#: it looks at the arms of a `match` before the matched value, and at everything else in the order of the text.
+
+import base.{Name}
+import imports
+import model.{
+    DeclarationId, Found, GlobalId, GlobalKind, Local, LocalKind, Meaning, MeaningOf, MemberOf, Mistake, ModuleId, Place
+    Resolution, ResolvedNode, ResolvedTree, ResolutionOf, Shared, SourceOf, Span, Step, Target, Value
+}
+import parsing.{CORE}
+import query.{Context}
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind, Node}
+import tables.{add_bound_names, is_binding, is_built_in_function, is_built_in_type}
+import work.{Work}
+
+/// Names of the standard library, for a hint if a program uses one without an import.
+private let STD_NAMES: []const string = const [
+    "print", "print_part", "print_error", "stdout", "stderr", "args", "read_line", "read_char", "read_input", "read_file",
+    "write_file", "sleep", "min", "max", "clamp", "lerp", "List", "HashMap", "HashSet", "Arena", "Pool", "Handle", "Owned",
+    "StringBuilder", "Random", "OrderedFloat", "Instant", "Duration", "Mutex", "Thread", "Condition", "IoError"
+]
+
+/// A name that the code can use at present.
+private struct Visible { name: Name, number: u32, is_function: bool }
+
+/// What a name stands for in a type, which decides the message if there is nothing.
+private enum Wanted { Type, Interface }
+implement Equal for Wanted
+
+struct Resolver {
+    work: Work
+    id: DeclarationId
+    outer_count: u32
+
+    nodes: List<ResolvedNode>
+    spans: List<Span>
+    locals: List<Local>
+    parameters: List<Local>
+
+    visible: List<Visible>
+    visible_parameters: List<(Name, u32)>
+    /// The variables before this one belong to a function around the current one, which cannot use them.
+    first_usable: usize
+    /// The variables before this one are around a `const` expression, or something else that is computed during compilation.
+    first_constant: usize
+    loops: List<Name>
+
+    /// The step of the names that the checker of the compiler in F# reports.
+    late_step: Step
+    is_in_interface: bool
+    /// Whether the current statement has such a mistake. A statement reports only one.
+    has_late: bool
+}
+
+fn find_resolution(context: *Context<Shared>, id: DeclarationId) -> ?Resolution {
+    let work = Work.init(context)
+    let a = work.a
+    let source = context.ask<SourceOf>(id)?
+    var resolver = Resolver {
+        work, id, outer_count: u32.wrap(source.outer.len()), nodes: List.init(a), spans: List.init(a), locals: List.init(a)
+        parameters: List.init(a), visible: List.init(a), visible_parameters: List.init(a), first_usable: 0, first_constant: 0
+        loops: List.init(a), late_step: .Signatures, has_late: false, is_in_interface: source.is_in_interface
+    }
+    for (i, name) in source.outer.iter().enumerate() { resolver.visible_parameters.push((name, u32.wrap(i))) }
+    let root = source.tree.root()
+    match root.kind() {
+        // Everything else needs the types, so the mistakes in them come first.
+        case .StructItem | .EnumItem | .BitsItem | .ExternUnionItem | .InterfaceItem | .MemberTypeItem => {
+            resolver.late_step = .Declarations
+        }
+        case .GlobalItem => { resolver.late_step = .Bodies }
+        case .FunctionItem if source.is_in_interface => { resolver.late_step = .Interfaces }
+        default => {}
+    }
+    resolver.attempt(root, r => r.item(root))
+    if resolver.work.is_stopped { return .None }
+    let Resolver { work: done, nodes, spans, locals, parameters, outer_count } = resolver
+    Resolution {
+        tree: ResolvedTree { nodes: nodes.items() }, spans: spans.items(), locals: locals.items(), parameters: parameters.items()
+        outer_count, uses: done.uses.items(), mistakes: done.mistakes.items()
+    }
+}
+
+fn find_resolved_tree(context: *Context<Shared>, id: DeclarationId) -> ?ResolvedTree {
+    let tree = context.ask<ResolutionOf>(id)?.tree
+    let nodes = context.allocator.create_slice_uninit<ResolvedNode>(tree.nodes.len())
+    for i in 0..nodes.len() { nodes[i] = tree.nodes[i] }
+    ResolvedTree { nodes }
+}
+
+/// Tokens that mean something wherever they are.
+private fn is_meaningful(token: Kind) -> bool {
+    match token {
+        case .Int | .Float | .String | .CString | .WString | .Char | .FormatText | .HoleFormat | .True | .False | .Uninit | .Let | .Var
+            | .Global | .Owned | .Embed | .Private | .Params | .Errdefer | .AsExact | .QuestionQuestion => true
+        default => false
+    }
+}
+/// Tokens that mean something only inside of some nodes, such as the operators of an expression.
+private fn is_meaningful_in(token: Kind, parent: Kind) -> bool {
+    match parent {
+        case .Unary | .Binary | .AssignStatement | .Range | .RangePattern | .LiteralPattern => token.is_symbol() || token == Kind.Const
+        case .ForLoop | .NamePattern => token == Kind.Ampersand
+        case .FunctionItem | .FunctionType => token == Kind.Arrow
+        case .TypeParameter => token == Kind.Ellipsis
+        // `??` in an expression says no more than its node.
+        case .Fallback => false
+        default => false
+    }
+}
+private fn has_text(token: Kind) -> bool { token.text() == "" }
+
+implement Resolver {
+    // --- The tree ---
+
+    /// Runs `body` for the inside of a new node.
+    private fn node<F: fn(*Resolver) -> ?()>(self: *Self, kind: Kind, value: Value, at: Node, body: F) -> ?() {
+        let index = self.open(kind, value, at)
+        body(self)?
+        self.close(index)
+        return .Some(())
+    }
+    private fn open(self: *Self, kind: Kind, value: Value, at: Node) -> usize {
+        self.nodes.push(ResolvedNode { kind, size: 0, value })
+        self.spans.push(Span { start: u32.wrap(at.start), end: u32.wrap(at.end()) })
+        self.nodes.len() - 1
+    }
+    private fn close(self: *Self, index: usize) { self.nodes[index].size = u32.wrap(self.nodes.len() - index) }
+    private fn leaf(self: *Self, kind: Kind, value: Value, at: Node) { self.close(self.open(kind, value, at)) }
+    private fn target(self: *Self, kind: Kind, target: Target, at: Node) { self.leaf(kind, .Target(target), at) }
+    private fn token(self: *Self, token: Node, parent: Kind) {
+        let kind = token.kind()
+        if kind == Kind.Name || is_meaningful(kind) && parent != Kind.Fallback || is_meaningful_in(kind, parent) {
+            self.leaf(kind, if has_text(kind) { .Text(self.work.name(token.text())) } else { .None }, token)
+        }
+    }
+
+    /// Puts the nodes from `middle` on before those from `first` on.
+    private fn swap(self: *Self, first: usize, middle: usize) {
+        rotate(self.nodes.items()[first..], middle - first)
+        rotate(self.spans.items()[first..], middle - first)
+    }
+
+    // --- Mistakes ---
+
+    private fn place(self: *const Self, at: Node) -> Place { .Declaration(self.id, u32.wrap(at.start)) }
+    private fn fail<T>(self: *Self, at: Node, message: dyn const Display) -> ?T { self.work.fail(self.place(at), message) }
+    /// Reports a name that means nothing. The compiler in F# finds these only when it checks the types, so they do not hide the
+    /// mistakes of `fail`.
+    private fn miss(self: *Self, at: Node, message: dyn const Display) -> ?() {
+        if !self.has_late { self.work.report(self.late_step, self.place(at), message) }
+        self.has_late = true
+        return .Some(())
+    }
+
+    /// Runs something whose mistakes do not hide others. If it fails, a node of the kind `Mistake` stands for it.
+    private fn attempt<F: fn(*Resolver) -> ?()>(self: *Self, at: Node, body: F) {
+        let count = self.nodes.len()
+        let (visible, parameters, loops) = (self.visible.len(), self.visible_parameters.len(), self.loops.len())
+        let (usable, constant) = (self.first_usable, self.first_constant)
+        let has_late = self.has_late
+        self.has_late = false
+        let is_right = self.work.attempt(() => body(self))
+        self.has_late = has_late
+        if is_right { return }
+        shorten(&self.nodes, count)
+        shorten(&self.spans, count)
+        shorten(&self.visible, visible)
+        shorten(&self.visible_parameters, parameters)
+        shorten(&self.loops, loops)
+        self.first_usable = usable
+        self.first_constant = constant
+        self.leaf(.Mistake, .None, at)
+    }
+
+    // --- Names ---
+
+    private fn name(self: *const Self, node: Node) -> Name { self.work.name(node.text()) }
+
+    /// Declares something inside of the declaration.
+    private fn declare(self: *Self, at: Node, kind: LocalKind) -> u32 {
+        let name = self.name(at)
+        let number = u32.wrap(self.locals.len())
+        self.locals.push(Local { name, start: u32.wrap(at.start), kind })
+        self.visible.push(Visible { name, number, is_function: kind == LocalKind.Function })
+        number
+    }
+
+    /// A local variable, or else a local function. The index in `visible`.
+    private fn local(self: *const Self, name: Name) -> ?usize {
+        // Nothing can read a value that has this in place of a name.
+        if self.work.text(name) == "_" { return .None }
+        var function: ?usize = .None
+        var i = self.visible.len()
+        while i > 0 {
+            i -= 1
+            if self.visible[i].name != name { continue }
+            if !self.visible[i].is_function { return i }
+            if function == .None { function = i }
+        }
+        function
+    }
+    private fn parameter(self: *const Self, name: Name) -> ?u32 {
+        var i = self.visible_parameters.len()
+        while i > 0 {
+            i -= 1
+            let (other, number) = self.visible_parameters[i]
+            if other == name { return number }
+        }
+        return .None
+    }
+
+    private fn use_name(self: *Self, at: Node, target: Target) { self.work.use_name(self.place(at), self.name(at), target) }
+
+    private fn meaning(self: *Self, name: Name) -> ?*const Meaning { self.work.ask<MeaningOf>((self.id.owner, name)) }
+
+    /// A name that is neither a local variable nor a type parameter. `.None` in the result means that there is nothing.
+    private fn find_global(self: *Self, at: Node) -> ?(?Found) {
+        let name = self.name(at)
+        let meaning = self.meaning(name)?
+        if let found = meaning.found {
+            self.use_name(at, found.target)
+            return .Some(.Some(found))
+        }
+        if meaning.is_left_out {
+            return self.fail(at, f"there is no `{at.text()}` here{self.work.left_out()?}")
+        }
+        if STD_NAMES.iter().any(other => other == at.text()) {
+            return self.fail(at, f"`{at.text()}` is not in scope. Add `import std.{{{at.text()}}}`")
+        }
+        self.language_name(at)
+    }
+    /// A name that is always in scope.
+    private fn language_name(self: *Self, at: Node) -> ?(?Found) {
+        let name = self.name(at)
+        if is_built_in_type(at.text()) { return .Some(.Some(Found { target: .BuiltIn(name), kind: .Alias })) }
+        if is_built_in_function(at.text()) {
+            self.use_name(at, .BuiltIn(name))
+            return .Some(.Some(Found { target: .BuiltIn(name), kind: .Function }))
+        }
+        let core = self.work.name(CORE)
+        let meaning = self.work.ask<MeaningOf>((ModuleId { library: core, path: core }, name))?
+        if let found = meaning.found { self.use_name(at, found.target) }
+        return .Some(meaning.found)
+    }
+
+    /// A name in another module.
+    private fn member(self: *Self, owner: ModuleId, at: Node) -> ?Found {
+        let name = self.name(at)
+        let member = self.work.ask<MemberOf>((owner, name))?
+        let found = self.work.check_member(self.id.owner, owner, name, member, self.place(at))?
+        self.use_name(at, found.target)
+        found
+    }
+
+    /// Follows a path as far as it leads through modules. `count` is the number of names that belong to the result.
+    private fn follow(self: *Self, start: Found, names: []const Node, count: *usize) -> ?Found {
+        var found = start
+        *count = 1
+        while true {
+            match found.target {
+                case .Module(owner) => {
+                    if *count == names.len() { return found }
+                    found = self.member(owner, names[*count])?
+                    *count += 1
+                }
+                default => return found
+            }
+        }
+        return .None
+    }
+
+    // --- Declarations ---
+
+    private fn item(self: *Self, item: Node) -> ?() {
+        self.node(item.kind(), .None, item, r => {
+            r.type_parameters(item)
+            match item.kind() {
+                case .FunctionItem => r.function(item)?
+                case .InterfaceItem | .MemberTypeItem => {
+                    r.requirements(item, true)?
+                    // The value of a member type is a part of a block, and what an interface says about it is not.
+                    if item.kind() == Kind.MemberTypeItem { r.late_step = .Signatures }
+                    for child in item.children() { if child.kind().is_type() { r.type_(child, .Type)? } }
+                }
+                case .ImplementItem => {
+                    r.requirements(item, false)?
+                    r.implement_header(item)?
+                }
+                default => {
+                    _ = r.late_requirements(item, .Interfaces)?
+                    for child in item.children() { r.part(child, item.kind())? }
+                }
+            }
+            // The compiler in F# looks at the annotations last.
+            for child in item.children() { if child.kind() == Kind.Annotation { r.annotation(child)? } }
+            return .Some(())
+        })
+    }
+
+    private fn implement_header(self: *Self, item: Node) -> ?() {
+        let is_interface = item.has(.For)
+        var is_first = true
+        for child in item.children() {
+            if child.kind().is_type() {
+                let step = self.late_step
+                if is_interface && is_first { self.late_step = .Declarations }
+                self.type_(child, if is_interface && is_first { .Interface } else { .Type })?
+                self.late_step = step
+                is_first = false
+            } else if child.kind() == Kind.ViaField {
+                self.leaf(.ViaField, .Text(self.name(child.name()!)), child)
+            }
+        }
+        return .Some(())
+    }
+
+    private fn annotation(self: *Self, annotation: Node) -> ?() {
+        let name = annotation.name()!
+        if name.text() == "only" {
+            // `TableOf` has dealt with those of the module.
+            if self.work.text(self.id.block) != "" { self.work.report(.Declarations, self.place(name), NOT_ONLY) }
+            return .Some(())
+        }
+        self.node(.Annotation, .Text(self.name(name)), annotation, r => {
+            for argument in (annotation.child(.Arguments) ?? return .Some(())).children() {
+                match argument.kind() {
+                    case .AnnotationCondition => {
+                        r.node(.AnnotationCondition, .None, argument, r => {
+                            for child in argument.children() { r.part(child, .AnnotationCondition)? }
+                            return .Some(())
+                        })?
+                    }
+                    case .AnnotationName | .AnnotationOption => {
+                        r.node(argument.kind(), .None, argument, r => {
+                            for child in argument.children() { r.token(child, .Annotation) }
+                            return .Some(())
+                        })?
+                    }
+                    default => {}
+                }
+            }
+            return .Some(())
+        })
+    }
+
+    /// Declares the type parameters of a node. They can name each other, so this comes before their requirements.
+    private fn type_parameters(self: *Self, around: Node) {
+        let list = around.child(.TypeParameters) ?? return
+        for parameter in list.children() {
+            if parameter.kind() != Kind.TypeParameter { continue }
+            let at = parameter.name()!
+            let name = self.name(at)
+            if self.parameter(name) != .None && !self.has_late {
+                let step: Step = match around.kind() {
+                    case .FunctionItem | .ImplementItem => self.late_step
+                    case .MemberTypeItem if !self.is_in_interface => .Signatures
+                    default => .Declarations
+                }
+                self.work.report(step, self.place(at), f"there are two type parameters `{at.text()}`")
+                self.has_late = true
+            }
+            self.visible_parameters.push((name, self.outer_count + u32.wrap(self.parameters.len())))
+            self.parameters.push(Local { name, start: u32.wrap(at.start), kind: .Parameter })
+        }
+    }
+    /// Resolves what the type parameters of a node require. For an interface, this is also what the interface itself requires.
+    private fn requirements(self: *Self, around: Node, has_own: bool) -> ?() {
+        if let list = around.child(.TypeParameters) {
+            self.node(.TypeParameters, .None, list, r => {
+                for parameter in list.children() {
+                    if parameter.kind() != Kind.TypeParameter { continue }
+                    let number = r.parameter(r.name(parameter.name()!))!
+                    r.node(.TypeParameter, .Target(.TypeParameter(number)), parameter, r => {
+                        if parameter.has(.Ellipsis) { r.token(parameter.child(.Ellipsis)!, .TypeParameter) }
+                        r.requirement_list(parameter)
+                    })?
+                }
+                return .Some(())
+            })?
+        }
+        if has_own { self.requirement_list(around) } else { .Some(()) }
+    }
+    /// The same for something whose own parts belong to an earlier step, so that the mistakes here do not hide those in them.
+    /// Gives whether there are any.
+    private fn late_requirements(self: *Self, around: Node, step: Step) -> ?bool {
+        let (old, late) = (self.late_step, self.has_late)
+        let count = self.work.mistakes.len()
+        self.late_step = step
+        self.requirements(around, false)?
+        let is_wrong = self.has_late
+        self.late_step = old
+        self.has_late = late || self.work.mistakes.items()[count..].iter().any(mistake => mistake.step == old)
+        is_wrong
+    }
+    private fn requirement_list(self: *Self, around: Node) -> ?() {
+        let list = around.child(.Requirements) ?? return .Some(())
+        self.node(.Requirements, .None, list, r => {
+            for child in list.children() { if child.kind().is_type() { r.type_(child, .Interface)? } }
+            return .Some(())
+        })
+    }
+
+    /// The parameters, the result, and the body of a function whose type parameters are declared already.
+    private fn function(self: *Self, item: Node) -> ?() {
+        let has_wrong_requirement = self.late_requirements(item, if self.late_step == Step.Interfaces { .Interfaces } else { .Bodies })?
+        let parameters = item.child(.Parameters)!
+        var names = List<Visible>.init(self.work.a)
+        self.node(.Parameters, .None, parameters, [&names] r => {
+            for parameter in parameters.children() { r.function_parameter(parameter, &names)? }
+            return .Some(())
+        })?
+        for child in item.children() {
+            if child.kind() == Kind.Private || child.kind() == Kind.Arrow { self.token(child, .FunctionItem) }
+            if child.kind().is_type() { self.type_(child, .Type)? }
+        }
+        let body = item.child(.Block) ?? return .Some(())
+        self.has_late = self.has_late || has_wrong_requirement
+        self.with_parameters(&names, r => r.block(body))
+    }
+    /// The new parameter becomes one of the `names`.
+    private fn function_parameter(self: *Self, parameter: Node, names: *List<Visible>) -> ?() {
+        match parameter.kind() {
+            case .OpenParameter => self.leaf(.OpenParameter, .None, parameter)
+            case .Parameter | .SelfParameter => {
+                let at = parameter.child(if parameter.kind() == Kind.Parameter { .Name } else { .SelfWord })!
+                let (name, number) = (self.name(at), u32.wrap(self.locals.len()))
+                self.locals.push(Local { name, start: u32.wrap(at.start), kind: .Parameter })
+                self.node(parameter.kind(), .Target(.Local(number)), parameter, r => {
+                    for child in parameter.children() {
+                        if child.kind() == Kind.Params { r.token(child, .Parameter) }
+                        if child.kind().is_type() { r.type_(child, .Type)? }
+                        // A default value can use the parameters before it.
+                        if child.kind().is_expression() { r.with_parameters(names, r => r.expr(child))? }
+                    }
+                    return .Some(())
+                })?
+                names.push(Visible { name, number, is_function: false })
+            }
+            default => {}
+        }
+        return .Some(())
+    }
+    /// Runs `body` for something that is computed when the function is called.
+    private fn with_parameters<F: fn(*Resolver) -> ?()>(self: *Self, names: *const List<Visible>, body: F) -> ?() {
+        let first = self.visible.len()
+        for name in names.items() { self.visible.push(name) }
+        let (step, late) = (self.late_step, self.has_late)
+        self.late_step = .Bodies
+        body(self)?
+        self.late_step = step
+        self.has_late = late
+        shorten(&self.visible, first)
+        return .Some(())
+    }
+    private fn without_locals<F: fn(*Resolver) -> ?()>(self: *Self, new_step: Step, body: F) -> ?() {
+        let visible = self.visible
+        self.visible = List.init(self.work.a)
+        let (usable, constant) = (self.first_usable, self.first_constant)
+        self.first_usable = 0
+        self.first_constant = 0
+        let (step, late) = (self.late_step, self.has_late)
+        self.late_step = new_step
+        body(self)?
+        self.late_step = step
+        self.has_late = late
+        self.visible = visible
+        self.first_usable = usable
+        self.first_constant = constant
+        return .Some(())
+    }
+
+    /// Any part of a declaration that has no rule of its own.
+    private fn part(self: *Self, node: Node, parent: Kind) -> ?() {
+        let kind = node.kind()
+        if kind.is_token() {
+            // The name of a declaration is a part of its id.
+            if !(kind == Kind.Name && parent.is_declaration()) { self.token(node, parent) }
+            return .Some(())
+        }
+        if kind.is_type() { return self.type_(node, .Type) }
+        if kind.is_expression() {
+            // The number of a variant and the place in a `bits` type are parts of the type, but default values are not.
+            let is_in_type = parent == Kind.Variant || parent == Kind.BitsField
+            return self.without_locals(if is_in_type { self.late_step } else { .Bodies }, r => r.expr(node))
+        }
+        match kind {
+            case .TypeParameters | .Requirements | .Annotation | .Mistake => return .Some(())
+            case .MemberTypeItem => return self.item(node)
+            default => {}
+        }
+        if is_binding(kind) { return self.binding(node, false) }
+        self.node(kind, .None, node, r => {
+            for child in node.children() { r.part(child, kind)? }
+            return .Some(())
+        })
+    }
+
+    // --- Types ---
+
+    private fn type_(self: *Self, node: Node, wanted: Wanted) -> ?() {
+        match node.kind() {
+            case .PathType => self.path_type(node, wanted)
+            // Parentheses only group a type.
+            case .GroupType => {
+                for child in node.children() { if child.kind().is_type() { self.type_(child, wanted)? } }
+                return .Some(())
+            }
+            default => self.node(node.kind(), .None, node, r => {
+                let inner: Wanted = if node.kind() == Kind.DynType { .Interface } else { wanted }
+                for child in node.children() {
+                    let kind = child.kind()
+                    if kind.is_type() {
+                        // `dyn const Widget` names an interface, too.
+                        r.type_(child, if node.kind() == Kind.DynType || node.kind() == Kind.ConstType { inner } else { .Type })?
+                    } else if kind.is_expression() {
+                        r.constant(r => r.expr(child))?
+                    } else if kind == Kind.PathPart {
+                        r.path_part(child)?
+                    } else if kind == Kind.Parameters {
+                        r.node(.Parameters, .None, child, r => {
+                            for inner in child.children() { if inner.kind().is_type() { r.type_(inner, .Type)? } }
+                            return .Some(())
+                        })?
+                    } else {
+                        r.token(child, node.kind())
+                    }
+                }
+                return .Some(())
+            })
+        }
+    }
+
+    private fn path_type(self: *Self, node: Node, wanted: Wanted) -> ?() {
+        var parts = List<Node>.init(self.work.a)
+        var names = List<Node>.init(self.work.a)
+        for part in node.children() {
+            if part.kind() != Kind.PathPart { continue }
+            parts.push(part)
+            names.push(part.name()!)
+        }
+        let (had_late, mistakes) = (self.has_late, self.work.mistakes.len())
+        let (target, count) = self.path(names.items(), if wanted == Wanted.Interface { .Interface } else { .Type })?
+        // The compiler in F# looks at the arguments of a type before the type itself.
+        var missing: ?Mistake = .None
+        if wanted != Wanted.Interface && !had_late && self.has_late {
+            if self.work.mistakes.len() > mistakes { missing = self.work.mistakes.pop() }
+            self.has_late = false
+        }
+        for part in parts.items()[..count - 1] {
+            if part.has(.TypeArguments) {
+                return self.fail(part, f"`{part.name()!.text()}` is a module, so it has no type arguments")
+            }
+        }
+        self.node(.PathType, .Target(target), node, r => {
+            if let arguments = parts[count - 1].child(.TypeArguments) { r.type_arguments(arguments)? }
+            if let mistake = missing {
+                if !r.has_late { r.work.mistakes.push(mistake) }
+                r.has_late = true
+            }
+            for part in parts.items()[count..] { r.path_part(part)? }
+            return .Some(())
+        })
+    }
+    /// What a path means that has to lead to a type, an interface, or a struct, and the number of names in it that this needed.
+    private fn path(self: *Self, names: []const Node, place: PathPlace) -> ?(Target, usize) {
+        let first = names[0]
+        if let number = self.parameter(self.name(first)) {
+            if place == PathPlace.Interface { return (self.no_type(first, first, place)?, 1) }
+            self.use_name(first, .TypeParameter(number))
+            return (.TypeParameter(number), 1)
+        }
+        if let start = self.find_global(first)? {
+            var count: usize = 0
+            let found = self.follow(start, names, &count)?
+            if let .Module(id) = found.target {
+                return self.fail(names[count - 1], f"`{self.work.text(id.path)}` is a module")
+            }
+            let is_right = match place {
+                // The type of the value tells what is wrong with another name.
+                case .Pattern => true
+                case .Type => found.kind.is_type()
+                case .Interface => found.kind.is_type() && !self.is_plain_type(found.target)
+            }
+            return (if is_right { found.target } else { self.no_type(first, names[count - 1], place)? }, count)
+        }
+        if place == PathPlace.Interface && first.text() == "maybe_owned" {
+            if self.work.text(self.id.owner.library) != CORE {
+                let step = self.late_step
+                if step == Step.Bodies { self.late_step = .Signatures }
+                self.miss(first, "only the functions of the language can use `maybe_owned` for now")?
+                self.late_step = step
+            }
+            return (.BuiltIn(self.name(first)), 1)
+        }
+        (self.no_type(first, first, place)?, 1)
+    }
+    /// Reports a path that leads to nothing, or to something of another kind. `last` is the name that this is about.
+    private fn no_type(self: *Self, first: Node, last: Node, place: PathPlace) -> ?Target {
+        match place {
+            case .Type => self.miss(first, f"there is no type `{last.text()}`")?
+            case .Interface => self.miss(first, f"there is no interface `{last.text()}`")?
+            // Only the matched value tells whether this could be a variant.
+            case .Pattern => {}
+        }
+        Target.Unknown(self.name(last))
+    }
+    /// Whether this is a type of the language besides the numbers.
+    private fn is_plain_type(self: *const Self, target: Target) -> bool {
+        match target {
+            case .BuiltIn(name) => match self.work.text(name) {
+                case "bool" | "char" | "string" | "Never" => true
+                default => false
+            }
+            default => false
+        }
+    }
+
+    /// A name after the one that a path leads to, such as a member type. Only the type before it can explain it.
+    private fn path_part(self: *Self, part: Node) -> ?() {
+        self.node(.PathPart, .Text(self.name(part.name()!)), part, r => {
+            if let arguments = part.child(.TypeArguments) { r.type_arguments(arguments)? }
+            return .Some(())
+        })
+    }
+    private fn type_arguments(self: *Self, list: Node) -> ?() {
+        self.node(.TypeArguments, .None, list, r => {
+            for argument in list.children() {
+                if argument.kind().is_type() { r.type_(argument, .Type)? }
+                if argument.kind() != Kind.MemberArgument { continue }
+                r.node(.MemberArgument, .None, argument, r => {
+                    for child in argument.children() {
+                        if child.kind() == Kind.PathPart { r.path_part(child)? }
+                        if child.kind().is_type() { r.type_(child, .Type)? }
+                    }
+                    return .Some(())
+                })?
+            }
+            return .Some(())
+        })
+    }
+
+    // --- Expressions ---
+
+    /// Something that is computed during compilation, so it cannot use the variables around it.
+    private fn constant<F: fn(*Resolver) -> ?()>(self: *Self, body: F) -> ?() {
+        let (old, step) = (self.first_constant, self.late_step)
+        self.first_constant = self.visible.len()
+        // The length of an array is a part of the type around it.
+        if step != Step.Declarations { self.late_step = .Bodies }
+        body(self)?
+        self.first_constant = old
+        self.late_step = step
+        return .Some(())
+    }
+
+    /// Runs `body`, and then forgets the names that it has declared.
+    private fn scope<F: fn(*Resolver) -> ?()>(self: *Self, body: F) -> ?() {
+        let count = self.visible.len()
+        body(self)?
+        shorten(&self.visible, count)
+        return .Some(())
+    }
+
+    /// Resolves every expression, block, and token inside of a node.
+    private fn inside(self: *Self, node: Node) -> ?() {
+        for child in node.children() { self.inner_part(child, node.kind())? }
+        return .Some(())
+    }
+    private fn inner_part(self: *Self, child: Node, parent: Kind) -> ?() {
+        let kind = child.kind()
+        if kind.is_token() {
+            self.token(child, parent)
+        } else if kind.is_type() {
+            self.type_(child, .Type)?
+        } else if kind.is_expression() {
+            self.expr(child)?
+        } else if kind != Kind.Mistake {
+            self.node(kind, .None, child, r => r.inside(child))?
+        }
+        return .Some(())
+    }
+
+    private fn expr(self: *Self, e: Node) -> ?() {
+        let kind = e.kind()
+        match kind {
+            case .NameValue | .Access => self.path_value(e, .Value)
+            case .Call => self.node(.Call, .None, e, r => {
+                let callee = e.children().find(n => true)!
+                match callee.kind() {
+                    case .NameValue => r.path_value(callee, .Function)?
+                    case .TypeArgumentsValue => r.with_type_arguments(callee, .Function)?
+                    default => r.expr(callee)?
+                }
+                let arguments = e.child(.Arguments)!
+                r.node(.Arguments, .None, arguments, r => r.inside(arguments))
+            })
+            case .TypeArgumentsValue => self.with_type_arguments(e, .Owner)
+            case .StructValue => self.struct_value(e)
+            case .SelfValue => self.self_value(e)
+            case .Unary => {
+                if !e.has(.Const) { return self.node(kind, .None, e, r => r.inside(e)) }
+                self.node(kind, .None, e, r => r.constant(r => r.inside(e)))
+            }
+            case .Block => self.block(e)
+            case .UncheckedBlock => self.node(kind, .None, e, r => r.block(e.child(.Block)!))
+            case .IfValue => self.node(kind, .None, e, r => {
+                r.scope(r => {
+                    r.condition(e)?
+                    r.block(e.child(.Block)!)
+                })?
+                var is_after = false
+                for child in e.children() {
+                    if is_after { r.expr(child)? }
+                    if child.kind() == Kind.Else { is_after = true }
+                }
+                return .Some(())
+            })
+            case .MatchValue => self.match_value(e)
+            case .Cast => self.node(kind, .None, e, r => {
+                let first = r.nodes.len()
+                for child in e.children() { if !child.kind().is_expression() { r.inner_part(child, kind)? } }
+                let middle = r.nodes.len()
+                r.expr(e.children().find(n => true)!)?
+                r.swap(first, middle)
+                return .Some(())
+            })
+            case .WhileLoop => self.node(kind, .None, e, r => r.scope(r => {
+                r.condition(e)?
+                r.in_loop(e, r => r.block(e.child(.Block)!))
+            }))
+            case .ForLoop => self.for_loop(e)
+            case .BreakValue | .ContinueValue => {
+                let label = e.child(.Name) ?? {
+                    self.leaf(kind, .None, e)
+                    return .Some(())
+                }
+                let name = self.name(label)
+                if !self.loops.iter().any(other => other == name) {
+                    self.miss(label, f"there is no enclosing loop with the label `{label.text()}`")?
+                }
+                self.leaf(kind, .Text(name), e)
+                return .Some(())
+            }
+            case .Closure => self.closure(e)
+            case .VariantValue => {
+                self.leaf(kind, .Text(self.name(e.child(.Name)!)), e)
+                return .Some(())
+            }
+            default => self.node(kind, .None, e, r => r.inside(e))
+        }
+    }
+
+    private fn self_value(self: *Self, e: Node) -> ?() {
+        if let i = self.local(self.name(e)) {
+            if i >= self.first_usable {
+                if i < self.first_constant { self.miss_constant(e, i)? }
+                self.target(.SelfValue, .Local(self.visible[i].number), e)
+                return .Some(())
+            }
+        }
+        // Whether this is right depends on what is around the declaration, so a later part of the compiler reports it.
+        self.leaf(.SelfValue, .None, e)
+        return .Some(())
+    }
+    private fn miss_constant(self: *Self, at: Node, i: usize) -> ?() {
+        let what = if self.locals[self.visible[i].number].kind == LocalKind.Parameter { "parameter" } else { "local variable" }
+        self.miss(at, f"`{at.text()}` is a {what}, so it cannot be used to compute something during compilation")
+    }
+
+    /// A name or a path such as `terminal.colors.RED.r`, which can start with modules.
+    private fn path_value(self: *Self, e: Node, wanted: ValuePlace) -> ?() {
+        // The names after the start, from the last one to the first one.
+        var accesses = List<Node>.init(self.work.a)
+        var start = e
+        while start.kind() == Kind.Access {
+            accesses.push(start)
+            start = start.children().find(n => true)!
+        }
+        if start.kind() != Kind.NameValue {
+            for access in accesses { _ = self.open(.Access, .None, access) }
+            let first = self.nodes.len() - accesses.len()
+            self.expr(start)?
+            return self.finish_accesses(accesses.items(), first)
+        }
+
+        var names = List<Node>.init(self.work.a)
+        names.push(start)
+        var i = accesses.len()
+        while i > 0 {
+            i -= 1
+            names.push(accesses[i].child(.Name)!)
+        }
+        var count: usize = 1
+        let is_whole = names.len() == 1
+        let target = self.value_name(start, if is_whole { wanted } else { .Owner }, names.items(), &count)?
+        if let .Module(id) = target { return self.fail(e, f"`{self.work.text(id.path)}` is a module, not a value") }
+        // The path up to here is one name.
+        let rest = accesses.items()[..names.len() - count]
+        let first = self.nodes.len()
+        for access in rest { _ = self.open(.Access, .None, access) }
+        let node = if count == 1 { start } else { accesses[accesses.len() + 1 - count] }
+        self.target(.NameValue, target, node)
+        self.finish_accesses(rest, first)
+    }
+    private fn finish_accesses(self: *Self, accesses: []const Node, first: usize) -> ?() {
+        var i = accesses.len()
+        while i > 0 {
+            i -= 1
+            self.token(accesses[i].child(.Name)!, .Access)
+            self.close(first + i)
+        }
+        return .Some(())
+    }
+
+    /// What a name in an expression means. A module takes more of `names`, and `count` tells how many belong to the result.
+    private fn value_name(self: *Self, at: Node, wanted: ValuePlace, names: []const Node, count: *usize) -> ?Target {
+        let name = self.name(at)
+        *count = 1
+        if let i = self.local(name) {
+            if wanted == ValuePlace.Struct && names.len() == 1 { return self.no_value(at, at, wanted) }
+            let number = self.visible[i].number
+            // Only the functions around a function are visible inside of it.
+            if i >= self.first_usable || self.visible[i].is_function {
+                self.use_name(at, .Local(number))
+                if i < self.first_constant && !self.visible[i].is_function { self.miss_constant(at, i)? }
+                return Target.Local(number)
+            }
+            self.miss(at, f"there is no variable `{at.text()}`")?
+            return Target.Unknown(name)
+        }
+        if let number = self.parameter(name) {
+            if wanted != ValuePlace.Owner { return self.no_value(at, at, wanted) }
+            self.use_name(at, .TypeParameter(number))
+            return Target.TypeParameter(number)
+        }
+        if let start = self.find_global(at)? {
+            let found = self.follow(start, names, count)?
+            return if self.can_be(found, if *count == names.len() { wanted } else { .Owner }) { found.target }
+                else { self.no_value(at, names[*count - 1], wanted) }
+        }
+        // It is a method that can be called without a type.
+        if wanted == ValuePlace.Function && at.text() == "default" { return Target.BuiltIn(name) }
+        self.no_value(at, at, wanted)
+    }
+    /// Reports a name that leads to nothing, or to something of another kind. `last` is the name that this is about.
+    private fn no_value(self: *Self, at: Node, last: Node, wanted: ValuePlace) -> ?Target {
+        match wanted {
+            case .Function => self.miss(at, f"there is no function `{last.text()}`")?
+            case .Struct => self.miss(at, f"there is no struct `{last.text()}`")?
+            case .Value | .Owner if last.text() == "_" => self.miss(at, "`_` is not a variable, so it cannot be read")?
+            case .Value | .Owner => self.miss(at, f"there is no variable `{last.text()}`")?
+        }
+        Target.Unknown(self.name(last))
+    }
+    /// Whether a name of this kind can be there. What an alias stands for can only be seen with the types, and so can some other
+    /// mistakes, which have messages of their own.
+    private fn can_be(self: *const Self, found: Found, wanted: ValuePlace) -> bool {
+        let is_built_in = match found.target {
+            case .BuiltIn(_) => true
+            default => false
+        }
+        match wanted {
+            // A `bits` type can be called to convert a number.
+            case .Function => match found.kind {
+                case .Struct | .Enum | .Interface => false
+                case .Alias => !self.is_plain_type(found.target) || found.target == Target.BuiltIn(self.work.name("char"))
+                default => true
+            }
+            case .Struct => found.kind == GlobalKind.Struct || found.kind == GlobalKind.Bits || found.kind == GlobalKind.Enum
+                || found.kind == GlobalKind.Alias && !is_built_in
+            case .Value => match found.kind {
+                case .Interface => false
+                case .Alias => is_built_in && !self.is_plain_type(found.target)
+                case .Function => !is_built_in
+                default => true
+            }
+            case .Owner => !(is_built_in && found.kind == GlobalKind.Function)
+        }
+    }
+
+    private fn with_type_arguments(self: *Self, e: Node, wanted: ValuePlace) -> ?() {
+        self.node(.TypeArgumentsValue, .None, e, r => {
+            let owner = e.children().find(n => true)!
+            if owner.kind() == Kind.NameValue { r.path_value(owner, wanted)? } else { r.expr(owner)? }
+            r.type_arguments(e.child(.TypeArguments)!)
+        })
+    }
+
+    private fn struct_value(self: *Self, e: Node) -> ?() {
+        self.node(.StructValue, .None, e, r => {
+            var is_owner = true
+            for child in e.children() {
+                if is_owner {
+                    match child.kind() {
+                        case .NameValue => r.path_value(child, .Struct)?
+                        case .TypeArgumentsValue => r.with_type_arguments(child, .Struct)?
+                        default => r.expr(child)?
+                    }
+                    is_owner = false
+                }
+                if child.kind() != Kind.ValueField { continue }
+                let name = child.child(.Name)!
+                r.node(.ValueField, .Text(r.name(name)), child, r => {
+                    if let value = child.children().find(n => n.kind().is_expression()) { return r.expr(value) }
+                    // `Bag { items }` means `Bag { items: items }`.
+                    var count: usize = 1
+                    let target = r.value_name(name, .Value, [name], &count)?
+                    if let .Module(id) = target { return r.fail(name, f"`{r.work.text(id.path)}` is a module, not a value") }
+                    r.target(.NameValue, target, name)
+                    return .Some(())
+                })?
+            }
+            return .Some(())
+        })
+    }
+
+    /// The condition of an `if` or a `while`. The names of its pattern stay visible.
+    private fn condition(self: *Self, around: Node) -> ?() {
+        let test = around.children().find(n => n.kind().is_expression() || n.kind() == Kind.LetCondition)!
+        if test.kind() != Kind.LetCondition { return self.expr(test) }
+        self.node(.LetCondition, .None, test, r => {
+            let pattern = test.children().find(n => n.kind().is_pattern())!
+            let first = r.visible.len()
+            // `if let target = target` unwraps an option, even if there is a global variable `target`.
+            if without_groups(pattern).kind() == Kind.NamePattern { r.new_name(without_groups(pattern))? } else { r.pattern(pattern)? }
+            // The value does not see the names of the pattern.
+            let hidden = r.visible.items()[first..].iter().to_list(r.work.a)
+            shorten(&r.visible, first)
+            r.expr(test.children().find(n => n.kind().is_expression())!)?
+            for name in hidden { r.visible.push(name) }
+            return .Some(())
+        })
+    }
+
+    private fn match_value(self: *Self, e: Node) -> ?() {
+        self.node(.MatchValue, .None, e, r => {
+            let first = r.nodes.len()
+            for arm in e.children() {
+                if arm.kind() != Kind.Arm && arm.kind() != Kind.DefaultArm { continue }
+                r.node(arm.kind(), .None, arm, r => r.scope(r => {
+                    for child in arm.children() {
+                        if child.kind().is_pattern() { r.pattern(child)? }
+                        if child.kind() == Kind.Guard {
+                            r.node(.Guard, .None, child, r => r.expr(child.children().find(n => n.kind().is_expression())!))?
+                        }
+                        if child.kind().is_expression() { r.expr(child)? }
+                    }
+                    return .Some(())
+                }))?
+            }
+            let middle = r.nodes.len()
+            r.expr(e.children().find(n => n.kind().is_expression())!)?
+            r.swap(first, middle)
+            return .Some(())
+        })
+    }
+    private fn in_loop<F: fn(*Resolver) -> ?()>(self: *Self, loop: Node, body: F) -> ?() {
+        let count = self.loops.len()
+        if let label = loop.child(.Label) {
+            self.loops.push(self.name(label.name()!))
+            self.leaf(.Label, .Text(self.name(label.name()!)), label)
+        }
+        body(self)?
+        shorten(&self.loops, count)
+        return .Some(())
+    }
+
+    private fn for_loop(self: *Self, e: Node) -> ?() {
+        self.node(.ForLoop, .None, e, r => {
+            if let mark = e.child(.Ampersand) { r.token(mark, .ForLoop) }
+            let first = r.visible.len()
+            r.binding(e.children().find(n => is_binding(n.kind()))!, true)?
+            let names = r.visible.items()[first..].iter().to_list(r.work.a)
+            shorten(&r.visible, first)
+            r.expr(e.children().find(n => n.kind().is_expression())!)?
+            for name in names { r.visible.push(name) }
+            r.in_loop(e, r => r.block(last_child(e)))?
+            shorten(&r.visible, first)
+            return .Some(())
+        })
+    }
+
+    private fn closure(self: *Self, e: Node) -> ?() {
+        self.node(.Closure, .None, e, r => {
+            if let captures = e.child(.Captures) {
+                r.node(.Captures, .None, captures, r => {
+                    for name in captures.children() { if name.kind() == Kind.Name { r.capture(name)? } }
+                    return .Some(())
+                })?
+            }
+            let first = r.visible.len()
+            let parameters = e.child(.ClosureParameters)!
+            r.node(.ClosureParameters, .None, parameters, r => {
+                for parameter in parameters.children() {
+                    if parameter.kind() != Kind.ClosureParameter { continue }
+                    r.node(.ClosureParameter, .None, parameter, r => {
+                        for child in parameter.children() {
+                            if is_binding(child.kind()) { r.binding_as(child, .Parameter)? }
+                            if child.kind().is_type() { r.type_(child, .Type)? }
+                        }
+                        return .Some(())
+                    })?
+                }
+                return .Some(())
+            })?
+            let loops = r.loops
+            r.loops = List.init(r.work.a)
+            r.expr(last_child(e))?
+            r.loops = loops
+            shorten(&r.visible, first)
+            return .Some(())
+        })
+    }
+    /// A closure can only list local variables, but a later part of the compiler has more to say about a `global thread var`.
+    private fn capture(self: *Self, at: Node) -> ?() {
+        let name = self.name(at)
+        if let i = self.local(name) {
+            if i >= self.first_usable && !self.visible[i].is_function {
+                self.use_name(at, .Local(self.visible[i].number))
+                self.target(.NameValue, .Local(self.visible[i].number), at)
+                return .Some(())
+            }
+        } else if let found = self.meaning(name)?.found {
+            if found.kind == GlobalKind.EachThread {
+                self.use_name(at, found.target)
+                self.target(.NameValue, found.target, at)
+                return .Some(())
+            }
+        }
+        self.miss(at, f"there is no local variable `{at.text()}`")?
+        self.target(.NameValue, .Unknown(name), at)
+        return .Some(())
+    }
+
+    // --- Patterns ---
+
+    /// The global variable that a name without a `.` in a pattern refers to. Other declarations do not count.
+    private fn global_in_pattern(self: *Self, at: Node, hint: string) -> ?(?Target) {
+        let name = self.name(at)
+        if at.text() == "_" || self.hides(name) { return .Some(.None) }
+        let meaning = self.meaning(name)?
+        if let found = meaning.found {
+            if found.kind.is_variable() {
+                self.use_name(at, found.target)
+                return .Some(.Some(found.target))
+            }
+        }
+        if meaning.is_left_out_value { return self.fail(at, f"there is no `{at.text()}` here{self.work.left_out()?}{hint}") }
+        return .Some(.None)
+    }
+    /// Whether something in the declaration has this name.
+    private fn hides(self: *const Self, name: Name) -> bool { self.local(name) != .None || self.parameter(name) != .None }
+
+    /// The names of the pattern become visible after it.
+    private fn pattern(self: *Self, pattern: Node) -> ?() {
+        let first = self.visible.len()
+        var names = List<Visible>.init(self.work.a)
+        self.pattern_part(pattern, &names)?
+        shorten(&self.visible, first)
+        for name in names {
+            // Every alternative of a pattern declares the same names, and the first one counts.
+            let is_new = !self.visible.items()[first..].iter().any(other => other.name == name.name)
+            if is_new { self.visible.push(name) }
+        }
+        return .Some(())
+    }
+    private fn pattern_part(self: *Self, pattern: Node, names: *List<Visible>) -> ?() {
+        let kind = pattern.kind()
+        match kind {
+            case .GroupPattern => {
+                for child in pattern.children() { if child.kind().is_pattern() { self.pattern_part(child, names)? } }
+            }
+            case .NamePattern => {
+                let at = pattern.child(.Name)!
+                let is_plain = !pattern.has(.Ampersand) && !pattern.children().any(n => n.kind().is_type())
+                if is_plain {
+                    if let target = self.global_in_pattern(at, ". Use another name to declare a variable")? {
+                        self.target(.PathPattern, target, pattern)
+                        return .Some(())
+                    }
+                }
+                self.new_name_in(pattern, names)?
+            }
+            case .PathPattern => self.path_pattern(pattern, names)?
+            case .RangePattern => {
+                self.node(kind, .None, pattern, r => {
+                    for child in pattern.children() {
+                        if child.kind() == Kind.PathPattern && child.child(.Path)!.children().count() == 1 {
+                            let at = child.child(.Path)!.child(.Name)!
+                            let target = r.global_in_pattern(at, "")? ?? {
+                                return r.fail(at, f"an end of a range must be a literal or a constant, and `{at.text()}` is not a constant")
+                            }
+                            r.target(.PathPattern, target, child)
+                        } else if child.kind().is_pattern() {
+                            r.pattern_part(child, names)?
+                        } else {
+                            r.token(child, kind)
+                        }
+                    }
+                    return .Some(())
+                })?
+            }
+            case .VariantPattern => self.node(kind, .Text(self.name(pattern.child(.Name)!)), pattern, r => r.payload(pattern, names))?
+            case .LiteralPattern => self.node(kind, .None, pattern, r => r.inside(pattern))?
+            default => self.node(kind, .None, pattern, r => {
+                for child in pattern.children() { if child.kind().is_pattern() { r.pattern_part(child, names)? } }
+                return .Some(())
+            })?
+        }
+        return .Some(())
+    }
+    private fn path_pattern(self: *Self, pattern: Node, names: *List<Visible>) -> ?() {
+        var path = List<Node>.init(self.work.a)
+        for name in pattern.child(.Path)!.children() { if name.kind() == Kind.Name { path.push(name) } }
+        let (target, count) = self.path(path.items(), .Pattern)?
+        self.node(.PathPattern, .Target(target), pattern, r => {
+            for name in path.items()[count..] { r.token(name, .PathPattern) }
+            r.payload(pattern, names)
+        })
+    }
+    private fn payload(self: *Self, pattern: Node, names: *List<Visible>) -> ?() {
+        if let values = pattern.child(.PatternValues) {
+            self.node(.PatternValues, .None, values, r => {
+                for child in values.children() { if child.kind().is_pattern() { r.pattern_part(child, names)? } }
+                return .Some(())
+            })?
+        }
+        let fields = pattern.child(.PatternFields) ?? return .Some(())
+        self.node(.PatternFields, .None, fields, r => {
+            for field in fields.children() {
+                if field.kind() != Kind.PatternField { continue }
+                let name = field.child(.Name)!
+                r.node(.PatternField, .Text(r.name(name)), field, r => {
+                    if let inner = field.children().find(n => n.kind().is_pattern()) { return r.pattern_part(inner, names) }
+                    r.declare_in_pattern(name, name, names, false, r => .Some(()))
+                })?
+            }
+            return .Some(())
+        })
+    }
+    /// A name in a pattern that is a new variable.
+    private fn new_name(self: *Self, pattern: Node) -> ?() {
+        var names = List<Visible>.init(self.work.a)
+        self.new_name_in(pattern, &names)?
+        for name in names { self.visible.push(name) }
+        return .Some(())
+    }
+    private fn new_name_in(self: *Self, pattern: Node, names: *List<Visible>) -> ?() {
+        self.declare_in_pattern(pattern.child(.Name)!, pattern, names, pattern.has(.Ampersand), r => {
+            for child in pattern.children() { if child.kind().is_type() { r.type_(child, .Type)? } }
+            return .Some(())
+        })
+    }
+    private fn declare_in_pattern<F: fn(*Resolver) -> ?()>(
+        self: *Self, at: Node, whole: Node, names: *List<Visible>, is_reference: bool, body: F
+    ) -> ?() {
+        let number = self.declare(at, .Variable)
+        // It must not be visible in the pattern itself.
+        names.push(self.visible.pop()!)
+        self.node(.NamePattern, .Target(.Local(number)), whole, r => {
+            if is_reference { r.token(whole.child(.Ampersand)!, .NamePattern) }
+            body(r)
+        })
+    }
+
+    /// The names that a declaration of variables takes a value apart into. Those of a module are not local.
+    private fn binding(self: *Self, binding: Node, is_local: bool) -> ?() {
+        if is_local { return self.binding_as(binding, .Variable) }
+        self.binding_part(binding, .None)
+    }
+    private fn binding_as(self: *Self, binding: Node, kind: LocalKind) -> ?() { self.binding_part(binding, .Some(kind)) }
+    private fn binding_part(self: *Self, binding: Node, local: ?LocalKind) -> ?() {
+        let kind = binding.kind()
+        match kind {
+            case .GroupBinding => {
+                for child in binding.children() { if is_binding(child.kind()) { self.binding_part(child, local)? } }
+            }
+            case .NameBinding | .PackBinding => self.bound_name(kind, binding.child(.Name)!, binding, local)
+            case .TupleBinding => {
+                self.node(kind, .None, binding, r => {
+                    for child in binding.children() { if is_binding(child.kind()) { r.binding_part(child, local)? } }
+                    return .Some(())
+                })?
+            }
+            default => {
+                var path = List<Node>.init(self.work.a)
+                for name in binding.child(.Path)!.children() { if name.kind() == Kind.Name { path.push(name) } }
+                // The compiler in F# looks at the fields first.
+                let first = self.nodes.len()
+                for field in binding.children() {
+                    if field.kind() != Kind.BindingField { continue }
+                    let name = field.child(.Name)!
+                    self.node(.BindingField, .Text(self.name(name)), field, r => {
+                        if let inner = field.children().find(n => is_binding(n.kind())) { return r.binding_part(inner, local) }
+                        r.bound_name(.NameBinding, name, name, local)
+                        return .Some(())
+                    })?
+                }
+                let (target, count) = self.path(path.items(), .Pattern)?
+                self.nodes.insert(first, ResolvedNode {
+                    kind, size: u32.wrap(self.nodes.len() - first + 1), value: .Target(target)
+                })
+                self.spans.insert(first, Span { start: u32.wrap(binding.start), end: u32.wrap(binding.end()) })
+                for name in path.items()[count..] {
+                    self.token(name, kind)
+                    self.nodes[first].size += 1
+                }
+            }
+        }
+        return .Some(())
+    }
+    private fn bound_name(self: *Self, kind: Kind, at: Node, whole: Node, local: ?LocalKind) {
+        if let what = local {
+            self.target(kind, .Local(self.declare(at, what)), whole)
+        } else if at.text() == "_" {
+            self.leaf(kind, .None, whole)
+        } else {
+            self.target(kind, .Global(GlobalId { owner: self.id.owner, name: self.name(at) }), whole)
+        }
+    }
+
+    // --- Statements ---
+
+    fn block(self: *Self, block: Node) -> ?() {
+        self.node(.Block, .None, block, r => r.scope(r => {
+            // The functions are visible in the whole block.
+            for statement in block.children() {
+                if statement.kind() == Kind.FunctionItem { _ = r.declare(statement.name()!, .Function) }
+            }
+            for statement in block.children() {
+                if statement.kind().is_token() || statement.kind() == Kind.Mistake { continue }
+                let first = r.visible.len()
+                r.attempt(statement, r => r.statement(statement))
+                if r.work.is_stopped { return .None }
+                // After a mistake, the names of a variable are still there.
+                if statement.kind() == Kind.LocalStatement && r.visible.len() == first { r.declare_names(statement) }
+            }
+            return .Some(())
+        }))
+    }
+    private fn declare_names(self: *Self, statement: Node) {
+        var names = List<Node>.init(self.work.a)
+        for child in statement.children() { add_bound_names(child, &names) }
+        for name in names { _ = self.declare(name, .Variable) }
+    }
+
+    private fn statement(self: *Self, statement: Node) -> ?() {
+        let kind = statement.kind()
+        match kind {
+            case .LocalStatement => {
+                self.node(kind, .None, statement, r => {
+                    let first = r.visible.len()
+                    for child in statement.children() {
+                        if is_binding(child.kind()) { r.binding(child, true)? }
+                        if child.kind() == Kind.Let || child.kind() == Kind.Var { r.token(child, kind) }
+                    }
+                    // The type and the value do not see the new names.
+                    let names = r.visible.items()[first..].iter().to_list(r.work.a)
+                    shorten(&r.visible, first)
+                    for child in statement.children() {
+                        if child.kind().is_type() { r.type_(child, .Type)? }
+                        if child.kind().is_expression() { r.expr(child)? }
+                    }
+                    for name in names { r.visible.push(name) }
+                    return .Some(())
+                })
+            }
+            case .FunctionItem => self.local_function(statement)
+            case .DeferStatement => {
+                self.node(kind, .None, statement, r => {
+                    for child in statement.children() {
+                        if child.kind().is_token() { r.token(child, kind) } else { r.statement(child)? }
+                    }
+                    return .Some(())
+                })
+            }
+            case .AssignStatement => self.node(kind, .None, statement, r => {
+                let target = statement.children().find(n => true)!
+                if let name = declared_by_const(statement, target) {
+                    r.miss(target, f"`const` before an expression computes its value during compilation, and declares nothing. Write `let {name} = ...`")?
+                    r.leaf(.Mistake, .None, target)
+                    return r.expr(last_child(statement))
+                }
+                if target.kind() != Kind.NameValue || target.text() != "_" || !statement.has(.Assign) { return r.inside(statement) }
+                // `_ = value` ignores the value.
+                r.leaf(.NameValue, .None, target)
+                r.expr(last_child(statement))
+            })
+            default => self.expr(statement)
+        }
+    }
+    private fn local_function(self: *Self, item: Node) -> ?() {
+        let name = self.name(item.name()!)
+        var number: u32 = 0
+        for i in 0..self.locals.len() {
+            if self.locals[i].name == name && self.locals[i].start == u32.wrap(item.name()!.start) { number = u32.wrap(i) }
+        }
+        let parameters = self.visible_parameters.len()
+        self.node(.FunctionItem, .Target(.Local(number)), item, r => {
+            r.type_parameters(item)
+            // It cannot use the variables around it, which still hide other names.
+            let (usable, constant) = (r.first_usable, r.first_constant)
+            let loops = r.loops
+            r.first_usable = r.visible.len()
+            r.first_constant = 0
+            r.loops = List.init(r.work.a)
+            r.function(item)?
+            r.first_usable = usable
+            r.first_constant = constant
+            r.loops = loops
+            // Nothing looks at the conditions of these.
+            for child in item.children() {
+                if child.kind() != Kind.Annotation { continue }
+                if child.name()!.text() == "only" { r.miss(child.name()!, NOT_ONLY)? }
+                r.leaf(.Annotation, .Text(r.name(child.name()!)), child)
+            }
+            return .Some(())
+        })?
+        shorten(&self.visible_parameters, parameters)
+        return .Some(())
+    }
+}
+
+private let NOT_ONLY = "`@only` is for a declaration of a module, not for this declaration"
+
+private enum PathPlace { Type, Interface, Pattern }
+implement Equal for PathPlace
+/// Where a name is used, which decides the message if there is nothing. `Owner` is before a `.`.
+private enum ValuePlace { Value, Function, Struct, Owner }
+implement Equal for ValuePlace
+
+/// The name in `const LIMIT = 3`.
+private fn declared_by_const(statement: Node, target: Node) -> ?string {
+    if !statement.has(.Assign) || target.kind() != Kind.Unary || !target.has(.Const) { return .None }
+    let name = target.children().find(n => n.kind().is_expression())?
+    if name.kind() == Kind.NameValue { .Some(name.text()) } else { .None }
+}
+private fn last_child(node: Node) -> Node {
+    var last = node
+    for child in node.children() { last = child }
+    last
+}
+private fn without_groups(pattern: Node) -> Node {
+    var inner = pattern
+    while inner.kind() == Kind.GroupPattern { inner = inner.children().find(n => n.kind().is_pattern())! }
+    inner
+}
+private fn shorten<T>(list: *List<T>, count: usize) { while list.len() > count { _ = list.pop() } }
+
+/// Moves the first `count` elements to the end.
+private fn rotate<T>(items: []T, count: usize) {
+    reverse(items[..count])
+    reverse(items[count..])
+    reverse(items)
+}
+private fn reverse<T>(items: []T) {
+    for i in 0..items.len() / 2 {
+        let other = items.len() - 1 - i
+        let item = items[i]
+        items[i] = items[other]
+        items[other] = item
+    }
+}

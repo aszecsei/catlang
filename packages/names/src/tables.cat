@@ -1,0 +1,446 @@
+// Lists what the modules of a file declare and import, and finds out what `@only` leaves out.
+
+import base.{Name}
+import conditions.{Conditions}
+import files
+import imports.{Module}
+import model.{
+    DeclarationId, Entry, FileTable, GlobalKind, Import, Item, ModuleId, ModuleTable, OutlineOf, Place, PlainTable, Shared
+    SourceFile
+}
+import parsing.{c_path}
+import query.{Context}
+import std.{HashMap, HashSet, List}
+import std.iterators
+import std.text
+import syntax.{Kind, Node, SyntaxTree}
+import work.{Work}
+
+fn find_table(context: *Context<Shared>, file: SourceFile) -> ?FileTable { read_table(context, file, false) }
+/// This never looks at a condition, so the conditions can use it without a circle.
+fn find_plain_table(context: *Context<Shared>, file: SourceFile) -> ?FileTable { read_table(context, file, true) }
+
+private let BUILT_IN_TYPES: []const string = const [
+    "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "bool", "char", "string", "Never"
+]
+private let BUILT_IN_FUNCTIONS: []const string = const [
+    "size_of", "align_of", "slice_from", "panic", "assert", "debug_assert", "replace", "forget"
+]
+fn is_built_in_type(name: string) -> bool { BUILT_IN_TYPES.iter().any(other => other == name) }
+fn is_built_in_function(name: string) -> bool { BUILT_IN_FUNCTIONS.iter().any(other => other == name) }
+
+/// The lists of a `ModuleTable` while they grow.
+private struct Draft {
+    id: ModuleId
+    around: ?u32
+    element: u32
+    is_private: bool
+    entries: List<Entry>
+    places: HashMap<Name, usize>      // of the entries
+    imports: List<Import>
+    items: List<Item>
+    numbers: HashMap<Name, u32>       // how many items have a name
+    left_out: List<Name>
+    left_out_values: List<Name>
+    // For the mistakes that only later parts of the compiler report.
+    types: HashSet<Name>
+    aliases: HashSet<Name>
+    globals: HashSet<Name>
+    functions: HashSet<Name>
+}
+
+private struct Reader {
+    work: Work
+    file: SourceFile
+    tree: *const SyntaxTree
+    is_plain: bool
+    /// The names of core.cat, unless this is that file.
+    core: ?*const ModuleTable
+    /// Whether this is the module `std.c`, whose `char` cannot be mistaken for the one of the language.
+    is_c: bool
+    modules: List<Draft>
+}
+
+private fn read_table(context: *Context<Shared>, file: SourceFile, is_plain: bool) -> ?FileTable {
+    var work = Work.init(context, is_plain)
+    let core_file = work.core_file()?
+    var core: ?*const ModuleTable = .None
+    if file != core_file { core = .Some(&work.ask<PlainTable>(core_file)?.modules[0]) }
+    let is_c = file.path == c_path(&work, work.session()?)
+    let tree = work.ask<OutlineOf>(file.path)?
+    let a = work.a
+    var reader = Reader { work, file, tree, is_plain, core, is_c, modules: List.init(a) }
+    reader.add_module(Draft.init(file.owner, .None, 0, false, a))
+    reader.read_items(0, tree.root())?
+    if reader.work.is_stopped { return .None }
+
+    let modules = a.create_slice_uninit<ModuleTable>(reader.modules.len())
+    for (i, draft) in reader.modules.items().iter().enumerate() {
+        modules[i] = ModuleTable {
+            id: draft.id, around: draft.around, element: draft.element, is_private: draft.is_private
+            entries: draft.entries.items(), imports: draft.imports.items(), items: draft.items.items()
+            left_out: draft.left_out.items(), left_out_values: draft.left_out_values.items()
+        }
+    }
+    let Reader { work: done } = reader
+    FileTable { modules, mistakes: done.mistakes.items(), uses: done.uses.items(), files: done.files.items() }
+}
+
+implement Draft {
+    fn init(id: ModuleId, around: ?u32, element: u32, is_private: bool, a: dyn Allocator) -> Draft {
+        Draft {
+            id, around, element, is_private, entries: List.init(a), places: HashMap.init(a), imports: List.init(a)
+            items: List.init(a), numbers: HashMap.init(a), left_out: List.init(a), left_out_values: List.init(a)
+            types: HashSet.init(a), aliases: HashSet.init(a), globals: HashSet.init(a), functions: HashSet.init(a)
+        }
+    }
+    fn next_number(self: *Self, name: Name) -> u32 {
+        let count = self.numbers.get_or_add(name, 0)
+        *count += 1
+        *count - 1
+    }
+}
+
+implement Reader {
+    private fn add_module(self: *Self, draft: Draft) { self.modules.push(draft) }
+    private fn element(self: *const Self, node: Node) -> u32 { u32.wrap(node.index_in(self.tree)) }
+    private fn place(self: *const Self, node: Node) -> Place { .Outline(self.file.path, self.element(node)) }
+    private fn report(self: *Self, node: Node, message: dyn const Display) { self.work.report(.Paths, self.place(node), message) }
+    private fn name_of(self: *const Self, node: Node) -> Name { self.work.name(node.text()) }
+
+    /// Reads the declarations directly inside of a node into the module with the number `at`.
+    private fn read_items(self: *Self, at: usize, around: Node) -> ?() {
+        var kept = List<Node>.init(self.work.a)
+        for item in around.children() {
+            if !item.kind().is_declaration() { continue }
+            if self.is_kept(at, item)? {
+                kept.push(item)
+                continue
+            }
+            let module_ = &self.modules[at]
+            if self.is_plain { continue }
+            if item.kind() == Kind.ModuleItem {
+                module_.left_out.push(self.name_of(item.name()!))
+            } else if item.kind() == Kind.ImportItem {
+                if let names = item.child(.ImportNames) {
+                    for name in names.children() { if name.kind() == Kind.Name { module_.left_out_values.push(self.name_of(name)) } }
+                }
+            }
+            for name in declared_names(item, self.work.a) {
+                module_.left_out.push(self.name_of(name))
+                if item.kind() == Kind.GlobalItem { module_.left_out_values.push(self.name_of(name)) }
+            }
+        }
+        for item in kept {
+            match item.kind() {
+                case .ModuleItem => self.read_module(at, item)?
+                case .ImportItem => self.read_import(at, item)
+                default => {
+                    self.add_names(at, item)
+                    self.add_items(at, item)
+                    if !self.is_plain { self.check_clashes(at, item) }
+                }
+            }
+        }
+        // Functions and types can have any order, so this needs all of them.
+        if !self.is_plain { for item in kept { self.check_kinds(at, item) } }
+        return .Some(())
+    }
+
+    // --- Conditions ---
+
+    private fn is_kept(self: *Self, at: usize, item: Node) -> ?bool {
+        var only: ?Node = .None
+        var second: ?Node = .None
+        for child in item.children() {
+            if child.kind() != Kind.Annotation || child.name()!.text() != "only" { continue }
+            if only == .None { only = child } else if second == .None { second = child }
+        }
+        let first = only ?? return true
+        if self.is_plain { return false }
+
+        // The conditions have a look at the modules as if there was no `@only`.
+        let table = self.work.ask<PlainTable>(self.file)?
+        let user = self.module_like(table, at) ?? Module { file: self.file, all: table, index: 0, others: [] }
+        var inner = Work.init(self.work.context, true)
+        inner.files = self.work.files
+        var conditions = Conditions.init(inner)
+        var is_kept = false
+        if let other = second {
+            self.report(other.name()!, "`@only` is written twice. Join the conditions with `&&` or `||`")
+        } else if let condition = only_condition(first) {
+            is_kept = conditions.truth(user, self.tree, condition, "the condition of `@only` must be a bool") ?? false
+        } else {
+            self.report(first.name()!, "`@only` needs one condition, as in `@only(if: build.WINDOWS)`")
+        }
+        let Conditions { work: done } = conditions
+        if done.is_stopped {
+            self.work.is_stopped = true
+            return .None
+        }
+        self.work.files = done.files
+        for mistake in done.mistakes { self.work.mistakes.push(mistake) }
+        for use_ in done.uses { self.work.uses.push(use_) }
+        is_kept
+    }
+    /// The module in the table without `@only`. A module that has an `@only` itself is not there, and neither are those inside.
+    private fn module_like(self: *const Self, table: *const FileTable, at: usize) -> ?Module {
+        var number = at
+        while true {
+            for (i, module_) in table.modules.iter().enumerate() {
+                if module_.id == self.modules[number].id { return Module { file: self.file, all: table, index: i, others: [] } }
+            }
+            number = self.modules[number].around?
+        }
+        return .None
+    }
+
+    // --- Declarations ---
+
+    private fn read_module(self: *Self, at: usize, item: Node) -> ?() {
+        let name = item.name()!
+        let outer = self.modules[at].id
+        let path = f"{self.work.text(outer.path)}.{name.text()}".to_string(self.work.a)
+        let id = ModuleId { library: outer.library, path: self.work.name(path) }
+        if !self.is_plain {
+            let names = self.work.names_of(outer)
+            let is_index = self.work.text(outer.path) == ""
+            let roots = self.work.roots()?
+            let root = roots.find(outer.library)!
+            let folder = self.work.folder_of(root, if is_index { [] } else { names })?
+            if self.work.files_of(folder, name.text())?.len() > 0 {
+                self.report(name, f"there are two modules `{path}`: this one and a file")
+                return .Some(())
+            }
+        }
+        if self.modules.iter().any(other => other.id == id) {
+            if !self.is_plain { self.report(name, f"there are two modules `{path}`") }
+            return .Some(())
+        }
+        let inner = self.modules.len()
+        self.add_module(Draft.init(id, u32.wrap(at), self.element(name), item.is_private(), self.work.a))
+        self.add_entry(at, name, .Module, item, item.is_private())
+        self.read_items(inner, item.child(.Members)!)
+    }
+
+    private fn read_import(self: *Self, at: usize, item: Node) {
+        var path = List<(Name, u32)>.init(self.work.a)
+        for name in item.child(.Path)!.children() {
+            if name.kind() == Kind.Name { path.push((self.name_of(name), self.element(name))) }
+        }
+        var names: ?[]const (Name, u32) = .None
+        if let list = item.child(.ImportNames) {
+            var all = List<(Name, u32)>.init(self.work.a)
+            for name in list.children() { if name.kind() == Kind.Name { all.push((self.name_of(name), self.element(name))) } }
+            names = .Some(all.items())
+        }
+        self.modules[at].imports.push(Import {
+            item: self.element(item), path: path.items(), names, is_exported: item.has(.Export), is_private: item.is_private()
+        })
+    }
+
+    private fn add_names(self: *Self, at: usize, item: Node) {
+        let kind: GlobalKind = match item.kind() {
+            case .StructItem | .ExternUnionItem => .Struct
+            case .BitsItem => .Bits
+            case .EnumItem => .Enum
+            case .TypeItem => .Alias
+            case .InterfaceItem => .Interface
+            case .GlobalItem => if item.has(.Let) { .Fixed } else if item.has(.Name) { .EachThread } else { .Changing }
+            default => .Function
+        }
+        for name in declared_names(item, self.work.a) {
+            let text = name.text()
+            if !self.is_plain && !self.is_c {
+                if is_built_in_type(text) {
+                    self.report(name, f"`{text}` is a built-in type")
+                    continue
+                }
+                if let core = self.core {
+                    let id = self.work.name(text)
+                    if is_built_in_function(text) || core.entries.iter().any(entry => entry.name == id) {
+                        self.report(name, f"`{text}` is part of the language and always in scope, so it cannot be declared again")
+                        continue
+                    }
+                }
+            }
+            self.add_entry(at, name, kind, item, item.is_private() || is_private_in(item, name))
+        }
+    }
+
+    private fn add_entry(self: *Self, at: usize, node: Node, kind: GlobalKind, item: Node, is_private: bool) {
+        let name = self.name_of(node)
+        let module_ = &self.modules[at]
+        if let place = module_.places[name] {
+            let old = &module_.entries[place]
+            // Functions can have the same name, and `check_clashes` finds the other clashes.
+            if kind != GlobalKind.Module && old.kind != GlobalKind.Module {
+                old.is_private = old.is_private && is_private
+            } else if !self.is_plain {
+                self.report(node, f"`{node.text()}` is already declared")
+            }
+            return
+        }
+        module_.places[name] = module_.entries.len()
+        module_.entries.push(Entry { name, kind, is_private, element: self.element(node), item: self.element(item) })
+    }
+
+    /// Adds the declarations whose names have to be found.
+    private fn add_items(self: *Self, at: usize, item: Node) {
+        let a = self.work.a
+        let empty = self.work.name("")
+        let element = self.element(item)
+        let module_ = &self.modules[at]
+        let names = declared_names(item, a)
+        let own = match item.kind() {
+            case .ImplementItem | .ExternItem => self.work.name(header_of(item, a))
+            case .GlobalItem => if names.len() > 0 { self.name_of(names[0]) } else { self.work.name("_") }
+            default => self.name_of(names[0])
+        }
+        let number = module_.next_number(own)
+        module_.items.push(Item {
+            id: DeclarationId { owner: module_.id, block: empty, block_number: 0, name: own, number }, element, block: 0
+        })
+        if item.kind() == Kind.ExternItem {
+            for function in functions_of(item, a) {
+                let name = self.name_of(function.name()!)
+                let id = DeclarationId { owner: module_.id, block: empty, block_number: 0, name, number: module_.next_number(name) }
+                module_.items.push(Item { id, element: self.element(function), block: 0 })
+            }
+        } else if item.kind() == Kind.ImplementItem || item.kind() == Kind.InterfaceItem {
+            let members = item.child(.Members) ?? return
+            var numbers = HashMap<Name, u32>.init(a)
+            for member in members.children() {
+                if !member.kind().is_declaration() { continue }
+                let name = self.name_of(member.name()!)
+                let count = numbers.get_or_add(name, 0)
+                let id = DeclarationId { owner: module_.id, block: own, block_number: number, name, number: *count }
+                *count += 1
+                module_.items.push(Item { id, element: self.element(member), block: element })
+            }
+        }
+    }
+
+    // --- Two declarations of a name ---
+
+    /// These mistakes come after all the others about modules.
+    private fn check_clashes(self: *Self, at: usize, item: Node) {
+        let module_ = &self.modules[at]
+        let is_extern = item.kind() == Kind.ExternItem
+        for node in declared_names(item, self.work.a) {
+            let name = self.name_of(node)
+            let is_new = match item.kind() {
+                case .FunctionItem => true
+                case .ExternItem => !module_.functions.contains(name)
+                case .GlobalItem => !module_.globals.contains(name)
+                default => !module_.types.contains(name) && !module_.aliases.contains(name)
+            }
+            if !is_new {
+                let more = if is_extern { ", and C functions cannot be overloaded" } else { "" }
+                let message = f"`{node.text()}` is already declared{more}"
+                self.work.report(.Declarations, self.place(node), message)
+                return
+            }
+            match item.kind() {
+                case .FunctionItem | .ExternItem => module_.functions.add(name)
+                case .GlobalItem => module_.globals.add(name)
+                case .TypeItem => module_.aliases.add(name)
+                default => module_.types.add(name)
+            }
+        }
+    }
+    private fn check_kinds(self: *Self, at: usize, item: Node) {
+        let module_ = &self.modules[at]
+        let (is_function, is_variable) = (item.kind() == Kind.FunctionItem, item.kind() == Kind.GlobalItem)
+        if !is_function && !is_variable { return }
+        for node in declared_names(item, self.work.a) {
+            let name = self.name_of(node)
+            if module_.types.contains(name) || is_function && (module_.aliases.contains(name) || module_.globals.contains(name)) {
+                self.work.report(.Signatures, self.place(node), f"`{node.text()}` is already declared")
+                return
+            }
+        }
+    }
+}
+
+private fn only_condition(annotation: Node) -> ?Node {
+    var found: ?Node = .None
+    for argument in annotation.child(.Arguments)?.children() {
+        match argument.kind() {
+            case .AnnotationCondition if found == .None => { found = argument.children().find(n => n.kind().is_expression()) }
+            case .AnnotationCondition | .AnnotationName => return .None
+            default => {}
+        }
+    }
+    found
+}
+
+private fn functions_of(item: Node, a: dyn Allocator) -> []const Node {
+    var found = List<Node>.init(a)
+    let around = item.child(.Members) ?? item
+    for child in around.children() { if child.kind() == Kind.FunctionItem { found.push(child) } }
+    found.items()
+}
+
+/// Whether a function of an `extern` block is private itself.
+private fn is_private_in(item: Node, name: Node) -> bool {
+    for child in (item.child(.Members) ?? return false).children() {
+        if child.kind() == Kind.FunctionItem && child.name()! == name { return child.is_private() }
+    }
+    false
+}
+
+/// The names that a declaration gives to a module.
+private fn declared_names(item: Node, a: dyn Allocator) -> []const Node {
+    var found = List<Node>.init(a)
+    match item.kind() {
+        case .ImportItem | .ModuleItem | .ImplementItem => {}
+        case .ExternItem => for function in functions_of(item, a) { found.push(function.name()!) }
+        case .GlobalItem => {
+            if let name = item.name() { found.push(name) } else {
+                for child in item.children() { add_bound_names(child, &found) }
+            }
+        }
+        default => if let name = item.name() { found.push(name) }
+    }
+    found.items()
+}
+
+/// The names that a binding declares. `_` is not one.
+fn add_bound_names(binding: Node, found: *List<Node>) {
+    match binding.kind() {
+        case .NameBinding | .PackBinding => {
+            let name = binding.child(.Name)!
+            if name.text() != "_" { found.push(name) }
+        }
+        case .GroupBinding | .TupleBinding | .StructBinding => for child in binding.children() { add_bound_names(child, found) }
+        case .BindingField => {
+            var is_short = true
+            for child in binding.children() {
+                if child.kind() == Kind.Name { continue }
+                if is_binding(child.kind()) { is_short = false }
+                add_bound_names(child, found)
+            }
+            if is_short && binding.child(.Name)!.text() != "_" { found.push(binding.child(.Name)!) }
+        }
+        default => {}
+    }
+}
+fn is_binding(kind: Kind) -> bool {
+    match kind {
+        case .NameBinding | .PackBinding | .GroupBinding | .TupleBinding | .StructBinding => true
+        default => false
+    }
+}
+
+/// A block has no name, so its first line stands for one.
+private fn header_of(item: Node, a: dyn Allocator) -> string {
+    var text = List<u8>.init(a)
+    for child in item.children() {
+        match child.kind() {
+            case .Annotation | .Private | .Members | .FunctionItem => {}
+            default => for byte in child.text().bytes() { text.push(byte) }
+        }
+    }
+    string.from_utf8(text.items())!
+}

@@ -1,0 +1,240 @@
+// Computes the conditions of `@only`. This happens before the names of the program are known, so only a few things are possible.
+
+import base.{Name}
+import imports.{Module}
+import model.{Entry, GlobalId, GlobalKind, ModuleId, OutlineOf, Place, Target}
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind, Node, SyntaxTree}
+import work.{Work, can_use_private}
+
+/// The value of a constant in a condition.
+enum Constant { Truth(bool), Text(string) }
+
+/// Something that a condition uses.
+private struct Known { owner: Module, entry: *const Entry }
+
+struct Conditions {
+    /// It is always plain.
+    work: Work
+    /// The constants whose values are being computed, to notice a circle.
+    computing: List<(ModuleId, Name)>
+}
+
+implement Conditions {
+    fn init(work: Work) -> Conditions { Conditions { work, computing: List.init(work.a) } }
+
+    fn truth(self: *Self, m: Module, tree: *const SyntaxTree, e: Node, message: dyn const Display) -> ?bool {
+        match self.compute(m, tree, e)? {
+            case .Truth(value) => value
+            case .Text(_) => self.fail(m, tree, e, message)
+        }
+    }
+    private fn fail<T>(self: *Self, m: Module, tree: *const SyntaxTree, e: Node, message: dyn const Display) -> ?T {
+        self.work.fail(m.place(u32.wrap(e.index_in(tree))), message)
+    }
+
+    private fn compute(self: *Self, m: Module, tree: *const SyntaxTree, e: Node) -> ?Constant {
+        let NO_BOOL = "this must be a bool"
+        let NOTHING_ELSE = "the condition of `@only` can use only constants, `is_platform`, and the operators `!`, `&&`, `||`, `==`, and `!=`"
+        match e.kind() {
+            case .Literal => {
+                if e.has(.True) { return .Some(.Truth(true)) }
+                if e.has(.False) { return .Some(.Truth(false)) }
+                if let text = e.child(.String) { return .Some(.Text(text_of_literal(text.text(), self.work.a))) }
+            }
+            case .Group => return self.compute(m, tree, operand(e, 0)!)
+            case .Unary => if e.has(.Bang) { return .Some(.Truth(!self.truth(m, tree, operand(e, 0)!, NO_BOOL)?)) }
+            case .Binary => {
+                let (a, b) = (operand(e, 0)!, operand(e, 1)!)
+                if e.has(.AndAnd) || e.has(.OrOr) {
+                    let first = self.truth(m, tree, a, NO_BOOL)?
+                    let second = self.truth(m, tree, b, NO_BOOL)?
+                    return .Some(.Truth(if e.has(.AndAnd) { first && second } else { first || second }))
+                }
+                if e.has(.Equals) || e.has(.NotEquals) {
+                    let is_same = match (self.compute(m, tree, a)?, self.compute(m, tree, b)?) {
+                        case (.Truth(first), .Truth(second)) => first == second
+                        case (.Text(first), .Text(second)) => first == second
+                        default => return self.fail(m, tree, e, "these values have different types")
+                    }
+                    return .Some(.Truth(is_same == e.has(.Equals)))
+                }
+            }
+            case .NameValue | .Access => {
+                if let value = self.core_constant(m, e) { return .Some(value) }
+                return self.constant_value(m, tree, e)
+            }
+            case .Call => {
+                let (function, arguments) = (operand(e, 0)!, e.child(.Arguments)!)
+                let argument = operand(arguments, 0)
+                let is_path = function.kind() == Kind.NameValue || function.kind() == Kind.Access
+                if is_path && argument != .None && operand(arguments, 1) == .None {
+                    let known = self.find(m, tree, function)?
+                    let id = known.owner.id()
+                    let is_right = self.work.text(id.path) == "std.build" && self.work.text(known.entry.name) == "is_platform"
+                    if is_right && known.entry.kind == GlobalKind.Function {
+                        match self.compute(m, tree, argument!)? {
+                            case .Text(name) => {
+                                for platform in self.work.session()?.platforms {
+                                    if self.work.text(platform) == name { return .Some(.Truth(true)) }
+                                }
+                                return .Some(.Truth(false))
+                            }
+                            case .Truth(_) => return self.fail(m, tree, argument!, "the name of a platform is a string")
+                        }
+                    }
+                }
+            }
+            default => {}
+        }
+        self.fail(m, tree, e, NOTHING_ELSE)
+    }
+
+    /// The standard library gives other names to what the compiler knows about the build.
+    private fn core_constant(self: *Self, m: Module, e: Node) -> ?Constant {
+        if e.kind() != Kind.NameValue || self.work.text(m.id().library) != "std" { return .None }
+        let session = self.work.session()?
+        match e.text() {
+            case "core_platform" => .Some(.Text(self.work.text(session.platforms[0])))
+            case "core_base_platform" => .Some(.Text(self.work.text(session.platforms[session.platforms.len() - 1])))
+            case "core_is_debug" => .Some(.Truth(!session.is_release))
+            default => .None
+        }
+    }
+
+    private fn constant_value(self: *Self, m: Module, tree: *const SyntaxTree, e: Node) -> ?Constant {
+        let Known { owner, entry } = self.find(m, tree, e)?
+        let NO_CONSTANT = "the condition of `@only` can use only constants, and this is not one"
+        if entry.kind != GlobalKind.Fixed { return self.fail(m, tree, e, NO_CONSTANT) }
+        let outline = self.work.ask<OutlineOf>(owner.file.path)?
+        let item = outline.node(entry.item)
+        // A variable that a pattern declares has no value of its own.
+        if item.child(.NameBinding) == .None { return self.fail(m, tree, e, NO_CONSTANT) }
+        for (other, name) in self.computing {
+            if other == owner.id() && name == entry.name {
+                return self.fail(m, tree, e, f"the value of `{self.work.text(name)}` depends on itself")
+            }
+        }
+        self.computing.push((owner.id(), entry.name))
+        defer _ = self.computing.pop()
+        let start = value_of(item)!
+        self.compute(owner, outline, start)
+    }
+
+    /// The declaration that a name in a condition refers to.
+    private fn find(self: *Self, m: Module, tree: *const SyntaxTree, e: Node) -> ?Known {
+        var found: ?Known = .None
+        if e.kind() == Kind.NameValue {
+            let name = self.work.name(e.text())
+            var owner = m
+            while found == .None {
+                found = self.known_in(m, owner, true, name, m.place(u32.wrap(e.index_in(tree))))
+                if self.work.is_over() { return .None }
+                owner = owner.around() ?? break
+            }
+        } else {
+            let last = e.child(.Name)!
+            if let owner = self.module_named(m, tree, operand(e, 0)!) {
+                found = self.known_in(m, owner, false, self.work.name(last.text()), m.place(u32.wrap(last.index_in(tree))))
+            }
+            if self.work.is_over() { return .None }
+        }
+        if let known = found {
+            let name = if e.kind() == Kind.NameValue { e } else { e.child(.Name)! }
+            // An import can lead to another module, but the name is the one of the declaration.
+            let target = Target.Global(GlobalId { owner: known.owner.id(), name: known.entry.name })
+            self.work.use_name(m.place(u32.wrap(name.index_in(tree))), self.work.name(name.text()), target)
+            return known
+        }
+        self.fail(m, tree, e, "there is no such constant. The condition of `@only` can use only names whose own declarations and imports have no `@only`")
+    }
+
+    /// `is_own` is for the module of the condition and the ones around it, whose ordinary imports count too.
+    private fn known_in(self: *Self, user: Module, owner: Module, is_own: bool, name: Name, place: Place) -> ?Known {
+        if let entry = owner.entry(name) {
+            if entry.kind != GlobalKind.Module {
+                // Two declarations of a name are a mistake that comes later. Until then, the first one counts.
+                let is_private = entry.is_private || self.work.ask<OutlineOf>(owner.file.path)?.node(entry.item).is_private()
+                if is_private && !can_use_private(self.work.shared, user.id(), owner.id()) {
+                    let message = f"`{self.work.text(name)}` is private to the module `{self.work.text(owner.id().path)}`"
+                    return self.work.fail(place, message)
+                }
+                return Known { owner, entry }
+            }
+        }
+        for &import_ in owner.table().imports {
+            if !import_.is_exported && !is_own { continue }
+            let names = import_.names ?? continue
+            if !names.iter().any(n => n.0 == name) { continue }
+            let target = self.work.target_of(owner, import_)?
+            if let found = self.known_in(user, target, false, name, place) { return found }
+            if self.work.is_over() { return .None }
+        }
+        return .None
+    }
+
+    private fn module_named(self: *Self, m: Module, tree: *const SyntaxTree, e: Node) -> ?Module {
+        var found: ?Module = .None
+        let token = match e.kind() {
+            case .NameValue => {
+                var owner = m
+                while found == .None {
+                    found = self.module_in(owner, true, self.work.name(e.text()))
+                    if self.work.is_over() { return .None }
+                    owner = owner.around() ?? break
+                }
+                e
+            }
+            case .Access => {
+                let last = e.child(.Name)!
+                found = self.module_in(self.module_named(m, tree, operand(e, 0)!)?, false, self.work.name(last.text()))
+                last
+            }
+            default => return .None
+        }
+        let module_ = found?
+        self.work.use_name(m.place(u32.wrap(token.index_in(tree))), self.work.name(token.text()), .Module(module_.id()))
+        module_
+    }
+    private fn module_in(self: *Self, owner: Module, is_own: bool, name: Name) -> ?Module {
+        for &import_ in owner.table().imports {
+            if !import_.is_exported && !is_own { continue }
+            if let names = import_.names {
+                if !names.iter().any(n => n.0 == name) { continue }
+                if let found = self.module_in(self.work.target_of(owner, import_)?, false, name) { return found }
+                if self.work.is_over() { return .None }
+            } else if import_.path[import_.path.len() - 1].0 == name {
+                return self.work.target_of(owner, import_)
+            }
+        }
+        return .None
+    }
+}
+
+/// An expression directly inside of another node.
+fn operand(node: Node, index: usize) -> ?Node {
+    var count: usize = 0
+    for child in node.children() {
+        let is_operand = child.kind().is_expression() || child.kind() == Kind.LeftOut
+        if is_operand && count == index { return child }
+        if is_operand { count += 1 }
+    }
+    return .None
+}
+/// The value of a global variable.
+private fn value_of(item: Node) -> ?Node { operand(item, 0) }
+
+/// What a string literal means.
+private fn text_of_literal(literal: string, a: dyn Allocator) -> string {
+    let bytes = literal.bytes()
+    var text = List<u8>.init(a)
+    var i: usize = 1
+    while i + 1 < bytes.len() {
+        if bytes[i] == 92 { return literal }
+        text.push(bytes[i])
+        i += 1
+    }
+    string.from_utf8(text.items()) ?? literal
+}

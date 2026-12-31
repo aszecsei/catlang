@@ -2,6 +2,12 @@ import std.{print}
 
 fn area(width: i32, height: i32 = width, scale: i32 = 1 + 1) -> i32 { width * height * scale }
 
+let height: i32 = 100
+// The parameter hides the global variable.
+fn twice(height: i32, second: i32 = height) -> i32 { height + second }
+// A parameter after it does not.
+fn at_least(width: i32 = height, height: i32 = 1) -> i32 { width * height }
+
 fn noisy() -> i32 {
     print("evaluated")
     1
@@ -10,6 +16,8 @@ fn noisy() -> i32 {
 fn next(n: i32, step: i32 = noisy()) -> i32 { n + step }
 
 fn main() {
+    print(twice(3))      //> 6
+    print(at_least())    //> 100
     print(area(3))           //> 18
     print(area(3, 4))        //> 24
     print(area(3, 4, 1))     //> 12

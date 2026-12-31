@@ -1,0 +1,164 @@
+// The questions about files and names. The package `names` has the functions that find the answers.
+
+import base.{Name}
+import files.{FileSyntax, FolderEntry, ModulePlace, SourceFile}
+import ids.{DeclarationId, ModuleId, Shared}
+import query.{Query, QueryInfo}
+import resolved.{DeclarationSource, Resolution, ResolvedTree}
+import session.{Roots, Session}
+import storing
+import syntax.{SyntaxTree}
+import tables.{FileScope, FileTable, Meaning, Member, Program}
+
+// The numbers of the queries are a part of what is kept on disk. Each package of the compiler has its own hundred.
+
+/// The text of a file with `\n` at the end of each line, or `.None` if it cannot be read. The keys of this query and of the next
+/// one are full paths, with `/` between their parts. Both are inputs that are loaded when something asks for them.
+struct FileText {}
+implement Query<Shared> for FileText {
+    type Key = Name
+    type Value = ?string
+    fn info() -> QueryInfo { QueryInfo { number: 0, name: "file text" } }
+    fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
+}
+
+/// What is in a folder, or nothing if there is none.
+struct FolderEntries {}
+implement Query<Shared> for FolderEntries {
+    type Key = Name
+    type Value = []const FolderEntry
+    fn info() -> QueryInfo { QueryInfo { number: 1, name: "folder" } }
+    fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
+}
+
+/// An input: what the command line asks for.
+struct CurrentSession {}
+implement Query<Shared> for CurrentSession {
+    type Key = ()
+    type Value = Session
+    fn info() -> QueryInfo { QueryInfo { number: 2, name: "session" } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+
+/// The syntax of a file. The path can also be that of core.cat or of `std.c`, whose texts depend on the session.
+struct ParsedFile {}
+implement Query<Shared> for ParsedFile {
+    type Key = Name
+    type Value = FileSyntax
+    fn info() -> QueryInfo { QueryInfo { number: 3, name: "syntax" } }
+    fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
+}
+
+/// Only `FileSyntax.outline`, which most edits do not change. Everything about names in a file starts here.
+struct OutlineOf {}
+implement Query<Shared> for OutlineOf {
+    type Key = Name
+    type Value = SyntaxTree
+    fn info() -> QueryInfo { QueryInfo { number: 4, name: "outline" } }
+    fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
+}
+
+/// The libraries with the names that they have in this program.
+struct CurrentRoots {}
+implement Query<Shared> for CurrentRoots {
+    type Key = ()
+    type Value = Roots
+    fn info() -> QueryInfo { QueryInfo { number: 5, name: "roots" } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+
+/// The declarations and imports of a file without `@only`, which are all that a condition can use. It has no mistakes.
+struct PlainTable {}
+implement Query<Shared> for PlainTable {
+    type Key = SourceFile
+    type Value = FileTable
+    fn info() -> QueryInfo { QueryInfo { number: 6, name: "plain declarations" } }
+    fn show_key(key: *const SourceFile, shared: *Shared, out: dyn Writer) { out.write(shared.text(key.path)) }
+}
+
+/// The declarations and imports of a file, without those that `@only` leaves out.
+struct TableOf {}
+implement Query<Shared> for TableOf {
+    type Key = SourceFile
+    type Value = FileTable
+    fn info() -> QueryInfo { QueryInfo { number: 7, name: "declarations" } }
+    fn show_key(key: *const SourceFile, shared: *Shared, out: dyn Writer) { out.write(shared.text(key.path)) }
+}
+
+/// The file of a module. If the second part of the key is true, `@only` has no meaning yet, and modules with it are missing.
+struct PlaceOfModule {}
+implement Query<Shared> for PlaceOfModule {
+    type Key = (ModuleId, bool)
+    type Value = ?ModulePlace
+    fn info() -> QueryInfo { QueryInfo { number: 8, name: "module" } }
+    fn show_key(key: *const (ModuleId, bool), shared: *Shared, out: dyn Writer) { key.0.show(shared, out) }
+}
+
+/// What the imports in a file mean.
+struct ScopeOf {}
+implement Query<Shared> for ScopeOf {
+    type Key = SourceFile
+    type Value = FileScope
+    fn info() -> QueryInfo { QueryInfo { number: 9, name: "imports" } }
+    fn show_key(key: *const SourceFile, shared: *Shared, out: dyn Writer) { out.write(shared.text(key.path)) }
+}
+
+/// What a name means in the code of a module, unless something in a declaration hides it.
+struct MeaningOf {}
+implement Query<Shared> for MeaningOf {
+    type Key = (ModuleId, Name)
+    type Value = Meaning
+    fn info() -> QueryInfo { QueryInfo { number: 10, name: "meaning" } }
+    fn show_key(key: *const (ModuleId, Name), shared: *Shared, out: dyn Writer) {
+        key.0.show(shared, out)
+        f", {shared.text(key.1)}".display(out)
+    }
+}
+
+/// What a name in a module means for others.
+struct MemberOf {}
+implement Query<Shared> for MemberOf {
+    type Key = (ModuleId, Name)
+    type Value = Member
+    fn info() -> QueryInfo { QueryInfo { number: 11, name: "member" } }
+    fn show_key(key: *const (ModuleId, Name), shared: *Shared, out: dyn Writer) {
+        key.0.show(shared, out)
+        f", {shared.text(key.1)}".display(out)
+    }
+}
+
+/// The files of the program, which imports decide.
+struct WholeProgram {}
+implement Query<Shared> for WholeProgram {
+    type Key = ()
+    type Value = Program
+    fn info() -> QueryInfo { QueryInfo { number: 12, name: "program" } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+
+/// The part of a syntax tree that belongs to a declaration.
+struct SourceOf {}
+implement Query<Shared> for SourceOf {
+    type Key = DeclarationId
+    type Value = DeclarationSource
+    fn info() -> QueryInfo { QueryInfo { number: 13, name: "declaration" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// The names in a declaration, with their places and the mistakes.
+struct ResolutionOf {}
+implement Query<Shared> for ResolutionOf {
+    type Key = DeclarationId
+    type Value = Resolution
+    fn info() -> QueryInfo { QueryInfo { number: 14, name: "names in" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// Only `Resolution.tree`, which a comment or blank space does not change.
+struct ResolvedTreeOf {}
+implement Query<Shared> for ResolvedTreeOf {
+    type Key = DeclarationId
+    type Value = ResolvedTree
+    fn info() -> QueryInfo { QueryInfo { number: 15, name: "resolved tree" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}

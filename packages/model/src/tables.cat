@@ -1,0 +1,167 @@
+// What the modules of a file declare and import.
+
+import base.{Name}
+import files.{SourceFile}
+import ids.{DeclarationId, GlobalId, ModuleId, Shared}
+import mistakes.{Mistake, Place}
+
+enum GlobalKind: u8 {
+    Function
+    Struct
+    Bits
+    Enum
+    Interface
+    Alias
+    /// A `let`
+    Fixed
+    /// A `global var`
+    Changing
+    /// A `global thread var`
+    EachThread
+    Module
+}
+implement Equal for GlobalKind
+implement GlobalKind {
+    fn is_type(self) -> bool {
+        match self {
+            case .Struct | .Bits | .Enum | .Interface | .Alias => true
+            default => false
+        }
+    }
+    fn is_variable(self) -> bool { self == GlobalKind.Fixed || self == GlobalKind.Changing || self == GlobalKind.EachThread }
+}
+
+/// A name that a module declares. Functions with the same name are only one entry.
+struct Entry {
+    name: Name
+    kind: GlobalKind
+    /// Whether all declarations of the name are private.
+    is_private: bool
+    /// The first declaration of the name, as an element of the outline.
+    element: u32
+    /// The same for the item around it.
+    item: u32
+}
+
+struct Import {
+    /// The elements in the outline: the item, and the names of the path.
+    item: u32
+    path: []const (Name, u32)
+    /// `.None` if it imports the module itself.
+    names: ?[]const (Name, u32)
+    is_exported: bool
+    is_private: bool
+}
+
+/// A declaration whose names have to be found.
+struct Item {
+    id: DeclarationId
+    /// The element in the outline.
+    element: u32
+    /// The one of the block around it, or 0.
+    block: u32
+}
+
+struct ModuleTable {
+    id: ModuleId
+    /// The index of the module around it.
+    around: ?u32
+    /// The name as an element of the outline, or 0 for the module of the file itself.
+    element: u32
+    is_private: bool
+    entries: []const Entry
+    imports: []const Import
+    items: []const Item
+    /// The names that `@only` leaves out, and those among them that a pattern could compare with.
+    left_out: []const Name
+    left_out_values: []const Name
+}
+
+/// What a name means.
+enum Target {
+    Module(ModuleId)
+    Global(GlobalId)
+    /// A type or a function of the language that no file declares, such as `i32` and `panic`.
+    BuiltIn(Name)
+    /// A local variable, a parameter, or a function inside of the declaration. The number is the index in `Resolution.locals`.
+    Local(u32)
+    /// First come those of the block around the declaration, and then its own ones.
+    TypeParameter(u32)
+    /// Nothing has this name. This is a mistake, which is reported unless only a type can explain it.
+    Unknown(Name)
+}
+implement Equal for Target
+implement Target {
+    fn show(self: *const Self, shared: *const Shared, out: dyn Writer) {
+        match *self {
+            case .Module(id) => {
+                out.write("module ")
+                id.show(shared, out)
+            }
+            case .Global(id) => {
+                id.owner.show(shared, out)
+                f".{shared.text(id.name)}".display(out)
+            }
+            case .BuiltIn(name) => out.write(shared.text(name))
+            case .Local(number) => f"local {number}".display(out)
+            case .TypeParameter(number) => f"type {number}".display(out)
+            case .Unknown(name) => f"unknown {shared.text(name)}".display(out)
+        }
+    }
+}
+
+/// A name that was looked up, for editors and for comparing compilers.
+struct Use { place: Place, name: Name, target: Target }
+
+struct FileTable {
+    modules: []const ModuleTable
+    mistakes: []const Mistake
+    uses: []const Use
+    /// The files that the conditions of `@only` need, which are a part of the program too.
+    files: []const SourceFile
+}
+
+/// What the imports of a module mean.
+struct ModuleScope {
+    names: []const (Name, Found)
+    /// The modules that it imports something from, and those that it exports something from.
+    uses: []const ModuleId
+    exports: []const ModuleId
+}
+struct FileScope {
+    modules: []const ModuleScope
+    mistakes: []const Mistake
+    uses: []const Use
+    files: []const SourceFile
+}
+
+/// A module or a declaration that a name leads to.
+struct Found { target: Target, kind: GlobalKind }
+
+/// What a name means in a module that uses it.
+struct Meaning {
+    found: ?Found
+    /// Whether `@only` leaves out something with this name here, and whether a pattern could compare with it.
+    is_left_out: bool
+    is_left_out_value: bool
+}
+
+/// What another module gets under a name.
+enum Member {
+    Is(Found)
+    /// Only the module itself, and those inside of it, can use it.
+    Hidden(Found)
+    Missing
+    /// The module only imports it.
+    Imported
+    LeftOut
+    /// It leads to a mistake in an `export import`.
+    Broken(Mistake)
+}
+
+/// All files of the program, in the order in which it finds them.
+struct Program {
+    files: []const SourceFile
+    /// The mistakes that belong to no single file.
+    mistakes: []const Mistake
+}

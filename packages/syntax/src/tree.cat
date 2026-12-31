@@ -39,6 +39,13 @@ implement Equal for SyntaxTree {
 implement SyntaxTree {
     fn root(self: *const Self) -> Node { Node { elements: self.elements, text: self.text.bytes(), start: 0 } }
 
+    /// The element with this index. Finding its place takes a look at every element before it.
+    fn node(self: *const Self, index: usize) -> Node {
+        var start: usize = 0
+        for element in self.elements[..index] { if element.kind.is_token() { start += element.length } }
+        Node { elements: self.elements[index..], text: self.text.bytes(), start }
+    }
+
     /// Whether the lengths and sizes fit together, and no element ends inside of a character. The parser only makes such trees.
     fn is_sound(self: *const Self) -> bool {
         let elements = self.elements
@@ -172,6 +179,11 @@ implement Node {
         }
     }
     fn is_private(self) -> bool { self.has(.Private) }
+
+    /// The index of the element in a tree that contains it.
+    fn index_in(self, tree: *const SyntaxTree) -> usize {
+        (self.elements.ptr().address() - tree.elements.ptr().address()) / size_of<Element>()
+    }
 
     /// The same part as a tree of its own.
     fn tree(self) -> SyntaxTree { SyntaxTree { text: self.text(), elements: self.elements[..self.elements[0].size] } }

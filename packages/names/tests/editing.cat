@@ -1,0 +1,85 @@
+// What has to be computed again after an edit.
+
+import model.{ResolutionOf, TableOf}
+import programs.{Checked, Files, lines, with_program}
+import std.{GrowingArena}
+import std.testing.{equal}
+
+private let MAIN = "import shop.{price}\nfn main() { let a = price(); helper(a) }\nfn helper(x: Option<i32>) {}\n"
+private let SHOP = "fn price() -> i32 { 3 }\n"
+
+/// Checks the program, changes a file, and gives how often the queries ran because of that.
+private fn after_change<F: fn(*const Checked, usize, usize)>(path: string, text: string, body: F) {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var files = Files.init(&arena, MAIN)
+    files.write("shop.cat", SHOP)
+    with_program(&files, &arena, program => {
+        equal(program.mistakes(), "")
+        let (tables, names) = (program.engine.counts<TableOf>().ran, program.engine.counts<ResolutionOf>().ran)
+        program.change(path, text)
+        _ = program.mistakes()
+        body(program, program.engine.counts<TableOf>().ran - tables, program.engine.counts<ResolutionOf>().ran - names)
+    })
+}
+
+@test
+fn a_change_in_a_body_touches_only_its_declaration() {
+    after_change("shop.cat", "// A comment.\nfn price() -> i32 { let n = 4; n }\n", (program, tables, names) => {
+        equal(program.mistakes(), "")
+        equal((tables, names), (0, 1))
+    })
+}
+
+@test
+fn blank_space_and_comments_change_no_tree() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var files = Files.init(&arena, MAIN)
+    files.write("shop.cat", SHOP)
+    with_program(&files, &arena, program => {
+        let before = program.trees()
+        program.change("main.cat",
+            "// New.\nimport shop.{ price }\n\nfn main() {\n    // Here.\n    let a = price()\n    helper( a )\n}\n\nfn helper(x: Option<i32>) {}\n")
+        equal(program.trees(), before)
+        // The places are right all the same.
+        program.change("main.cat", "// New.\nimport shop.{price}\n\nfn main() { let a = price(); helper(b) }\nfn helper(x: i32) {}\n")
+        equal(program.mistakes(), "main.cat:4: there is no variable `b`\n")
+    })
+}
+
+@test
+fn a_new_name_touches_only_those_who_use_it() {
+    // `price` is gone, and `helper` does not depend on that.
+    after_change("shop.cat", "fn cost() -> i32 { 3 }\n", (program, tables, names) => {
+        equal(program.mistakes(), "main.cat:1: the module `shop` has no `price`\n")
+        equal(tables, 1)
+        // `cost`, and `main`, whose name has no meaning now.
+        assert(names <= 2, "too much was computed again")
+    })
+}
+
+@test
+fn a_tree_has_ids_instead_of_names() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    with_program(&Files.init(&arena, "fn main() { let n = 1; _ = n + 2 }"), &arena, [&arena] program => {
+        equal(program.trees(), lines([
+            "FunctionItem",
+            "  Parameters",
+            "  Block",
+            "    LocalStatement",
+            "      Let",
+            "      NameBinding = local 0",
+            "      Literal",
+            "        Int 1",
+            "    AssignStatement",
+            "      NameValue",
+            "      Binary",
+            "        NameValue = local 0",
+            "        Plus",
+            "        Literal",
+            "          Int 2"
+        ], &arena))
+    })
+}

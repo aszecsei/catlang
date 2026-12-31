@@ -1,3 +1,5 @@
 @only(if: false)
 let PART = 1
 private let SECRET = true
+@only(if: true)
+let KEPT = true

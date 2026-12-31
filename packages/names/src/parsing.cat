@@ -1,0 +1,69 @@
+// The syntax of files, and of the two texts that depend on the session.
+
+import base.{Name}
+import files
+import model.{FileSyntax, FileText, ModuleId, ParsedFile, Session, Shared, SourceFile, SyntaxMistake}
+import query.{Context}
+import std.{StringBuilder}
+import std.text
+import syntax.{Element, SyntaxTree, outline_of, parse_file}
+import work.{Work}
+
+/// The name of the library that has only core.cat. No program can have a module with this name.
+let CORE = "core.cat"
+
+implement Work {
+    fn core_file(self: *Self) -> ?SourceFile {
+        let name = self.name(CORE)
+        SourceFile { path: self.session()?.core, owner: ModuleId { library: name, path: name } }
+    }
+}
+
+/// The module `std.c`, which has no file because it depends on the platform.
+fn c_path(work: *Work, session: *const Session) -> Name { work.inside(session.std_folder, "c.cat") }
+
+private fn write_c_types(long_bits: u32, out: dyn Writer) {
+    // `char` is signed on some platforms and unsigned on others. C strings in CatLang always contain u8.
+    for (name, meaning) in [
+        ("char", "u8"), ("schar", "i8"), ("uchar", "u8"), ("short", "i16"), ("ushort", "u16"), ("int", "i32"), ("uint", "u32"),
+        ("long", "i"), ("ulong", "u"), ("longlong", "i64"), ("ulonglong", "u64"), ("size_t", "usize"), ("ptrdiff_t", "isize"),
+        ("ssize_t", "isize"), ("intptr_t", "isize"), ("uintptr_t", "usize"), ("float", "f32"), ("double", "f64")
+    ] {
+        f"type {name} = {meaning}".display(out)
+        if meaning == "i" || meaning == "u" { long_bits.display(out) }
+        out.write("\n")
+    }
+}
+
+fn find_syntax(context: *Context<Shared>, path: Name) -> ?FileSyntax {
+    var work = Work.init(context)
+    let session = work.session()?
+    var text = StringBuilder.init(work.a)
+    if path == c_path(&work, session) {
+        write_c_types(session.long_bits, &text)
+    } else {
+        if let file = *work.ask<FileText>(path)? { text.write(file) }
+        if path == session.core {
+            let name = work.text(session.platforms[0])
+            let base = work.text(session.platforms[session.platforms.len() - 1])
+            f"\nlet core_platform = \"{name}\"\nlet core_base_platform = \"{base}\"\nlet core_is_debug = {!session.is_release}\n"
+                .display(&text)
+        }
+    }
+    // Everything here belongs to the result, so nothing frees it one by one.
+    let file = parse_file(text.text(), work.a)
+    let mistakes = work.a.create_slice_uninit<SyntaxMistake>(file.mistakes.len())
+    for i in 0..mistakes.len() {
+        let mistake = file.mistakes[i]
+        mistakes[i] = SyntaxMistake { position: u32.wrap(mistake.position), message: mistake.message }
+    }
+    let outline = outline_of(file.tree, work.a)
+    FileSyntax { tree: file.tree, mistakes, outline: outline.tree, origins: outline.origins }
+}
+
+fn find_outline(context: *Context<Shared>, path: Name) -> ?SyntaxTree {
+    let outline = &context.ask<ParsedFile>(path)?.outline
+    let elements = context.allocator.create_slice_uninit<Element>(outline.elements.len())
+    for i in 0..elements.len() { elements[i] = outline.elements[i] }
+    SyntaxTree { text: outline.text.to_string(context.allocator), elements }
+}

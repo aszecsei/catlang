@@ -1,0 +1,280 @@
+// `catc check`
+
+import arguments.{Arguments}
+import base.{Name}
+import jobs.{JobSystem}
+import model.{CurrentSession, FolderEntry, Library, ParsedFile, ResolvedTreeOf, Session, Shared, SourceFile, TableOf}
+import names.{Findings, PlacedMistake, PlacedUse, add_queries, find_names}
+import query.{Engine, Reading}
+import report.{report}
+import std.{
+    GrowingArena, List, StringBuilder, cpu_count, file_name, folder_exists, full_path, join_paths, parent_folder, print_error
+    program_path, read_file, read_folder, stdout
+}
+import std.build.{is_platform}
+import std.iterators
+import std.text
+import syntax.{Mistake, SyntaxTree, read_source}
+
+private let WINDOWS = is_platform("windows")
+/// The queries go through the tree of a declaration, whose depth has a limit.
+private let STACK_SIZE: usize = 64 * 1024 * 1024
+
+/// Checks the program at a path, and gives the exit code.
+fn check(path: string, arguments: *const Arguments) -> i32 {
+    var shared = Shared.init()
+    let jobs = JobSystem.init(cpu_count(), default(), STACK_SIZE)
+    defer jobs.free()
+    defer shared.free()
+    var engine = Engine<Shared>.init(&shared, &jobs)
+    defer engine.free()
+    add_queries(&engine, load_text, load_folder)
+
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let session = describe(path, arguments, &shared, &arena) ?? return 1
+    {
+        let edit = engine.edit()
+        defer edit.free()
+        edit.set<CurrentSession>((), session)
+    }
+    let reading = engine.read()
+    defer reading.free()
+    let output = Output {
+        reading: &reading, shared: &shared, session: &session, a: &arena
+        given: if folder_exists(path) { path } else { parent_folder(path) }
+    }
+    let findings = find_names(&reading, &arena)!
+    if findings.mistakes.len() > 0 {
+        output.show_mistakes(&findings)
+        return 1
+    }
+    match arguments.dump {
+        case .Some(.Names) => output.write_names(&findings, false)
+        case .Some(.AllNames) => output.write_names(&findings, true)
+        case .Some(.Resolved) => output.write_trees(&findings)
+        case .None => {}
+    }
+    0
+}
+
+private fn load_text(path: Name, shared: *Shared, a: dyn Allocator) -> ?string {
+    match read_file(shared.text(path)) {
+        case .Ok(bytes) => {
+            let owner: dyn Allocator = default()
+            defer owner.free_slice(bytes)
+            read_source(bytes, a)
+        }
+        case .Err(_) => .None
+    }
+}
+private fn load_folder(path: Name, shared: *Shared, a: dyn Allocator) -> []const FolderEntry {
+    match read_folder(shared.text(path)) {
+        case .Ok(found) => {
+            defer found.free()
+            let entries = a.create_slice_uninit<FolderEntry>(found.items().len())
+            for (i, entry) in found.items().iter().enumerate() {
+                entries[i] = FolderEntry { name: shared.name(entry.name), is_folder: entry.is_folder }
+            }
+            entries
+        }
+        case .Err(_) => []
+    }
+}
+
+/// The full path with `/` between its parts. `.None` and a message if the system does not give one.
+private fn full_name(path: string, shared: *Shared, a: dyn Allocator) -> ?Name {
+    match full_path(path, a) {
+        case .Ok(full) => shared.name(with_slashes(full, a))
+        case .Err(error) => {
+            print_error(f"{path}: {error}")
+            return .None
+        }
+    }
+}
+private fn with_slashes(path: string, a: dyn Allocator) -> string {
+    let bytes = path.bytes()
+    let copy = a.create_slice_uninit<u8>(bytes.len())
+    for i in 0..bytes.len() { copy[i] = if WINDOWS && bytes[i] == 92 { 47 } else { bytes[i] } }
+    // A folder does not end with a `/`, because the name of a file comes after it.
+    let length = if copy.len() > 0 && copy[copy.len() - 1] == 47 { copy.len() - 1 } else { copy.len() }
+    string.from_utf8(copy[..length])!
+}
+
+private fn names_in(imports: ?[]const (string, string), shared: *Shared, a: dyn Allocator) -> ?[]const (Name, Name) {
+    let given = imports?
+    let names = a.create_slice_uninit<(Name, Name)>(given.len())
+    for i in 0..given.len() { names[i] = (shared.name(given[i].0), shared.name(given[i].1)) }
+    names
+}
+
+private fn describe(path: string, arguments: *const Arguments, shared: *Shared, a: dyn Allocator) -> ?Session {
+    let full = full_name(path, shared, a)?
+    let is_folder = folder_exists(path)
+
+    let given = arguments.libraries.all.items()
+    let libraries = a.create_slice_uninit<Library>(given.len())
+    for i in 0..given.len() {
+        libraries[i] = Library {
+            name: shared.name(given[i].name), folder: full_name(given[i].folder, shared, a)?
+            imports: names_in(given[i].imports, shared, a), shown: shared.name(given[i].shown)
+        }
+    }
+    // These are next to the compiler.
+    let own = shared.text(full_name(parent_folder(program_path()), shared, a)?)
+    let provided = (name: string) => shared.name(f"{own}/{name}".to_string(a))
+    var platforms = List<Name>.init(a)
+    platforms.push(shared.name(arguments.platform.name))
+    if let base = arguments.platform.base { platforms.push(shared.name(base)) }
+    Session {
+        folder: if !is_folder { shared.name(parent_folder(shared.text(full))) } else { full }
+        file: if !is_folder { .Some(shared.name(file_name(shared.text(full)))) } else { .None }
+        is_missing: false, imports: names_in(arguments.libraries.of_program, shared, a), shown: shared.name(arguments.libraries.shown)
+        libraries, std_folder: provided("std"), math_folder: provided("math"), core: provided("core/core.cat")
+        is_test: arguments.has_tests, tested: arguments.tested.map(name => shared.name(name)), platforms: platforms.items()
+        long_bits: arguments.platform.sizes().long, is_release: arguments.is_release
+    }
+}
+
+/// Shows what the check has found to a person or to another program.
+private struct Output {
+    reading: *const Reading<Shared>
+    shared: *const Shared
+    session: *const Session
+    a: dyn Allocator
+    /// The folder of the program as the command line has it.
+    given: string
+}
+
+implement Output {
+    private fn show_mistakes(self: *const Self, findings: *const Findings) {
+        var first: usize = 0
+        while first < findings.mistakes.len() {
+            let file = findings.mistakes[first].file
+            var mistakes = List<Mistake>.init(self.a)
+            while first < findings.mistakes.len() && findings.mistakes[first].file == file {
+                let PlacedMistake { position, message } = findings.mistakes[first]
+                mistakes.push(Mistake { position, message })
+                first += 1
+            }
+            report(self.shown_path(findings.files[file]), self.tree(findings.files[file]).text, mistakes.items())
+        }
+    }
+    private fn tree(self: *const Self, file: SourceFile) -> *const SyntaxTree { &self.reading.ask<ParsedFile>(file.path)!.tree }
+
+    /// The path of a file in the program starts as the user has written it.
+    private fn shown_path(self: *const Self, file: SourceFile) -> string {
+        let path = self.shared.text(file.path)
+        let inner = path_inside(path, self.shared.text(self.session.folder)) ?? return path
+        if self.given == "" { inner } else { join_paths(self.given, inner, self.a) }
+    }
+
+    /// The path that does not depend on where the program and its libraries are.
+    private fn short_path(self: *const Self, file: SourceFile) -> string {
+        let path = self.shared.text(file.path)
+        let library = file.owner.library
+        if path_inside(path, self.shared.text(self.session.std_folder)) != .None { return self.below(path, self.session.std_folder, "std") }
+        for given in self.session.libraries {
+            let shown = self.shared.text(given.shown)
+            if path_inside(path, self.shared.text(given.folder)) == .None || self.shared.text(library) == "" { continue }
+            return self.below(path, given.folder, if shown == "" { self.shared.text(library) } else { shown })
+        }
+        if path_inside(path, self.shared.text(self.session.math_folder)) != .None {
+            return self.below(path, self.session.math_folder, "math")
+        }
+        self.below(path, self.session.folder, self.shared.text(self.session.shown))
+    }
+    private fn below(self: *const Self, path: string, folder: Name, shown: string) -> string {
+        let inner = path_inside(path, self.shared.text(folder)) ?? path
+        if shown == "" { inner } else { f"{shown}/{inner}".to_string(self.a) }
+    }
+    /// Whether a file belongs to `std` or to the `math` of the compiler.
+    private fn is_provided(self: *const Self, file: SourceFile) -> bool {
+        let path = self.shared.text(file.path)
+        path_inside(path, self.shared.text(self.session.std_folder)) != .None
+            || path_inside(path, self.shared.text(self.session.math_folder)) != .None
+    }
+
+    private fn write_names(self: *const Self, findings: *const Findings, has_all: bool) {
+        var out = StringBuilder.init(self.a)
+        var next: usize = 0
+        for (i, file) in findings.files.iter().enumerate() {
+            let first = next
+            while next < findings.uses.len() && findings.uses[next].file == i { next += 1 }
+            if self.is_provided(file) && !has_all { continue }
+            let text = self.tree(file).text
+            let lines = Lines.init(text, self.a)
+            let path = self.short_path(file)
+            for use_ in findings.uses[first..next] {
+                let name = self.shared.text(use_.name)
+                if name == "self" { continue }
+                f"{path}:{lines.at(use_.position)}: {name} = ".display(&out)
+                self.write_meaning(use_, &lines, &out)
+                out.write("\n")
+            }
+        }
+        stdout().write(out.text())
+    }
+    private fn write_meaning(self: *const Self, use_: PlacedUse, lines: *const Lines, out: dyn Writer) {
+        if let position = use_.local { return lines.at(position).display(out) }
+        match use_.target {
+            case .Module(id) => f"module {self.shared.text(id.path)}".display(out)
+            case .Global(id) => {
+                if self.shared.text(id.owner.path) == "core.cat" { return f"core {self.shared.text(id.name)}".display(out) }
+                f"{self.shared.text(id.owner.path)}.{self.shared.text(id.name)}".display(out)
+            }
+            case .BuiltIn(name) => f"core {self.shared.text(name)}".display(out)
+            default => use_.target.show(self.shared, out)
+        }
+    }
+
+    private fn write_trees(self: *const Self, findings: *const Findings) {
+        var out = StringBuilder.init(self.a)
+        for file in findings.files {
+            if self.is_provided(file) { continue }
+            for module_ in self.reading.ask<TableOf>(file)!.modules {
+                for item in module_.items {
+                    item.id.show(self.shared, &out)
+                    out.write("\n")
+                    self.reading.ask<ResolvedTreeOf>(item.id)!.write_lines(self.shared, &out)
+                }
+            }
+        }
+        stdout().write(out.text())
+    }
+}
+
+/// The part of a path below a folder. `.None` if it is somewhere else.
+private fn path_inside(path: string, folder: string) -> ?string {
+    let (all, first) = (path.bytes(), folder.bytes())
+    if all.len() <= first.len() || all[..first.len()] != first || all[first.len()] != 47 { return .None }
+    string.from_utf8(all[first.len() + 1..])
+}
+
+/// Where the lines of a text start.
+private struct Lines { text: string, starts: []const usize }
+private struct LineAndColumn { line: usize, column: usize }
+implement Display for LineAndColumn {
+    fn display(self: *const Self, out: dyn Writer) { f"{self.line}:{self.column}".display(out) }
+}
+implement Lines {
+    fn init(text: string, a: dyn Allocator) -> Lines {
+        var starts = List<usize>.init(a)
+        starts.push(0)
+        for (i, byte) in text.bytes().iter().enumerate() { if byte == 10 { starts.push(i + 1) } }
+        Lines { text, starts: starts.items() }
+    }
+    /// A character that does not fit in 16 bits counts as two columns, as in most editors.
+    fn at(self: *const Self, position: usize) -> LineAndColumn {
+        var (low, high) = (usize(0), self.starts.len())
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if self.starts[middle] <= position { low = middle } else { high = middle }
+        }
+        var column: usize = 1
+        for byte in self.text.bytes()[self.starts[low]..position] {
+            if byte & 0xC0 != 0x80 { column += if byte >= 0xF0 { 2 } else { 1 } }
+        }
+        LineAndColumn { line: low + 1, column }
+    }
+}

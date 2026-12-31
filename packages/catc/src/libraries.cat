@@ -1,0 +1,104 @@
+// The libraries of a program. compiler/README.md describes the file of `--libraries`.
+
+import json.{FromJson, Kind, Value, parse}
+import std.{List, folder_exists, full_path, is_full_path, join_paths, parent_folder, read_file}
+import std.iterators
+import std.text
+
+/// Each entry is the name in an `import`, and the one of the library.
+type Imports = []const (string, string)
+
+struct LibraryFolder {
+    name: string
+    folder: string
+    /// `.None` stands for all of them.
+    imports: ?Imports
+    shown: string
+}
+struct Libraries {
+    all: List<LibraryFolder>
+    of_program: ?Imports
+    shown: string
+}
+
+implement Libraries {
+    fn init(a: dyn Allocator) -> Libraries { Libraries { all: List.init(a), of_program: .None, shown: "" } }
+    fn has(self: *const Self, name: string) -> bool { self.all.items().iter().any(library => library.name == name) }
+    fn add(self: *Self, name: string, folder: string, imports: ?Imports, shown: string) {
+        self.all.push(LibraryFolder { name, folder, imports, shown })
+    }
+}
+
+/// Folders in the file are relative to it. `a` should be an arena.
+fn read_libraries(path: string, a: dyn Allocator) -> Result<Libraries, string> {
+    let bytes = match read_file(path, a) {
+        case .Ok(bytes) => bytes
+        case .Err(error) => return .Err(f"{path}: {error}".to_string(a))
+    }
+    let wrong = f"{path} does not describe libraries in the way that compiler/README.md shows".to_string(a)
+    let root = match parse(bytes, a) {
+        case .Ok(document) => document.root()
+        case .Err(_) => return .Err(wrong)
+    }
+    let folder = match full_path(path, a) {
+        case .Ok(full) => parent_folder(full)
+        case .Err(error) => return .Err(f"{path}: {error}".to_string(a))
+    }
+    match describe(root, folder, a) {
+        case .None => .Err(wrong)
+        case .Some(libraries) => match find_mistake(&libraries, a) {
+            case .None => .Ok(libraries)
+            case .Some(mistake) => .Err(f"{path}: {mistake}".to_string(a))
+        }
+    }
+}
+
+/// `.None` if the file has another form.
+private fn describe(root: Value, folder: string, a: dyn Allocator) -> ?Libraries {
+    var result = Libraries.init(a)
+    let libraries = root["libraries"]?
+    if libraries.kind() != Kind.Object { return .None }
+    for (name, library) in libraries.members() {
+        let path = library.get<string>("folder")?
+        let full = if is_full_path(path) { path } else { join_paths(folder, path, a) }
+        result.add(name, full, .Some(imports_in(library["imports"], a)?), shown_folder(library)?)
+    }
+    result.of_program = .Some(imports_in(root["program"], a)?)
+    result.shown = shown_folder(root)?
+    result
+}
+private fn shown_folder(value: Value) -> ?string {
+    let shown = value["shown_folder"] ?? return ""
+    if shown.is_null() { "" } else { shown.to<string>() }
+}
+private fn imports_in(value: ?Value, a: dyn Allocator) -> ?Imports {
+    var found = List<(string, string)>.init(a)
+    if let imports = value {
+        if imports.is_null() { return .Some([]) }
+        if imports.kind() != Kind.Object { return .None }
+        for (name, library) in imports.members() { found.push((name, library.to<string>()?)) }
+    }
+    let all: Imports = found.items()
+    all
+}
+
+private fn find_mistake(libraries: *const Libraries, a: dyn Allocator) -> ?string {
+    for library in libraries.all {
+        if library.name == "std" || library.name == "math" {
+            return f"`{library.name}` is the name of a library of the compiler".to_string(a)
+        }
+        if !folder_exists(library.folder) {
+            return f"there is no folder {library.folder} for the library {library.name}".to_string(a)
+        }
+    }
+    if let mistake = mistake_in(libraries, libraries.of_program ?? [], a) { return mistake }
+    for library in libraries.all { if let mistake = mistake_in(libraries, library.imports ?? [], a) { return mistake } }
+    return .None
+}
+private fn mistake_in(libraries: *const Libraries, imports: Imports, a: dyn Allocator) -> ?string {
+    for (name, library) in imports {
+        if name == "std" { return "`std` cannot be another library" }
+        if !libraries.has(library) { return f"there is no library {library}".to_string(a) }
+    }
+    return .None
+}

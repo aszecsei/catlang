@@ -104,7 +104,7 @@ private fn wait_a_little(shared: *Shared) {
     for i in 0..shared.delay { _ = bits.add(i, .Relaxed) }
 }
 
-private fn find_lines(context: *Context<Shared>, sheet: u32) -> ?[]const (Name, string) {
+fn find_lines(context: *Context<Shared>, sheet: u32) -> ?[]const (Name, string) {
     let text = context.ask<Text>(sheet)?
     wait_a_little(context.shared)
     var lines = List<(Name, string)>.init(context.allocator)
@@ -121,13 +121,13 @@ private fn find_lines(context: *Context<Shared>, sheet: u32) -> ?[]const (Name, 
     }
     lines.items()
 }
-private fn find_names_of(context: *Context<Shared>, sheet: u32) -> ?[]const Name {
+fn find_names_of(context: *Context<Shared>, sheet: u32) -> ?[]const Name {
     let lines = context.ask<Lines>(sheet)?
     let names = context.allocator.create_slice_uninit<Name>(lines.len())
     for i in 0..lines.len() { names[i] = (*lines)[i].0 }
     names
 }
-private fn find_formula(context: *Context<Shared>, name: Name) -> ?(?string) {
+fn find_formula(context: *Context<Shared>, name: Name) -> ?(?string) {
     for sheet in *context.ask<Sheets>(())? {
         for other in *context.ask<NamesOf>(sheet)? {
             if other != name { continue }
@@ -138,7 +138,7 @@ private fn find_formula(context: *Context<Shared>, name: Name) -> ?(?string) {
     }
     return .Some(.None)
 }
-private fn find_value(context: *Context<Shared>, name: Name) -> ?(i64, string) {
+fn find_value(context: *Context<Shared>, name: Name) -> ?(i64, string) {
     let formula = *context.ask<Formula>(name)?
     wait_a_little(context.shared)
     let text = formula ?? { return (0, "missing") }
@@ -155,7 +155,7 @@ private fn find_value(context: *Context<Shared>, name: Name) -> ?(i64, string) {
     }
     (sum, problem)
 }
-private fn find_report(context: *Context<Shared>, _: ()) -> ?string {
+fn find_report(context: *Context<Shared>, _: ()) -> ?string {
     var text = StringBuilder.init(context.allocator)
     for sheet in *context.ask<Sheets>(())? {
         for name in *context.ask<NamesOf>(sheet)? {

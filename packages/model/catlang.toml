@@ -1,0 +1,2 @@
+name = "model"
+dependencies = [{ path = "../base" }, { path = "../query" }, { path = "../syntax" }, { path = "../platforms" }]

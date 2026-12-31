@@ -1,0 +1,132 @@
+// Reads the options of `catc check`.
+
+import libraries.{Libraries, read_libraries}
+import platforms.{Platform, sizes_of, this_computer}
+import std.{List, folder_exists}
+import std.iterators
+import std.text
+
+/// What `--dump` can add to a check.
+enum Dump {
+    /// A line for each use of a name in the program.
+    Names
+    /// The same, also for the libraries of the compiler.
+    AllNames
+    /// The resolved tree of each declaration in the program.
+    Resolved
+}
+implement Equal for Dump
+
+struct Arguments {
+    files: List<string>
+    platform: Platform
+    libraries: Libraries
+    is_release: bool
+    has_tests: bool
+    /// The library whose tests are a part of the program as well.
+    tested: ?string
+    dump: ?Dump
+}
+
+/// `.Err` has the message for the user. `a` should be an arena.
+fn read_arguments(words: []const string, a: dyn Allocator) -> Result<Arguments, string> {
+    var result = Arguments {
+        files: List.init(a), platform: this_computer(), libraries: Libraries.init(a), is_release: false, has_tests: false
+        tested: .None, dump: .None
+    }
+    var i: usize = 0
+    while i < words.len() {
+        let word = words[i]
+        let next: ?string = if i + 1 < words.len() { words[i + 1] } else { .None }
+        i += 1
+        match word {
+            case "--release" => { result.is_release = true }
+            case "--tests" => { result.has_tests = true }
+            case "--no-system" => { result.platform.has_system = false }
+            // These matter only to what comes after the check of names.
+            case "--check-overflow" | "--no-console" | "-g" => {}
+            case "-o" | "-L" | "--cpu" | "--sysroot" | "--script" | "--evaluation-steps" => {
+                if next == .None { return unknown(word, a) }
+                i += 1
+            }
+            case "--tests-of" => {
+                let name = next ?? return unknown(word, a)
+                if is_option(name) { return unknown(word, a) }
+                result.has_tests = true
+                result.tested = name
+                i += 1
+            }
+            case "--platform" | "--base-platform" => {
+                if next == .None && word != "--platform" { return unknown(word, a) }
+                let name = next ?? ""
+                if !is_platform_name(name) {
+                    if word != "--platform" { return unknown(word, a) }
+                    return .Err("--platform needs a name made of letters, digits, `_`, and `-`, as in --platform linux")
+                }
+                if word == "--platform" { result.platform.name = name } else { result.platform.base = .Some(name) }
+                i += 1
+            }
+            case "--target" => {
+                let target = next ?? return unknown(word, a)
+                if sizes_of(target) == .None { return .Err(f"the processor of the target `{target}` is not known".to_string(a)) }
+                result.platform.target = .Some(target)
+                i += 1
+            }
+            case "--dump" => {
+                result.dump = match next ?? "" {
+                    case "names" => .Some(.Names)
+                    case "all-names" => .Some(.AllNames)
+                    case "resolved" => .Some(.Resolved)
+                    default => return .Err("--dump needs `names`, `all-names`, or `resolved`")
+                }
+                i += 1
+            }
+            case "--lib" => {
+                if next != .None && result.libraries.of_program != .None { return only_once() }
+                let (name, folder) = split(next ?? "") ?? {
+                    return .Err("--lib needs a name and a folder, as in --lib physics=path/to/physics")
+                }
+                if !folder_exists(folder) { return .Err(f"there is no folder {folder} for the library {name}".to_string(a)) }
+                if name == "std" || result.libraries.has(name) { return .Err(f"there are two libraries {name}".to_string(a)) }
+                result.libraries.add(name, folder, .None, "")
+                i += 1
+            }
+            case "--libraries" => {
+                let path = next ?? return unknown(word, a)
+                if result.libraries.all.len() > 0 || result.libraries.of_program != .None { return only_once() }
+                result.libraries = read_libraries(path, a)?
+                i += 1
+            }
+            default => {
+                if is_option(word) { return unknown(word, a) }
+                result.files.push(word)
+            }
+        }
+    }
+    if let name = result.tested {
+        if !result.libraries.has(name) { return .Err(f"there is no library {name} for --tests-of".to_string(a)) }
+    }
+    result
+}
+
+private fn unknown(option: string, a: dyn Allocator) -> Result<Arguments, string> {
+    .Err(f"unknown option {option}".to_string(a))
+}
+private fn only_once() -> Result<Arguments, string> {
+    .Err("--libraries describes all libraries, so it cannot be used twice or with --lib")
+}
+fn is_option(word: string) -> bool { word.bytes().len() > 0 && word.bytes()[0] == 45 }
+
+/// The parts before and after the `=`. Neither can be empty.
+private fn split(text: string) -> ?(string, string) {
+    let bytes = text.bytes()
+    let i = usize.wrap(bytes.iter().enumerate().find(((_, byte)) => byte == 61)?.0)
+    if i == 0 || i + 1 == bytes.len() { return .None }
+    (string.from_utf8(bytes[..i])!, string.from_utf8(bytes[i + 1..])!)
+}
+private fn is_platform_name(name: string) -> bool {
+    name.bytes().len() > 0 && name.bytes().iter().all(byte => match byte {
+        case 48..=57 | 65..=90 | 97..=122 | 95 | 45 => true
+        default => false
+    })
+}

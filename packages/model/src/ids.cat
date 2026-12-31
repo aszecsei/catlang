@@ -1,0 +1,73 @@
+// The names of things. An id says which path leads to something, and never where it is in a file, so it stays the same when
+// something else changes. Two runs of the compiler give the same thing the same id.
+
+import base.{Interner, Name}
+
+/// What all queries of the compiler share. An id has only `Name`s in it, and only this knows their texts.
+struct Shared { names: Interner }
+
+implement Shared {
+    fn init(a: dyn Allocator = default()) -> Shared { Shared { names: Interner.init(a) } }
+    fn name(self: *Self, text: string) -> Name { self.names.intern(text) }
+    fn text(self: *const Self, name: Name) -> string { self.names.text(name) }
+}
+implement Free for Shared { fn free(self) { self.names.free() } }
+
+/// A module, also one inside of another one.
+struct ModuleId {
+    /// The library, or an empty text for the program.
+    library: Name
+    /// It starts with the name of the library, as in `std.text`. The `index.cat` of a program has an empty path.
+    path: Name
+}
+implement Equal for ModuleId
+implement Hash for ModuleId
+
+/// Everything that a module declares under one name. Only functions can share a name, and a type then decides which one a use
+/// means.
+struct GlobalId { owner: ModuleId, name: Name }
+implement Equal for GlobalId
+implement Hash for GlobalId
+
+/// One declaration of a module, or of a block in it.
+///
+/// A function in an `extern` block belongs to the module, like any other. The members of an `interface` and of an `implement`
+/// block are declarations of their own, so that a change to one method does not touch the others.
+struct DeclarationId {
+    owner: ModuleId
+    /// The block around a member: its name, or for an `implement` block its first line without blank space. Otherwise it is empty.
+    block: Name
+    /// Which one of the blocks with this name in the module.
+    block_number: u32
+    /// The name, or the one that `block` would have. For a global variable that takes a value apart, it is the first name.
+    name: Name
+    /// Which one of the declarations with this name in the module or the block. The first one has the number 0.
+    number: u32
+}
+implement Equal for DeclarationId
+implement Hash for DeclarationId
+
+implement ModuleId {
+    fn show(self: *const Self, shared: *const Shared, out: dyn Writer) {
+        let path = shared.text(self.path)
+        out.write(if path == "" { "(index)" } else { path })
+    }
+}
+implement DeclarationId {
+    /// The id of the block around a member.
+    fn around(self: *const Self, shared: *Shared) -> ?DeclarationId {
+        if shared.text(self.block) == "" { return .None }
+        DeclarationId { owner: self.owner, block: shared.name(""), block_number: 0, name: self.block, number: self.block_number }
+    }
+
+    fn show(self: *const Self, shared: *const Shared, out: dyn Writer) {
+        self.owner.show(shared, out)
+        let block = shared.text(self.block)
+        if block != "" {
+            f".({block})".display(out)
+            if self.block_number > 0 { f"#{self.block_number}".display(out) }
+        }
+        f".{shared.text(self.name)}".display(out)
+        if self.number > 0 { f"#{self.number}".display(out) }
+    }
+}

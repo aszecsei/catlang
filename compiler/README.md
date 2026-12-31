@@ -300,6 +300,7 @@ python tools/test_purr.py            `purr`, with packages in a temporary folder
 python tools/test_packages.py        the tests of the packages in `packages/`, in debug and release builds, and their imports
 python tools/test_tools.py           the command line, and install.py in a temporary folder; --all also installs the extension
 python tools/test_syntax.py          the parser in CatLang, against the one in F#; runs only with `--compiler cat`
+python tools/test_names.py           what names mean for the compiler in CatLang, against the one in F#; also only with `--compiler cat`
 ```
 
 GitHub runs the quick versions for every pull request, on Windows, Linux, and macOS. It leaves out the colors, which need VS Code, and on macOS also `std.terminal`. The [nightly release](#every-night) runs the rest. If a pull request changes only `docs/`, `website/`, and `compiler/README.md`, GitHub runs only `test --docs`, on Linux.
@@ -328,9 +329,11 @@ A program with mistakes or warnings must have exactly the ones in its comments. 
 
 `packages/` has parts of a new compiler, which is written in CatLang. The compiler in F# still makes every release. Each part is a package for `purr`, with tests and a README of its own. A package imports only from the root of another one, as in `import base.{Interner}`. The language does not hide the other modules, so `test_packages.py` reports imports of them.
 
-[`packages/catc`](../packages/catc) is the new compiler. So far, it only checks the syntax, with [`packages/syntax`](../packages/syntax). Each suite that starts `catc` can also test this one. `CATLANG_SUITES` in `tools/dev.py` has the ones that it must pass, and `python tools/dev.py --compiler cat test` runs them.
+[`packages/catc`](../packages/catc) is the new compiler. So far, it only checks the syntax, with [`packages/syntax`](../packages/syntax), and what names mean, with [`packages/names`](../packages/names). Each suite that starts `catc` can also test this one. `CATLANG_SUITES` in `tools/dev.py` has the ones that it must pass, and `python tools/dev.py --compiler cat test` runs them.
 
 `test_syntax.py` lets both compilers read every `.cat` file and every document, and thousands of files with random changes. They have to report the same mistakes, and a tree has to contain the whole text of its file. `--minutes 60` looks for new failures for an hour, and `--debug` uses a debug build, which finds more mistakes. The nightly run does both.
+
+`test_names.py` lets both compilers check the test programs, the packages, and all of `std` and `math`. Each name has to mean the same declaration for both. `catc check --dump names` prints these meanings, and `--dump all-names` also those inside of `std` and `math`. The comparison is the reason why the compiler in F# has this option. If a program has mistakes, those about names have to be the same. With `--changed 1000`, the script compares copies of the test programs with wrong names. A few of them can still differ, because the compiler in CatLang does not know the types yet.
 
 If the two compilers disagree about the syntax, [the grammar](../docs/grammar.md) decides. If it says nothing, the answer of the compiler in F# becomes a part of it, with a test. A changed message has to change in both.
 

@@ -1,0 +1,40 @@
+// Connects the queries about names to the functions that find their answers.
+
+import model.{
+    CurrentRoots, CurrentSession, FileText, FolderEntries, FolderEntry, MeaningOf, MemberOf, OutlineOf, ParsedFile, PlaceOfModule
+    PlainTable, ResolutionOf, ResolvedTreeOf, ScopeOf, Shared, SourceOf, TableOf, WholeProgram
+}
+import base.{Name}
+import modules.{find_module, find_program}
+import parsing.{find_outline, find_syntax}
+import query.{Engine}
+import resolver.{find_resolution, find_resolved_tree}
+import roots.{find_roots}
+import scopes.{find_meaning, find_member, find_scope}
+import sources.{find_source}
+import tables.{find_plain_table, find_table}
+
+/// Adds everything that this package knows. `read_text` and `read_folder` give the contents of files and folders, whose full paths
+/// have `/` between their parts. They run when a query needs a file for the first time, on any thread. The engine then needs
+/// a `CurrentSession`.
+fn add_queries(
+    engine: *Engine<Shared>, read_text: dyn fn(Name, *Shared, dyn Allocator) -> ?string,
+    read_entries: dyn fn(Name, *Shared, dyn Allocator) -> []const FolderEntry
+) {
+    engine.add_input_from<FileText>(read_text)
+    engine.add_input_from<FolderEntries>(read_entries)
+    engine.add_input<CurrentSession>()
+    engine.add_query<ParsedFile>(find_syntax)
+    engine.add_query<OutlineOf>(find_outline)
+    engine.add_query<CurrentRoots>(find_roots)
+    engine.add_query<PlainTable>(find_plain_table)
+    engine.add_query<TableOf>(find_table)
+    engine.add_query<PlaceOfModule>(find_module)
+    engine.add_query<ScopeOf>(find_scope)
+    engine.add_query<MeaningOf>(find_meaning)
+    engine.add_query<MemberOf>(find_member)
+    engine.add_query<WholeProgram>(find_program)
+    engine.add_query<SourceOf>(find_source)
+    engine.add_query<ResolutionOf>(find_resolution)
+    engine.add_query<ResolvedTreeOf>(find_resolved_tree)
+}

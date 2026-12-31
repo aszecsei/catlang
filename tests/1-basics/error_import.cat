@@ -1,3 +1,6 @@
 fn main() {
     print("hello")             // error: `print` is not in scope. Add `import std.{print}`
 }
+
+struct Bag { List: i32 }
+fn bag() -> Bag { Bag { List } }  // error: `List` is not in scope. Add `import std.{List}`

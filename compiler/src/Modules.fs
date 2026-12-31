@@ -106,7 +106,10 @@ type private Module =
       Uses: HashSet<string>
       /// The paths of the modules that it exports something from.
       Exports: HashSet<string>
-      mutable Items: Item list }
+      /// Without nested modules, and without the declarations that `@only` leaves out.
+      mutable Items: Item list
+      /// The ones among them without `@only`, which are all that a condition can use.
+      mutable Unconditional: Item list }
 
 and private Found =
     | InModule of Module
@@ -171,6 +174,12 @@ let private declaredNames (item: Item) =
     | Global(_, NameBinding name, _, _) -> [ name ]
     | Global(_, binding, _, _) -> boundNames binding
     | _ -> []
+
+/// Whether one of these names has a `private` of its own, which only a function in an `extern` block can have.
+let private isPrivateIn (item: Item) (name: Name) =
+    match item.Declaration with
+    | Extern(_, members) -> members |> List.exists (function FunctionMember(_, isPrivate, f) -> isPrivate && f.Name = name | _ -> false)
+    | _ -> false
 
 /// The symbol of one of these names.
 let private declaredSymbol (item: Item) (name: Name) : Symbol option =
@@ -296,7 +305,8 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
               Imports = Dictionary()
               Uses = HashSet()
               Exports = HashSet()
-              Items = [] }
+              Items = []
+              Unconditional = [] }
 
         modules[path] <- Some m
         loaded.Add m
@@ -305,8 +315,9 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
     /// Adds the declarations of a module, and of the modules inside it.
     member private this.Declare (m: Module) (items: Item list) stop =
         let isModule (item: Item) = (match item.Declaration with Module _ -> true | _ -> false)
-        // The conditions can use these.
-        m.Items <- items |> List.filter (fun item -> not (isModule item) && not (List.exists isOnly item.Annotations))
+        m.Unconditional <- items |> List.filter (fun item -> not (isModule item) && not (List.exists isOnly item.Annotations))
+        // A condition can lead here before the other ones of this module are known.
+        m.Items <- m.Unconditional
 
         let ends = (items |> List.map _.Pos |> List.skip (min 1 items.Length)) @ [ stop ]
 
@@ -367,7 +378,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                         // Functions can have the same name. The checker finds out which one a call means.
                         if (symbols.Global unique).IsNone then declaredSymbol item name |> Option.iter (symbols.Declare unique)
                         this.AddShape unique item name
-                        add name { Found = Declared unique; IsPrivate = item.IsPrivate }
+                        add name { Found = Declared unique; IsPrivate = item.IsPrivate || isPrivateIn item name }
 
     member private _.AddShape unique (item: Item) (name: Name) =
         let hasArguments (f: Function) = not f.Parameters.IsEmpty
@@ -455,12 +466,12 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
 
         /// `isOwn` is for the module of the condition and the ones around it, whose ordinary imports count too.
         let rec inModule (owner: Module) isOwn (name: Name) =
-            match owner.Items |> List.tryFind (declares name.Text) with
+            match owner.Unconditional |> List.tryFind (declares name.Text) with
             | Some item when item.IsPrivate && not (this.CanUsePrivate m.Path owner.Path) ->
                 fail name.Pos $"`{name.Text}` is private to the module `{owner.Path}`"
             | Some item -> Some(owner, item)
             | None ->
-                owner.Items
+                owner.Unconditional
                 |> List.tryPick (fun item ->
                     match item.Declaration with
                     | Import(path, Some names, isExported) when (isExported || isOwn) && List.exists (fun (n: Name) -> n.Text = name.Text) names ->
@@ -473,7 +484,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
             | found -> found
 
         let rec moduleIn (owner: Module) isOwn (name: Name) : Module option =
-            owner.Items
+            owner.Unconditional
             |> List.tryPick (fun item ->
                 match item.Declaration with
                 | Import(path, None, isExported) when (isExported || isOwn) && (List.last path).Text = name.Text -> Some(this.Target owner path None)
@@ -1052,7 +1063,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
             match value with
             | Some value -> name, Some(this.Expr env value)
             // `Bag { items }` can also use a global variable.
-            | None when env.Locals.Contains name.Text || (this.Lookup env.Module name.Text).IsNone -> name, None
+            | None when env.Locals.Contains name.Text || symbols.IsCursor name.Text -> name, None
             | None -> name, Some(this.Expr env { Kind = Name name.Text; Pos = name.Pos }))
 
     member private this.Expr (env: Env) (e: Expr) : Expr =
@@ -1245,8 +1256,11 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
 
         { s with Kind = kind }
 
+    member private _.Inside (env: Env) (typeParams: TypeParam list) =
+        { env with TypeParams = Set.union env.TypeParams (typeParams |> List.map _.Name.Text |> set) }
+
     member private this.TypeParams (env: Env) (typeParams: TypeParam list) =
-        let env = { env with TypeParams = Set.union env.TypeParams (typeParams |> List.map _.Name.Text |> set) }
+        let env = this.Inside env typeParams
         env, typeParams |> List.map (fun p -> ({ p with Requires = List.map (this.Type env) p.Requires }: TypeParam))
 
     member private this.Function (outer: Env) (f: Function) : Function =
@@ -1258,13 +1272,15 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                 | Parameter(name, _, _, _) | SelfParameter(name, _) -> Some name.Text
                 | Ellipsis -> None)
 
-        let parameters =
-            f.Parameters
-            |> List.map (function
-                | Ellipsis -> Ellipsis
-                | SelfParameter(name, t) -> SelfParameter(name, Option.map (this.Type env) t)
-                | Parameter(name, isParams, t, value) ->
-                    Parameter(name, isParams, this.Type env t, Option.map (this.Expr { env with Locals = Set.empty }) value))
+        // A default value can use the parameters before it. Like the body, it cannot use the variables around a local function.
+        let parameter (locals: Set<string>) p =
+            match p with
+            | Ellipsis -> Ellipsis, locals
+            | SelfParameter(name, t) -> SelfParameter(name, Option.map (this.Type env) t), locals.Add name.Text
+            | Parameter(name, isParams, t, value) ->
+                Parameter(name, isParams, this.Type env t, Option.map (this.Expr { env with Locals = locals }) value), locals.Add name.Text
+
+        let parameters = f.Parameters |> List.mapFold parameter env.Locals |> fst
 
         { f with
             TypeParams = typeParams
@@ -1275,11 +1291,19 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
 
     member private this.Members env members =
         members
-        |> List.map (function
-            | FunctionMember(annotations, isPrivate, f) -> FunctionMember(annotations, isPrivate, this.Function env f)
-            | TypeMember(name, typeParams, required, t) ->
-                let env, typeParams = this.TypeParams env typeParams
-                TypeMember(name, typeParams, List.map (this.Type env) required, Option.map (this.Type env) t))
+        |> List.map (fun m ->
+            // A mistake in one member does not hide the ones in the others.
+            let mutable result = m
+
+            attempt (fun () ->
+                result <-
+                    match m with
+                    | FunctionMember(annotations, isPrivate, f) -> FunctionMember(annotations, isPrivate, this.Function env f)
+                    | TypeMember(name, typeParams, required, t) ->
+                        let env, typeParams = this.TypeParams env typeParams
+                        TypeMember(name, typeParams, List.map (this.Type env) required, Option.map (this.Type env) t))
+
+            result)
 
     member private this.FieldList env (fields: Field list) =
         fields
@@ -1316,17 +1340,18 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
             | TypeAlias(name, typeParams, t) ->
                 let env, typeParams = this.TypeParams env typeParams
                 TypeAlias(unique name, typeParams, this.Type env t)
+            // The members come first, so that a mistake before the braces does not hide the ones inside.
             | Interface(name, typeParams, requires, members) ->
+                let members = this.Members (this.Inside env typeParams) members
                 let env, typeParams = this.TypeParams env typeParams
-                Interface(unique name, typeParams, List.map (this.Type env) requires, this.Members env members)
+                Interface(unique name, typeParams, List.map (this.Type env) requires, members)
             | Implement(typeParams, name, target, body) ->
-                let env, typeParams = this.TypeParams env typeParams
-
                 let body =
                     match body with
-                    | Members members -> Members(this.Members env members)
+                    | Members members -> Members(this.Members (this.Inside env typeParams) members)
                     | _ -> body
 
+                let env, typeParams = this.TypeParams env typeParams
                 Implement(typeParams, Option.map (this.Type env) name, this.Type env target, body)
             | ExternUnion(name, fields) -> ExternUnion(unique name, this.FieldList env fields)
             | Extern(abi, members) ->

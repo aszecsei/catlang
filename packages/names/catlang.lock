@@ -1,0 +1,36 @@
+# Generated from catlang.toml. Commit this file, but don't edit it.
+
+[[package]]
+name = "base"
+path = "../base"
+used_by = ["model", "names", "platforms", "query", "syntax"]
+
+[[package]]
+name = "fast_text"
+path = "../fast_text"
+used_by = ["base", "syntax"]
+
+[[package]]
+name = "jobs"
+path = "../jobs"
+used_by = ["names", "query"]
+
+[[package]]
+name = "model"
+path = "../model"
+used_by = ["names"]
+
+[[package]]
+name = "platforms"
+path = "../platforms"
+used_by = ["model", "names"]
+
+[[package]]
+name = "query"
+path = "../query"
+used_by = ["model", "names"]
+
+[[package]]
+name = "syntax"
+path = "../syntax"
+used_by = ["model", "names"]

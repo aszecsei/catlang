@@ -52,7 +52,9 @@ options:
   --release          optimize the program, and leave out debug_assert
   --check-overflow   stop the program if an integer operation overflows
   --evaluation-steps <n>
-                     how long the computation of a global variable can run (default 10000000)"""
+                     how long the computation of a global variable can run (default 10000000)
+  --dump <what>      with `check`, also print what the compiler has found out. `names` is a line for each use of a name in the
+                     program, with the declaration that it means. `all-names` has the ones in std and math too"""
 
 /// The version with the start of the commit that the compiler was built from, if it was built in a Git repository.
 let private version =
@@ -101,6 +103,49 @@ let private parseOnly (paths: string list) =
         report [ { Path = path; ShortPath = path; Text = src; Start = 0 } ] diagnostics
 
     if failures > 0 then 1 else 0
+
+/// Prints what each name in a program means, so that another compiler can be compared with this one. The names that depend on a
+/// type, such as the ones of fields and methods, are not in it.
+let private dumpNames hasLibraries target libraries options platform =
+    let found = analyze (Symbols.Recorder(true, false)) options platform target libraries readSource
+
+    let place pos =
+        let file = fileOf found.Files pos
+        let offset = pos - file.Start
+        let start = if offset = 0 then 0 else file.Text.LastIndexOf('\n', offset - 1) + 1
+        file, $"{lineOf file.Text offset}:{offset - start + 1}"
+
+    let out = Text.StringBuilder()
+
+    for entry in found.Symbols |> Seq.sortBy _.Key do
+        let pos, symbol = entry.Key, entry.Value
+
+        if pos >= 0 && pos <> symbol.Pos then
+            let file, at = place pos
+            let name = Regex.Match(file.Text.Substring(pos - file.Start, min 200 (file.Text.Length - pos + file.Start)), @"^\w+").Value
+            let known = found.Recorder.GlobalAt pos
+
+            let isMember =
+                match symbol.Kind with
+                | _ when known.IsSome -> false
+                | Symbols.FieldSymbol | Symbols.MethodSymbol | Symbols.VariantSymbol | Symbols.MemberTypeSymbol -> true
+                | Symbols.ModuleSymbol -> false
+                // `type int = i32` in std.c gives this symbol to the type `i32`.
+                | Symbols.AliasSymbol -> true
+                // This is a function such as `Duration.from_seconds`, but `..n` is a range.
+                | _ -> Regex.IsMatch(file.Text.Substring(0, pos - file.Start), @"(?<!\.)\.$", RegexOptions.RightToLeft)
+
+            let meaning =
+                match known with
+                | Some unique -> $"{Modules.moduleOf unique}.{Modules.shortName unique}"
+                | None when symbol.Kind = Symbols.ModuleSymbol -> $"module {symbol.Type.Value}"
+                | None when symbol.Pos < 0 -> $"core {symbol.Name}"
+                | None -> snd (place symbol.Pos)
+
+            if (hasLibraries || not (isBundled file)) && not isMember && Regex.IsMatch(name, @"^[^\d\W]") && name <> "self" then out.Append($"{file.ShortPath}:{at}: {name} = {meaning}\n") |> ignore
+
+    use output = Console.OpenStandardOutput()
+    output.Write(ReadOnlySpan(Text.Encoding.UTF8.GetBytes(out.ToString())))
 
 let private startProcess (file: string) (args: string list) =
     use p = Process.Start(ProcessStartInfo(file, args, UseShellExecute = false))
@@ -328,6 +373,7 @@ type private Arguments =
       HasTests: bool
       /// The library whose tests run as well.
       TestedLibrary: string option
+      Dump: string option
       Options: Checker.Options }
 
 let rec private read (a: Arguments) (args: string list) : Result<Arguments, string> =
@@ -363,6 +409,8 @@ let rec private read (a: Arguments) (args: string list) : Result<Arguments, stri
     | "--release" :: rest -> read { a with Options.IsRelease = true } rest
     | "--check-overflow" :: rest -> read { a with Options.CheckOverflow = true } rest
     | "--evaluation-steps" :: Number steps :: rest -> read { a with Options.EvaluationSteps = steps } rest
+    | "--dump" :: ("names" | "all-names" as what) :: rest -> read { a with Dump = Some what } rest
+    | "--dump" :: _ -> Error "--dump needs `names` or `all-names`"
     | "--tests" :: rest -> read { a with HasTests = true } rest
     | "--tests-of" :: library :: rest when not (library.StartsWith '-') -> read { a with HasTests = true; TestedLibrary = Some library } rest
     | option :: _ when option.StartsWith '-' -> Error $"unknown option {option}"
@@ -395,6 +443,7 @@ let private run (args: string[]) : int =
           HasLines = false
           HasTests = false
           TestedLibrary = None
+          Dump = None
           Options = { CheckOverflow = false; IsRelease = false; EvaluationSteps = 10_000_000L } }
 
     match List.ofArray args with
@@ -414,12 +463,15 @@ let private run (args: string[]) : int =
         | "parse", files when not files.IsEmpty && List.forall File.Exists files -> parseOnly files
         | "run", _ when a.Platform <> thisComputer -> fail $"`run` starts a program on this computer, whose platform is `{thisPlatform}`"
         | "run", _ when a.HasLines -> fail "`run` deletes the program when it has ended, so it does not take `-g`. `build` makes a program for a debugger"
+        | _ when a.Dump.IsSome && command <> "check" -> fail "`--dump` belongs to `check`"
         | "build", _ when a.Platform.Target.IsNone && a.Platform <> thisComputer ->
             fail $"`build` makes a program for this computer, whose platform is `{thisPlatform}`. For `{a.Platform.Name}`, it also needs `--target`. `emit-c` writes the C code for another compiler"
         | ("run" | "build" | "check" | "emit-c"), [ file ] ->
             let target = if a.HasTests then Modules.TestsAt(file, a.TestedLibrary) else Modules.ProgramAt file
             let a = if command = "build" && not a.Options.IsRelease then { a with HasLines = true } else a
-            compile command programArgs file target a.Output (linking a []) a.Libraries a.Options
+            let code = compile command programArgs file target a.Output (linking a []) a.Libraries a.Options
+            if code = 0 then a.Dump |> Option.iter (fun what -> dumpNames (what = "all-names") target a.Libraries a.Options a.Platform)
+            code
         | "link", file :: parts when File.Exists file ->
             match Seq.tryHead (File.ReadLines file) with
             | Some line when line.StartsWith "/* Libraries to link: " ->

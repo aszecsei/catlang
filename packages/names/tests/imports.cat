@@ -1,0 +1,95 @@
+// Modules, imports, `private`, and files for some platforms.
+
+import programs.{Files, join, lines, mistakes_of, with_program}
+import std.{GrowingArena}
+import std.testing.{equal}
+
+/// Checks a program with some more files than main.cat.
+private fn check(main: []const string, others: []const (string, string), expected: []const string) {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var files = Files.init(&arena, join(main, &arena))
+    for (path, text) in others { files.write(path, text) }
+    equal(mistakes_of(&files), lines(expected, &arena))
+}
+
+@test
+fn a_path_leads_to_a_file_a_folder_or_a_module_in_it() {
+    check([
+        "import shop",
+        "import shop.till",
+        "import shop.till.{open}",
+        "import shop.till.drawer",
+        "import lib",
+        "import lib.inner.{helper}",
+        "fn main() { shop.enter(); till.open(); open(); drawer.pull(); lib.start(); helper() }"
+    ], [
+        ("shop/index.cat", "fn enter() {}"), ("shop/till.cat", "fn open() {}\nmodule drawer { fn pull() {} }"),
+        ("/lib/index.cat", "import inner.{helper}\nfn start() { helper() }"), ("/lib/inner.cat", "fn helper() {}")
+    ], [])
+    check(["import shop\nimport nothing\nfn main() {}"], [("shop/till.cat", "")], [
+        "main.cat:1: there is no module `shop`. The folder `shop` has no file `index.cat`, so only the modules in it can be imported",
+        "main.cat:2: there is no module `nothing`"
+    ])
+}
+
+@test
+fn private_names_stay_in_their_module() {
+    check(["import bank\nfn main() { bank.count() }\nmodule inner { private fn f() {} }\nfn g() { inner.f() }"], [
+        ("bank.cat", "private fn count() {}\nmodule safe { fn open() { count() } }")
+    ], [
+        "main.cat:2: `count` is private to the module `bank`",
+        "main.cat:4: `f` is private to the module `main.inner`"
+    ])
+    check(["import bank.{count}\nfn main() {}"], [("bank.cat", "extern \"C\" { private fn count() }")],
+        ["main.cat:1: `count` is private to the module `bank`"])
+}
+
+@test
+fn an_export_gives_a_name_to_others() {
+    let shapes = [("circle.cat", "struct Circle {}"), ("shapes.cat", "export import circle.{Circle}")]
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var files = Files.init(&arena, "import shapes.{Circle}\nfn main() { _ = Circle {} }")
+    for (path, text) in shapes { files.write(path, text) }
+    with_program(&files, &arena, program => {
+        equal(program.mistakes(), "")
+        equal(program.meanings(), "1: shapes = module shapes\n1: Circle = circle.Circle\n2: Circle = circle.Circle\n")
+    })
+    check(["import a.{x}\nfn main() {}"], [("a.cat", "export import b.{x}"), ("b.cat", "export import a.{x}")], [
+        "a.cat:1: `x` is only exported in a circle, and no module declares it",
+        "b.cat:1: `x` is only exported in a circle, and no module declares it"
+    ])
+}
+
+@test
+fn a_mistake_in_an_export_is_shown_only_there() {
+    check(["import a\nfn main() { a.x() }"], [("a.cat", "export import b.{x}"), ("b.cat", "")],
+        ["a.cat:1: the module `b` has no `x`"])
+}
+
+@test
+fn the_most_special_file_for_a_platform_counts() {
+    let files = [
+        ("sound.linux.cat", "fn for_linux() {}"), ("sound.windows.cat", "fn for_windows() {}"), ("sound.game.cat", "fn for_game() {}")
+    ]
+    check(["import sound\nfn main() { sound.for_game() }"], files[..], [])
+    check(["import sound\nfn main() { sound.for_linux() }"], files[..], ["main.cat:2: the module `sound` has no `for_linux`"])
+    check(["import sound\nfn main() { sound.for_linux() }"], files[..2], [])
+    check(["import sound\nfn main() {}"], files[1..2],
+        ["main.cat:1: there is no module `sound` for the platform `game`, only `sound.windows.cat`"])
+}
+
+@test
+fn only_leaves_declarations_out() {
+    check([
+        "import std.build.{is_platform}",
+        "let IS_SMALL = is_platform(\"linux\")",
+        "@only(if: IS_SMALL) fn small() {}",
+        "@only(if: !IS_SMALL) fn large() {}",
+        "fn main() { small(); large() }"
+    ], [], [
+        "main.cat:5: there is no `large` here. `@only` leaves it out in a debug build for the platform `game`"
+    ])
+    check(["let A = B\nlet B = A\n@only(if: A) fn f() {}\nfn main() {}"], [], ["main.cat:2: the value of `A` depends on itself"])
+}

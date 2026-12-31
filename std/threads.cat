@@ -2,7 +2,8 @@
 @link("cat_system")
 extern "C" {
     private fn cat_sys_cpu_count() -> i32
-    private fn cat_sys_start_thread(body: extern "C" fn(*()), data: *(), stack_size: usize) -> bool
+    private fn cat_sys_start_thread(body: extern "C" fn(*()), data: *(), stack_size: usize, handle: *?*()) -> bool
+    private fn cat_sys_end_thread(handle: ?*(), waits: bool)
     private fn cat_sys_wait(address: *Atomic<u32>, old: u32)
     private fn cat_sys_wake_one(address: *Atomic<u32>)
     private fn cat_sys_wake_all(address: *Atomic<u32>)
@@ -62,7 +63,14 @@ private let FINISHED: u32 = 1
 private let DETACHED: u32 = 2
 
 // What a thread shares with the rest of the program. It is in one allocation with the closure.
-private struct ThreadState<R> { result: R, phase: Atomic<u32>, memory: *u8, size: usize, allocator: dyn Allocator }
+private struct ThreadState<R> {
+    result: R
+    phase: Atomic<u32>
+    handle: ?*()  // of the system. Only the thread that calls `join` or `detach` uses it
+    memory: *u8
+    size: usize
+    allocator: dyn Allocator
+}
 private struct ThreadStart<R, F> { state: ThreadState<R>, body: F }
 
 implement<R> ThreadState<R> {
@@ -100,7 +108,7 @@ implement<R> Thread<R> {
                 cat_sys_wake_all(&start.state.phase)
             }
         }
-        if !cat_sys_start_thread(run, start as! *(), stack_size) {
+        if !cat_sys_start_thread(run, start as! *(), stack_size, &start.state.handle) {
             a.free(start)
             return .Err(ThreadError {})
         }
@@ -109,11 +117,14 @@ implement<R> Thread<R> {
 
     fn join(self) -> R {
         while self.state.phase.load() == RUNNING { cat_sys_wait(&self.state.phase, RUNNING) }
+        // The system still has work to do for the thread, and the program must not end in the middle of that.
+        cat_sys_end_thread(self.state.handle, true)
         let result = self.state.result
         self.state.free()
         result
     }
     fn detach(self) {
+        cat_sys_end_thread(self.state.handle, false)
         if self.state.phase.swap(DETACHED) == FINISHED { self.state.free() }
     }
     fn is_finished(self: *const Self) -> bool { self.state.phase.load() == FINISHED }

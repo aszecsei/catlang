@@ -1,0 +1,239 @@
+// Follows the paths of imports. This only looks at what files declare and import, and never at what the imports of another file
+// mean, so it can never need its own result.
+
+import base.{Name}
+import files
+import model.{
+    Entry, FileTable, Found, GlobalId, GlobalKind, Import, Member, ModuleId, ModuleTable, Place, PlaceOfModule, PlainTable
+    Root, Roots, CurrentRoots, SourceFile, TableOf, FolderEntries
+}
+import std.{List}
+import std.iterators
+import std.sorting
+import std.text
+import work.{Work, can_use_private, starts_with}
+
+/// A module that exists.
+struct Module { file: SourceFile, all: *const FileTable, index: usize, others: []const Name }
+
+implement Module {
+    fn table(self) -> *const ModuleTable { &self.all.modules[self.index] }
+    fn id(self) -> ModuleId { self.table().id }
+    fn around(self) -> ?Module {
+        Module { file: self.file, all: self.all, index: self.table().around?, others: [] }
+    }
+    fn entry(self, name: Name) -> ?*const Entry {
+        for &entry in self.table().entries { if entry.name == name { return entry } }
+        return .None
+    }
+    fn is_library(self, work: *const Work) -> bool { work.text(self.id().library) != "" }
+    fn place(self, element: u32) -> Place { .Outline(self.file.path, element) }
+}
+
+implement Work {
+    fn roots(self: *Self) -> ?*const Roots { self.ask<CurrentRoots>(()) }
+
+    /// The module with an id, if it exists. Its file becomes a part of the program, and so do the ones of the modules before it in
+    /// its path.
+    fn open_module(self: *Self, id: ModuleId) -> ?Module {
+        let names = self.names_of(id)
+        if names.len() > 1 { _ = self.open_module(self.module_id(id.library, names[..names.len() - 1])) }
+        let place = (*self.ask<PlaceOfModule>((id, self.is_plain))?)?
+        self.add_file(place.file)
+        let all = if self.is_plain { self.ask<PlainTable>(place.file)? } else { self.ask<TableOf>(place.file)? }
+        Module { file: place.file, all, index: place.index, others: place.others }
+    }
+
+    /// Finds a module by its path, or by the name under which another module exports it.
+    private fn resolve(self: *Self, root: *const Root, names: []const string) -> ?Module {
+        if let found = self.open_module(self.module_id(root.name, names)) { return found }
+        if self.is_over() || names.len() == 0 || names.len() == 1 && self.text(root.name) == "" { return .None }
+        let parent = self.resolve(root, names[..names.len() - 1])?
+        let last = self.name(names[names.len() - 1])
+        if parent.entry(last) != .None { return .None }
+        match self.exported(parent, last)?.target {
+            case .Module(id) => self.open_module(id)
+            default => .None
+        }
+    }
+
+    /// What a module exports under a name that it does not declare itself.
+    fn exported(self: *Self, m: Module, name: Name) -> ?Found {
+        for &import_ in m.table().imports {
+            if !import_.is_exported { continue }
+            let last = import_.path[import_.path.len() - 1]
+            var wanted: ?Name = .None
+            if let names = import_.names {
+                if !names.iter().any(n => n.0 == name) { continue }
+                wanted = .Some(name)
+            } else if last.0 != name {
+                continue
+            }
+            for (other, entry) in self.exporting {
+                if other == m.id() && entry == name {
+                    return self.fail(m.place(last.1), f"`{self.text(name)}` is only exported in a circle, and no module declares it")
+                }
+            }
+            self.exporting.push((m.id(), name))
+            var found: ?Found = .None
+            if let target = self.target_of(m, import_) {
+                found = if wanted == .None {
+                    .Some(Found { target: .Module(target.id()), kind: .Module })
+                } else {
+                    let element = import_.names!.iter().find(n => n.0 == name)!.1
+                    self.member(m.id(), target, name, m.place(element))
+                }
+            }
+            _ = self.exporting.pop()
+            return found
+        }
+        return .None
+    }
+
+    /// What a module has under a name, for the modules that import it.
+    fn find_member(self: *Self, m: Module, name: Name) -> ?Member {
+        if let entry = m.entry(name) {
+            let found = m.found(entry, self)
+            return if entry.is_private { .Some(.Hidden(found)) } else { .Some(.Is(found)) }
+        }
+        let count = self.mistakes.len()
+        if let found = self.exported(m, name) { return .Some(.Is(found)) }
+        if self.is_stopped { return .None }
+        if self.mistakes.len() > count { return .Some(.Broken(self.mistakes[self.mistakes.len() - 1])) }
+        if m.table().left_out.iter().any(other => other == name) { return .Some(.LeftOut) }
+        for import_ in m.table().imports {
+            let is_here = match import_.names {
+                case .Some(names) => names.iter().any(n => n.0 == name)
+                case .None => import_.path[import_.path.len() - 1].0 == name
+            }
+            if is_here { return .Some(.Imported) }
+        }
+        return .Some(.Missing)
+    }
+
+    /// The same, with a mistake at a place if there is no such name, or if the module `user` cannot use it.
+    fn member(self: *Self, user: ModuleId, m: Module, name: Name, place: Place) -> ?Found {
+        let member = self.find_member(m, name)?
+        self.check_member(user, m.id(), name, &member, place)
+    }
+    fn check_member(self: *Self, user: ModuleId, owner: ModuleId, name: Name, member: *const Member, place: Place) -> ?Found {
+        let (shown, path) = (self.text(name), self.text(owner.path))
+        let hint = match *member {
+            case .Is(found) => return found
+            case .Hidden(found) => {
+                if can_use_private(self.shared, user, owner) { return found }
+                return self.fail(place, f"`{shown}` is private to the module `{path}`")
+            }
+            case .Broken(mistake) => {
+                // The import that is wrong has the mistake.
+                if !self.has_failed { self.mistakes.push(mistake) }
+                self.has_failed = true
+                return .None
+            }
+            case .Missing => ""
+            case .Imported => ". It only imports it, so import it from the module that declares it, or write `export import` there"
+            case .LeftOut => self.left_out()?
+        }
+        self.fail(place, f"the module `{path}` has no `{shown}`{hint}")
+    }
+
+    /// The root and the path in it that an import names.
+    private fn start_of(self: *Self, m: Module, path: []const (Name, u32)) -> ?(*const Root, []const string) {
+        let roots = self.roots()?
+        let own = roots.find(m.id().library)!
+        let names = self.a.create_slice_uninit<string>(path.len())
+        for i in 0..names.len() { names[i] = self.text(path[i].0) }
+        for (alias, library) in own.imports {
+            if alias != path[0].0 { continue }
+            let root = roots.find(library)!
+            // Inside a library, paths start at its own folder. Only a program cannot have a module with the name of a library.
+            if (m.is_library(self) || root.can_be_replaced) && self.has_module(roots, own, names[0])? { break }
+            return (root, names[1..])
+        }
+        (own, names)
+    }
+
+    /// The module that an import names.
+    fn target_of(self: *Self, m: Module, import_: *const Import) -> ?Module {
+        let (root, names) = self.start_of(m, import_.path)?
+        if let found = self.resolve(root, names) { return found }
+        if self.is_over() { return .None }
+
+        let path = self.written(import_.path)
+        let hint = self.hint_for(m, import_, root, names)?
+        self.fail(m.place(import_.path[import_.path.len() - 1].1), f"there is no module `{path}`{hint}")
+    }
+    /// The modules that the names before the last one of a path stand for.
+    fn use_path(self: *Self, m: Module, import_: *const Import, found: Module) -> ?() {
+        let (root, names) = self.start_of(m, import_.path)?
+        let count = import_.path.len()
+        let library = count - names.len()
+        for i in 0..count - 1 {
+            if i + 1 < library { continue }
+            let id = self.module_id(root.name, names[..i + 1 - library])
+            if *self.ask<PlaceOfModule>((id, self.is_plain))? != .None {
+                self.use_name(m.place(import_.path[i].1), import_.path[i].0, .Module(id))
+            }
+        }
+        self.use_name(m.place(import_.path[count - 1].1), import_.path[count - 1].0, .Module(found.id()))
+        return .Some(())
+    }
+
+    private fn written(self: *const Self, path: []const (Name, u32)) -> string {
+        var names = List<string>.init(self.a)
+        for (name, _) in path { names.push(self.text(name)) }
+        self.text(self.module_id(self.name(""), names.items()).path)
+    }
+
+    private fn hint_for(self: *Self, m: Module, import_: *const Import, root: *const Root, names: []const string) -> ?string {
+        let path = import_.path
+        var is_folder = names.len() == 0
+        if names.len() > 0 {
+            let last = names[names.len() - 1]
+            let folder = self.folder_of(root, names[..names.len() - 1])?
+            for platform in self.session()?.platforms {
+                if self.has_folder(folder, f"{last}.{self.text(platform)}".to_string(self.a))? { is_folder = true }
+            }
+            is_folder = is_folder || self.has_folder(folder, last)?
+            if !is_folder {
+                // A file or a folder that contains the module on another platform.
+                for entry in *self.ask<FolderEntries>(folder)? {
+                    let name = self.text(entry.name)
+                    if starts_with(name, f"{last}.".to_string(self.a)) && name != f"{last}.cat".to_string(self.a) {
+                        return f" for the platform `{self.text(self.session()?.platforms[0])}`, only `{name}`".to_string(self.a)
+                    }
+                }
+            }
+        }
+        if is_folder {
+            return f". The folder `{self.written(path)}` has no file `index.cat`, so only the modules in it can be imported".to_string(self.a)
+        }
+        if path.len() > 1 && import_.names == .None && names.len() > 0 {
+            if let parent = self.open_module(self.module_id(root.name, names[..names.len() - 1])) {
+                let (last, before) = (path[path.len() - 1].0, self.written(path[..path.len() - 1]))
+                if parent.entry(last) == .None { return "" }
+                return f". Write `import {before}.{{{self.text(last)}}}` to import a name from a module".to_string(self.a)
+            }
+            return if self.is_stopped { .None } else { "" }
+        }
+        if root.name == m.id().library && self.roots()?.all[1..].iter().any(library => library.name == path[0].0) {
+            let user = if m.is_library(self) { f"the library `{self.text(root.name)}`".to_string(self.a) } else { "the program" }
+            return f". There is a library `{self.text(path[0].0)}`, but {user} does not list it".to_string(self.a)
+        }
+        ""
+    }
+}
+
+implement Module {
+    /// What one of its entries is.
+    fn found(self, entry: *const Entry, work: *const Work) -> Found {
+        if entry.kind == GlobalKind.Module {
+            for module_ in self.all.modules {
+                if module_.around == .Some(u32.wrap(self.index)) && module_.element == entry.element {
+                    return Found { target: .Module(module_.id), kind: .Module }
+                }
+            }
+        }
+        Found { target: .Global(GlobalId { owner: self.id(), name: entry.name }), kind: entry.kind }
+    }
+}

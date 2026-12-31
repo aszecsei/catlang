@@ -1,0 +1,113 @@
+// What a query about names has at hand while it runs.
+//
+// A function that gives `.None` has either found nothing, or it cannot go on: it has reported a mistake, or the engine wants the
+// query to stop. `is_over` tells the two apart. The query then returns `.None` only if `is_stopped` is true.
+
+import base.{Name}
+import model.{CurrentSession, Mistake, ModuleId, Place, Session, Shared, SourceFile, Step, Target, Use}
+import query.{Context, Query}
+import std.{List}
+import std.text
+
+struct Work {
+    context: *Context<Shared>
+    shared: *Shared
+    a: dyn Allocator
+    /// Whether `@only` has no meaning yet, because one of its conditions is being computed.
+    is_plain: bool
+
+    mistakes: List<Mistake>
+    uses: List<Use>
+    /// The files that something here has led to.
+    files: List<SourceFile>
+    /// The names whose exports are being followed, to notice a circle.
+    exporting: List<(ModuleId, Name)>
+
+    is_stopped: bool
+    /// Whether the current attempt has a mistake.
+    has_failed: bool
+}
+
+implement Work {
+    fn init(context: *Context<Shared>, is_plain: bool = false) -> Work {
+        let a = context.allocator
+        Work {
+            context, shared: context.shared, a, is_plain, mistakes: List.init(a), uses: List.init(a), files: List.init(a)
+            exporting: List.init(a), is_stopped: false, has_failed: false
+        }
+    }
+
+    fn ask<Q: Query<Shared>>(self: *Self, key: Q.Key) -> ?*const Q.Value {
+        let answer = self.context.ask<Q>(key)
+        if answer == .None { self.is_stopped = true }
+        answer
+    }
+    fn session(self: *Self) -> ?*const Session { self.ask<CurrentSession>(()) }
+
+    fn text(self: *const Self, name: Name) -> string { self.shared.text(name) }
+    fn name(self: *const Self, text: string) -> Name { self.shared.name(text) }
+
+    // --- Mistakes ---
+
+    fn report(self: *Self, step: Step, place: Place, message: dyn const Display) {
+        self.mistakes.push(Mistake { step, place, message: message.to_string(self.a) })
+    }
+    /// Reports a mistake after which the current attempt cannot go on.
+    fn fail<T>(self: *Self, place: Place, message: dyn const Display) -> ?T {
+        self.report(.Paths, place, message)
+        self.has_failed = true
+        return .None
+    }
+    fn is_over(self: *const Self) -> bool { self.is_stopped || self.has_failed }
+    /// Runs something whose mistakes do not hide others. Gives `false` if it has failed.
+    fn attempt<F: fn() -> ?()>(self: *Self, action: F) -> bool {
+        let old = self.has_failed
+        self.has_failed = false
+        _ = action()
+        let is_right = !self.is_over()
+        self.has_failed = old
+        self.exporting.clear()
+        is_right
+    }
+
+    fn use_name(self: *Self, place: Place, name: Name, target: Target) { self.uses.push(Use { place, name, target }) }
+
+    fn add_file(self: *Self, file: SourceFile) {
+        for other in self.files { if other == file { return } }
+        self.files.push(file)
+    }
+
+    /// The end of a message about something that `@only` leaves out.
+    fn left_out(self: *Self) -> ?string {
+        let session = self.session()?
+        let build = if session.is_release { "release" } else { "debug" }
+        f". `@only` leaves it out in a {build} build for the platform `{self.text(session.platforms[0])}`".to_string(self.a)
+    }
+}
+
+/// Whether code in the first module can use what is private in the second one.
+fn can_use_private(shared: *const Shared, user: ModuleId, owner: ModuleId) -> bool {
+    if user == owner { return true }
+    let (inner, outer) = (shared.text(user.path).bytes(), shared.text(owner.path).bytes())
+    inner.len() > outer.len() && inner[..outer.len()] == outer && inner[outer.len()] == 46
+}
+
+fn starts_with(text: string, start: string) -> bool {
+    let (all, first) = (text.bytes(), start.bytes())
+    all.len() >= first.len() && all[..first.len()] == first
+}
+fn ends_with(text: string, end: string) -> bool {
+    let (all, last) = (text.bytes(), end.bytes())
+    all.len() >= last.len() && all[all.len() - last.len()..] == last
+}
+/// The place of the last `.`, if there is one.
+fn last_dot(text: string) -> ?usize {
+    var i = text.bytes().len()
+    while i > 0 {
+        i -= 1
+        if text.bytes()[i] == 46 { return i }
+    }
+    return .None
+}
+/// A part of a text. The places must not be inside of a character.
+fn slice_text(text: string, start: usize, end: usize) -> string { string.from_utf8(text.bytes()[start..end])! }

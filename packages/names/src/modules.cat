@@ -1,0 +1,149 @@
+// Finds the file of a module, and all files of the program.
+
+import base.{Name}
+import files.{joined}
+import imports
+import model.{
+    GlobalKind, ModuleId, ModulePlace, Place, PlaceOfModule, PlainTable, Program, Root, ScopeOf, Shared, SourceFile, TableOf
+}
+import parsing.{CORE, c_path}
+import query.{Context}
+import std.{HashSet, List}
+import std.iterators
+import std.text
+import work.{Work, last_dot, slice_text}
+
+/// `.None` in the result means that there is no such module. If the second part of the key is true, `@only` has no meaning yet.
+fn find_module(context: *Context<Shared>, key: (ModuleId, bool)) -> ?(?ModulePlace) {
+    let (id, is_plain) = key
+    var work = Work.init(context, is_plain)
+    let session = work.session()?
+    let whole = (path: Name) => Option.Some(ModulePlace { file: SourceFile { path, owner: id }, index: 0, others: [] })
+    if work.text(id.library) == CORE { return .Some(whole(session.core)) }
+    if work.text(id.path) == "std.c" { return .Some(whole(c_path(&work, session))) }
+    if let start = work.start_file()? { if start.owner == id { return .Some(whole(start.path)) } }
+
+    // The module can be inside of the one before it.
+    let names = work.names_of(id)
+    if names.len() > 1 {
+        let before = work.module_id(id.library, names[..names.len() - 1])
+        if let around = *work.ask<PlaceOfModule>((before, is_plain))? {
+            let table = if is_plain { work.ask<PlainTable>(around.file)? } else { work.ask<TableOf>(around.file)? }
+            for (i, module_) in table.modules.iter().enumerate() {
+                if module_.id == id { return .Some(.Some(ModulePlace { file: around.file, index: u32.wrap(i), others: [] })) }
+            }
+        }
+    }
+    let root = work.roots()?.find(id.library) ?? return .Some(.None)
+    let folder = if names.len() > 0 { work.folder_of(root, names[..names.len() - 1])? } else { root.folder }
+    let files = work.files_of(folder, if names.len() > 0 { names[names.len() - 1] } else { "index" })?
+    if files.len() == 0 { return .Some(.None) }
+    var others = List<Name>.init(work.a)
+    for file in files[1..] { others.push(work.name(file)) }
+    let file = SourceFile { path: work.inside(folder, files[0]), owner: id }
+    return .Some(.Some(ModulePlace { file, index: 0, others: others.items() }))
+}
+
+implement Work {
+    /// The file that the program starts with, unless it is a whole folder.
+    fn start_file(self: *Self) -> ?(?SourceFile) {
+        let session = self.session()?
+        let file = session.file ?? return .Some(.None)
+        let stem = slice_text(self.text(file), 0, last_dot(self.text(file)) ?? self.text(file).bytes().len())
+        let path = self.name(self.module_name(session, stem) ?? stem)
+        let owner = ModuleId { library: self.name(""), path }
+        return .Some(.Some(SourceFile { path: self.inside(session.folder, self.text(file)), owner }))
+    }
+}
+
+private struct Finder { work: Work, seen: HashSet<SourceFile>, files: List<SourceFile> }
+
+fn find_program(context: *Context<Shared>, _: ()) -> ?Program {
+    let work = Work.init(context)
+    let a = work.a
+    var finder = Finder { work, seen: HashSet.init(a), files: List.init(a) }
+    finder.find_all()?
+    let Finder { work: done, files } = finder
+    Program { files: files.items(), mistakes: done.mistakes.items() }
+}
+
+implement Finder {
+    private fn find_all(self: *Self) -> ?() {
+        let session = self.work.session()?
+        let roots = self.work.roots()?
+        let program = &roots.all[0]
+        if let start = self.work.start_file()? { self.add(start)? } else if !session.is_missing { self.add_folder(program, [])? }
+        // Its tests can be in modules that nothing imports.
+        if let name = roots.tested { self.add_folder(roots.find(name)!, [])? }
+        let std = self.work.name("std")
+        self.add_module(ModuleId { library: std, path: self.work.name("std.c") })?
+
+        for (name, library) in program.imports {
+            let root = roots.find(library)!
+            if root.can_be_replaced || self.work.files_of(program.folder, self.work.text(name))?.len() == 0 { continue }
+            self.work.report(.Paths, .Program, f"there are two modules `{self.work.text(name)}`: a library and a file of the program")
+        }
+
+        // Imports can lead to more files, so this also goes through the ones that it adds.
+        var next: usize = 0
+        while next < self.files.len() {
+            for file in self.work.ask<ScopeOf>(self.files[next])?.files { self.add(file)? }
+            next += 1
+        }
+        self.check_main(program)
+    }
+
+    private fn add(self: *Self, file: SourceFile) -> ?() {
+        if self.seen.contains(file) { return .Some(()) }
+        self.seen.add(file)
+        self.files.push(file)
+        if let place = *self.work.ask<PlaceOfModule>((file.owner, false))? {
+            for other in place.others {
+                let (path, name) = (self.work.text(file.owner.path), self.work.text(other))
+                self.work.report(.Paths, .File(file.path), f"there are two modules `{path}`: this one and the file `{name}`")
+            }
+        }
+        // The conditions of `@only` have already led to these.
+        for inner in self.work.ask<TableOf>(file)?.files { self.add(inner)? }
+        return .Some(())
+    }
+    private fn add_module(self: *Self, id: ModuleId) -> ?() {
+        if let place = *self.work.ask<PlaceOfModule>((id, false))? { self.add(place.file)? }
+        return .Some(())
+    }
+
+    /// Adds every module in a folder.
+    private fn add_folder(self: *Self, root: *const Root, names: []const string) -> ?() {
+        let folder = self.work.folder_of(root, names)?
+        let roots = self.work.roots()?
+        for name in self.work.modules_in(folder, false, roots)? {
+            self.add_module(self.work.module_id(root.name, if name == "index" { names } else { joined(names, name, self.work.a) }))?
+        }
+        for name in self.work.modules_in(folder, true, roots)? { self.add_folder(root, joined(names, name, self.work.a))? }
+        return .Some(())
+    }
+
+    /// The function `main` is in one of the modules directly in the folder of the program.
+    private fn check_main(self: *Self, program: *const Root) -> ?() {
+        let session = self.work.session()?
+        let main = self.work.name("main")
+        var count = 0
+        for file in self.files {
+            if self.work.text(file.owner.library) != "" { continue }
+            let folder = self.work.text(program.folder).bytes().len()
+            if self.work.text(file.path).bytes()[folder + 1..].iter().any(byte => byte == 47) { continue }
+            for module_ in self.work.ask<TableOf>(file)?.modules {
+                if module_.around != .None { continue }
+                for entry in module_.entries {
+                    if entry.name != main || entry.kind != GlobalKind.Function { continue }
+                    count += 1
+                    if count != 2 { continue }
+                    let place = Place.Outline(file.path, entry.element)
+                    self.work.report(.Paths, place, "a program has one `main`, but another module has one too")
+                }
+            }
+        }
+        if count == 0 && !session.is_test { self.work.report(.Program, .Program, "the program has no function `main`") }
+        return .Some(())
+    }
+}

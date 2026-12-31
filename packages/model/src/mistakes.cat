@@ -1,0 +1,36 @@
+import base.{Name}
+import ids.{DeclarationId}
+
+/// The place of a mistake. No place is a position in a file, because that changes with every edit before it.
+enum Place {
+    /// Something that belongs to the program as a whole.
+    Program
+    /// The start of a file.
+    File(Name)
+    /// An element of the outline of a file.
+    Outline(Name, u32)
+    /// So many bytes after the start of a declaration.
+    Declaration(DeclarationId, u32)
+}
+
+/// Which mistakes hide others. As long as there is one of an earlier step, those of the later ones are not shown, because they
+/// can be mere consequences.
+enum Step: u8 {
+    /// Imports, paths, `private`, and `@only`. The mistakes in the syntax count as these.
+    Paths
+    /// Two declarations of the same name, and the names inside of types and interfaces.
+    Declarations
+    /// What the functions of an interface take, give, and require, and what types require of their type parameters.
+    Interfaces
+    /// The types of the parameters and results of the other functions.
+    Signatures
+    /// The names in bodies and values, and in what a function requires of its type parameters.
+    Bodies
+    /// What a program as a whole has to have.
+    Program
+}
+
+struct Mistake { step: Step, place: Place, message: string }
+
+implement Equal for Place
+implement Equal for Step

@@ -1,7 +1,9 @@
+import arguments.{is_option, read_arguments}
+import check.{check}
 import parse.{Representation, parse_files}
-import std.{List, Thread, args, exit, file_exists, print, print_error}
+import std.{Args, GrowingArena, List, Thread, args, exit, file_exists, folder_exists, print, print_error}
 
-private let USAGE = "usage: catc parse <file> ... [--dump <what>]\n       catc --help | --version\n\ncommands:\n  parse    check only the syntax of .cat files, and of the code blocks in .md files\n\noptions:\n  --dump <what>      also print what the compiler has read: `syntax` is the tree, `outline` the part of it that\n                     other declarations see, and `text` the text of the tree\n\nThis is the new compiler, which is not finished. compiler/README.md describes the one that is."
+private let USAGE = "usage: catc check <file or folder> [options]\n       catc parse <file> ... [--dump <what>]\n       catc --help | --version\n\ncommands:\n  check    report the mistakes in the names, the imports, and the syntax of a program. It does not check types yet\n  parse    check only the syntax of .cat files, and of the code blocks in .md files\n\noptions:\n  --dump <what>      also print what the compiler has found out. For `parse`, `syntax` is the tree, `outline` the part of\n                     it that other declarations see, and `text` the text of the tree. For `check`, `names` is a line for each\n                     use of a name in the program, with the declaration that it means, `all-names` has the ones in std and\n                     math too, and `resolved` is the tree of each declaration with these meanings\n\n`check` takes the options of the compiler in F# as well, which compiler/README.md describes.\nThis is the new compiler, which is not finished."
 
 /// `parse_file` needs up to 12 MB.
 private let STACK_SIZE: usize = 64 * 1024 * 1024
@@ -20,6 +22,7 @@ private fn fail(message: dyn const Display) -> i32 {
 private fn run() -> i32 {
     var words = args()
     let command = words.next() ?? return fail(USAGE)
+    if command == "check" { return start_check(words) }
     var files = List<string>.init()
     defer files.free()
     var dump: ?Representation = .None
@@ -27,7 +30,7 @@ private fn run() -> i32 {
         if word == "--dump" {
             let name = words.next() ?? ""
             dump = Representation.named(name) ?? return fail("--dump needs `syntax`, `outline`, or `text`")
-        } else if word.bytes().len() > 0 && word.bytes()[0] == 45 {
+        } else if is_option(word) {
             return fail(f"unknown option {word}")
         } else {
             files.push(word)
@@ -52,4 +55,24 @@ private fn run() -> i32 {
         case "parse" => parse_files(files.items(), dump)
         default => fail(USAGE)
     }
+}
+
+private fn start_check(options: Args) -> i32 {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var words = List<string>.init(&arena)
+    for word in options {
+        // What follows is for the program.
+        if word == "--" { break }
+        words.push(word)
+    }
+    let arguments = match read_arguments(words.items(), &arena) {
+        case .Ok(arguments) => arguments
+        case .Err(message) => return fail(message)
+    }
+    let paths = arguments.files.items()
+    for path in paths {
+        if !file_exists(path) && !folder_exists(path) { return fail(f"there is no file {path}") }
+    }
+    if paths.len() == 1 { check(paths[0], &arguments) } else { fail(USAGE) }
 }

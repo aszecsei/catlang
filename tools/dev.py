@@ -29,10 +29,22 @@ EXTENSION = ROOT / "editors/vscode"
 # The suites that a change in docs/ can break. For a pull request that changes nothing else, CI runs only these.
 DOCUMENT_SUITES = {"grammar", "documents"}
 
+# The test programs whose mistakes are only about names.
+NAME_PROGRAMS = """
+    1-basics/error_import.cat 1-basics/error_names.cat 2-data/error_constant_broken.cat 2-data/error_constant_range_names.cat
+    2-data/error_duplicates.cat 2-data/error_name_clash.cat 2-data/error_reserved_names.cat 4-generics/error_type_parameters.cat
+    5-interfaces/error_formatted_braces.cat 5-interfaces/error_member_type_parameters_modules.cat 6-programs/error_alias_interface.cat
+    6-programs/error_alias_parameters.cat 6-programs/error_constant_patterns_only 6-programs/error_exports
+    6-programs/error_global_pattern_names.cat 6-programs/error_global_pattern_types.cat 6-programs/error_link_condition.cat
+    6-programs/error_modules 6-programs/error_only_places.cat 6-programs/error_platform_code
+    6-programs/error_thread_variable_condition.cat 6-programs/error_unlisted_library 9-owned/error_maybe_owned.cat
+    9-owned/error_reserved.cat
+""".split()
 # What the compiler in CatLang has to pass, in the form of `suites`. A part of the test programs can be a suite of its own, as in
 # ("basics", ["run_tests.py", "--no-build", "1-basics"]). This list only grows, until it has everything that `suites` gives.
-# "syntax" compares the two compilers, so it is only here.
-CATLANG_SUITES = [("grammar", ["check_grammar.py"]), ("documents", ["check_docs.py", "--syntax"]), ("syntax", ["test_syntax.py"])]
+# "syntax" and "names" compare the two compilers, so they are only here.
+CATLANG_SUITES = [("grammar", ["check_grammar.py"]), ("documents", ["check_docs.py", "--syntax"]), ("syntax", ["test_syntax.py"]),
+                  ("names", ["test_names.py"]), ("test programs", ["run_tests.py", "--no-build", *NAME_PROGRAMS])]
 
 
 def suites(is_all):
@@ -61,6 +73,11 @@ def build():
         done = subprocess.run(["dotnet", str(PURR), "build", "--release"], cwd=ROOT / "packages/catc")
         if done.returncode:
             sys.exit(done.returncode)
+        # The compiler looks for these next to itself.
+        folder = compilers.CATLANG.parent
+        for name, source in [("std", ROOT / "std"), ("math", ROOT / "math"), ("core", ROOT / "compiler/runtime")]:
+            shutil.rmtree(folder / name, ignore_errors=True)
+            shutil.copytree(source, folder / name, ignore=lambda _, names: [n for n in names if "." in n and not n.endswith(".cat")])
 
 
 def is_catlang():

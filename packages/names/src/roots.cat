@@ -1,0 +1,90 @@
+// Decides which libraries there are, and what they are called in this program.
+
+import base.{Name}
+import model.{FolderEntries, Library, Root, Roots, Shared}
+import query.{Context}
+import std.{List}
+import std.text
+import work.{Work}
+
+fn find_roots(context: *Context<Shared>, _: ()) -> ?Roots {
+    var work = Work.init(context)
+    let session = work.session()?
+    let (empty, std, math) = (work.name(""), work.name("std"), work.name("math"))
+
+    // The libraries get their names in the program, and two that every program has.
+    let given = session.libraries
+    let names = work.a.create_slice_uninit<Name>(given.len())
+    for i in 0..given.len() { names[i] = given[i].name }
+    if let imports = session.imports { work.separate(session.folder, given, imports, names)? }
+    let renamed = (list: []const (Name, Name)) => {
+        let copy = context.allocator.create_slice_uninit<(Name, Name)>(list.len())
+        for i in 0..list.len() {
+            copy[i] = list[i]
+            for j in 0..given.len() { if given[j].name == list[i].1 { copy[i].1 = names[j] } }
+        }
+        let result: []const (Name, Name) = copy
+        result
+    }
+
+    var everything = List<(Name, Name)>.init(work.a)
+    for name in names { everything.push((name, name)) }
+    var has_math = false
+    for name in names { if name == math { has_math = true } }
+    everything.push((std, std))
+    if !has_math { everything.push((math, math)) }
+
+    let imports_of = (listed: ?[]const (Name, Name)) => {
+        let list = listed ?? return everything.items()
+        var all = List<(Name, Name)>.init(context.allocator)
+        for entry in renamed(list) { all.push(entry) }
+        for name in [std, math] {
+            var is_listed = false
+            for (other, _) in all { if other == name { is_listed = true } }
+            if !is_listed { all.push((name, name)) }
+        }
+        all.items()
+    }
+
+    var all = List<Root>.init(work.a)
+    all.push(Root { name: empty, folder: session.folder, imports: imports_of(session.imports), shown: session.shown, can_be_replaced: false })
+    for (i, library) in given.iter().enumerate() {
+        let imports = imports_of(library.imports)
+        all.push(Root { name: names[i], folder: library.folder, imports, shown: library.shown, can_be_replaced: false })
+    }
+    all.push(Root { name: std, folder: session.std_folder, imports: everything.items(), shown: std, can_be_replaced: false })
+    if !has_math {
+        all.push(Root { name: math, folder: session.math_folder, imports: everything.items(), shown: math, can_be_replaced: true })
+    }
+    var tested = session.tested
+    if let name = tested { for i in 0..given.len() { if given[i].name == name { tested = .Some(names[i]) } } }
+    Roots { all: all.items(), tested }
+}
+
+implement Work {
+    /// Gives a library another name if the program has a module with this name, and imports the library under another one or not at
+    /// all. Otherwise their modules would have the same paths. If the program imports both under one name, that is a mistake, which
+    /// `find_program` reports.
+    private fn separate(self: *Self, folder: Name, given: []const Library, imports: []const (Name, Name), names: []Name) -> ?() {
+        var modules = List<Name>.init(self.a)
+        for entry in *self.ask<FolderEntries>(folder)? {
+            var parts = self.text(entry.name).split('.')
+            modules.push(self.name(parts.next() ?? ""))
+        }
+        let is_module = (name: Name) => modules.iter().any(other => other == name)
+        for i in 0..given.len() {
+            let name = given[i].name
+            if !is_module(name) || imports.iter().any(entry => entry == (name, name)) { continue }
+            var number = 2
+            while true {
+                let other = self.name(f"{self.text(name)}_{number}".to_string(self.a))
+                if !is_module(other) && !given.iter().any(library => library.name == other) {
+                    names[i] = other
+                    break
+                }
+                number += 1
+            }
+        }
+        return .Some(())
+    }
+}

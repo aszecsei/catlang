@@ -1,0 +1,70 @@
+// Cuts the part of a declaration out of the tree of its file, so that a change to another one does not touch it.
+
+import base.{Name}
+import imports
+import model.{DeclarationId, DeclarationSource, FileSyntax, Item, ParsedFile, Shared, SourceFile}
+import query.{Context}
+import std.{List}
+import std.text
+import syntax.{Element, Kind, Node, SyntaxTree}
+import work.{Work, slice_text}
+
+/// The file of a declaration, and where it is there.
+fn find_item(work: *Work, id: DeclarationId) -> ?(SourceFile, *const Item) {
+    let owner = work.open_module(id.owner)?
+    for &item in owner.table().items { if item.id == id { return (owner.file, item) } }
+    return .None
+}
+
+fn find_source(context: *Context<Shared>, id: DeclarationId) -> ?DeclarationSource {
+    var work = Work.init(context)
+    let (file, item) = find_item(&work, id) ?? {
+        if work.is_stopped { return .None }
+        // Somebody has asked for a declaration that an edit has removed.
+        let elements = work.a.create_slice_uninit<Element>(1)
+        elements[0] = Element { kind: .File, size: 1, length: 0 }
+        return DeclarationSource { tree: SyntaxTree { text: "", elements }, outer: [], is_in_interface: false }
+    }
+    let syntax = work.ask<ParsedFile>(file.path)?
+    let node = node_of(syntax, item.element)
+    var outer = List<Name>.init(work.a)
+    var is_in_interface = false
+    if item.block != 0 {
+        let block = node_of(syntax, item.block)
+        is_in_interface = block.kind() == Kind.InterfaceItem
+        if let parameters = block.child(.TypeParameters) {
+            for parameter in parameters.children() {
+                if parameter.kind() == Kind.TypeParameter { outer.push(work.name(parameter.name()!.text())) }
+            }
+        }
+    }
+    DeclarationSource { tree: without_members(node, work.a), outer: outer.items(), is_in_interface }
+}
+
+private fn node_of(syntax: *const FileSyntax, element: u32) -> Node { syntax.tree.node(syntax.origins[element]) }
+
+/// A copy of a part of a tree. The members of a block are declarations of their own, so only an empty node stands for them.
+private fn without_members(node: Node, a: dyn Allocator) -> SyntaxTree {
+    let part = node.tree()
+    var count = part.elements.len()
+    var length = part.text.bytes().len()
+    match node.kind() {
+        case .ImplementItem | .InterfaceItem | .ExternItem => {
+            for child in node.children() {
+                if child.kind() != Kind.Members && child.kind() != Kind.FunctionItem { continue }
+                count = child.index_in(&part)
+                length = child.start - node.start
+                break
+            }
+        }
+        default => {}
+    }
+    let is_short = count < part.elements.len()
+    let elements = a.create_slice_uninit<Element>(if is_short { count + 1 } else { count })
+    for i in 0..count { elements[i] = part.elements[i] }
+    if is_short {
+        elements[count] = Element { kind: .Members, size: 1, length: 0 }
+        elements[0] = Element { kind: node.kind(), size: u32.wrap(count + 1), length: u32.wrap(length) }
+    }
+    SyntaxTree { text: slice_text(part.text, 0, length).to_string(a), elements }
+}
