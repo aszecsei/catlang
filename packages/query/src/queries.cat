@@ -1,0 +1,32 @@
+import circles.{Circle}
+import stored.{Stored}
+
+struct QueryInfo {
+    /// Different for each query of an engine, and small, because it is an index.
+    number: usize
+    /// For people.
+    name: string
+    /// Whether the store on disk has the values. Without this, it has only their fingerprints, which is enough to find out
+    /// that nothing behind the query has to run again. The query itself runs again as soon as something needs the value.
+    is_kept: bool = false
+}
+
+/// The declaration of a question: what it is asked with, and what the answer looks like. The function that finds the answer is
+/// given to the engine, so that it can be in a package that this declaration does not know.
+///
+/// `S` is what all queries of an engine share, such as the `Interner` for names. Several threads use it at the same time. An
+/// answer must never depend on anything there that another order of the queries would change.
+interface Query<S> {
+    /// The engine keeps copies of a key until it is freed, so what a key refers to has to stay valid until then.
+    type Key: Hash + Equal + Stored<S>
+    type Value: Stored<S>
+
+    fn info() -> QueryInfo
+
+    /// Writes the key for people.
+    fn show_key(key: *const Self.Key, shared: *S, out: dyn Writer)
+
+    /// The answer if the question needs its own answer. Every member of the circle gets one from this function, so that no
+    /// result depends on where the circle was entered. Without it, a circle is a mistake in the program that uses the engine.
+    fn in_circle(key: Self.Key, circle: *const Circle, shared: *S, a: dyn Allocator) -> ?Self.Value { return .None }
+}

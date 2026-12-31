@@ -1,0 +1,643 @@
+import base.{Encoder, Fingerprint}
+import circles.{Circle}
+import jobs.{JobSystem}
+import kinds.{AnyKind, Kind, Output, Tally}
+import memory.{ResultMemory}
+import nodes.{Node, Place}
+import queries.{Query}
+import std.{Condition, HashSet, Instant, IoError, List, Mutex, StringBuilder, unix_time}
+import store.{ResultStore}
+import stored.{Stored}
+import waiting
+import waiting.{enter_query, is_in_query, leave_query}
+
+struct EngineOptions {
+    /// Runs every query whose result still seems right, and compares the results. `Engine.mistakes` has the differences.
+    verifies: bool = false
+    /// Measures the time of each query.
+    measures: bool = false
+}
+
+/// How often something happened to the results of a query.
+struct Counts {
+    ran: usize = 0        // the function of the query ran
+    reused: usize = 0     // an earlier result was still right
+    loaded: usize = 0     // the value came from the store
+    seconds: f64 = 0.0    // the time in the query, without that of others which it asked
+}
+implement Equal for Counts
+implement Display for Counts
+
+/// A result that was wrong although nothing that its query asked for has changed.
+struct Mistake { query: string, key: string, before: Fingerprint, now: Fingerprint }
+implement Display for Mistake {
+    fn display(self: *const Self, out: dyn Writer) {
+        f"{self.query}({self.key}) gave {self.now}, but {self.before} from the same inputs before".display(out)
+    }
+}
+
+/// Everything that is known, and the functions that find out more. It must stay where it is while something uses it.
+owned struct Engine<S> {
+    shared: *S
+    jobs: *const JobSystem
+    options: EngineOptions
+    allocator: dyn Allocator
+    kinds: List<?dyn AnyKind<S>>  // the index is the number of the query
+
+    revision: u32
+    fixed_changed_at: u32         // the last revision in which a fixed input changed
+    store: ResultStore
+
+    // The lock protects these. Many can read at once, or one can change something.
+    lock: Mutex
+    is_free: Condition
+    reader_count: usize
+    is_edited: bool
+    has_new_revision: bool        // whether this edit has changed anything
+    is_cancelled: Atomic<bool>    // somebody waits for the readers to end
+
+    // The lock protects these too. They are freed when nobody reads.
+    circles: List<*Circle>
+    old_memory: List<ResultMemory>
+    old_dependencies: List<[]*Node>
+    mistakes: List<Mistake>
+}
+
+implement<S> Engine<S> {
+    /// `a` has to be safe to use from several threads.
+    fn init(
+        shared: *S, jobs: *const JobSystem, options: EngineOptions = EngineOptions {}, a: dyn Allocator = default()
+    ) -> Engine<S> {
+        Engine {
+            shared, jobs, options, allocator: a, kinds: List<?dyn AnyKind<S>>.init(a)
+            revision: 1, fixed_changed_at: 1, store: ResultStore.init(a)
+            lock: Mutex.init(), is_free: Condition.init(), reader_count: 0, is_edited: false, has_new_revision: false
+            is_cancelled: Atomic<bool>.init(false)
+            circles: List.init(a), old_memory: List.init(a), old_dependencies: List.init(a), mistakes: List.init(a)
+        }
+    }
+
+    /// The values of this query come from `Edit.set`.
+    fn add_input<Q: Query<S>>(self: *Self) { self.add_kind<Q>(.None) }
+
+    /// `find` gives the answers of this query. It can use only its key, what it asks its `Context` for, and what never changes.
+    /// It returns `.None` only if `Context.ask` gave it `.None`. The function or the closure has to stay valid.
+    fn add_query<Q: Query<S>>(self: *Self, find: dyn fn(*Context<S>, Q.Key) -> ?Q.Value) { self.add_kind<Q>(.Some(find)) }
+
+    private fn add_kind<Q: Query<S>>(self: *Self, find: ?dyn fn(*Context<S>, Q.Key) -> ?Q.Value) {
+        let info = Q.info()
+        while self.kinds.len() <= info.number { self.kinds.push(.None) }
+        if let other = self.kinds[info.number] {
+            panic(f"the queries `{other.info().name}` and `{info.name}` have the same number")
+        }
+        self.kinds[info.number] = .Some(Kind<S, Q>.create(find, self.allocator))
+    }
+
+    /// Uses the results that an earlier run has saved in this folder. This comes after the functions that add queries, and before
+    /// the first edit. `identity` stands for everything that results depend on besides the inputs, such as the version of the
+    /// program. Gives `false` if there is nothing that can be used, which is no mistake.
+    fn open_store(self: *Self, folder: string, identity: Fingerprint) -> bool {
+        assert(self.revision == 1, "the store has to be opened before anything else")
+        self.store.open(self, folder, identity)
+    }
+
+    /// Writes the results to the folder of `open_store`. Waits until nobody reads. A failure does no harm to what was there
+    /// before, and none to the engine. `now` is the time in seconds.
+    fn save(self: *Self, now: i64 = unix_time()) -> Result<(), IoError> {
+        self.wait_until_free(false)
+        defer self.end_edit()
+        self.store.save(self, now)
+    }
+
+    /// Waits while somebody edits.
+    fn read(self: *Self) -> Reading<S> {
+        self.lock.lock()
+        defer self.lock.unlock()
+        while self.is_edited || self.is_cancelled.load(.Relaxed) { self.is_free.wait(&self.lock) }
+        self.reader_count += 1
+        Reading { engine: self }
+    }
+
+    /// Stops everybody who reads, and waits until they have ended. A thread that reads itself would wait forever.
+    fn edit(self: *Self) -> Edit<S> {
+        self.wait_until_free(true)
+        Edit { engine: self }
+    }
+
+    private fn wait_until_free(self: *Self, cancels: bool) {
+        self.lock.lock()
+        defer self.lock.unlock()
+        while self.is_edited || self.reader_count != 0 {
+            // Another edit can have reset this.
+            if cancels { self.is_cancelled.store(true, .Relaxed) }
+            self.is_free.wait(&self.lock)
+        }
+        self.is_cancelled.store(false, .Relaxed)
+        self.is_edited = true
+        self.has_new_revision = false
+        self.free_old()
+    }
+    private fn end_edit(self: *Self) {
+        self.lock.with(() => { self.is_edited = false })
+        self.is_free.wake_all()
+    }
+
+    private fn free_old(self: *Self) {
+        for &memory in self.old_memory { memory.free_all() }
+        for dependencies in self.old_dependencies { self.allocator.free_slice(dependencies) }
+        for circle in self.circles {
+            for node in circle.members { node.circle.store(.None, .Relaxed) }
+            self.allocator.take(circle).free()
+        }
+        self.old_memory.clear()
+        self.old_dependencies.clear()
+        self.circles.clear()
+    }
+
+    /// What happened since the engine was made.
+    fn counts<Q: Query<S>>(self: *const Self) -> Counts { self.counts(Q.info().number) }
+    /// The same for the query with this number. Everything is 0 if there is none.
+    fn counts(self: *const Self, number: usize) -> Counts {
+        if number >= self.kinds.len() { return Counts {} }
+        let kind = self.kinds[number] ?? { return Counts {} }
+        kind.tally().counts()
+    }
+    /// What `EngineOptions.verifies` has found. Only valid while nobody reads.
+    fn mistakes(self: *const Self) -> []const Mistake { self.mistakes.items() }
+
+    fn kind(self: *const Self, number: usize) -> dyn AnyKind<S> {
+        if number >= self.kinds.len() { panic(f"the engine has no query with the number {number}") }
+        self.kinds[number] ?? panic(f"the engine has no query with the number {number}")
+    }
+    fn node_of<Q: Query<S>>(self: *const Self, key: Q.Key) -> *Node {
+        let kind = self.kind(Q.info().number) as! *Kind<S, Q>
+        kind.node_of(key)
+    }
+
+    // --- Finding results ---
+
+    /// Makes sure that the result of the node is right in this revision, and that its value is there if `needs_value` is true.
+    /// Gives `false` if the query that asked, which is `parent`, has to stop.
+    private fn bring(self: *Self, node: *Node, parent: ?*Context<S>, needs_value: bool) -> bool {
+        if node.is_input {
+            if needs_value && !node.is_set { panic(f"nothing has set the input {self.name_of(node)}") }
+            return true
+        }
+        while true {
+            if let asking = parent {
+                // The answer of the parent is already decided.
+                if asking.node.circle.load(.Acquire) != .None { return false }
+            }
+            let is_right = node.verified_at.load(.Acquire) == self.revision
+            if is_right && (!needs_value || node.value.load(.Acquire) != .None) { return true }
+            if self.is_cancelled.load(.Relaxed) { return false }
+            if node.claim() {
+                self.update(node, parent, needs_value)
+                node.release()
+            } else if is_below(parent, node) {
+                self.close_circle(parent, node)
+            } else {
+                let started = self.start_time()
+                // If waiting would never end, the queries of several threads need each other. This thread then goes on alone, and
+                // finds the circle.
+                if !node.wait() { self.compute_again(node, parent) }
+                if let asking = parent { asking.inner_seconds += self.seconds_since(started) }
+            }
+        }
+        false
+    }
+
+    /// Only for the owner of the node.
+    private fn update(self: *Self, node: *Node, parent: ?*Context<S>, needs_value: bool) {
+        enter_query()
+        defer leave_query()
+        var context = self.context_for(node, parent)
+        defer self.end_context(&context)
+
+        if node.verified_at.load(.Acquire) != self.revision {
+            let is_right = self.is_unchanged(&context)
+            if context.is_stopped && node.circle.load(.Acquire) == .None { return }
+            if !is_right { return self.run(&context, .None, false) }
+            if self.options.verifies {
+                self.check_stored_value(node)
+                return self.run(&context, .Some(node.fingerprint), false)
+            }
+            self.confirm(&context)
+        }
+        if !needs_value || node.value.load(.Acquire) != .None || self.load_value(node) { return }
+        // The dependencies are right, so this gives the same result again.
+        self.run(&context, .Some(node.fingerprint), false)
+    }
+
+    /// For a node whose owner waits for this thread. Both compute the same result, and the first one counts.
+    private fn compute_again(self: *Self, node: *Node, parent: ?*Context<S>) {
+        enter_query()
+        defer leave_query()
+        var context = self.context_for(node, parent)
+        defer self.end_context(&context)
+        self.run(&context, .None, true)
+        node.wake_waiters()
+    }
+
+    /// Whether the last result is still right. This asks in the order in which the query did. As long as every answer is the same,
+    /// the query would ask the next question too, so nothing is computed that is not needed.
+    private fn is_unchanged(self: *Self, context: *Context<S>) -> bool {
+        let node = context.node
+        if !node.has_result || node.is_in_circle { return false }
+        let since = node.verified_at.load(.Relaxed)
+        if node.is_fixed && self.fixed_changed_at <= since { return true }
+        // Another thread can replace the list, but frees it only later.
+        for dependency in node.dependencies {
+            if !self.bring(dependency, .Some(context), false) {
+                context.is_stopped = true
+                return false
+            }
+            if dependency.is_input && !dependency.is_set || dependency.changed_at > since { return false }
+        }
+        true
+    }
+
+    private fn confirm(self: *Self, context: *Context<S>) {
+        let node = context.node
+        node.lock.lock()
+        defer node.lock.unlock()
+        if node.verified_at.load(.Relaxed) == self.revision { return }
+        // An input can have become fixed, or stopped being fixed, without another value.
+        node.is_fixed = are_fixed(node.dependencies)
+        node.verified_at.store(self.revision, .Release)
+        _ = self.kind(node.kind).tally().reused.add(1, .Relaxed)
+    }
+
+    /// Runs the query of the node, and stores the result. `expected` is what it has to give.
+    private fn run(self: *Self, context: *Context<S>, expected: ?Fingerprint, is_second: bool) {
+        let node = context.node
+        let kind = self.kind(node.kind)
+        var memory = ResultMemory.init(self.allocator)
+        var output: ?Output = .None
+        if node.circle.load(.Acquire) == .None {
+            context.dependencies.clear()
+            context.is_stopped = false
+            output = kind.find(node, context, &memory)
+            _ = kind.tally().ran.add(1, .Relaxed)
+        }
+        if let circle = node.circle.load(.Acquire) {
+            memory.free_all()
+            output = kind.find_in_circle(node, circle, self.shared, &memory)
+            if output == .None { panic(self.describe_circle(circle)) }
+            return self.finish(context, output!, memory, true, is_second)
+        }
+        if context.is_stopped { return memory.free_all() }
+        let result = output ?? panic(f"{self.name_of(node)} gave no result, although nothing has stopped it")
+        if let before = expected {
+            if result.fingerprint != before {
+                if !self.options.verifies {
+                    panic(f"{self.name_of(node)} gave another result than before, although nothing that it asked for has changed")
+                }
+                self.report(node, before, result.fingerprint)
+            }
+        }
+        self.finish(context, result, memory, false, is_second)
+    }
+
+    /// Stores a result, unless another thread was faster.
+    private fn finish(
+        self: *Self, context: *Context<S>, output: Output, new_memory: ResultMemory, is_in_circle: bool, is_second: bool
+    ) {
+        let node = context.node
+        var memory = new_memory
+        node.lock.lock()
+        defer node.lock.unlock()
+        let is_verified = node.verified_at.load(.Relaxed) == self.revision
+        let has_value = node.value.load(.Relaxed) != .None
+        if is_verified && has_value { return memory.free_all() }
+
+        let is_same = node.has_result && node.fingerprint == output.fingerprint
+        if is_same && has_value {
+            // Pointers to the old value stay valid.
+            memory.free_all()
+        } else {
+            self.free_later(node.memory, is_second)
+            node.memory = memory
+            node.value.store(output.value, .Release)
+        }
+        if is_verified { return }
+
+        if !is_same {
+            node.fingerprint = output.fingerprint
+            node.changed_at = self.revision
+            node.place = .None
+        }
+        let old = node.dependencies
+        node.dependencies = if is_in_circle {
+            self.allocator.create_slice_uninit<*Node>(0)
+        } else {
+            without_repetitions(context.dependencies.items(), self.allocator)
+        }
+        if is_second {
+            // The owner can be in the middle of the old list.
+            self.lock.with(() => { self.old_dependencies.push(old) })
+        } else {
+            self.allocator.free_slice(old)
+        }
+        node.is_in_circle = is_in_circle
+        node.is_fixed = !is_in_circle && are_fixed(node.dependencies)
+        node.has_result = true
+        self.store.is_changed.store(true, .Relaxed)
+        node.verified_at.store(self.revision, .Release)
+    }
+
+    private fn free_later(self: *Self, old: ResultMemory, is_later: bool) {
+        var memory = old
+        if is_later { self.lock.with(() => { self.old_memory.push(memory) }) } else { memory.free_all() }
+    }
+
+    /// Gives `false` if the store does not have the value.
+    private fn load_value(self: *Self, node: *Node) -> bool {
+        let place = node.place ?? { return false }
+        let kind = self.kind(node.kind)
+        var memory = ResultMemory.init(self.allocator)
+        var value: ?*() = .None
+        if let bytes = self.store.read(place, node.fingerprint) { value = kind.decode(bytes, self.shared, &memory) }
+        node.lock.lock()
+        defer node.lock.unlock()
+        if value == .None {
+            memory.free_all()
+            // The next `save` writes the value again.
+            node.place = .None
+            self.store.is_changed.store(true, .Relaxed)
+            return false
+        }
+        if node.value.load(.Relaxed) != .None {
+            memory.free_all()
+            return true
+        }
+        node.memory = memory
+        node.value.store(value, .Release)
+        _ = kind.tally().loaded.add(1, .Relaxed)
+        true
+    }
+
+    /// Reads the value from the store as another run would, and compares it with what was written.
+    private fn check_stored_value(self: *Self, node: *Node) {
+        let place = node.place ?? { return }
+        let bytes = self.store.read(place, node.fingerprint) ?? { return }
+        let kind = self.kind(node.kind)
+        var memory = ResultMemory.init(self.allocator)
+        defer memory.free_all()
+        var out = Encoder.init(self.allocator)
+        defer out.free()
+        if let value = kind.decode(bytes, self.shared, &memory) { kind.encode(value, self.shared, &out) }
+        if out.fingerprint() != node.fingerprint { self.report(node, node.fingerprint, out.fingerprint()) }
+    }
+
+    // --- Circles ---
+
+    /// All queries from `node` to `last` need themselves. Each of them finds this out before it goes on, and before anybody can
+    /// see the result of another one. So it does not matter if another thread is in the same circle.
+    private fn close_circle(self: *Self, last: ?*Context<S>, node: *Node) {
+        var members = List<*Node>.init(self.allocator)
+        defer members.free()
+        var next = last
+        while let context = next {
+            members.push(context.node)
+            if context.node == node { break }
+            next = context.parent
+        }
+        // The list goes from the last question to the first one.
+        let count = members.len()
+        var first: usize = 0
+        for i in 1..count { if self.comes_before(members[i], members[first]) { first = i } }
+        let ordered = self.allocator.create_slice_uninit<*Node>(count)
+        for i in 0..count { ordered[i] = members[(first + count - i) % count] }
+        let circle = self.allocator.create(Circle { members: ordered, allocator: self.allocator })
+        self.lock.with(() => { self.circles.push(circle) })
+        for member in ordered { _ = member.circle.compare_swap(.None, .Some(circle), .AcquireRelease) }
+    }
+
+    /// An order that is the same in every run.
+    private fn comes_before(self: *const Self, a: *Node, b: *Node) -> bool {
+        if a.kind != b.kind { return a.kind < b.kind }
+        self.key_fingerprint(a) < self.key_fingerprint(b)
+    }
+    private fn key_fingerprint(self: *const Self, node: *Node) -> Fingerprint {
+        var out = Encoder.init(self.allocator)
+        defer out.free()
+        self.kind(node.kind).write_key(node, self.shared, &out)
+        out.fingerprint()
+    }
+
+    // --- Messages ---
+
+    /// The query and its key. The text is never freed, except in a `Mistake`.
+    private fn name_of(self: *const Self, node: *Node) -> string {
+        let kind = self.kind(node.kind)
+        let key = self.show_key(node)
+        defer self.allocator.free_slice(key.bytes())
+        f"{kind.info().name}({key})".to_string(self.allocator)
+    }
+    private fn show_key(self: *const Self, node: *Node) -> string {
+        var text = StringBuilder.init(self.allocator)
+        defer text.free()
+        self.kind(node.kind).show_key(node, self.shared, &text)
+        text.text().to_string(self.allocator)
+    }
+    private fn describe_circle(self: *const Self, circle: *Circle) -> string {
+        var text = StringBuilder.init(self.allocator)
+        text.write("these queries need each other, and one of them has no answer for that: ")
+        for member in circle.members { f"{self.name_of(member)} -> ".display(&text) }
+        text.write(self.name_of(circle.members[0]))
+        text.text()
+    }
+    private fn report(self: *Self, node: *Node, before: Fingerprint, now: Fingerprint) {
+        let mistake = Mistake { query: self.kind(node.kind).info().name, key: self.show_key(node), before, now }
+        self.lock.with(() => { self.mistakes.push(mistake) })
+    }
+
+    // --- Contexts ---
+
+    private fn context_for(self: *Self, node: *Node, parent: ?*Context<S>) -> Context<S> {
+        Context {
+            shared: self.shared, allocator: self.allocator, engine: self, node, parent
+            dependencies: List.init(self.allocator), is_stopped: false, started: self.start_time(), inner_seconds: 0.0
+        }
+    }
+    private fn end_context(self: *Self, context: *Context<S>) {
+        context.dependencies.free()
+        if !self.options.measures { return }
+        let seconds = self.seconds_since(context.started)
+        self.kind(context.node.kind).tally().add_time(seconds - context.inner_seconds)
+        if let asking = context.parent { asking.inner_seconds += seconds }
+    }
+    private fn start_time(self: *const Self) -> ?Instant { if self.options.measures { .Some(Instant.now()) } else { .None } }
+    private fn seconds_since(self: *const Self, started: ?Instant) -> f64 {
+        if let start = started { (Instant.now() - start).seconds() } else { 0.0 }
+    }
+}
+implement<S> Free for Engine<S> {
+    fn free(self) {
+        var engine = self
+        engine.free_old()
+        for kind in engine.kinds { if let k = kind { k.destroy(engine.allocator) } }
+        for mistake in engine.mistakes { engine.allocator.free_slice(mistake.key.bytes()) }
+        let Engine { kinds, store, circles, old_memory, old_dependencies, mistakes } = engine
+        kinds.free()
+        store.free()
+        circles.free()
+        old_memory.free()
+        old_dependencies.free()
+        mistakes.free()
+    }
+}
+
+private fn is_below<S>(top: ?*Context<S>, node: *Node) -> bool {
+    var next = top
+    while let context = next {
+        if context.node == node { return true }
+        next = context.parent
+    }
+    false
+}
+
+private fn are_fixed(dependencies: []*Node) -> bool {
+    for node in dependencies { if !node.is_fixed { return false } }
+    true
+}
+
+/// Each node once, at its first place.
+private fn without_repetitions(nodes: []*Node, a: dyn Allocator) -> []*Node {
+    var kept: usize = 0
+    if nodes.len() <= 16 {
+        for node in nodes {
+            var is_new = true
+            for other in nodes[..kept] { if other == node { is_new = false } }
+            if is_new {
+                nodes[kept] = node
+                kept += 1
+            }
+        }
+    } else {
+        var seen = HashSet<*Node>.init(a)
+        defer seen.free()
+        for node in nodes {
+            if seen.contains(node) { continue }
+            seen.add(node)
+            nodes[kept] = node
+            kept += 1
+        }
+    }
+    let result = a.create_slice_uninit<*Node>(kept)
+    for i in 0..kept { result[i] = nodes[i] }
+    result
+}
+
+/// What a query can use while it runs.
+struct Context<S> {
+    shared: *S
+    /// For the result. Everything that it refers to has to come from here, or stay valid as long as the engine.
+    allocator: dyn Allocator
+    private engine: *Engine<S>
+    private node: *Node
+    private parent: ?*Context<S>  // the query that asked for this one
+    private dependencies: List<*Node>
+    private is_stopped: bool
+    private started: ?Instant
+    private inner_seconds: f64
+}
+
+implement<S> Context<S> {
+    /// The answer of another query. `.None` means that this query has to return `.None` too: somebody edits an input, or the
+    /// other query needs the answer of this one. The value stays valid while the query runs.
+    fn ask<Q: Query<S>>(self: *Self, key: Q.Key) -> ?*const Q.Value {
+        let node = self.engine.node_of<Q>(key)
+        self.dependencies.push(node)
+        if !self.is_stopped && self.engine.bring(node, .Some(self), true) { return node.value.load(.Acquire)! as! *const Q.Value }
+        self.is_stopped = true
+        return .None
+    }
+
+    fn with_allocator(self: *Self, a: dyn Allocator) -> *Self {
+        self.allocator = a
+        self
+    }
+}
+
+/// The right to ask. Nothing changes while one exists, so everything that it gives stays valid until then.
+owned struct Reading<S> { private engine: *Engine<S> }
+
+implement<S> Reading<S> {
+    /// `.None` if somebody wants to edit. The reading should then end soon.
+    fn ask<Q: Query<S>>(self: *const Self, key: Q.Key) -> ?*const Q.Value {
+        assert(!is_in_query(), "a query can ask only its `Context`")
+        let node = self.engine.node_of<Q>(key)
+        if !self.engine.bring(node, .None, true) { return .None }
+        node.value.load(.Acquire)! as! *const Q.Value
+    }
+
+    /// Finds the answers for all keys at the same time, so that `ask` then gives them at once. Gives `false` if somebody wants to
+    /// edit.
+    fn ask_all<Q: Query<S>>(self: *const Self, keys: []const Q.Key) -> bool {
+        assert(!is_in_query(), "a query can ask only its `Context`")
+        let engine = self.engine
+        engine.jobs.parallel_for(0..keys.len(), 1, i => { _ = engine.bring(engine.node_of<Q>(keys[i]), .None, true) })
+        !engine.is_cancelled.load(.Relaxed)
+    }
+}
+implement<S> Free for Reading<S> {
+    fn free(self) {
+        let Reading { engine } = self
+        engine.lock.with(() => { engine.reader_count -= 1 })
+        engine.is_free.wake_all()
+    }
+}
+
+/// The right to change inputs. Nobody reads while one exists.
+owned struct Edit<S> { private engine: *Engine<S> }
+
+implement<S> Edit<S> {
+    /// Copies the value. An input that `is_fixed` seldom changes. Results that depend only on such inputs are not checked again
+    /// after a change of others. If the value is the same as before, nothing changes at all.
+    fn set<Q: Query<S>>(self: *const Self, key: Q.Key, value: Q.Value, is_fixed: bool = false) {
+        let engine = self.engine
+        let node = engine.node_of<Q>(key)
+        if !node.is_input { panic(f"`{Q.info().name}` is not an input") }
+        var out = Encoder.init(engine.allocator)
+        defer out.free()
+        value.write(engine.shared, &out)
+        let fingerprint = out.fingerprint()
+
+        let is_same = node.has_result && node.fingerprint == fingerprint
+        if !is_same || node.is_fixed != is_fixed {
+            self.start_revision()
+            if is_fixed || node.is_fixed { engine.fixed_changed_at = engine.revision }
+        }
+        node.is_fixed = is_fixed
+        node.is_set = true
+        if !is_same {
+            node.changed_at = engine.revision
+            node.fingerprint = fingerprint
+            node.place = .None
+            node.has_result = true
+        } else if node.value.load(.Relaxed) != .None {
+            return
+        }
+        node.memory.free_all()
+        let kind = engine.kind(node.kind)
+        node.value.store(kind.decode(out.bytes(), engine.shared, &node.memory), .Relaxed)
+        if node.value.load(.Relaxed) == .None { panic(f"a value of `{Q.info().name}` cannot be read after it was written") }
+    }
+
+    /// All changes of an edit together make one revision.
+    private fn start_revision(self: *const Self) {
+        let engine = self.engine
+        engine.store.is_changed.store(true, .Relaxed)
+        if engine.has_new_revision { return }
+        engine.has_new_revision = true
+        engine.revision += 1
+    }
+}
+implement<S> Free for Edit<S> {
+    fn free(self) {
+        let Edit { engine } = self
+        engine.end_edit()
+    }
+}

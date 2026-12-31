@@ -1,0 +1,7 @@
+//! Computes results from inputs, remembers them, and computes only those again that a change can affect. It knows nothing about
+//! CatLang.
+
+export import circles.{Circle}
+export import engine.{Context, Counts, Edit, Engine, EngineOptions, Mistake, Reading}
+export import queries.{Query, QueryInfo}
+export import stored.{Stored}

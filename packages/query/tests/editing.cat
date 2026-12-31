@@ -1,0 +1,191 @@
+// The most important property: after any edits, the results are those of an engine that starts from nothing.
+
+import base.{Interner}
+import jobs.{JobSystem}
+import query.{Counts, Engine, EngineOptions}
+import sheets.{
+    Folder, Formula, IDENTITY, LIBRARY, Lines, NamesOf, Report, Shared, Sheets, Text, ValueOf, add_queries, clean_report,
+    report_of, with_folder, with_large_stack
+}
+import std.{GrowingArena, Random, RandomSource, StringBuilder}
+import std.testing.{equal}
+import std.text
+
+private let NAMES = "abcdefghijkl"
+
+private fn random_name(random: *Random) -> string {
+    let i: usize = random.range(0..NAMES.len_of_text())
+    NAMES.part(i)
+}
+implement string {
+    private fn len_of_text(self) -> usize { self.bytes().len() }
+    private fn part(self, i: usize) -> string { string.from_utf8(self.bytes()[i..i + 1])! }
+}
+
+private fn random_sheet(random: *Random, a: dyn Allocator) -> string {
+    var text = StringBuilder.init(a)
+    for _ in 0..random.range(0..5) {
+        if random.chance(0.2) { f"# note {random.range(0..3)}\n".display(&text) }
+        f"{random_name(random)} = {random.range(0..4)}".display(&text)
+        for _ in 0..random.range(0..3) { f" + {random_name(random)}".display(&text) }
+        text.write("\n")
+    }
+    text.text()
+}
+
+/// One small change, which can also change nothing that matters.
+private fn change(folder: *Folder, random: *Random, a: dyn Allocator) {
+    let number: u32 = if random.chance(0.15) { LIBRARY + random.range(0..2) } else { random.range(0..5) }
+    if random.chance(0.15) { return folder.delete(number) }
+    if random.chance(0.4) {
+        for (other, text) in folder.sheets {
+            if other == number { return folder.write(number, f"# {random.range(0..9)}\n{text}".to_string(a)) }
+        }
+    }
+    folder.write(number, random_sheet(random, a))
+}
+
+/// Changes a random program again and again. If there is a `path`, some of the edits come in a new run of the program, which starts
+/// with what the last one has saved.
+private fn check_edits(seed: u64, path: ?string, threads: usize, delay: usize, options: EngineOptions) {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    let jobs = JobSystem.init(threads, default(), 64 * 1024 * 1024)
+    defer jobs.free()
+    var random = Random.from_seed(seed)
+    var folder = Folder.init(a)
+    for _ in 0..6 { change(&folder, &random, a) }
+
+    for run in 0..(if path == .None { 1 } else { 6 }) {
+        var shared = Shared { names: Interner.init(), delay }
+        defer shared.names.free()
+        // The names get other numbers in each run.
+        for _ in 0..run { _ = shared.names.intern(random_name(&random)) }
+        var engine = Engine<Shared>.init(&shared, &jobs, options)
+        defer engine.free()
+        add_queries(&engine)
+        if let p = path { equal(engine.open_store(p, IDENTITY), run != 0) }
+        for _ in 0..(if path == .None { 25 } else { 4 }) {
+            folder.load(&engine)
+            let expected = clean_report(&folder, &jobs, random.next_bits(), delay, a)
+            equal(report_of(&engine, a), expected)
+            equal(engine.mistakes().len(), 0)
+            for _ in 0..random.range(1..3) { change(&folder, &random, a) }
+        }
+        engine.save()!
+        assert(engine.counts<ValueOf>().ran > 0, "something has to happen in this test")
+    }
+}
+
+@test
+fn edits_give_the_results_of_a_clean_engine() {
+    for seed in u64(0)..60 { check_edits(seed, .None, 1, 0, EngineOptions {}) }
+}
+@test
+fn edits_with_threads() {
+    with_large_stack(() => {
+        for seed in u64(100)..110 {
+            for threads in [usize(2), 4, 16] { check_edits(seed, .None, threads, 300, EngineOptions {}) }
+        }
+    })
+}
+@test
+fn edits_between_runs() {
+    with_large_stack(() => {
+        for seed in u64(200)..215 {
+            with_folder(path => check_edits(seed, .Some(path), 1 + seed as! usize % 4, 0, EngineOptions {}))
+        }
+    })
+}
+/// Every result that seems to be right still is.
+@test
+fn edits_with_verified_results() {
+    let options = EngineOptions { verifies: true, measures: true }
+    with_large_stack(() => {
+        for seed in u64(300)..310 {
+            check_edits(seed, .None, 1, 0, options)
+            with_folder(path => check_edits(seed, .Some(path), 4, 0, options))
+        }
+    })
+}
+
+/// How often each query ran because of an edit: `lines`, `names of`, `formula`, `value`, and `report`.
+private fn runs(engine: *const Engine<Shared>) -> [5]usize {
+    [
+        engine.counts<Lines>().ran, engine.counts<NamesOf>().ran, engine.counts<Formula>().ran, engine.counts<ValueOf>().ran,
+        engine.counts<Report>().ran
+    ]
+}
+
+@test
+fn only_what_changed_runs_again() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    let jobs = JobSystem.init(1)
+    defer jobs.free()
+    var shared = Shared { names: Interner.init() }
+    defer shared.names.free()
+    var engine = Engine<Shared>.init(&shared, &jobs)
+    defer engine.free()
+    add_queries(&engine)
+    var folder = Folder.init(a)
+    folder.write(1, "a = 1 + b\nb = 2")
+    folder.write(2, "c = a + b\nd = 5")
+    folder.write(LIBRARY, "x = 1\ny = x + 1")
+
+    var before: [5]usize = default()
+    let check = [&engine, &before, &folder] (expected: [5]usize) => {
+        folder.load(&engine)
+        _ = report_of(&engine, a)
+        let now = runs(&engine)
+        var changes: [5]usize = uninit
+        for i in usize(0)..5 { changes[i] = now[i] - before[i] }
+        equal(changes, expected)
+        before = now
+    }
+    check([3, 3, 6, 6, 1])
+    check([0, 0, 0, 0, 0])
+    // Only the text of one sheet is another one.
+    folder.write(1, "# a comment\na = 1 + b\n\nb = 2")
+    check([1, 0, 0, 0, 0])
+    // The formulas of this sheet are looked at again, but only `d` is another one.
+    folder.write(2, "c = a + b\nd = 6")
+    check([1, 1, 2, 1, 1])
+    // Everything that uses `b` changes.
+    folder.write(1, "a = 1 + b\nb = 3")
+    check([1, 1, 2, 3, 1])
+    // Another formula with the same value stops at `b`.
+    folder.write(1, "a = 1 + b\nb = 1 + 2")
+    check([1, 1, 2, 1, 0])
+}
+
+@test
+fn an_input_can_stop_being_fixed() {
+    let jobs = JobSystem.init(1)
+    defer jobs.free()
+    var shared = Shared { names: Interner.init() }
+    defer shared.names.free()
+    var engine = Engine<Shared>.init(&shared, &jobs)
+    defer engine.free()
+    add_queries(&engine)
+    let set = [&engine] (text: string, is_fixed: bool) => {
+        let edit = engine.edit()
+        defer edit.free()
+        edit.set<Text>(1, text, is_fixed)
+        edit.set<Sheets>((), [1], true)
+    }
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    set("a = 1", true)
+    equal(report_of(&engine, &arena), "a = 1 \n")
+    set("a = 1", false)
+    equal(report_of(&engine, &arena), "a = 1 \n")
+    set("a = 2", false)
+    equal(report_of(&engine, &arena), "a = 2 \n")
+    set("a = 2", true)
+    equal(report_of(&engine, &arena), "a = 2 \n")
+    set("a = 3", true)
+    equal(report_of(&engine, &arena), "a = 3 \n")
+}

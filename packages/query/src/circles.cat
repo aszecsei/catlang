@@ -1,0 +1,21 @@
+import nodes.{Node}
+import queries.{Query}
+
+/// Questions of which each needs the answer of the next one, and the last one that of the first.
+struct Circle {
+    /// The first one is the same wherever the circle was entered.
+    members: []*Node
+    allocator: dyn Allocator
+}
+
+implement Circle {
+    fn len(self: *const Self) -> usize { self.members.len() }
+
+    /// The key of a member, or `.None` if it belongs to another query. `S` is that of the engine.
+    fn key<S, Q: Query<S>>(self: *const Self, index: usize) -> ?Q.Key {
+        let node = self.members[index]
+        if node.kind != Q.info().number { return .None }
+        *(node.key as! *const Q.Key)
+    }
+}
+implement Free for Circle { fn free(self) { self.allocator.free_slice(self.members) } }

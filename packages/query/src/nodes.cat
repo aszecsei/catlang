@@ -1,0 +1,48 @@
+import base.{Fingerprint}
+import circles.{Circle}
+import memory.{ResultMemory}
+import std.{Mutex}
+
+/// Where the store has a value.
+struct Place { pack: usize, start: usize, size: usize }
+
+/// What the engine knows about one question. It stays where it is until the engine is freed.
+///
+/// Whoever has claimed the node reads and changes it. Everybody else first looks at `verified_at`, whose store comes after all
+/// others, and then only reads.
+struct Node {
+    kind: usize       // the number of the query
+    is_input: bool
+    key: *const ()    // of the type `Q.Key`
+
+    owner: Atomic<u64>            // which thread works on the node. waiting.cat describes the bits
+    verified_at: Atomic<u32>      // the revision in which the result was right for the last time
+    value: Atomic<?*()>           // of the type `Q.Value`, and `.None` if only the fingerprint is known
+    circle: Atomic<?*Circle>      // the one that contains the node in this revision
+    lock: Mutex                   // for storing a result, which two threads can have computed
+
+    has_result: bool              // whether the fields below have a meaning
+    fingerprint: Fingerprint
+    changed_at: u32               // the revision in which the fingerprint changed for the last time
+    is_fixed: bool                // whether the result depends only on inputs that are fixed
+    is_in_circle: bool            // such a result has no dependencies that tell whether it is still right
+    is_set: bool                  // for an input: whether somebody has set it in this run. The store can know others
+    dependencies: []*Node         // in the order in which the query first asked for them
+    memory: ResultMemory          // of the value
+    place: ?Place
+
+    mark: u32                     // for store.cat
+}
+
+implement Node {
+    fn init(kind: usize, is_input: bool, key: *const (), a: dyn Allocator) -> Node {
+        Node {
+            kind, is_input, key
+            owner: Atomic<u64>.init(0), verified_at: Atomic<u32>.init(0), value: Atomic<?*()>.init(.None)
+            circle: Atomic<?*Circle>.init(.None), lock: Mutex.init()
+            has_result: false, fingerprint: Fingerprint { low: 0, high: 0 }, changed_at: 0
+            is_fixed: false, is_in_circle: false, is_set: false
+            dependencies: a.create_slice_uninit<*Node>(0), memory: ResultMemory.init(a), place: .None, mark: 0
+        }
+    }
+}

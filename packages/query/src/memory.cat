@@ -1,0 +1,65 @@
+// The memory of one result. Most results are small, and there are many of them, so the first block is small too.
+
+import std.math.{max, min}
+
+private let FIRST_SIZE: usize = 256
+private let LARGEST_SIZE: usize = 65536
+
+private struct Block { before: ?*Block, size: usize }
+
+/// Frees everything at once. A copy does not know what the original gives out later.
+struct ResultMemory { private last: ?*Block, private used: usize, private backing: dyn Allocator }
+
+implement ResultMemory {
+    fn init(backing: dyn Allocator) -> ResultMemory { ResultMemory { last: .None, used: 0, backing } }
+
+    fn free_all(self: *Self) {
+        while let block = self.last {
+            self.last = block.before
+            self.backing.free_bytes(block as! *u8, block.size)
+        }
+        self.used = 0
+    }
+}
+implement Allocator for ResultMemory {
+    fn alloc(self: *Self, size: usize, align: usize) -> ?*u8 {
+        if let block = self.last {
+            let address = (block as! *u8).address() + self.used
+            let place = self.used + (align - address % align) % align
+            if place <= block.size && size <= block.size - place {
+                self.used = place + size
+                return (block as! *u8).offset(place)
+            }
+        }
+        let header = size_of<Block>()
+        if size > ~usize(0) - header - align { return .None }
+        let next = if let block = self.last { min(block.size * 2, LARGEST_SIZE) } else { FIRST_SIZE }
+        let block_size = max(next, header + align + size)
+        let block = self.backing.alloc(block_size, align_of<Block>())? as! *Block
+        *block = Block { before: self.last, size: block_size }
+        self.last = block
+        self.used = header
+        self.alloc(size, align)
+    }
+    fn free_bytes(self: *Self, ptr: *u8, size: usize) {}
+}
+
+module tests {
+    import std.iterators
+    import std.testing.{equal}
+
+    @test
+    fn gives_aligned_memory_of_every_size() {
+        var memory = ResultMemory.init(default())
+        defer memory.free_all()
+        let slices = memory.create_slice_uninit<[]u8>(200)
+        for i in 0..slices.len() {
+            let align = usize(1) << (i % 6) as! u32
+            let start = memory.alloc(i * 37, align)!
+            equal(start.address() % align, 0)
+            slices[i] = slice_from(start, i * 37)
+            for &b in slices[i] { *b = u8.wrap(i) }
+        }
+        for (i, slice) in slices.iter().enumerate() { for b in slice { equal(b, u8.wrap(i)) } }
+    }
+}
