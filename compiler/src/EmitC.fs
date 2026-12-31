@@ -154,6 +154,15 @@ let private noPosition = -1
 /// What a debugger shows as the file of such code.
 let private noFile = "<generated>"
 
+/// Memory that a computed value refers to.
+type private Target =
+    | CellTarget of Type * Cell
+    /// The elements of a slice, with their type.
+    | ArrayTarget of Type * Cell[]
+
+/// Memory of a computed value that needs a declaration of its own in C.
+type private Constant = { Name: string; Target: Target }
+
 type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, locationOf: Pos -> string, lineOf: (Pos -> string * int) option, isRelease: bool, hasSystem: bool) =
     let out = StringBuilder()
     let mutable depth = 0
@@ -312,39 +321,120 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
     /// Defines the type of the values at an address, which C needs to access them, and to compute the address of another one.
     let needDefinition t = cType t |> ignore
 
-    /// Memory that computed values refer to, and that belongs to no global variable: its name, its type, the length
-    /// of an array in brackets, and its value.
-    let constants = List<string * string * string * string>()
-    /// The ones whose value is not complete yet, and the ones that it refers to anyway, because the memory forms a circle. C
-    /// needs a declaration of these before.
-    let incomplete = HashSet<string>()
-    let circular = HashSet<string>()
+    /// The values that are directly inside of a computed value, with their types and the C expressions for them. `place` is the
+    /// one of the value itself. What has no memory in C is left out.
+    let insideOf t (value: Value) (place: string) : (Type * Cell * string) seq =
+        let fields types (cells: Cell[]) place =
+            types |> Seq.indexed |> Seq.filter (snd >> hasValue) |> Seq.map (fun (i, t) -> t, cells[i], $"{place}.f{i}")
+
+        match value, withoutConst t with
+        | Parts cells, ArrayOf(t, _) when hasValue t -> cells |> Seq.indexed |> Seq.map (fun (i, cell) -> t, cell, $"{place}.e[{i}]")
+        | Parts cells, TupleOf types -> fields types cells place
+        | Parts cells, NamedStruct id -> fields (program.Layouts.Struct id |> List.map _.Type) cells place
+        | VariantResult(0, cells), OptionalPointer t -> Seq.singleton (t, cells[0], place)
+        | VariantResult(_, _), OptionalPointer _ -> Seq.empty
+        | VariantResult(i, cells), (NamedEnum _ | JoinOf _ as t) -> fields (List.item i (variantsOf t)) cells $"{place}.as.v{i}"
+        | _ -> Seq.empty
+
+    /// Memory that computed values refer to, but that is not a part of a global variable or of other such memory.
+    let constants = List<Constant>()
     /// The ones that the program can change, because a pointer without `const` leads there.
     let changing = HashSet<string>()
-    let constantNames = Dictionary<Cell[], string>(HashIdentity.Reference)
-    let singleNames = Dictionary<Cell, string>(HashIdentity.Reference)
+    /// The ones whose C code is written already, and the ones that a value before them refers to. C needs a declaration of
+    /// these.
+    let written = HashSet<string>()
+    let early = HashSet<string>()
 
-    /// The C expression for a cell or for the elements of an array, if it is in a global variable.
-    let findInGlobals (isWanted: Type -> Cell -> string -> string option) =
-        let rec search t (cell: Cell) path =
-            match isWanted t cell path with
-            | Some found -> Some found
-            | None ->
-                let inside types (cells: Cell[]) path =
-                    types |> List.indexed |> List.tryPick (fun (i, t) -> search t cells[i] $"{path}.f{i}")
+    /// Where C finds the memory that computed values refer to: the constant that contains it, if it is in one, and the
+    /// expression for it. Several pointers can lead to the same memory, or to a part of what another one leads to. They must
+    /// still do so in C, so all of this is decided before any value is written.
+    let cellPlaces = Dictionary<Cell, string option * string>(HashIdentity.Reference)
+    let arrayPlaces = Dictionary<Cell[], string option * string>(HashIdentity.Reference)
 
-                match cell.Value, withoutConst t with
-                | Parts cells, ArrayOf(t, _) ->
-                    cells |> Seq.indexed |> Seq.tryPick (fun (i, cell) -> search t cell $"{path}.e[{i}]")
-                | Parts cells, TupleOf types -> inside types cells path
-                | Parts cells, NamedStruct id -> inside ((program.Layouts.Struct id) |> List.map _.Type) cells path
-                | VariantResult(0, cells), OptionalPointer t -> search t cells[0] path
-                | VariantResult(_, _), OptionalPointer _ -> None
-                | VariantResult(i, cells), (NamedEnum _ | JoinOf _ as t) ->
-                    inside (List.item i (variantsOf t)) cells $"{path}.as.v{i}"
-                | _ -> None
+    do
+        let targets = List<Target>()
+        let cellTargets = HashSet<Cell>(HashIdentity.Reference)
+        let arrayTargets = HashSet<Cell[]>(HashIdentity.Reference)
 
-        globals |> List.tryPick (fun (v, cell) -> search v.Type cell (variableName v))
+        // A chain of pointers can be long, so this does not call itself. The places do not matter yet.
+        let waiting = Stack<Type * Cell>()
+        let refersToMemory =
+            valuesContain program.Layouts (function
+                | PointerTo _ | SliceOf _ | DynOf _ -> Some true
+                | NamedStruct id when program.Layouts.IsBits id.Id -> Some false
+                | _ -> None)
+
+        // Most of a program's data, such as a large array of numbers, leads nowhere.
+        let follow t cell = if refersToMemory t then waiting.Push((t, cell))
+        for v, cell in Seq.rev globals do follow v.Type cell
+
+        let toCell t (cell: Cell) =
+            if hasValue t && isNull cell.CText && isNull cell.Utf16Text && cellTargets.Add cell then
+                targets.Add(CellTarget(t, cell))
+                follow t cell
+
+        while waiting.Count > 0 do
+            let t, cell = waiting.Pop()
+
+            match cell.Value, withoutConst t with
+            | PointerResult cell, PointerTo(t, _) -> toCell t cell
+            | DynResult(cell, table), _ -> toCell (fst program.Tables[table]) cell
+            | SliceResult(cells, _, _), SliceOf(t, _) when cells.Length > 0 && hasValue t ->
+                if arrayTargets.Add cells then
+                    targets.Add(ArrayTarget(t, cells))
+                    for cell in cells do follow t cell
+            | value, t -> for t, cell, _ in insideOf t value "" do follow t cell
+
+        /// Notes the place of everything inside of a value that a pointer or a slice leads to.
+        let rec search found t (cell: Cell) place =
+            if cellTargets.Contains cell then found (Choice1Of2 cell) place
+
+            match cell.Value, withoutConst t with
+            | Parts cells, ArrayOf(t, _) when hasValue t && arrayTargets.Contains cells -> found (Choice2Of2 cells) $"{place}.e"
+            | _ -> ()
+
+            for t, cell, place in insideOf t cell.Value place do search found t cell place
+
+        let searchTarget found target name =
+            match target with
+            | CellTarget(t, cell) -> search found t cell name
+            | ArrayTarget(t, cells) ->
+                found (Choice2Of2 cells) name
+                cells |> Array.iteri (fun i cell -> search found t cell $"{name}[{i}]")
+
+        let note root target place =
+            match target with
+            | Choice1Of2 cell -> cellPlaces[cell] <- (root, place)
+            | Choice2Of2 cells -> arrayPlaces[cells] <- (root, place)
+
+        if targets.Count > 0 then
+            for v, cell in globals do if hasValue v.Type then search (note None) v.Type cell (variableName v)
+
+            // A target inside of another one is not a constant of its own.
+            let insideOthers = HashSet<obj>(HashIdentity.Reference)
+
+            let isPlaced target =
+                match target with
+                | CellTarget(_, cell) -> cellPlaces.ContainsKey cell
+                | ArrayTarget(_, cells) -> arrayPlaces.ContainsKey cells
+
+            let memoryOf target = (match target with CellTarget(_, cell) -> box cell | ArrayTarget(_, cells) -> box cells)
+            let rest = targets |> Seq.filter (isPlaced >> not) |> Seq.toList
+
+            for target in rest do
+                let own = memoryOf target
+
+                let found other _ =
+                    let other = match other with Choice1Of2 cell -> box cell | Choice2Of2 cells -> box cells
+                    if not (obj.ReferenceEquals(own, other)) then insideOthers.Add other |> ignore
+
+                searchTarget found target ""
+
+            for target in rest do
+                if not (insideOthers.Contains(memoryOf target)) then
+                    let name = $"constant{constants.Count + 1}"
+                    constants.Add { Name = name; Target = target }
+                    searchTarget (note (Some name)) target name
 
     /// A computed value, in the form that C accepts for the starting value of a global variable.
     let rec initializer t value =
@@ -355,11 +445,14 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             |> List.map (fun (i, t) -> $".f{i} = {initializer t cells[i].Value}")
             |> fun parts -> if parts.IsEmpty then "0" else String.concat ", " parts
 
-        let elements t (cells: Cell[]) =
-            let isNotSet (cell: Cell) = (match cell.Value with NotSet -> true | _ -> false)
+        let refer isConst (root: string option, place: string) =
+            match root with
+            | Some name ->
+                if not isConst then changing.Add name |> ignore
+                if not (written.Contains name) then early.Add name |> ignore
+            | None -> ()
 
-            if not (hasValue t) || Array.forall isNotSet cells then "0"
-            else cells |> Array.map (fun c -> initializer t c.Value) |> String.concat ", "
+            place
 
         match value, withoutConst t with
         | IntegerResult n, IntegerType t -> integerConstant t n
@@ -370,7 +463,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | BoolResult b, _ -> if b then "true" else "false"
         | CharResult c, _ -> string c
         | StringResult text, _ -> stringConstant text
-        | Parts cells, ArrayOf(t, _) -> $"{{ {{ {elements t cells} }} }}"
+        | Parts cells, ArrayOf(t, _) -> $"{{ {{ {initializerOfElements t cells} }} }}"
         | Parts cells, TupleOf types -> $"{{ {parts types cells} }}"
         | Parts cells, NamedStruct id when program.Layouts.Unions.Contains id.Id ->
             // Only one field has a value.
@@ -386,55 +479,12 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             $"{{ .tag = {tagOf t i}{contents} }}"
         | PointerResult cell, _ when not (isNull cell.CText) -> cString cell.CText
         | PointerResult cell, _ when not (isNull cell.Utf16Text) -> utf16String cell.Utf16Text
-        | PointerResult cell, PointerTo(t, isConst) ->
-            let named name =
-                if not isConst then changing.Add name |> ignore
-                if incomplete.Contains name then circular.Add name |> ignore
-                $"&{name}"
-
-            match findInGlobals (fun _ other path -> if obj.ReferenceEquals(other, cell) then Some path else None) with
-            | Some path -> $"&{path}"
-            | None ->
-                match singleNames.TryGetValue cell with
-                | true, name -> named name
-                | _ ->
-                    let name = $"constant{constantNames.Count + singleNames.Count + 1}"
-                    singleNames.Add(cell, name)
-                    incomplete.Add name |> ignore
-                    let content = if hasValue t then initializer t cell.Value else "0"
-                    let c = if hasValue t then cType t else "char"
-                    incomplete.Remove name |> ignore
-                    constants.Add((name, c, "", content))
-                    named name
+        // Runtime code gives the same address to every value without memory.
+        | PointerResult _, PointerTo(t, _) when not (hasValue t) -> "(char *)&cat_nothing"
+        | PointerResult cell, PointerTo(_, isConst) -> $"&{refer isConst cellPlaces[cell]}"
         | SliceResult(cells, start, length), SliceOf(t, isConst) ->
-            let from name =
-                if not isConst then changing.Add name |> ignore
-                if incomplete.Contains name then circular.Add name |> ignore
-                $"{name} + {start}"
-
-            let isElements t (cell: Cell) path =
-                match cell.Value, t with
-                | Parts other, ArrayOf _ when obj.ReferenceEquals(other, cells) -> Some $"{path}.e"
-                | _ -> None
-
-            let elementsPath =
-                if cells.Length = 0 || not (hasValue t) then "0"
-                else
-                    match findInGlobals isElements with
-                    | Some path -> $"{path} + {start}"
-                    | None ->
-                        match constantNames.TryGetValue cells with
-                        | true, name -> from name
-                        | _ ->
-                            let name = $"constant{constantNames.Count + singleNames.Count + 1}"
-                            constantNames.Add(cells, name)
-                            incomplete.Add name |> ignore
-                            let content = elements t cells
-                            incomplete.Remove name |> ignore
-                            constants.Add((name, cType t, $"[{cells.Length}]", $"{{ {content} }}"))
-                            from name
-
-            $"{{ {elementsPath}, {length} }}"
+            let elements = if cells.Length = 0 || not (hasValue t) then "0" else $"{refer isConst arrayPlaces[cells]} + {start}"
+            $"{{ {elements}, {length} }}"
         | DynResult(cell, table), _ ->
             let content, _ = program.Tables[table]
             let isConst = match withoutConst t with DynOf(_, isConst) -> isConst | _ -> false
@@ -443,6 +493,12 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | NotSet, (TupleOf _ | NamedStruct _ | NamedEnum _ | JoinOf _ | ArrayOf _ | SliceOf _ | StringType | DynOf _) -> "{0}"
         | NotSet, _ -> "0"
         | _ -> failwith "the value does not have its type"
+
+    and initializerOfElements t (cells: Cell[]) =
+        let isNotSet (cell: Cell) = (match cell.Value with NotSet -> true | _ -> false)
+
+        if not (hasValue t) || Array.forall isNotSet cells then "0"
+        else cells |> Array.map (fun c -> initializer t c.Value) |> String.concat ", "
 
     /// The statements that wait for control to leave each enclosing sequence, from the innermost one outwards.
     let mutable waiting: (TypedStatement * DeferKind) list list = []
@@ -1627,22 +1683,56 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             |> List.map (fun (v, _) -> $"{start v.CanChange (cType v.Type)} {variableName v}{placeOf v};\n")
             |> String.concat ""
 
+        // The last ones are usually the ones that others refer to, so few of them need a declaration before.
+        let constants =
+            [ for c in Seq.rev constants do
+                  let t, length, value =
+                      match c.Target with
+                      | CellTarget(t, cell) -> t, "", initializer t cell.Value
+                      | ArrayTarget(t, cells) -> t, $"[{cells.Length}]", $"{{ {initializerOfElements t cells} }}"
+
+                  written.Add c.Name |> ignore
+                  c.Name, cType t, c.Name + length, value ]
+
+        /// The variable of a thread. macOS gives it an address that is a multiple of 16, also if its type has a larger
+        /// alignment. There, such a variable gets more memory than it needs, and takes the part with the right address.
+        let threadVariable (v: Variable) value =
+            let t, name = cType v.Type, variableName v
+            let ordinary = $"static CAT_EACH_THREAD {t} {name} = {value};\n"
+            let _, alignment = sizeAndAlignment program.Layouts v.Type
+
+            if alignment <= 16L || not hasSystem then ordinary
+            else
+                "#ifdef __APPLE__\n"
+                + $"static {t} const {name}_start = {value};\n"
+                + $"static {t} *{name}_place(void) {{\n"
+                + $"    static CAT_EACH_THREAD char memory[sizeof({t}) + {alignment - 1L}];\n"
+                + "    static CAT_EACH_THREAD bool has_started;\n"
+                + $"    {t} *place = ({t} *)(((uintptr_t)memory + {alignment - 1L}) / {alignment} * {alignment});\n"
+                + $"    if (!has_started) {{ has_started = true; memcpy(place, &{name}_start, sizeof({t})); }}\n"
+                + "    return place;\n"
+                + "}\n"
+                + $"#define {name} (*{name}_place())\n"
+                + $"#else\n{ordinary}#endif\n"
+
         let started =
             variables
             |> List.map (fun (v, cell) ->
-                let storage = if isThread v then $"static CAT_EACH_THREAD {cType v.Type}" else start v.CanChange (cType v.Type)
-                $"{storage} {variableName v}{placeOf v} = {initializer v.Type cell.Value};\n")
+                let value = initializer v.Type cell.Value
+                if isThread v then threadVariable v value
+                else $"{start v.CanChange (cType v.Type)} {variableName v}{placeOf v} = {value};\n")
             |> String.concat ""
 
-        let declared (name, t, length, _) = $"{start (changing.Contains name) t} {name}{length}"
+        let declared name t place = $"{start (changing.Contains name) t} {place}"
 
         let circles =
             constants
-            |> Seq.filter (fun (name, _, _, _) -> circular.Contains name)
-            |> Seq.map (fun c -> $"{declared c};\n")
+            |> List.filter (fun (name, _, _, _) -> early.Contains name)
+            |> List.map (fun (name, t, place, _) -> $"{declared name t place};\n")
             |> String.concat ""
 
-        let constants = constants |> Seq.map (fun (_, _, _, value as c) -> $"{declared c} = {value};\n") |> String.concat ""
+        let constants =
+            constants |> List.map (fun (name, t, place, value) -> $"{declared name t place} = {value};\n") |> String.concat ""
 
         $"{declarations}{definitions}{prototypes}{announced}{circles}{constants}{started}{out}"
 

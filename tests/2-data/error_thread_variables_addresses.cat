@@ -34,13 +34,21 @@ let l = none[..].len()                                  // error: each thread ha
 let m = &const &draw_calls                              // error: each thread has its own `draw_calls`
 let n = (() => &draw_calls)()                           // error: each thread has its own `draw_calls`
 let default_field = Def {}                               // error: each thread has its own `draw_calls`
-let o = later(1)                                        // error: each thread has its own `draw_calls`, so its address is not known (line 41)
+let o = later(1)                                        // error: each thread has its own `draw_calls`, so its address is not known (line 46)
+let q = element(.Some(3))                               // error: each thread has its own `buffer`, so its address is not known (line 49)
+let r = element(.Some(64))                              // error: index 64 is out of bounds for the length 64 (line 49)
+let s = from(.Some(3))                                  // error: each thread has its own `buffer`, so its address is not known (line 50)
+let t = from(.Some(65))                                 // error: the range 65..64 is out of bounds for the length 64 (line 50)
+let u = change(.Some(1))                                // error: it uses `score`, which can change while the program runs (line 51)
 
 fn later(n: i32) -> i32 {
     let ignored = 1
     let p = &draw_calls
     n
 }
+fn element(i: ?usize) -> ?u8 { let p = &buffer[i?]; .Some(*p) }
+fn from(i: ?usize) -> ?u8 { let s = buffer[i?..]; .Some(s[0]) }
+fn change(n: ?i32) -> ?i32 { score = n?; .Some(1) }
 fn main() {
     let p = const &draw_calls                           // error: each thread has its own `draw_calls`
 }

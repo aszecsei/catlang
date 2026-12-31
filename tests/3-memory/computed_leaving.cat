@@ -1,0 +1,36 @@
+import std.{print}
+
+// Control can leave an expression before it needs something that the compiler does not know.
+
+global thread var each = [10, 20]
+global thread var rows = [[1, 2], [3, 4]]
+global var score = 1
+bits Flags: u8 { a: bool at 0, count: i32 at 1..=4 }
+global var flags = Flags { a: true, count: 3 }
+
+fn element(i: ?usize) -> ?i32 { let p = &each[i?]; .Some(*p) }
+fn inner(i: ?usize) -> ?i32 { let p = &rows[0][i?]; .Some(*p) }
+fn outer(i: ?usize) -> ?i32 { let p = &rows[i?][0]; .Some(*p) }
+fn from(i: ?usize) -> ?i32 { let s = each[i?..]; .Some(s[0]) }
+fn to(i: ?usize) -> ?i32 { let s = each[..i?]; .Some(s[0]) }
+fn row(i: ?usize) -> ?i32 { let s = rows[i?][..]; .Some(s[0]) }
+fn store(n: ?i32) -> ?i32 { score = n?; .Some(score) }
+fn store_part(n: ?i32) -> ?i32 { flags.count = n?; .Some(flags.count) }
+
+let MISSING = [element(.None), inner(.None), outer(.None), from(.None), to(.None), row(.None), store(.None), store_part(.None)]
+
+fn main() {
+    for m in MISSING { print(m == .None) }
+    //> true
+    //> true
+    //> true
+    //> true
+    //> true
+    //> true
+    //> true
+    //> true
+
+    print(f"{element(.Some(1))!} {inner(.Some(1))!} {outer(.Some(1))!}")  //> 20 2 3
+    print(f"{from(.Some(1))!} {to(.Some(1))!} {row(.Some(1))!}")  //> 20 10 3
+    print(f"{store(.Some(5))!} {store_part(.Some(6))!}")  //> 5 6
+}

@@ -33,34 +33,7 @@ let private field (path: Path) name =
 let mistakeIn (program: TypedProgram) (g: TypedGlobal) (start: Cell) : string option =
     let layouts = program.Layouts
 
-    let variants t =
-        match t with
-        | NamedEnum id -> layouts.Enum id |> List.map (fun v -> v.Name, v.Fields)
-        | JoinOf types -> types |> List.map (fun t -> typeName t, [ ({ Name = "0"; Type = t }: FieldLayout) ])
-        | _ -> []
-
-    /// Whether a type fits the test, or one of the types that its values contain. This does not look behind pointers.
-    let contains (test: Type -> bool option) =
-        let known = Dictionary<Type, bool>()
-
-        let rec search t =
-            let t = withoutConst t
-
-            match known.TryGetValue t with
-            | true, result -> result
-            | _ ->
-                let result =
-                    match test t, t with
-                    | Some result, _ -> result
-                    | None, ArrayOf(t, length) -> length > 0 && search t
-                    | None, TupleOf types -> List.exists search types
-                    | None, NamedStruct id -> layouts.Struct id |> List.exists (fun f -> search f.Type)
-                    | None, _ -> variants t |> List.exists (snd >> List.exists (fun f -> search f.Type))
-
-                known[t] <- result
-                result
-
-        search
+    let contains = valuesContain layouts
 
     /// Whether there is something in the memory of a type that could change. An empty struct has nothing.
     let hasContents =
@@ -68,7 +41,7 @@ let mistakeIn (program: TypedProgram) (g: TypedGlobal) (start: Cell) : string op
             | UnitType | NeverType -> Some false
             | ArrayOf _ | TupleOf _ -> None
             | NamedStruct id -> if layouts.IsBits id.Id then Some true else None
-            | NamedEnum _ | JoinOf _ as t -> if (variants t).Length > 1 then Some true else None
+            | NamedEnum _ | JoinOf _ as t -> if (variantsOf layouts t).Length > 1 then Some true else None
             | _ -> Some true)
 
     /// Whether a value could be a mistake or lead to one. A large array of numbers does not have to be searched.
@@ -122,7 +95,7 @@ let mistakeIn (program: TypedProgram) (g: TypedGlobal) (start: Cell) : string op
 
                 search f.Type cells[i] path isOwn)
         | VariantResult(i, cells), (NamedEnum _ | JoinOf _) ->
-            let name, fields = List.item i (variants t)
+            let name, fields = List.item i (variantsOf layouts t)
 
             fields
             |> List.iteri (fun i f ->
