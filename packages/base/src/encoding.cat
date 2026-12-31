@@ -1,0 +1,224 @@
+// The one form of everything that is hashed or kept on disk: fixed widths, the lowest byte first, and nothing that depends on
+// the platform or on where something is in memory.
+
+import checksums.{crc32}
+import fast_text.{copy_bytes, find_invalid_utf8, load, load_short, require_little_endian, store, text_from}
+import fingerprint.{Fingerprint, fingerprint_of}
+import std.math.{max}
+
+/// Bytes that grow at their end.
+struct Encoder { private storage: []u8, private length: usize, private allocator: dyn Allocator }
+
+implement Encoder {
+    fn init(a: dyn Allocator = default()) -> Encoder {
+        require_little_endian()
+        Encoder { storage: a.create_slice_uninit<u8>(0), length: 0, allocator: a }
+    }
+
+    /// Dangles when something is added.
+    fn bytes(self: *const Self) -> []const u8 { self.storage[..self.length] }
+    fn fingerprint(self: *const Self) -> Fingerprint { fingerprint_of(self.bytes()) }
+    /// Removes everything, and keeps the memory.
+    fn clear(self: *Self) { self.length = 0 }
+
+    fn write_bool(self: *Self, value: bool) { self.add(if value { 1 } else { 0 }, 1) }
+    fn write_u8(self: *Self, value: u8) { self.add(value, 1) }
+    fn write_u16(self: *Self, value: u16) { self.add(value, 2) }
+    fn write_u32(self: *Self, value: u32) { self.add(value, 4) }
+    fn write_u64(self: *Self, value: u64) { self.add(value, 8) }
+    fn write_i32(self: *Self, value: i32) { self.add(u32.wrap(value), 4) }
+    fn write_i64(self: *Self, value: i64) { self.add(u64.wrap(value), 8) }
+    fn write_fingerprint(self: *Self, value: Fingerprint) {
+        self.write_u64(value.low)
+        self.write_u64(value.high)
+    }
+
+    /// The number of elements that follow. Lists have at most 2^32 - 1.
+    fn write_length(self: *Self, length: usize) {
+        self.write_u32(length as u32 ?? panic("a list is too long to be written"))
+    }
+    /// The length, and then the bytes.
+    fn write_bytes(self: *Self, bytes: []const u8) {
+        self.write_length(bytes.len())
+        self.reserve(bytes.len())
+        copy_bytes(self.storage.ptr().offset(self.length), bytes.ptr(), bytes.len())
+        self.length += bytes.len()
+    }
+    fn write_text(self: *Self, text: string) { self.write_bytes(text.bytes()) }
+
+    @inline
+    private fn add(self: *Self, value: u64, size: usize) {
+        self.reserve(8)
+        store(self.storage.ptr().offset(self.length), value)
+        self.length += size
+    }
+    @inline
+    private fn reserve(self: *Self, size: usize) {
+        if self.storage.len() - self.length < size { self.grow(size) }
+    }
+    @noinline
+    private fn grow(self: *Self, size: usize) {
+        let larger = self.allocator.create_slice_uninit<u8>(max(self.length + size, max(self.storage.len() * 2, 256)))
+        copy_bytes(larger.ptr(), self.storage.ptr(), self.length)
+        self.allocator.free_slice(self.storage)
+        self.storage = larger
+    }
+}
+implement Free for Encoder { fn free(self) { self.allocator.free_slice(self.storage) } }
+
+/// Reads what an `Encoder` wrote, in the same order.
+///
+/// The bytes can be damaged. A function that finds too few of them, or a value that is not possible, gives `.None`, and so does
+/// every one after it. The reader can therefore read everything first, and ask `is_complete` once at the end.
+struct Decoder { private rest: []const u8, private has_failed: bool }
+
+implement Decoder {
+    fn init(bytes: []const u8) -> Decoder { Decoder { rest: bytes, has_failed: false } }
+
+    /// Whether every value was there, and nothing is left.
+    fn is_complete(self: *const Self) -> bool { !self.has_failed && self.rest.len() == 0 }
+
+    fn read_bool(self: *Self) -> ?bool {
+        match self.take(1)? {
+            case 0 => false
+            case 1 => true
+            default => self.fail()
+        }
+    }
+    fn read_u8(self: *Self) -> ?u8 { u8.wrap(self.take(1)?) }
+    fn read_u16(self: *Self) -> ?u16 { u16.wrap(self.take(2)?) }
+    fn read_u32(self: *Self) -> ?u32 { u32.wrap(self.take(4)?) }
+    fn read_u64(self: *Self) -> ?u64 { self.take(8) }
+    fn read_i32(self: *Self) -> ?i32 { i32.wrap(self.take(4)?) }
+    fn read_i64(self: *Self) -> ?i64 { i64.wrap(self.take(8)?) }
+    fn read_fingerprint(self: *Self) -> ?Fingerprint {
+        let low = self.read_u64()?
+        Fingerprint { low, high: self.read_u64()? }
+    }
+
+    /// The number of elements that follow. Each one has at least `smallest_size` bytes, so a damaged length cannot make the
+    /// reader ask for a huge amount of memory.
+    fn read_length(self: *Self, smallest_size: usize) -> ?usize {
+        let length = self.read_u32()?
+        if usize(length) > self.rest.len() / max(smallest_size, 1) { return self.fail() }
+        length
+    }
+    /// Refers to the bytes that are read.
+    fn read_bytes(self: *Self) -> ?[]const u8 {
+        let length = self.read_length(1)?
+        let bytes = self.rest[..length]
+        self.rest = self.rest[length..]
+        bytes
+    }
+    /// Refers to the bytes that are read.
+    fn read_text(self: *Self) -> ?string {
+        let bytes = self.read_bytes()?
+        if find_invalid_utf8(bytes) != .None { return self.fail() }
+        text_from(bytes.ptr(), bytes.len())
+    }
+
+    /// For a reader that finds a value that is not possible, such as the number of a variant that does not exist.
+    fn fail<T>(self: *Self) -> ?T {
+        self.has_failed = true
+        return .None
+    }
+
+    @inline
+    private fn take(self: *Self, size: usize) -> ?u64 {
+        if self.has_failed || self.rest.len() < size { return self.fail() }
+        let start = self.rest.ptr()
+        let value = if size == 8 { load(start) } else { load_short(start, size) }
+        self.rest = self.rest[size..]
+        value
+    }
+}
+
+/// Adds a checksum at the end, for a file.
+fn seal(encoder: *Encoder) { encoder.write_u32(crc32(encoder.bytes())) }
+
+/// The bytes before the checksum, or `.None` if the file is damaged.
+fn unseal(bytes: []const u8) -> ?[]const u8 {
+    if bytes.len() < 4 { return .None }
+    let content = bytes[..bytes.len() - 4]
+    if load_short(bytes.ptr().offset(content.len()), 4) != crc32(content) { return .None }
+    content
+}
+
+module tests {
+    import std.testing.{equal}
+
+    private fn write_all(out: *Encoder) {
+        out.write_bool(true)
+        out.write_u8(200)
+        out.write_u16(0x1234)
+        out.write_u32(0xDEADBEEF)
+        out.write_text("caf\u{E9}")
+        out.write_u64(u64.MAX - 1)
+        out.write_i32(-5)
+        out.write_i64(i64.MIN)
+        out.write_bytes([])
+        out.write_fingerprint(Fingerprint { low: 1, high: 2 })
+    }
+    private fn read_all(bytes: []const u8) -> bool {
+        var from = Decoder.init(bytes)
+        let start = (from.read_bool(), from.read_u8(), from.read_u16(), from.read_u32())
+        let text = from.read_text()
+        let numbers = (from.read_u64(), from.read_i32(), from.read_i64())
+        let empty = from.read_bytes()
+        let last = from.read_fingerprint()
+        if !from.is_complete() { return false }
+        equal((start.0!, start.1!, start.2!, start.3!), (true, 200, 0x1234, 0xDEADBEEF))
+        equal(text!, "caf\u{E9}")
+        equal((numbers.0!, numbers.1!, numbers.2!), (u64.MAX - 1, -5, i64.MIN))
+        equal(empty!.len(), 0)
+        equal(last!, Fingerprint { low: 1, high: 2 })
+        true
+    }
+
+    @test
+    fn reads_what_was_written() {
+        var out = Encoder.init()
+        defer out.free()
+        write_all(&out)
+        // The form is the same on every platform.
+        equal(out.bytes()[..8], [1, 200, 0x34, 0x12, 0xEF, 0xBE, 0xAD, 0xDE])
+        equal(out.bytes().len(), 57)
+        assert(read_all(out.bytes()), "everything is there")
+        for length in 0..out.bytes().len() { assert(!read_all(out.bytes()[..length]), "something is missing") }
+
+        let before = out.fingerprint()
+        out.write_u8(1)
+        assert(!read_all(out.bytes()), "there is too much")
+        assert(out.fingerprint() != before, "another content has another fingerprint")
+    }
+
+    @test
+    fn refuses_impossible_values() {
+        fn reader(bytes: []const u8) -> Decoder { Decoder.init(bytes) }
+        var length = reader([255, 255, 255, 255, 0, 0])
+        assert(length.read_length(1) == .None, "there are not so many elements")
+        var elements = reader([3, 0, 0, 0, 1, 2, 3, 4, 5])
+        assert(elements.read_length(2) == .None, "three elements need six bytes")
+        var truth = reader([2, 1])
+        assert(truth.read_bool() == .None && truth.read_bool() == .None, "nothing is read after a failure")
+        var text = reader([1, 0, 0, 0, 0xFF])
+        assert(text.read_text() == .None && !text.is_complete(), "the text is not UTF-8")
+    }
+
+    @test
+    fn finds_damage() {
+        var out = Encoder.init()
+        defer out.free()
+        write_all(&out)
+        seal(&out)
+        assert(read_all(unseal(out.bytes())!), "the content is unchanged")
+        for length in 0..out.bytes().len() { assert(unseal(out.bytes()[..length]) == .None, "the end is missing") }
+        for i in 0..out.length {
+            for bit in u8(0)..8 {
+                out.storage[i] = out.storage[i] ^ 1 << bit
+                assert(unseal(out.bytes()) == .None, "a bit is wrong")
+                out.storage[i] = out.storage[i] ^ 1 << bit
+            }
+        }
+    }
+}

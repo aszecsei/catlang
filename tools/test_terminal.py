@@ -17,6 +17,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from compilers import command
+
 ROOT = Path(__file__).resolve().parent.parent
 IS_WINDOWS = os.name == "nt"
 LEAVE = b"\x1b[?1049l"
@@ -534,8 +536,7 @@ def main():
             program = Path(args[1]).resolve()
         else:
             program = Path(folder) / ("program.exe" if IS_WINDOWS else "program")
-            catc = ROOT / "compiler/bin/Release/net10.0/catc.dll"
-            subprocess.run(["dotnet", catc, "build", ROOT / "tools/terminal/program.cat", "-o", program], check=True)
+            subprocess.run([*command(), "build", ROOT / "tools/terminal/program.cat", "-o", program], check=True)
 
         def run(test):
             try:

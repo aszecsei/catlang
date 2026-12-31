@@ -1,0 +1,279 @@
+import json
+import json.{Document, FromJson, Kind, MAX_DEPTH, ParseError, Problem, Value}
+import std.{GrowingArena, List, StringBuilder}
+import std.testing.{equal, shows}
+
+let PLAYER = "{\"name\": \"Mia\", \"health\": 80, \"position\": {\"x\": 1.5, \"y\": -2}, \"items\": [\"key\", null, [1, 2], 7]}"
+
+/// The value of a text, written again. This goes through every part of the document.
+private fn reads(text: string, expected: string) {
+    match json.parse(text) {
+        case .Ok(document) => {
+            defer document.free()
+            shows(document.root(), expected)
+        }
+        case .Err(error) => panic(f"{text}: {error}")
+    }
+}
+
+private fn fails(text: string, problem: Problem, line: usize, column: usize) {
+    match json.parse(text) {
+        case .Ok(document) => {
+            document.free()
+            panic(f"accepted {text}")
+        }
+        case .Err(error) => equal((error.problem, error.line, error.column), (problem, line, column))
+    }
+}
+
+@test
+fn finds_values() -> Result<(), ParseError> {
+    let document = json.parse(PLAYER)?
+    defer document.free()
+    let player = document.root()
+
+    equal(player.kind(), .Object)
+    equal(player.len(), 4)
+    equal(player.get<string>("name"), "Mia")
+    equal(player.get<i32>("health") ?? 100, 80)
+    equal(player.get<i32>("armor") ?? 5, 5)
+    equal(player["position"]!.get<f32>("x"), 1.5)
+    equal(player["position"]!["y"]!.to<f64>(), -2.0)
+
+    let items = player["items"]!
+    equal(items.len(), 4)
+    equal(items[0]!.to<string>(), "key")
+    assert(items[1]!.is_null(), "the second item is null")
+    equal(items[2]![1]!.to<u8>(), 2)
+    equal(items[3]!.to<i32>(), 7)
+    assert(items[4] == .None, "there are only four items")
+    assert(items["key"] == .None, "an array has no keys")
+    assert(player[0] == .None, "an object has no indexes")
+}
+
+@test
+fn goes_through_arrays_and_objects() -> Result<(), ParseError> {
+    let document = json.parse("{\"a\": [1, [2, 3], {\"x\": 4}, 5], \"b\": {}, \"c\": 6}")?
+    defer document.free()
+
+    var text = StringBuilder.init()
+    defer text.free()
+    for (key, value) in document.root().members() { f"{key}={value};".display(&text) }
+    equal(text.text(), "a=[1,[2,3],{\"x\":4},5];b={};c=6;")
+
+    text.clear()
+    for value in document.root()["a"]!.elements() { f"{value};".display(&text) }
+    equal(text.text(), "1;[2,3];{\"x\":4};5;")
+
+    equal(document.root().elements().count(), 0)
+    equal(document.root()["c"]!.members().count(), 0)
+}
+
+@test
+fn the_first_of_equal_keys_counts() -> Result<(), ParseError> {
+    let document = json.parse("{\"a\": 1, \"a\": 2}")?
+    defer document.free()
+    equal(document.root().get<i32>("a"), 1)
+}
+
+@test
+fn converts_only_what_fits() -> Result<(), ParseError> {
+    let document = json.parse("[300, -1, 1.0, 1.5, 18446744073709551615, 1e300, \"1\", true, null, 9223372036854775807]")?
+    defer document.free()
+    let root = document.root()
+    equal(root[0]!.to<u8>(), .None)
+    equal(root[0]!.to<i16>(), 300)
+    equal(root[1]!.to<u64>(), .None)
+    equal(root[1]!.to<i64>(), -1)
+    equal(root[2]!.to<i32>(), 1)
+    equal(root[2]!.to<u32>(), 1)
+    equal(root[3]!.to<i32>(), .None)
+    equal(root[4]!.to<i64>(), .None)
+    equal(root[4]!.to<u64>(), u64.MAX)
+    equal(root[5]!.to<f32>(), .None)
+    equal(root[5]!.to<u64>(), .None)
+    equal(root[6]!.to<i32>(), .None)
+    equal(root[7]!.to<bool>(), true)
+    equal(root[8]!.to<string>(), .None)
+    equal(root[9]!.to<i64>(), i64.MAX)
+}
+
+struct Item { name: string, count: i32 }
+implement FromJson for Item {
+    fn from_json(value: Value) -> ?Item {
+        Item { name: value.get<string>("name")?, count: value.get<i32>("count") ?? 1 }
+    }
+}
+
+@test
+fn reads_types_of_the_program() -> Result<(), ParseError> {
+    let document = json.parse("[{\"name\": \"rope\", \"count\": 3}, {\"name\": \"lamp\"}, {\"count\": 3}]")?
+    defer document.free()
+    let rope = document.root()[0]!.to<Item>()!
+    equal((rope.name, rope.count), ("rope", 3))
+    let lamp = document.root()[1]!.to<Item>()!
+    equal((lamp.name, lamp.count), ("lamp", 1))
+    assert(document.root()[2]!.to<Item>() == .None, "an item needs a name")
+}
+
+@test
+fn accepts_every_kind_of_value() {
+    reads("null", "null")
+    reads(" \t\u{D}\n true \n", "true")
+    reads("[false]", "[false]")
+    reads("[]", "[]")
+    reads("{ }", "{}")
+    reads("[ [ ] , { \"a\" : [ { } ] } ]", "[[],{\"a\":[{}]}]")
+    reads("\"\"", "\"\"")
+    reads("{\"\":0}", "{\"\":0}")
+    reads("\n                        [1,\n                        2]", "[1,2]")
+}
+
+@test
+fn reads_strings() -> Result<(), ParseError> {
+    let document = json.parse("[\"a\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\u00e9\\u20AC\\uD83D\\uDC31 and a longer end\", \"é€🐱\", \"\\u0000\"]")?
+    defer document.free()
+    let root = document.root()
+    equal(root[0]!.to<string>()!, "a\"\\/\u{8}\u{C}\n\u{D}\tAé€🐱 and a longer end")
+    equal(root[1]!.to<string>()!, "é€🐱")
+    equal(root[2]!.to<string>()!.bytes().len(), 1)
+}
+
+/// The text of a string moves toward its start at every distance, next to all block sizes of the reader.
+@test
+fn reads_escapes_at_every_place() -> Result<(), ParseError> {
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    for before in usize(0)..20 {
+        for after in usize(0)..20 {
+            var text = StringBuilder.init()
+            defer text.free()
+            var expected = StringBuilder.init()
+            defer expected.free()
+            let first = string.from_utf8(letters.bytes()[..before])!
+            let second = string.from_utf8(letters.bytes()[..after])!
+            f"\"{first}\\n{second}\\u00e9{first}\"".display(&text)
+            f"{first}\n{second}é{first}".display(&expected)
+            let document = json.parse(text.text())?
+            defer document.free()
+            equal(document.root().to<string>()!, expected.text())
+        }
+    }
+}
+
+@test
+fn reads_numbers() {
+    reads("[0,-0,1,-1,0.0,10]", "[0,-0.0,1,-1,0.0,10]")
+    reads("[9223372036854775807,9223372036854775808,-9223372036854775808]", "[9223372036854775807,9223372036854775808,-9223372036854775808]")
+    reads("[18446744073709551615,18446744073709551616,-9223372036854775809]", "[18446744073709551615,1.8446744073709552e19,-9.223372036854776e18]")
+    reads("[1e3,1E+3,1e-3,1.25e2,-1.5]", "[1000.0,1000.0,0.001,125.0,-1.5]")
+    reads("[1.7976931348623157e308,5e-324,2.2250738585072014e-308,1e-400,0e999]", "[1.7976931348623157e308,5.0e-324,2.2250738585072014e-308,0.0,0.0]")
+    reads("[0.1234567890123456789012345,1.00000000,123456789.123456789]", "[0.12345678901234568,1.0,123456789.12345679]")
+    reads("[0.00000000000000000000000001,1e00000000000000000001]", "[1.0e-26,10.0]")
+}
+
+@test
+fn reports_where_a_text_is_wrong() {
+    fails("", .EndOfText, 1, 1)
+    fails("[1, 2", .EndOfText, 1, 6)
+    fails("\"cat", .EndOfText, 1, 5)
+    fails("{\"a\"", .EndOfText, 1, 5)
+    fails("[1,\n  2,\n  x]", .ExpectedValue, 3, 3)
+    fails("[\"é\", x]", .ExpectedValue, 1, 7)
+    fails("[1,]", .ExpectedValue, 1, 4)
+    fails("[,1]", .ExpectedValue, 1, 2)
+    fails("[1 2]", .ExpectedCommaOrEnd, 1, 4)
+    fails("[1}", .ExpectedCommaOrEnd, 1, 3)
+    fails("{\"a\":1]", .ExpectedCommaOrEnd, 1, 7)
+    fails("{\"a\":1,}", .ExpectedKey, 1, 8)
+    fails("{a:1}", .ExpectedKey, 1, 2)
+    fails("{\"a\" 1}", .ExpectedColon, 1, 6)
+    fails("1 2", .ExpectedEndOfText, 1, 3)
+    fails("[]]", .ExpectedEndOfText, 1, 3)
+    fails("nul", .ExpectedValue, 1, 1)
+    fails("trux", .ExpectedValue, 1, 1)
+    fails("falsy", .ExpectedValue, 1, 1)
+    fails("truefalse", .ExpectedEndOfText, 1, 5)
+    fails("[\"\\n\\n\", x]", .ExpectedValue, 1, 10)
+    fails("\u{0}", .ExpectedValue, 1, 1)
+    fails("1\u{0}", .ExpectedEndOfText, 1, 2)
+}
+
+@test
+fn rejects_wrong_numbers() {
+    for text in ["-", "01", "-01", "1.", "1.e1", "1e", "1e+", "-a", "0.x"] {
+        match json.parse(text) {
+            case .Ok(_) => panic(f"accepted {text}")
+            case .Err(error) => equal(error.problem, .InvalidNumber)
+        }
+    }
+    fails("+1", .ExpectedValue, 1, 1)
+    fails(".5", .ExpectedValue, 1, 1)
+    fails("0x10", .ExpectedEndOfText, 1, 2)
+    fails("[1e309]", .NumberTooLarge, 1, 2)
+    fails("[-1e999999999999]", .NumberTooLarge, 1, 2)
+}
+
+@test
+fn rejects_wrong_strings() {
+    fails("\"a\nb\"", .ControlCharacter, 1, 3)
+    fails("\"\\x\"", .InvalidEscape, 1, 2)
+    fails("\"\\u12G4\"", .InvalidEscape, 1, 2)
+    fails("\"\\uD83D\"", .InvalidEscape, 1, 2)
+    fails("\"\\uD83D\\u0041\"", .InvalidEscape, 1, 2)
+    fails("\"\\uDC31\"", .InvalidEscape, 1, 2)
+    fails("\"\\", .InvalidEscape, 1, 2)
+    fails("\"\\n\nb\"", .ControlCharacter, 1, 4)
+}
+
+@test
+fn checks_utf8_in_bytes() -> Result<(), ParseError> {
+    let document = json.parse("[\"é€🐱 and some ASCII\"]".bytes())?
+    defer document.free()
+    equal(document.root()[0]!.to<string>()!, "é€🐱 and some ASCII")
+
+    let wrong: []const u8 = [91, 34, 0xC3, 34, 93]
+    match json.parse(wrong) {
+        case .Ok(_) => panic("accepted wrong UTF-8")
+        case .Err(error) => shows(error, "line 1, column 3: the text is not valid UTF-8")
+    }
+}
+
+private fn nested(depth: usize) -> StringBuilder {
+    var text = StringBuilder.init()
+    for _ in 0..depth { text.write("[") }
+    for _ in 0..depth { text.write("]") }
+    text
+}
+
+@test
+fn limits_the_depth() {
+    let allowed = nested(MAX_DEPTH)
+    defer allowed.free()
+    reads(allowed.text(), allowed.text())
+
+    let too_deep = nested(MAX_DEPTH + 1)
+    defer too_deep.free()
+    fails(too_deep.text(), .TooDeep, 1, MAX_DEPTH + 1)
+}
+
+/// The first array of nodes is too small for this text.
+@test
+fn grows_for_many_values() -> Result<(), ParseError> {
+    var text = StringBuilder.init()
+    defer text.free()
+    text.write("[0")
+    for _ in 1..10000 { text.write(",0") }
+    text.write("]")
+    let document = json.parse(text.text())?
+    defer document.free()
+    equal(document.root().len(), 10000)
+    equal(document.root()[9999]!.to<i32>(), 0)
+}
+
+@test
+fn works_with_an_arena() -> Result<(), ParseError> {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let document = json.parse(PLAYER, &arena)?
+    equal(document.root().get<string>("name"), "Mia")
+}

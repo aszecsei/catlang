@@ -1,0 +1,196 @@
+// Every name of a program, once. Two names are equal if their numbers are, so nothing compares texts.
+
+import fast_text.{copy_bytes, load, load_short, text_from}
+import std.{GrowingArena, Mutex}
+
+/// The number of a text in an `Interner`. It depends on the order in which the texts were added, which can be another one in the
+/// next run or with more threads, so it must never be sorted by, hashed for a file, or written.
+struct Name { private number: u32 }
+implement Equal for Name
+implement Hash for Name
+
+private struct Entry { text: string, hash: u64 }
+
+/// Block `n` has twice as many entries as the one before it. Together, they have space for all numbers with 32 bits.
+private let FIRST_BLOCK: u32 = 1024
+private let FIRST_BLOCK_BITS: u32 = 10
+private let BLOCK_COUNT: usize = 22
+
+/// Several threads can use it at the same time. Only `intern` and `find` take the lock. An entry never moves, so that `text` can
+/// read it while another thread adds more.
+struct Interner {
+    private blocks: [BLOCK_COUNT]Atomic<?*Entry>
+    private lock: Mutex
+    // The lock protects these.
+    private slots: []u32  // a hash table with the numbers, where 0 is a free slot
+    private count: u32    // the number 0 is never used, so this is also the highest number
+    private memory: GrowingArena
+    private allocator: dyn Allocator
+}
+
+implement Interner {
+    fn init(a: dyn Allocator = default()) -> Interner {
+        var blocks: [BLOCK_COUNT]Atomic<?*Entry> = uninit
+        for &block in blocks { *block = Atomic<?*Entry>.init(.None) }
+        Interner {
+            blocks, lock: Mutex.init(), slots: a.create_slice(FIRST_BLOCK, u32(0)), count: 0
+            memory: GrowingArena.init(65536, a), allocator: a
+        }
+    }
+
+    /// The number of different texts.
+    fn len(self: *Self) -> usize { self.lock.with(() => usize(self.count)) }
+
+    /// The name with this text, which is copied if it is new.
+    fn intern(self: *Self, text: string) -> Name {
+        let hash = hash_text(text)
+        self.lock.lock()
+        defer self.lock.unlock()
+        if let number = self.position(text, hash) { return Name { number } }
+
+        if (usize(self.count) + 1) * 4 > self.slots.len() * 3 { self.grow() }
+        assert(self.count < 0xFFFFF000, "there are too many different names")
+        self.count += 1
+        let number = self.count
+        let bytes = text.bytes()
+        let copy = self.memory.create_slice_uninit<u8>(bytes.len())
+        copy_bytes(copy.ptr(), bytes.ptr(), bytes.len())
+        *self.new_entry(number) = Entry { text: text_from(copy.ptr(), copy.len()), hash }
+        self.fill_slot(number, hash)
+        Name { number }
+    }
+
+    /// The name with this text, if `intern` was called with it.
+    fn find(self: *Self, text: string) -> ?Name {
+        let hash = hash_text(text)
+        self.lock.lock()
+        defer self.lock.unlock()
+        Name { number: self.position(text, hash)? }
+    }
+
+    /// The text stays valid until the interner is freed.
+    fn text(self: *const Self, name: Name) -> string { self.entry(name.number).text }
+
+    private fn entry(self: *const Self, number: u32) -> *const Entry {
+        let (block, index) = place_of(number)
+        // Whoever passed the name to this thread did so after the entry was written.
+        self.blocks[block].load(.Acquire)!.offset(index)
+    }
+    private fn new_entry(self: *Self, number: u32) -> *Entry {
+        let (block, index) = place_of(number)
+        let start = self.blocks[block].load(.Relaxed) ?? {
+            let start = self.memory.create_slice_uninit<Entry>(usize(FIRST_BLOCK) << (block as! u32)).ptr()
+            self.blocks[block].store(start, .Release)
+            start
+        }
+        start.offset(index)
+    }
+
+    private fn position(self: *const Self, text: string, hash: u64) -> ?u32 {
+        let mask = self.slots.len() - 1
+        var i = usize.wrap(hash) & mask
+        while self.slots[i] != 0 {
+            let entry = self.entry(self.slots[i])
+            if entry.hash == hash && entry.text == text { return self.slots[i] }
+            i = (i + 1) & mask
+        }
+        return .None
+    }
+    private fn fill_slot(self: *Self, number: u32, hash: u64) {
+        let mask = self.slots.len() - 1
+        var i = usize.wrap(hash) & mask
+        while self.slots[i] != 0 { i = (i + 1) & mask }
+        self.slots[i] = number
+    }
+    private fn grow(self: *Self) {
+        let old = self.slots
+        self.slots = self.allocator.create_slice(old.len() * 2, u32(0))
+        for number in old { if number != 0 { self.fill_slot(number, self.entry(number).hash) } }
+        self.allocator.free_slice(old)
+    }
+}
+implement Free for Interner {
+    fn free(self) {
+        var memory = self.memory
+        memory.free_all()
+        self.allocator.free_slice(self.slots)
+    }
+}
+
+/// The block of an entry, and its index there.
+@inline
+private fn place_of(number: u32) -> (usize, usize) {
+    let shifted = u64(number) + FIRST_BLOCK
+    let highest = 63 - shifted.leading_zeros()
+    (highest - FIRST_BLOCK_BITS, (shifted - (u64(1) << highest)) as! usize)
+}
+
+private fn hash_text(text: string) -> u64 {
+    let FACTOR: u64 = 0x9E3779B97F4A7C15
+    let bytes = text.bytes()
+    var hash = u64(bytes.len()) *% FACTOR
+    var i: usize = 0
+    while bytes.len() - i >= 8 {
+        hash = (hash ^ hash >> 32 ^ load(bytes.ptr().offset(i))) *% FACTOR
+        i += 8
+    }
+    if i < bytes.len() { hash = (hash ^ hash >> 32 ^ load_short(bytes.ptr().offset(i), bytes.len() - i)) *% FACTOR }
+    hash ^ hash >> 32
+}
+
+module tests {
+    import std.{Thread}
+    import std.testing.{equal}
+
+    @test
+    fn equal_texts_have_one_name() {
+        var names = Interner.init()
+        defer names.free()
+        let a = names.intern("cat")
+        let b = names.intern("dog")
+        let empty = names.intern("")
+        assert(a != b && a != empty, "different texts have different names")
+        assert(names.intern("cat") == a && names.intern("") == empty, "a text has one name")
+        equal(names.text(b), "dog")
+        equal(names.text(empty), "")
+        assert(names.find("cat") == a && names.find("ca") == .None, "`find` adds nothing")
+        equal(names.len(), 3)
+    }
+
+    @test
+    fn entries_are_in_blocks() {
+        equal(place_of(0), (0, 0))
+        equal(place_of(1023), (0, 1023))
+        equal(place_of(1024), (1, 0))
+        equal(place_of(3071), (1, 2047))
+        equal(place_of(3072), (2, 0))
+        equal(place_of(u32.MAX - FIRST_BLOCK), (21, (u32(1) << 31) - 1))
+    }
+
+    /// Each thread adds the same names in another order, and reads the ones that it has while the others add more.
+    @test
+    fn threads_share_an_interner() {
+        let COUNT: usize = 20000
+        let a: dyn Allocator = default()
+        var names = Interner.init()
+        defer names.free()
+        let all = a.create_slice_uninit<Name>(4 * COUNT)
+        defer a.free_slice(all)
+        let add = [&names] (thread: usize) => {
+            let factors: [4]usize = [1, 3, 7, 9]
+            for i in 0..COUNT {
+                let number = i * factors[thread] % COUNT
+                let text = f"name {number}".to_string(a)
+                defer a.free_slice(text.bytes())
+                let name = names.intern(text)
+                all[thread * COUNT + number] = name
+                equal(names.text(name), text)
+            }
+        }
+        let threads = [Thread.start(() => add(1)), Thread.start(() => add(2)), Thread.start(() => add(3))]
+        add(0)
+        for thread in threads { thread.join() }
+        equal(names.len(), COUNT)
+        for i in COUNT..all.len() { assert(all[i] == all[i % COUNT], "every thread gets the same name") }
+    }
+}

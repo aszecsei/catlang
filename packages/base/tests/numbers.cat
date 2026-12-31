@@ -1,0 +1,116 @@
+import base.{BigInt, parse_f32, parse_f64}
+import std.{GrowingArena, IoError, read_file}
+import std.testing.{equal, shows}
+
+private extern union DoubleBits { value: f64, bits: u64 }
+private extern union SingleBits { value: f32, bits: u32 }
+
+private fn read(text: string, a: dyn Allocator) -> BigInt {
+    if text.bytes()[0] != 45 { return BigInt.parse(text, 10, a)! }
+    let size = BigInt.parse(string.from_utf8(text.bytes()[1..])!, 10, a)!
+    defer size.free_with(a)
+    size.negate(a)
+}
+
+private fn check(result: BigInt, expected: string, a: dyn Allocator) {
+    shows(result, expected)
+    let same = read(expected, a)
+    assert(result == same, "the same number is equal")
+    same.free_with(a)
+    result.free_with(a)
+}
+
+/// Each line has two numbers and what every operation gives. The heap reports a number that was not freed.
+@test
+fn integers_give_exact_results() -> Result<(), IoError> {
+    let heap: dyn Allocator = default()
+    let bytes = read_file("tests/data/integers.txt")?
+    defer heap.free_slice(bytes)
+    var count = 0
+    for line in string.from_utf8(bytes)!.lines() {
+        var texts: [17]string = uninit
+        for (i, text) in line.split(' ').enumerate() { texts[i] = text }
+        let x = read(texts[0], heap)
+        defer x.free_with(heap)
+        let y = read(texts[1], heap)
+        defer y.free_with(heap)
+        shows(x, texts[0])
+        check(x.add(&y, heap), texts[2], heap)
+        check(x.subtract(&y, heap), texts[3], heap)
+        check(x.multiply(&y, heap), texts[4], heap)
+        if !y.is_zero() {
+            let (quotient, rest) = x.divide(&y, heap)
+            check(quotient, texts[5], heap)
+            check(rest, texts[6], heap)
+        }
+        check(x.bit_and(&y, heap), texts[7], heap)
+        check(x.bit_or(&y, heap), texts[8], heap)
+        check(x.bit_xor(&y, heap), texts[9], heap)
+        let shift = usize.parse(texts[10])!
+        check(x.shift_left(shift, heap), texts[11], heap)
+        check(x.shift_right(shift, heap), texts[12], heap)
+        let bits = u32.parse(texts[13])!
+        shows(x.wrap(bits, false), texts[14])
+        shows(x.wrap(bits, true), texts[15])
+
+        let same = BigInt.parse(texts[16], 16, heap)!
+        defer same.free_with(heap)
+        let size = if x.is_negative() { x.negate(heap) } else { x.copy_to(heap) }
+        defer size.free_with(heap)
+        assert(same == size, "both bases give the same number")
+
+        let difference = x.subtract(&y, heap)
+        defer difference.free_with(heap)
+        assert((x < y) == difference.is_negative() && (x == y) == difference.is_zero(), "the order fits the difference")
+        count += 1
+    }
+    equal(count, 600)
+}
+
+@test
+fn integers_at_their_limits() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    equal(BigInt.from_i64(i64.MIN).to_i64()!, i64.MIN)
+    equal(BigInt.from_u64(u64.MAX).to_u64()!, u64.MAX)
+    assert(BigInt.from_u64(1 << 63).to_i64() == .None, "this needs 64 bits without a sign")
+    assert(BigInt.from_i64(-1).to_u64() == .None, "this is negative")
+    let large = BigInt.power_of_two(64, a)
+    assert(large.to_u64() == .None && large.to_i64() == .None, "this needs 65 bits")
+    equal(large.bit_length(), 65)
+    equal(BigInt.zero().bit_length(), 0)
+    assert(!BigInt.zero().negate(a).is_negative(), "there is no negative zero")
+    shows(BigInt.power(10, 30, a), "1000000000000000000000000000000")
+    shows(BigInt.parse("1_000_000", 10, a)!, "1000000")
+    shows(BigInt.parse("1111_0000", 2, a)!, "240")
+    shows(BigInt.parse("dead_BEEF_0000_0000_0001", 16, a)!, "1051570404137199630024705")
+    for wrong in ["", "_1", "1_", "1__0", "12a", "-1", " 1"] {
+        assert(BigInt.parse(wrong, 10, a) == .None, wrong)
+    }
+    assert(BigInt.parse("2", 2, a) == .None, "2 is no binary digit")
+}
+
+@test
+fn floats_are_the_nearest_ones() -> Result<(), IoError> {
+    let heap: dyn Allocator = default()
+    let bytes = read_file("tests/data/floats.txt")?
+    defer heap.free_slice(bytes)
+    for line in string.from_utf8(bytes)!.lines() {
+        var parts = line.split(' ')
+        let text = parts.next()!
+        let double = parse_f64(text).map(value => DoubleBits { value }.bits)
+        let single = parse_f32(text).map(value => SingleBits { value }.bits)
+        let wanted = (u64.parse(parts.next()!), u32.parse(parts.next()!))
+        assert((double, single) == wanted, f"{text}: got {double ?? 0} and {single ?? 0}")
+    }
+}
+
+@test
+fn other_texts_are_no_floats() {
+    for wrong in ["", "-", ".5", "1.", "1.e5", "1e", "1e+", "_1", "1_", "1._5", "1__0", "1e_5", " 1", "1 ", "0x10", "inf", "nan", "1.5f"] {
+        assert(parse_f64(wrong) == .None && parse_f32(wrong) == .None, wrong)
+    }
+    equal(parse_f64("-1.5E+3")!, -1500.0)
+    equal(parse_f32("-1_0.2_5e0_1")!, -102.5)
+}

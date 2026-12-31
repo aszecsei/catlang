@@ -1,0 +1,174 @@
+// The nodes while they are built, and the search for keys, which finds the ones that a text defines twice.
+
+import fast_text.{copy_bytes, load}
+import nodes.{Children, Form, Node, Payload, Tag}
+import std.math.{max}
+
+/// `at` is where the key starts, with its quotes. The other fields are what is inside them.
+struct Key { text: *const u8, length: u32, at: *const u8 }
+
+/// Nodes are numbers here, because adding one can move all of them.
+struct Tree {
+    nodes: []Node
+    private text: *const u8
+    count: usize = 0
+    private slots: []u64  // a hash table of the members of all large tables: the table, and then the member
+    private used: usize = 0
+    private allocator: dyn Allocator
+}
+
+/// Comparing the keys one by one is faster in tables up to this size.
+private let SMALL_TABLE: u32 = 8
+
+implement Tree {
+    fn init(text: *const u8, capacity: usize, a: dyn Allocator) -> Tree {
+        Tree { nodes: a.create_slice_uninit<Node>(capacity), text, slots: a.create_slice(0, 0), allocator: a }
+    }
+    fn free_index(self: *Self) { self.allocator.free_slice(self.slots) }
+    fn free_nodes(self: *Self) { self.allocator.free_slice(self.nodes) }
+
+    /// The number of bytes in front of a place in the text.
+    @inline
+    fn offset_of(self: *const Self, place: *const u8) -> u32 { u32.wrap(place.address() - self.text.address()) }
+
+    /// The pointer dangles when a node is added.
+    @inline
+    fn at(self: *Self, node: usize) -> *Node { self.nodes.ptr().offset(node) }
+
+    /// Adds a node that is in no table or array, such as the first one.
+    @inline
+    fn add(self: *Self, key: Key) -> usize {
+        if self.count == self.nodes.len() { self.grow() }
+        let node = self.count
+        let at = self.offset_of(key.at)
+        *self.at(node) = Node {
+            payload: Payload { unsigned: 0 }, key: key.text, key_length: key.length, length: 0, next: 0, key_at: at, at,
+            tag: .Table, form: .Closed
+        }
+        self.count += 1
+        node
+    }
+
+    /// Adds a node at the end of an array.
+    @inline
+    fn add_element(self: *Self, parent: usize, key: Key) -> usize {
+        let node = self.add(key)
+        let owner = self.at(parent)
+        let distance = u32.wrap(node - parent)
+        if owner.length == 0 {
+            owner.payload = Payload { children: Children { first: distance, last: distance } }
+        } else {
+            let children = owner.payload.children
+            self.at(parent + children.last).next = distance - children.last
+            owner.payload = Payload { children: Children { first: children.first, last: distance } }
+        }
+        owner.length += 1
+        node
+    }
+
+    /// Adds a member to a table that does not have the key yet.
+    @inline
+    fn add_member(self: *Self, table: usize, key: Key) -> usize {
+        let node = self.add_element(table, key)
+        if self.at(table).length > SMALL_TABLE { self.index_member(table, node) }
+        node
+    }
+
+    @inline
+    fn find(self: *Self, table: usize, key: Key) -> ?usize {
+        let owner = self.at(table)
+        if owner.length > SMALL_TABLE { return self.find_indexed(table, key) }
+        if owner.length == 0 { return .None }
+        var member = table + owner.payload.children.first
+        while true {
+            let node = self.at(member)
+            if node.key_length == key.length && are_equal(node.key, key.text, key.length) { return member }
+            if node.next == 0 { return .None }
+            member += node.next
+        }
+        return .None
+    }
+
+    @noinline
+    private fn find_indexed(self: *Self, table: usize, key: Key) -> ?usize {
+        unchecked {
+            let mask = self.slots.len() - 1
+            var i = hash(table, key) & mask
+            while self.slots[i] != 0 {
+                if self.slots[i] >> 32 == table {
+                    let member = (self.slots[i] & 0xFFFFFFFF) as! usize
+                    let node = self.at(member)
+                    if node.key_length == key.length && are_equal(node.key, key.text, key.length) { return member }
+                }
+                i = i + 1 & mask
+            }
+        }
+        return .None
+    }
+
+    @noinline
+    private fn index_member(self: *Self, table: usize, node: usize) {
+        if self.at(table).length > SMALL_TABLE + 1 { return self.add_slot(table, node) }
+        // The table just became large.
+        var member = table + self.at(table).payload.children.first
+        while member != node {
+            self.add_slot(table, member)
+            member += self.at(member).next
+        }
+        self.add_slot(table, node)
+    }
+
+    private fn add_slot(self: *Self, table: usize, node: usize) {
+        if (self.used + 1) * 2 > self.slots.len() {
+            let old = self.slots
+            let size = max(old.len() * 4, 64)
+            self.slots = self.allocator.create_slice(size, u64(0))
+            for slot in old { if slot != 0 { self.fill_slot(slot) } }
+            self.allocator.free_slice(old)
+        }
+        self.fill_slot(u64(table) << 32 | node)
+        self.used += 1
+    }
+    private fn fill_slot(self: *Self, slot: u64) {
+        let node = self.at((slot & 0xFFFFFFFF) as! usize)
+        unchecked {
+            let mask = self.slots.len() - 1
+            var i = hash((slot >> 32) as! usize, Key { text: node.key, length: node.key_length, at: node.key }) & mask
+            while self.slots[i] != 0 { i = i + 1 & mask }
+            self.slots[i] = slot
+        }
+    }
+
+    @noinline
+    private fn grow(self: *Self) {
+        let larger = self.allocator.create_slice_uninit<Node>(self.nodes.len() * 2)
+        copy_bytes(larger.ptr() as! *u8, self.nodes.ptr() as! *u8, self.count * size_of<Node>())
+        self.allocator.free_slice(self.nodes)
+        self.nodes = larger
+    }
+}
+
+// At least eight bytes follow the start of the last key, so both functions can read a short key as one word.
+
+@inline
+private fn are_equal(a: *const u8, b: *const u8, length: u32) -> bool {
+    var i: u32 = 0
+    while length - i >= 8 {
+        if load(a.offset(i)) != load(b.offset(i)) { return false }
+        i += 8
+    }
+    // A shift by 64 bits gives 0, for a rest without bytes.
+    (load(a.offset(i)) ^ load(b.offset(i))) << (64 - 8 * (length - i)) == 0
+}
+
+private fn hash(table: usize, key: Key) -> usize {
+    let factor: u64 = 0x9E3779B97F4A7C15
+    var result = (u64(table) << 32 | key.length) *% factor
+    var i: u32 = 0
+    while key.length - i >= 8 {
+        result = (result ^ result >> 32 ^ load(key.text.offset(i))) *% factor
+        i += 8
+    }
+    result = (result ^ result >> 32 ^ load(key.text.offset(i)) << (64 - 8 * (key.length - i))) *% factor
+    unchecked { (result ^ result >> 32) as! usize }
+}

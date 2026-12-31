@@ -1,0 +1,385 @@
+// The parser reads a copy of the text that ends with zero bytes. A zero byte is not valid anywhere in JSON, so every
+// loop stops there, and nothing has to compare a position with the end.
+
+import errors.{ParseError, Problem, error_at}
+import fast_text.{copy_bytes, first_mark, load, require_little_endian, store, to_double, write_utf8}
+import marks.{mark_special}
+import nodes.{Node, Payload, Tag}
+import std.text
+
+/// Arrays and objects inside each other. The limit protects programs that go through a document with recursion.
+let MAX_DEPTH: usize = 1024
+
+/// `load` can read this many bytes from the end of the text.
+private let PADDING: usize = 8
+
+private let NO_PARENT = ~usize(0)
+
+struct Parsed { text: []u8, nodes: []Node }
+
+private struct Failure { problem: Problem, at: *const u8 }
+
+/// The source has to be valid UTF-8.
+fn parse_nodes(source: []const u8, a: dyn Allocator) -> Result<Parsed, ParseError> {
+    require_little_endian()
+    let text = a.create_slice_uninit<u8>(source.len() + PADDING)
+    errdefer a.free_slice(text)
+    copy_bytes(text.ptr(), source.ptr(), source.len())
+    for i in source.len()..text.len() { text[i] = 0 }
+
+    let nodes = read_document(text.ptr(), source.len(), a).map_error(failure => {
+        error_at(source, failure.at.address() - text.ptr().address(), failure.problem)
+    })?
+    Parsed { text, nodes }
+}
+
+private fn read_document(text: *u8, length: usize, a: dyn Allocator) -> Result<[]Node, Failure> {
+    // This is enough for most texts.
+    var nodes = a.create_slice_uninit<Node>(length / 8 + 16)
+    errdefer a.free_slice(nodes)
+
+    var place = nodes.ptr()
+    var capacity = nodes.len()
+    var count: usize = 0
+
+    // The array or object that is being read. Its node has the place and the length of the one around it until it ends.
+    var parent = NO_PARENT
+    var children: usize = 0
+    var is_object = false
+    var depth: usize = 0
+
+    var p = skip_space(text)
+    values: while true {
+        // A key and a value need two nodes.
+        if count + 2 > capacity {
+            nodes = grow(nodes, count, a)
+            place = nodes.ptr()
+            capacity = nodes.len()
+        }
+
+        if is_object {
+            if *p != 34 { return .Err(Failure { problem: .ExpectedKey, at: p }) }
+            let start = p.offset(1)
+            let key = read_string(start)?
+            *place.offset(count) = Node.init(.String, key.length, Payload { text: start })
+            count += 1
+            p = skip_space(key.next)
+            if *p != 58 { return .Err(Failure { problem: .ExpectedColon, at: p }) }
+            p = skip_space(p.offset(1))
+        }
+
+        let node = place.offset(count)
+        match *p {
+            case 34 => {
+                let start = p.offset(1)
+                let string = read_string(start)?
+                *node = Node.init(.String, string.length, Payload { text: start })
+                p = string.next
+            }
+            case 45 | 48..=57 => { p = read_number(p, node)? }
+            case 91 | 123 => {
+                let opens_object = *p == 123
+                let tag: Tag = if opens_object { .Object } else { .Array }
+                if depth == MAX_DEPTH { return .Err(Failure { problem: .TooDeep, at: p }) }
+                p = skip_space(p.offset(1))
+                if *p == (if opens_object { 125 } else { 93 }) {
+                    *node = Node.init(tag, 0, Payload { size: 1 })
+                    p = p.offset(1)
+                } else {
+                    *node = Node.init(tag, children, Payload { size: parent })
+                    parent = count
+                    children = 1
+                    is_object = opens_object
+                    depth += 1
+                    count += 1
+                    continue values
+                }
+            }
+            case 116 => {
+                if load(p) & 0xFFFFFFFF != 0x65757274 { return .Err(Failure { problem: .ExpectedValue, at: p }) }
+                *node = Node.init(.Bool, 0, Payload { truth: true })
+                p = p.offset(4)
+            }
+            case 102 => {
+                if load(p) & 0xFFFFFFFFFF != 0x65736C6166 { return .Err(Failure { problem: .ExpectedValue, at: p }) }
+                *node = Node.init(.Bool, 0, Payload { truth: false })
+                p = p.offset(5)
+            }
+            case 110 => {
+                if load(p) & 0xFFFFFFFF != 0x6C6C756E { return .Err(Failure { problem: .ExpectedValue, at: p }) }
+                *node = Node.init(.Null, 0, Payload { unsigned: 0 })
+                p = p.offset(4)
+            }
+            default => return .Err(Failure { problem: .ExpectedValue, at: p })
+        }
+        count += 1
+
+        // After a value, any number of arrays and objects can end.
+        while true {
+            p = skip_space(p)
+            if parent == NO_PARENT {
+                if p.address() - text.address() != length {
+                    return .Err(Failure { problem: .ExpectedEndOfText, at: p })
+                }
+                break values
+            }
+            if *p == 44 {
+                p = skip_space(p.offset(1))
+                children += 1
+                continue values
+            }
+            if *p != (if is_object { 125 } else { 93 }) {
+                return .Err(Failure { problem: .ExpectedCommaOrEnd, at: p })
+            }
+            p = p.offset(1)
+            depth -= 1
+
+            let ended = place.offset(parent)
+            let outer = ended.payload.size
+            let outer_children = ended.header.length
+            *ended = Node.init(ended.header.tag, children, Payload { size: count - parent })
+            parent = outer
+            children = unchecked { outer_children as! usize }
+            is_object = parent != NO_PARENT && place.offset(parent).header.tag == Tag.Object
+        }
+    }
+    nodes
+}
+
+@noinline
+private fn grow(nodes: []Node, count: usize, a: dyn Allocator) -> []Node {
+    let larger = a.create_slice_uninit<Node>(nodes.len() * 2)
+    copy_bytes(larger.ptr() as! *u8, nodes.ptr() as! *u8, count * size_of<Node>())
+    a.free_slice(nodes)
+    larger
+}
+
+// --- White space ---
+
+@inline
+private fn skip_space(start: *u8) -> *u8 {
+    if *start > 32 { return start }
+    skip_long_space(start)
+}
+
+private fn skip_long_space(start: *u8) -> *u8 {
+    var p = start
+    while true {
+        // Most white space is a line end and the spaces of the next line.
+        while load(p) == 0x2020202020202020 { p = p.offset(8) }
+        match *p {
+            case 32 | 10 | 13 | 9 => { p = p.offset(1) }
+            default => return p
+        }
+    }
+    p
+}
+
+// --- Strings ---
+
+/// The length is in bytes, after the escape sequences were replaced. `next` is after the closing quote.
+private struct StringEnd { length: usize, next: *u8 }
+
+@inline
+private fn read_string(start: *u8) -> Result<StringEnd, Failure> {
+    var p = start
+    while true {
+        let marks = mark_special(load(p))
+        if marks != 0 {
+            p = p.offset(first_mark(marks))
+            break
+        }
+        p = p.offset(8)
+    }
+    if *p == 34 { return StringEnd { length: p.address() - start.address(), next: p.offset(1) } }
+    read_escaped(start, p)
+}
+
+/// Replaces the escape sequences from `first` on. The result is never longer than the text, so it fits in its place.
+@noinline
+private fn read_escaped(start: *u8, first: *u8) -> Result<StringEnd, Failure> {
+    var p = first
+    var to = first
+    while true {
+        match *p {
+            case 34 => return StringEnd { length: to.address() - start.address(), next: p.offset(1) }
+            case 92 => {
+                let code: u32 = match *p.offset(1) {
+                    case 34 => 34
+                    case 92 => 92
+                    case 47 => 47
+                    case 98 => 8
+                    case 102 => 12
+                    case 110 => 10
+                    case 114 => 13
+                    case 116 => 9
+                    case 117 => {
+                        let unit = read_hex(p.offset(2)) ?? return .Err(Failure { problem: .InvalidEscape, at: p })
+                        var code = unit
+                        if unit >= 0xD800 && unit < 0xE000 {
+                            // Two units stand for one character. Half of a pair is not a character.
+                            let second: u32 = if *p.offset(6) == 92 && *p.offset(7) == 117 { read_hex(p.offset(8)) ?? 0 }
+                                else { 0 }
+                            if unit >= 0xDC00 || second < 0xDC00 || second >= 0xE000 {
+                                return .Err(Failure { problem: .InvalidEscape, at: p })
+                            }
+                            code = 0x10000 + ((unit - 0xD800) << 10) + (second - 0xDC00)
+                            p = p.offset(6)
+                        }
+                        p = p.offset(4)
+                        code
+                    }
+                    default => return .Err(Failure { problem: .InvalidEscape, at: p })
+                }
+                p = p.offset(2)
+                to = write_utf8(to, code)
+            }
+            case 0..32 => return .Err(Failure { problem: .ControlCharacter, at: p })
+            default => {
+                // `to` is at least one byte before `p`, so the word has to be read first.
+                let word = load(p)
+                let marks = mark_special(word)
+                if marks == 0 {
+                    store(to, word)
+                    p = p.offset(8)
+                    to = to.offset(8)
+                } else {
+                    let count = first_mark(marks)
+                    for i in 0..count { *to.offset(i) = *p.offset(i) }
+                    p = p.offset(count)
+                    to = to.offset(count)
+                }
+            }
+        }
+    }
+    panic("a string always ends at a zero byte")
+}
+
+/// Four hexadecimal digits.
+private fn read_hex(start: *const u8) -> ?u32 {
+    var result: u32 = 0
+    for i in 0..4 {
+        let b = *start.offset(i)
+        let digit = match b {
+            case 48..=57 => b - 48
+            case 65..=70 => b - 55
+            case 97..=102 => b - 87
+            default => return .None
+        }
+        result = result << 4 | digit
+    }
+    result
+}
+
+// --- Numbers ---
+
+@inline
+private fn is_digit(b: u8) -> bool { b -% 48 <= 9 }
+
+/// Whether all eight bytes are digits.
+@inline
+private fn are_digits(word: u64) -> bool {
+    (word & 0xF0F0F0F0F0F0F0F0 | (word +% 0x0606060606060606 & 0xF0F0F0F0F0F0F0F0) >> 4) == 0x3333333333333333
+}
+
+/// The value of eight digits. It combines pairs of neighbors three times.
+@inline
+private fn eight_digits(word: u64) -> u64 {
+    let ones = word & 0x0F0F0F0F0F0F0F0F
+    let pairs = ones *% (10 << 8 | 1) >> 8 & 0x00FF00FF00FF00FF
+    let fours = pairs *% (100 << 16 | 1) >> 16 & 0x0000FFFF0000FFFF
+    fours *% (10000 << 32 | 1) >> 32
+}
+
+/// Writes the node of a number, and gives the place after it.
+@inline
+private fn read_number(start: *u8, node: *Node) -> Result<*u8, Failure> {
+    let is_negative = *start == 45
+    let whole = if is_negative { start.offset(1) } else { start }
+    if !is_digit(*whole) { return .Err(Failure { problem: .InvalidNumber, at: whole }) }
+
+    // Up to 19 digits always fit. `finish_long_number` reads longer numbers again.
+    var p = whole.offset(1)
+    var digits = u64(*whole - 48)
+    if digits != 0 {
+        while is_digit(*p) {
+            digits = digits *% 10 +% (*p - 48)
+            p = p.offset(1)
+        }
+    } else if is_digit(*p) {
+        return .Err(Failure { problem: .InvalidNumber, at: p })
+    }
+    var count = p.address() - whole.address()
+
+    if *p != 46 && *p | 32 != 101 {
+        if count > 19 { return finish_long_number(start, p, node) }
+        if !is_negative {
+            *node = if digits >> 63 == 0 { Node.init(.Integer, 0, Payload { unsigned: digits }) }
+                else { Node.init(.Unsigned, 0, Payload { unsigned: digits }) }
+            return p
+        }
+        if digits == 0 {
+            *node = Node.init(.Float, 0, Payload { float: -0.0 })
+            return p
+        }
+        if digits <= 1 << 63 {
+            *node = Node.init(.Integer, 0, Payload { unsigned: 0 -% digits })
+            return p
+        }
+    }
+
+    var exponent: i32 = 0
+    if *p == 46 {
+        p = p.offset(1)
+        let fraction = p
+        if !is_digit(*p) { return .Err(Failure { problem: .InvalidNumber, at: p }) }
+        while true {
+            let word = load(p)
+            if !are_digits(word) { break }
+            digits = digits *% 100000000 +% eight_digits(word)
+            p = p.offset(8)
+        }
+        while is_digit(*p) {
+            digits = digits *% 10 +% (*p - 48)
+            p = p.offset(1)
+        }
+        let decimals = p.address() - fraction.address()
+        count += decimals
+        exponent = 0 - i32.wrap(decimals)
+    }
+    if *p | 32 == 101 {
+        p = p.offset(1)
+        let is_small = *p == 45
+        if is_small || *p == 43 { p = p.offset(1) }
+        if !is_digit(*p) { return .Err(Failure { problem: .InvalidNumber, at: p }) }
+        var written: i32 = 0
+        while is_digit(*p) {
+            // The limit only prevents an overflow. No number of this size is finite, or different from 0.
+            if written < 100000000 { written = written * 10 + (*p - 48) }
+            p = p.offset(1)
+        }
+        exponent += if is_small { -written } else { written }
+    }
+
+    if count <= 19 {
+        if let value = to_double(digits, exponent) {
+            *node = Node.init(.Float, 0, Payload { float: if is_negative { -value } else { value } })
+            return p
+        }
+    }
+    finish_long_number(start, p, node)
+}
+
+/// A number with many digits, or one that is hard to round.
+@noinline
+private fn finish_long_number(start: *u8, end: *u8, node: *Node) -> Result<*u8, Failure> {
+    let bytes: []const u8 = slice_from(start, end.address() - start.address())
+    let text = string.from_utf8(bytes)!
+    if let value = u64.parse(text) {
+        *node = Node.init(.Unsigned, 0, Payload { unsigned: value })
+        return end
+    }
+    let value = f64.parse(text) ?? return .Err(Failure { problem: .NumberTooLarge, at: start })
+    *node = Node.init(.Float, 0, Payload { float: value })
+    end
+}

@@ -7,6 +7,10 @@ Usage: python tools/dev.py test [--all]        runs every suite. --all also runs
        python tools/dev.py catc <arguments>    is the same as `catc <arguments>`
        python tools/dev.py purr <arguments>    is the same as `purr <arguments>`, for the package around the current folder
        python tools/dev.py code [folder]       opens VS Code with the extension and the compiler of this repository
+       python tools/dev.py measure             measures how fast the compiler is, in a minute and a half
+
+`--compiler cat` before the command uses the compiler in CatLang, from packages/catc, instead of the one in F#. `test` then runs
+only the suites that this compiler has to pass.
 """
 import os
 import shutil
@@ -16,14 +20,18 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-CATC = ROOT / "compiler/bin/Release/net10.0/catc.dll"
+import compilers
+from compilers import ROOT
+
 PURR = ROOT / "purr/bin/Release/net10.0/purr.dll"
 EXTENSION = ROOT / "editors/vscode"
 
-
 # The suites that a change in docs/ can break. For a pull request that changes nothing else, CI runs only these.
 DOCUMENT_SUITES = {"grammar", "documents"}
+
+# What the compiler in CatLang has to pass, in the form of `suites`. A part of the test programs can be a suite of its own, as in
+# ("basics", ["run_tests.py", "--no-build", "1-basics"]). This list only grows, until it has everything that `suites` gives.
+CATLANG_SUITES = []
 
 
 def suites(is_all):
@@ -32,7 +40,8 @@ def suites(is_all):
     found = [("test programs", ["run_tests.py", "--no-build"]), ("grammar", ["check_grammar.py"]),
              ("documents", ["check_docs.py"]),
              ("language server", ["test_lsp.py", size]), ("references", ["test_references.py", size]),
-             ("purr", ["test_purr.py"]), ("tools", ["test_tools.py", *(["--all"] if is_all else [])])]
+             ("purr", ["test_purr.py"]), ("packages", ["test_packages.py"]),
+             ("tools", ["test_tools.py", *(["--all"] if is_all else [])])]
     if sys.platform != "darwin":
         found.append(("terminal", ["test_terminal.py"]))
     if shutil.which("code"):
@@ -41,11 +50,23 @@ def suites(is_all):
 
 
 def build():
+    """Builds the chosen compiler. The one in CatLang needs the one in F#."""
     # This also builds the compiler, because `purr` refers to it.
     done = subprocess.run(["dotnet", "build", str(ROOT / "purr/purr.fsproj"), "-c", "Release", "-v", "q", "--nologo"],
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode:
         sys.exit(done.stdout + done.stderr)
+    if is_catlang():
+        folder = ROOT / "packages/catc"
+        if not folder.exists():
+            sys.exit("there is no compiler in CatLang yet. It will be the package packages/catc")
+        done = subprocess.run(["dotnet", str(PURR), "build", "--release"], cwd=folder)
+        if done.returncode:
+            sys.exit(done.returncode)
+
+
+def is_catlang():
+    return os.environ.get(compilers.VARIABLE) == str(compilers.CATLANG)
 
 
 def test(args):
@@ -61,12 +82,12 @@ def test(args):
         return name, done.returncode, done.stdout.decode("utf-8", "replace").strip(), time.monotonic() - started
 
     failed = []
-    all = suites("--all" in args)
-    left_out = {"terminal", "highlighting"} - {name for name, _ in all}
+    all = CATLANG_SUITES if is_catlang() else suites("--all" in args)
+    left_out = set() if is_catlang() else {"terminal", "highlighting"} - {name for name, _ in all}
     if "--docs" in args:
         all, left_out = [suite for suite in all if suite[0] in DOCUMENT_SUITES], set()
     # Most suites use several processors themselves. On a small computer, all of them at once would exceed their time limits.
-    at_once = min(len(all), max(2, (os.cpu_count() or 2) // 2))
+    at_once = max(1, min(len(all), max(2, (os.cpu_count() or 2) // 2)))
     with ThreadPoolExecutor(at_once) as pool:
         for job in as_completed([pool.submit(start, name, *command) for name, command in all]):
             name, code, text, seconds = job.result()
@@ -80,20 +101,25 @@ def test(args):
     return 1 if failed else 0
 
 
-def start(program, args):
+def measure(args):
+    build()
+    return subprocess.run([sys.executable, str(ROOT / "tools/measure.py"), *args]).returncode
+
+
+def start(args, program=None):
     build()
     try:
-        return subprocess.run(["dotnet", str(program), *args]).returncode
+        return subprocess.run([*compilers.command(program or os.environ[compilers.VARIABLE]), *args]).returncode
     except KeyboardInterrupt:
         return 130
 
 
 def catc(args):
-    return start(CATC, args)
+    return start(args)
 
 
 def purr(args):
-    return start(PURR, args)
+    return start(args, PURR)
 
 
 def code(args):
@@ -110,11 +136,19 @@ def code(args):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
-    commands = {"test": test, "run": lambda args: catc(["run", *args]), "catc": catc, "purr": purr, "code": code}
-    if len(sys.argv) < 2 or sys.argv[1] not in commands:
+    commands = {"test": test, "run": lambda args: catc(["run", *args]), "catc": catc, "purr": purr, "code": code,
+                "measure": measure}
+    args = sys.argv[1:]
+    programs = {"fsharp": compilers.FSHARP, "cat": compilers.CATLANG}
+    choice = "fsharp"
+    if args[:1] == ["--compiler"] and len(args) > 1:
+        choice, args = args[1], args[2:]
+    if choice not in programs or not args or args[0] not in commands:
         print(__doc__.strip())
-        return 0 if sys.argv[1:] in (["--help"], ["-h"]) else 1
-    return commands[sys.argv[1]](sys.argv[2:])
+        return 0 if args in (["--help"], ["-h"]) else 1
+    # The suites read this, too.
+    os.environ[compilers.VARIABLE] = str(programs[choice])
+    return commands[args[0]](args[1:])
 
 
 if __name__ == "__main__":

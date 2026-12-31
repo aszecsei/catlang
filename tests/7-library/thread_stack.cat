@@ -1,0 +1,23 @@
+import std.{Thread, print}
+
+/// Needs about 256 bytes of stack for each step, so this overflows the stack that a system chooses.
+@noinline
+fn dig(depth: usize) -> usize {
+    var space: [32]usize = uninit
+    for i in usize(0)..32 { space[i] = depth + i }
+    if depth == 0 { return 0 }
+    let below = dig(depth - 1)
+    below + space[(depth + below) % 32] - (depth + below) % 32 - depth + 1
+}
+
+fn main() {
+    let deep = Thread.start(() => dig(500000), default(), 512 * 1024 * 1024)
+    print(deep.join())                                    //> 500000
+    // The system rounds up a stack that is too small.
+    let small = Thread.start(() => 7, default(), 1)
+    print(small.join())                                   //> 7
+    match Thread<i32>.try_start(() => 8, default(), 1000001) {
+        case .Ok(thread) => print(thread.join())          //> 8
+        case .Err(e) => print(e)
+    }
+}

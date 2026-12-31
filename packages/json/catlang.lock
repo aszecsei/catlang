@@ -1,0 +1,6 @@
+# Generated from catlang.toml. Commit this file, but don't edit it.
+
+[[package]]
+name = "fast_text"
+path = "../fast_text"
+used_by = ["json"]

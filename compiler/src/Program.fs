@@ -219,24 +219,26 @@ let private compile command (arguments: string list) (path: string) target (outp
             let path = file.ShortPath.Replace("\\", "/").Replace("\"", "\\\"")
             $"\"{path}:{lineOf file.Text (pos - file.Start)}\""
 
-    /// Where each line of a file starts. The C code asks for the lines of almost all its positions.
-    let lineStarts = Dictionary<Pos, int array>()
+    /// The full path of a file, and where each of its lines starts. The C code asks for the lines of almost all its positions.
+    let lineStarts = Dictionary<Pos, string * int array>()
     let core = coreFile options platform
 
     let sourceLine (pos: Pos) =
         let file = if pos < 0 then core else fileOf files pos
 
-        let starts =
+        let path, starts =
             match lineStarts.TryGetValue file.Start with
-            | true, starts -> starts
+            | true, known -> known
             | _ ->
-                let starts = [| 0; for i, c in Seq.indexed file.Text do if c = '\n' then i + 1 |]
-                lineStarts.Add(file.Start, starts)
-                starts
+                // Windows looks for a file with a short name, such as `ALEXAN~1`, whenever it makes the full path.
+                let path = Path.GetFullPath file.Path
+                let path = if OperatingSystem.IsWindows() then path.Replace('\\', '/') else path
+                let known = path, [| 0; for i, c in Seq.indexed file.Text do if c = '\n' then i + 1 |]
+                lineStarts.Add(file.Start, known)
+                known
 
         let found = Array.BinarySearch(starts, pos - file.Start)
-        let path = Path.GetFullPath file.Path
-        (if OperatingSystem.IsWindows() then path.Replace('\\', '/') else path), (if found >= 0 then found + 1 else ~~~found)
+        path, (if found >= 0 then found + 1 else ~~~found)
 
     let warnings = ResizeArray<Diagnostic>()
 

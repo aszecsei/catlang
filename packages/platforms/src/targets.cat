@@ -1,0 +1,123 @@
+// Names and sizes of platforms. A target is what Clang calls the processor and the system, as in `thumbv4t-none-eabi`.
+
+import search.{contains, ends_with, starts_with}
+import std.build.{is_platform}
+import std.text
+
+struct Platform {
+    name: string              // what `is_platform` and the names of files refer to
+    base: ?string = .None     // another platform whose code this one uses too, unless there is code for this one
+    target: ?string = .None   // without it, it is this computer
+    has_system: bool = true   // whether there is an operating system, with a standard library of C
+}
+
+/// The sizes that depend on the platform, in bits.
+struct Sizes {
+    address: u32
+    long: u32    // `long` in C
+    wide: u32    // the alignment of a number with 64 bits
+}
+
+implement Platform {
+    fn is(self: *const Self, name: string) -> bool {
+        if self.name == name { return true }
+        match self.base {
+            case .Some(base) => base == name
+            case .None => false
+        }
+    }
+
+    /// For a processor that is not known here, these are the sizes of a usual one with 64 bits.
+    fn sizes(self: *const Self) -> Sizes {
+        if let target = self.target {
+            if let sizes = sizes_of(target) { return sizes }
+        }
+        Sizes { address: 64, long: if self.is("windows") { 32 } else { 64 }, wide: 64 }
+    }
+}
+implement Equal for Sizes {
+    fn equal(self: *const Self, other: *const Self) -> bool {
+        self.address == other.address && self.long == other.long && self.wide == other.wide
+    }
+}
+
+fn this_computer() -> Platform {
+    let name = if is_platform("windows") { "windows" }
+        else if is_platform("macos") { "macos" }
+        else if is_platform("linux") { "linux" }
+        else { "unknown" }
+    Platform { name }
+}
+
+/// Whether a target uses the libraries of MinGW, and not the ones of Microsoft.
+fn is_mingw(target: string) -> bool { contains(target, "mingw") || contains(target, "windows") && contains(target, "gnu") }
+
+/// Whether a target is Windows, which has several names.
+fn is_windows(target: string) -> bool { contains(target, "windows") || contains(target, "win32") || is_mingw(target) }
+
+/// Gives `.None` if the processor is not known here.
+fn sizes_of(target: string) -> ?Sizes {
+    let name = architecture_of(target)
+    let is_arm = starts_with(name, "arm") || starts_with(name, "thumb")
+    // These have the bytes of a number in the other order, which nobody has tried.
+    if is_arm && (ends_with(name, "eb") || contains(name, "ebv")) { return .None }
+    match name {
+        case "x86_64" | "amd64" | "aarch64" | "arm64" | "riscv64" =>
+            Sizes { address: 64, long: if is_windows(target) { 32 } else { 64 }, wide: 64 }
+        case "i386" | "i486" | "i586" | "i686" => Sizes { address: 32, long: 32, wide: if is_windows(target) { 64 } else { 32 } }
+        case "riscv32" | "wasm32" | "mipsel" | "arm" | "thumb" => Sizes { address: 32, long: 32, wide: 64 }
+        default => {
+            let is_version = starts_with(name, "armv") || starts_with(name, "thumbv")
+            if is_version { Sizes { address: 32, long: 32, wide: 64 } } else { .None }
+        }
+    }
+}
+
+/// The processor, which is the first part of a target.
+fn architecture_of(target: string) -> string {
+    var parts = target.split('-')
+    parts.next() ?? ""
+}
+
+module tests {
+    import std.c
+    import targets.{Platform, Sizes, is_mingw, is_windows, sizes_of, this_computer}
+
+    @test
+    fn known_sizes() {
+        let table: []const (string, u32, u32, u32) = [
+            ("x86_64-unknown-linux-gnu", 64, 64, 64), ("x86_64-pc-windows-msvc", 64, 32, 64), ("x86_64-w64-mingw32", 64, 32, 64),
+            ("arm64-apple-macos", 64, 64, 64), ("aarch64-pc-windows-msvc", 64, 32, 64), ("riscv64", 64, 64, 64),
+            ("i686-unknown-linux-gnu", 32, 32, 32), ("i686-pc-windows-msvc", 32, 32, 64), ("wasm32-wasi", 32, 32, 64),
+            ("thumbv4t-none-eabi", 32, 32, 64), ("armv7a-none-eabi", 32, 32, 64), ("arm-none-eabi", 32, 32, 64),
+        ]
+        for (target, address, long, wide) in table {
+            assert(sizes_of(target) == .Some(Sizes { address, long, wide }), target)
+        }
+        for target in ["armeb-none-eabi", "thumbebv7-none-eabi", "armebv7r-none-eabi", "m68k-elf", "arm64_32-apple-watchos", ""] {
+            assert(sizes_of(target) == .None, target)
+        }
+    }
+
+    @test
+    fn a_platform_has_the_name_of_its_base() {
+        let console = Platform { name: "handheld", base: "arm", target: "thumbv4t-none-eabi", has_system: false }
+        assert(console.is("handheld") && console.is("arm") && !console.is("windows"), "only its own two names")
+        assert(console.sizes().address == 32, "the target decides the sizes")
+        assert(Platform { name: "other", target: "m68k-elf" }.sizes().long == 64, "an unknown processor has usual sizes")
+        assert(Platform { name: "windows" }.sizes().long == 32, "`long` has 32 bits on Windows")
+    }
+
+    @test
+    fn this_computer_has_the_sizes_of_this_program() {
+        let sizes = this_computer().sizes()
+        assert(sizes.address == u32.wrap(size_of<usize>() * 8), "an address")
+        assert(sizes.long == u32.wrap(size_of<c.long>() * 8), "`long` in C")
+    }
+
+    @test
+    fn names_of_windows() {
+        assert(is_windows("x86_64-pc-win32") && is_windows("x86_64-w64-mingw32") && !is_windows("x86_64-linux-gnu"), "Windows")
+        assert(is_mingw("x86_64-pc-windows-gnu") && !is_mingw("x86_64-pc-windows-msvc") && !is_mingw("x86_64-linux-gnu"), "MinGW")
+    }
+}

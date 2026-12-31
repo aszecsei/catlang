@@ -1,0 +1,220 @@
+import bytes.{BACKSLASH, MINUS, POINT, QUOTE, SPACE, ZERO, is_bare, mark_basic}
+import fast_text.{Decimal, copy_bytes, first_mark, load, require_little_endian, store}
+import std.math.{max}
+
+/// Text that grows at its end, with the forms that TOML has for keys, strings, and numbers.
+struct Buffer {
+    private storage: []u8
+    length: usize = 0
+    private allocator: dyn Allocator
+}
+
+implement Buffer {
+    fn init(a: dyn Allocator) -> Buffer {
+        require_little_endian()
+        Buffer { storage: a.create_slice_uninit<u8>(0), allocator: a }
+    }
+
+    fn bytes(self: *const Self) -> []const u8 { self.storage[..self.length] }
+
+    /// Makes space for this many more bytes. `add_reserved` needs it.
+    @inline
+    private fn reserve(self: *Self, size: usize) {
+        if self.storage.len() - self.length < size { self.grow(size) }
+    }
+    @noinline
+    private fn grow(self: *Self, size: usize) {
+        let larger = self.allocator.create_slice_uninit<u8>(max(self.length + size, max(self.storage.len() * 2, 256)))
+        copy_bytes(larger.ptr(), self.storage.ptr(), self.length)
+        self.allocator.free_slice(self.storage)
+        self.storage = larger
+    }
+    @inline
+    private fn end_ptr(self: *Self) -> *u8 { self.storage.ptr().offset(self.length) }
+    @inline
+    private fn add_reserved(self: *Self, b: u8) {
+        *self.end_ptr() = b
+        self.length += 1
+    }
+
+    @inline
+    fn add(self: *Self, b: u8) {
+        self.reserve(1)
+        self.add_reserved(b)
+    }
+    @inline
+    fn add_bytes(self: *Self, bytes: []const u8) {
+        self.reserve(bytes.len())
+        copy_bytes(self.end_ptr(), bytes.ptr(), bytes.len())
+        self.length += bytes.len()
+    }
+    @inline
+    fn add_text(self: *Self, text: string) { self.add_bytes(text.bytes()) }
+
+    /// Moves everything after `middle` to `start`, before what is there now.
+    fn move_back(self: *Self, start: usize, middle: usize) {
+        let size = self.length - middle
+        self.reserve(size)
+        let bytes = self.storage.ptr()
+        copy_bytes(bytes.offset(self.length), bytes.offset(middle), size)
+        var i = middle
+        while i > start {
+            i -= 1
+            *bytes.offset(i + size) = *bytes.offset(i)
+        }
+        // The copy is after the end, or after the part that moved.
+        copy_bytes(bytes.offset(start), bytes.offset(self.length), size)
+    }
+
+    /// Writes a key without quotes if this is possible.
+    fn add_key(self: *Self, key: string) {
+        let bytes = key.bytes()
+        if bytes.len() == 0 { return self.add_string(key) }
+        for b in bytes { if !is_bare(b) { return self.add_string(key) } }
+        self.add_bytes(bytes)
+    }
+
+    /// Writes a text in double quotes.
+    fn add_string(self: *Self, text: string) {
+        self.add(QUOTE)
+        let bytes = text.bytes()
+        var from = bytes.ptr()
+        var left = bytes.len()
+        while left >= 8 {
+            let word = load(from)
+            let marks = mark_basic(word)
+            self.reserve(8)
+            store(self.end_ptr(), word)
+            let count: usize = if marks == 0 { 8 } else { first_mark(marks) }
+            self.length += count
+            from = from.offset(count)
+            left -= count
+            if marks != 0 {
+                self.add_escaped(*from)
+                from = from.offset(1)
+                left -= 1
+            }
+        }
+        for i in 0..left {
+            let b = *from.offset(i)
+            if mark_basic(b) & 0x80 != 0 { self.add_escaped(b) } else { self.add(b) }
+        }
+        self.add(QUOTE)
+    }
+    @noinline
+    private fn add_escaped(self: *Self, b: u8) {
+        self.add(BACKSLASH)
+        match b {
+            case QUOTE | BACKSLASH => self.add(b)
+            case 8 => self.add(98)
+            case 9 => self.add(116)
+            case 10 => self.add(110)
+            case 12 => self.add(102)
+            case 13 => self.add(114)
+            default => {
+                let digit = b & 15
+                self.add_text("u00")
+                self.add(ZERO + (b >> 4))
+                self.add(if digit < 10 { ZERO + digit } else { 87 + digit })
+            }
+        }
+    }
+
+    fn add_integer(self: *Self, is_negative: bool, size: u64) {
+        self.reserve(21)
+        if is_negative { self.add_reserved(MINUS) }
+        self.add_digits(size, digit_count(size))
+    }
+
+    /// Writes the lowest digits of a number, from the last one to the first. The caller reserves the space.
+    private fn add_digits(self: *Self, number: u64, count: usize) {
+        let start = self.end_ptr()
+        var rest = number
+        var i = count
+        while i >= 2 {
+            i -= 2
+            let pair = rest % 100
+            rest = rest / 100
+            *start.offset(i) = u8.wrap(48 + pair / 10)
+            *start.offset(i + 1) = u8.wrap(48 + pair % 10)
+        }
+        if i == 1 { *start = u8.wrap(48 + rest % 10) }
+        self.length += count
+    }
+
+    /// Writes a number that always has a point, such as 1.0, 0.25, or 1.5e-7.
+    fn add_decimal(self: *Self, is_negative: bool, decimal: Decimal) {
+        self.reserve(32)
+        if is_negative { self.add_reserved(MINUS) }
+
+        let Decimal { digits, exponent } = decimal
+        let count = digit_count(digits)
+        let first = exponent + (count as! i32) - 1  // the exponent of the first digit
+        if first < -5 || first > 15 {
+            self.add_with_point(digits, count, 1)
+            if count == 1 { self.add_reserved(ZERO) }
+            self.add_reserved(101)
+            if first < 0 { self.add_reserved(MINUS) }
+            let size = u64.wrap(if first < 0 { -first } else { first })
+            self.add_digits(size, digit_count(size))
+        } else if exponent >= 0 {
+            self.add_digits(digits, count)
+            for _ in 0..exponent { self.add_reserved(ZERO) }
+            self.add_reserved(POINT)
+            self.add_reserved(ZERO)
+        } else if first < 0 {
+            self.add_reserved(ZERO)
+            self.add_reserved(POINT)
+            for _ in first + 1..0 { self.add_reserved(ZERO) }
+            self.add_digits(digits, count)
+        } else {
+            self.add_with_point(digits, count, usize(1) + (first as! usize))
+        }
+    }
+
+    /// Writes the digits one place too far, and then moves the ones before the point back.
+    private fn add_with_point(self: *Self, digits: u64, count: usize, whole: usize) {
+        let start = self.end_ptr()
+        self.length += 1
+        self.add_digits(digits, count)
+        for i in 0..whole { *start.offset(i) = *start.offset(i + 1) }
+        *start.offset(whole) = POINT
+    }
+}
+implement Free for Buffer {
+    fn free(self) { self.allocator.free_slice(self.storage) }
+}
+
+implement Writer for Buffer {
+    fn write(self: *Self, text: string) { self.add_text(text) }
+}
+
+private fn digit_count(number: u64) -> usize {
+    var count: usize = 1
+    var rest = number
+    while rest >= 10 {
+        rest = rest / 10
+        count += 1
+    }
+    count
+}
+
+module tests {
+    import std.testing.{equal}
+    import std.text
+
+    @test
+    fn moves_a_part_back() {
+        var buffer = Buffer.init(default())
+        defer buffer.free()
+        for i in usize(0)..300 {
+            buffer.length = 0
+            for _ in 0..i { buffer.add(97) }
+            buffer.add_text("some subtables")
+            let middle = buffer.length
+            buffer.add_text("late")
+            buffer.move_back(i, middle)
+            equal(string.from_utf8(buffer.bytes()[i..])!, "latesome subtables")
+        }
+    }
+}

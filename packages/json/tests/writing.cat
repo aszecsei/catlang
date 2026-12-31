@@ -1,0 +1,216 @@
+import json
+import json.{Builder, ToJson}
+import std.{List}
+import std.testing.{equal}
+import std.text
+
+private fn writes<T: ToJson>(value: T, expected: string) {
+    let a: dyn Allocator = default()
+    let text = json.write(value, a)
+    defer a.free_slice(text.bytes())
+    equal(text, expected)
+}
+
+@test
+fn writes_numbers() {
+    writes(0, "0")
+    writes(7, "7")
+    writes(-10, "-10")
+    writes(123, "123")
+    writes(99999, "99999")
+    writes(100000, "100000")
+    writes(i64.MIN, "-9223372036854775808")
+    writes(i64.MAX, "9223372036854775807")
+    writes(u64.MAX, "18446744073709551615")
+    writes(u8(200), "200")
+}
+
+@test
+fn writes_floating_point_numbers() {
+    writes(0.1, "0.1")
+    writes(1.0, "1.0")
+    writes(-2.5, "-2.5")
+    writes(-0.0, "-0.0")
+    writes(100.0, "100.0")
+    writes(123.456, "123.456")
+    let single: f32 = 0.1
+    writes(f64(single), "0.10000000149011612")
+    writes(f32.MAX, "3.4028235e38")
+    writes(f64.MAX, "1.7976931348623157e308")
+    writes(f32.INFINITY, "null")
+    writes(-f64.INFINITY, "null")
+    writes(f64.INFINITY - f64.INFINITY, "null")
+}
+
+@test
+fn writes_strings() {
+    writes("", "\"\"")
+    writes("cat", "\"cat\"")
+    writes("a \"quoted\" word and a \\", "\"a \\\"quoted\\\" word and a \\\\\"")
+    writes("\n\u{D}\t\u{8}\u{C}\u{1}\u{1F}\u{7F}é🐱", "\"\\n\\r\\t\\b\\f\\u0001\\u001f\u{7F}é🐱\"")
+    writes('é', "\"é\"")
+}
+
+struct Item { name: string, count: i32 }
+implement ToJson for Item {
+    fn to_json(self: *const Self, out: *Builder) {
+        out.begin_object()
+        out.member("name", self.name)
+        out.member("count", self.count)
+        out.end_object()
+    }
+}
+
+@test
+fn writes_types_of_the_program() {
+    var items = List<Item>.init()
+    defer items.free()
+    writes(items, "[]")
+    items.push(Item { name: "rope", count: 3 })
+    items.push(Item { name: "lamp", count: 1 })
+    writes(items, "[{\"name\":\"rope\",\"count\":3},{\"name\":\"lamp\",\"count\":1}]")
+
+    let missing: ?i32 = .None
+    writes(missing, "null")
+    let flags: []const ?bool = [true, .None]
+    writes(flags, "[true,null]")
+}
+
+@test
+fn builds_piece_by_piece() {
+    var out = Builder.init()
+    defer out.free()
+    for _ in 0..2 {
+        out.clear()
+        out.begin_object()
+        out.key("empty")
+        out.begin_array()
+        out.end_array()
+        out.key("numbers")
+        out.begin_array()
+        for i in 0..3 { out.value(i) }
+        out.null()
+        out.end_array()
+        out.member("last", true)
+        out.end_object()
+        equal(out.text(), "{\"empty\":[],\"numbers\":[0,1,2,null],\"last\":true}")
+    }
+}
+
+@test
+fn writes_lines_for_people() {
+    var out = Builder.pretty()
+    defer out.free()
+    out.begin_object()
+    out.member("name", "Mia")
+    out.key("items")
+    out.begin_array()
+    out.value(1)
+    out.value(2)
+    out.end_array()
+    out.key("none")
+    out.begin_object()
+    out.end_object()
+    out.end_object()
+    equal(out.text(), "{\n    \"name\": \"Mia\",\n    \"items\": [\n        1,\n        2\n    ],\n    \"none\": {}\n}")
+}
+
+/// Strings of every length, with an escape sequence at every place.
+@test
+fn writes_escapes_at_every_place() {
+    let a: dyn Allocator = default()
+    for length in usize(0)..40 {
+        for place in usize(0)..=length {
+            let bytes = a.create_slice(length + 1, u8(97))
+            defer a.free_slice(bytes)
+            bytes[place] = 10
+            let text = string.from_utf8(bytes)!
+            let written = json.write(text, a)
+            defer a.free_slice(written.bytes())
+            equal(written.bytes().len(), length + 4)
+            let document = json.parse(written)!
+            defer document.free()
+            equal(document.root().to<string>()!, text)
+        }
+    }
+}
+
+/// Arrays and objects can end together, be empty, and follow each other.
+@test
+fn writes_mixed_nesting() -> Result<(), json.ParseError> {
+    let a: dyn Allocator = default()
+    let texts = [
+        "7", "[]", "{}", "[[],{},[]]", "{\"a\":{},\"b\":[]}", "[[[1]],{\"a\":{\"b\":[{}]}},2]",
+        "{\"a\":[1,{\"b\":null}],\"c\":{\"d\":[[true],\"x\"]},\"e\":-2.5}"
+    ]
+    for source in texts {
+        let document = json.parse(source)?
+        defer document.free()
+        let text = json.write(document.root(), a)
+        defer a.free_slice(text.bytes())
+        equal(text, source)
+
+        let pretty = json.write_pretty(document.root(), a)
+        defer a.free_slice(pretty.bytes())
+        let again = json.parse(pretty)?
+        defer again.free()
+        let back = json.write(again.root(), a)
+        defer a.free_slice(back.bytes())
+        equal(back, source)
+    }
+
+    // A value inside a document ends before the values after it.
+    let document = json.parse("[[1,[2]],{\"a\":[3]},4]")?
+    defer document.free()
+    let inner = json.write(document.root()[0]!, a)
+    defer a.free_slice(inner.bytes())
+    equal(inner, "[1,[2]]")
+}
+
+/// `write` keeps a long text in parts, and a `Builder` keeps it in one place. Both give the same text.
+@test
+fn writes_long_texts() {
+    let a: dyn Allocator = default()
+    // The first string moves the end of each part to another place in the elements after it.
+    for number in [0, 1, 7, 13, 250, 32760, 32768, 40000, 100000] {
+        let size = number as! usize
+        let first = a.create_slice<u8>(size, 120)
+        defer a.free_slice(first)
+        var out = Builder.init()
+        defer out.free()
+        out.begin_array()
+        out.value(string.from_utf8(first)!)
+        for i in 0..4000 {
+            out.begin_object()
+            out.member("name", "a \"quoted\" text\n")
+            out.member("number", i64(i) * 1234567)
+            out.member("float", f64(i) / 7.0)
+            out.key("nothing")
+            out.null()
+            out.end_object()
+        }
+        out.end_array()
+
+        let document = json.parse(out.text(), a)!
+        defer document.free()
+        let text = json.write(document.root(), a)
+        defer a.free_slice(text.bytes())
+        assert(text == out.text(), "the texts are different")
+    }
+}
+
+private struct Restarted { count: i32 }
+implement ToJson for Restarted {
+    fn to_json(self: *const Self, out: *Builder) {
+        out.begin_array()
+        for i in 0..self.count { out.value(i) }
+        out.clear()
+        out.value("again")
+    }
+}
+
+@test
+fn clears_a_text_in_parts() {
+    writes(Restarted { count: 3 }, "\"again\"")
+    writes(Restarted { count: 50000 }, "\"again\"")
+}

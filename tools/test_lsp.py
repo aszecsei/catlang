@@ -17,7 +17,8 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from lsp_client import CATC, CATC_WITH_PURR, ROOT, Client
+from compilers import CATC, CATC_WITH_PURR, ROOT, command
+from lsp_client import Client
 
 MAIN = '''import shapes.{Shape, area_of}
 import std.{List}
@@ -483,7 +484,7 @@ def test_same_mistakes(programs):
     found = []
     for program in programs:
         path = program / "main.cat" if program.is_dir() else program
-        done = subprocess.run(["dotnet", str(CATC), "check", str(program)], capture_output=True, timeout=60)
+        done = subprocess.run([*command(), "check", str(program)], capture_output=True, timeout=60)
         lines = re.findall(r"^(.*?\.cat):(\d+):(\d+): (?:error|warning): (.*?)\r?$", done.stderr.decode("utf-8", "replace"), re.M)
         client.diagnostics.clear()
         client.open(path)

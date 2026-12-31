@@ -13,6 +13,8 @@ python tools/dev.py run examples/snake/src   runs a program
 python tools/dev.py catc emit-c game         does the same for every other command of `catc`
 python tools/dev.py purr test                runs `purr` for the package around the current folder
 python tools/dev.py code my-game             opens VS Code with the extension from this repository
+python tools/dev.py measure                  measures how fast the compiler is
+python tools/dev.py --compiler cat test      the same for the compiler in CatLang, which the option also chooses for the other commands
 ```
 
 The installed `catc` is a separate copy, so a change that is not finished does not break your games. `python tools/install.py` replaces it.
@@ -295,6 +297,7 @@ python tools/test_lsp.py             the language server; --quick leaves out the
 python tools/test_references.py      references and new names; --quick and --all are similar
 python tools/check_highlighting.py   the colors of the VS Code extension; needs VS Code
 python tools/test_purr.py            `purr`, with packages in a temporary folder
+python tools/test_packages.py        the tests of the packages in `packages/`, in debug and release builds, and their imports
 python tools/test_tools.py           the command line, and install.py in a temporary folder; --all also installs the extension
 ```
 
@@ -319,6 +322,27 @@ A folder with a file `main.cat` is one program. `{dir}` in its options stands fo
 A program with mistakes or warnings must have exactly the ones in its comments. Every other program runs in a debug build and in a release build. The tests also parse `examples/`, and `check_docs.py` parses the code blocks in `docs/`.
 
 `std.terminal` needs a terminal, which these tests do not have. `test_terminal.py` therefore starts `tools/terminal/program.cat` in a pseudo-terminal, sends keys to it, and checks what it received and whether it restored the terminal. It runs on Windows and Linux.
+
+### Packages
+
+`packages/` has parts of a new compiler, which is written in CatLang. The compiler in F# still makes every release. Each part is a package for `purr`, with tests and a README of its own. A package imports only from the root of another one, as in `import base.{Interner}`. The language does not hide the other modules, so `test_packages.py` reports imports of them.
+
+Each suite that starts `catc` can also test the new compiler, once it exists. `CATLANG_SUITES` in `tools/dev.py` has the ones that it must pass.
+
+### Speed
+
+`python tools/dev.py measure` measures the compiler with a program of 30,000 lines, which `tools/make_program.py` writes. These are the times of the compiler in F#, on a computer with Windows and 32 processors:
+
+| Case | Time |
+| --- | --- |
+| check a program of 144 lines | 0.74 s |
+| check the large program, also if nothing has changed | 2.6 s |
+| write its C code | 3.1 s |
+| Clang, for a debug build and for a release build | 3.4 s and 16.5 s |
+| linker | 0.2 s |
+| completion in a file of 2,000 lines, alone and in the large program | 0.36 s and 1.4 s |
+
+The compiler keeps nothing between two runs, so a small change takes as long as a new program.
 
 ## Releases
 

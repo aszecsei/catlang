@@ -1,0 +1,147 @@
+// The queue of one worker. Its owner adds and takes jobs at the bottom, and other threads steal the oldest ones from the
+// top. This is the deque of David Chase and Yossi Lev: "Dynamic Circular Work-Stealing Deque", 2005, without growing. The
+// memory orders follow Nhat Minh Lê and others: "Correct and Efficient Work-Stealing for Weak Memory Models", 2013.
+// CatLang has no fences, so the operations next to their fences are `.Sequential` instead.
+
+/// A number that does not share a cache line with anything else, so that writing it does not slow down other threads.
+@align(64)
+private struct Padded { value: Atomic<isize> }
+
+struct Deque<T> {
+    private top: Padded     // only grows, so a `compare_swap` never confuses an old value with a new one
+    private bottom: Padded  // only the owner writes it
+    private slots: []Atomic<?*T>
+    private allocator: dyn Allocator
+}
+
+implement<T> Deque<T> {
+    /// `capacity` is a power of two.
+    fn init(capacity: usize, a: dyn Allocator) -> Deque<T> {
+        assert(capacity > 0 && capacity & (capacity - 1) == 0, "the capacity of a deque has to be a power of two")
+        Deque {
+            top: Padded { value: Atomic<isize>.init(0) }
+            bottom: Padded { value: Atomic<isize>.init(0) }
+            slots: a.create_slice(capacity, Atomic<?*T>.init(.None))
+            allocator: a
+        }
+    }
+
+    /// Only for the owner. Gives `false` if the deque is full.
+    fn push(self: *Self, item: *T) -> bool {
+        let bottom = self.bottom.value.load(.Relaxed)
+        // An old value of `top` can only make the deque look fuller than it is.
+        let top = self.top.value.load(.Acquire)
+        if bottom - top >= self.slots.len() as! isize { return false }
+        self.slot(bottom).store(item, .Relaxed)
+        // Publishes the item. `.Release` would be enough for that, but `Pool.notify` needs an order with its next load.
+        self.bottom.value.store(bottom + 1, .Sequential)
+        true
+    }
+
+    /// Only for the owner. Gives the newest item.
+    fn pop(self: *Self) -> ?*T {
+        let bottom = self.bottom.value.load(.Relaxed) - 1
+        // Thieves have to see that the item is reserved before this thread looks at what they took. With a weaker order,
+        // both sides could miss the other one, and take the same item.
+        self.bottom.value.store(bottom, .Sequential)
+        let top = self.top.value.load(.Sequential)
+        if top < bottom { return self.slot(bottom).load(.Relaxed) }
+
+        // This is the last item, which a thief can want too, or there is none.
+        var item: ?*T = .None
+        if top == bottom && self.top.value.compare_swap(top, top + 1, .Sequential) {
+            item = self.slot(bottom).load(.Relaxed)
+        }
+        self.bottom.value.store(bottom + 1, .Relaxed)
+        item
+    }
+
+    /// For every thread. Gives the oldest item, or `.None` if there is none or another thread was faster.
+    fn steal(self: *Self) -> ?*T {
+        let top = self.top.value.load(.Sequential)
+        let bottom = self.bottom.value.load(.Sequential)
+        if top >= bottom { return .None }
+        // The owner can use this slot again as soon as `top` moves on. The `compare_swap` fails then.
+        let item = self.slot(top).load(.Relaxed)
+        if self.top.value.compare_swap(top, top + 1, .Sequential) { item } else { .None }
+    }
+
+    /// For every thread. The answer can be out of date at once.
+    fn is_empty(self: *const Self) -> bool {
+        let top = self.top.value.load(.Sequential)
+        top >= self.bottom.value.load(.Sequential)
+    }
+
+    @inline
+    private fn slot(self: *Self, index: isize) -> *Atomic<?*T> {
+        &self.slots[usize.wrap(index) & (self.slots.len() - 1)]
+    }
+}
+implement<T> Free for Deque<T> {
+    fn free(self) { self.allocator.free_slice(self.slots) }
+}
+
+module tests {
+    import std.{Thread}
+    import std.testing.{equal}
+
+    @test
+    fn takes_the_newest_and_steals_the_oldest() {
+        var deque = Deque<i32>.init(4, default())
+        defer deque.free()
+        var numbers = [0, 1, 2, 3, 4]
+        // More rounds than slots, so that the places wrap around.
+        for _ in 0..10 {
+            assert(deque.is_empty(), "nothing is left")
+            assert(deque.pop() == .None && deque.steal() == .None, "an empty deque gives nothing")
+            for i in usize(0)..4 { assert(deque.push(&numbers[i]), "there is space for four") }
+            assert(!deque.push(&numbers[4]), "there is no space for a fifth")
+            equal(*deque.pop()!, 3)
+            equal(*deque.steal()!, 0)
+            equal(*deque.steal()!, 1)
+            equal(*deque.pop()!, 2)
+        }
+    }
+
+    /// The deque is nearly empty all the time, because the owner and the thieves then want the same item.
+    @test
+    fn every_item_is_taken_once() {
+        let COUNT: usize = 200000
+        let a: dyn Allocator = default()
+        var deque = Deque<Atomic<u32>>.init(8, a)
+        defer deque.free()
+        let taken = a.create_slice(COUNT, Atomic<u32>.init(0))
+        defer a.free_slice(taken)
+        var is_finished = Atomic<bool>.init(false)
+
+        let steal = [&deque, &is_finished] () => {
+            var count: usize = 0
+            while !is_finished.load(.Acquire) {
+                if let item = deque.steal() {
+                    _ = item.add(1, .Relaxed)
+                    count += 1
+                }
+            }
+            count
+        }
+        let thieves = [Thread.start(steal), Thread.start(steal), Thread.start(steal)]
+        var count: usize = 0
+        for i in 0..COUNT {
+            while !deque.push(&taken[i]) {}
+            if i % 3 != 0 {
+                if let item = deque.pop() {
+                    _ = item.add(1, .Relaxed)
+                    count += 1
+                }
+            }
+        }
+        while let item = deque.pop() {
+            _ = item.add(1, .Relaxed)
+            count += 1
+        }
+        is_finished.store(true, .Release)
+        for thief in thieves { count += thief.join() }
+        equal(count, COUNT)
+        for &item in taken { equal(item.load(.Relaxed), 1) }
+    }
+}

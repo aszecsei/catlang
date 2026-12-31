@@ -1,0 +1,94 @@
+/// What is wrong with a text that is not valid TOML.
+enum Problem {
+    EndOfText
+    NotUtf8
+    TooLong
+    ExpectedKey
+    ExpectedEquals
+    ExpectedValue
+    ExpectedEndOfHeader
+    ExpectedCommaOrEnd
+    ExpectedEndOfLine
+    DuplicateKey
+    NotExtendable
+    InvalidNumber
+    NumberTooLarge
+    InvalidTime
+    InvalidEscape
+    UnclosedString
+    ControlCharacter
+    TooDeep
+}
+
+/// The line and the column start at 1. A column is one character, and the offset counts bytes from 0.
+struct ParseError {
+    problem: Problem
+    line: usize
+    column: usize
+    offset: usize
+}
+
+/// A place for a message. Both numbers start at 1, and a column is one character.
+struct Position { line: usize, column: usize }
+
+implement Equal for Problem
+implement Equal for ParseError
+implement Equal for Position
+
+implement Display for Problem {
+    fn display(self: *const Self, out: dyn Writer) {
+        out.write(match *self {
+            case .EndOfText => "the text ends too early"
+            case .NotUtf8 => "the text is not valid UTF-8"
+            case .TooLong => "the text is longer than 4 GB"
+            case .ExpectedKey => "expected a key"
+            case .ExpectedEquals => "expected a `=` after the key"
+            case .ExpectedValue => "expected a value"
+            case .ExpectedEndOfHeader => "expected the end of the table header"
+            case .ExpectedCommaOrEnd => "expected a comma, or the end of the array or inline table"
+            case .ExpectedEndOfLine => "expected the end of the line"
+            case .DuplicateKey => "the key is already defined"
+            case .NotExtendable => "the key is already defined as something that cannot be extended here"
+            case .InvalidNumber => "the number is not valid"
+            case .NumberTooLarge => "the number is too large"
+            case .InvalidTime => "the date or time is not valid"
+            case .InvalidEscape => "the escape sequence is not valid"
+            case .UnclosedString => "the string does not end on its line"
+            case .ControlCharacter => "a control character has to be escaped, and can only be in a string"
+            case .TooDeep => "too many arrays and tables inside each other"
+        })
+    }
+}
+/// `2:11`, as in the messages of the compiler.
+implement Display for Position {
+    fn display(self: *const Self, out: dyn Writer) { f"{self.line}:{self.column}".display(out) }
+}
+implement Display for ParseError {
+    fn display(self: *const Self, out: dyn Writer) {
+        f"line {self.line}, column {self.column}: {self.problem}".display(out)
+    }
+}
+
+implement Position {
+    /// The place of the byte at `offset` in a text. This goes through the text from its start.
+    fn in_text(text: string, offset: usize) -> Position { position_in(text.bytes(), offset) }
+}
+
+private fn position_in(source: []const u8, offset: usize) -> Position {
+    var position = Position { line: 1, column: 1 }
+    for b in source[..offset] {
+        if b == 10 {
+            position.line += 1
+            position.column = 1
+        } else if b & 0xC0 != 0x80 {
+            position.column += 1
+        }
+    }
+    position
+}
+
+fn error_at(source: []const u8, offset: usize, problem: Problem) -> ParseError {
+    let Position { line, column } = position_in(source, offset)
+    let is_end = offset == source.len() && problem != Problem.InvalidNumber && problem != Problem.InvalidTime
+    ParseError { problem: if is_end { .EndOfText } else { problem }, line, column, offset }
+}

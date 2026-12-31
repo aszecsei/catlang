@@ -1,0 +1,9 @@
+//! What every part of the compiler needs, and what knows nothing about CatLang.
+
+export import big_int.{BigInt}
+export import encoding.{Decoder, Encoder, seal, unseal}
+export import checksums.{crc32}
+export import fingerprint.{Fingerprint, Fingerprinter, fingerprint_of}
+export import floats.{parse_f32, parse_f64}
+export import ids.{Id, IdIter, IdList}
+export import interner.{Interner, Name}

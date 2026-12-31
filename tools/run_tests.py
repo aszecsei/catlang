@@ -31,8 +31,9 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from compilers import command
+
 ROOT = Path(__file__).resolve().parent.parent
-CATC = ROOT / "compiler/bin/Release/net10.0/catc.dll"
 SECONDS = 60
 
 
@@ -85,7 +86,7 @@ def compare_reports(kind, stderr, expected):
 
 
 def check_errors(path, options, errors, warnings):
-    code, _, stderr = run("dotnet", CATC, "check", path, *options)
+    code, _, stderr = run(*command(), "check", path, *options)
     problems = compare_reports("error", stderr, errors) + compare_reports("warning", stderr, warnings)
     if code != 1:
         problems.append(f"the compiler ended with {code}: {stderr.strip()[:300]}")
@@ -93,7 +94,7 @@ def check_errors(path, options, errors, warnings):
 
 
 def check_run(path, options, given, printed, stops, fails, warnings, leaks=()):
-    code, stdout, stderr = run("dotnet", CATC, "run", path, *options, given=given)
+    code, stdout, stderr = run(*command(), "run", path, *options, given=given)
     problems = compare_reports("warning", stderr, warnings)
     # The rest of the output is from the program. A warning also shows its line and a marker.
     stderr = re.sub(r"^.*?:\d+:\d+: warning: .*\r?\n.*\r?\n.*\r?\n", "", stderr, flags=re.M)
@@ -165,7 +166,7 @@ def main():
 
     # Every sample must parse. check_docs.py does the same for the documentation.
     if not filters:
-        _, _, stderr = run("dotnet", CATC, "parse", *sorted((ROOT / "examples").rglob("*.cat")))
+        _, _, stderr = run(*command(), "parse", *sorted((ROOT / "examples").rglob("*.cat")))
         for place, message in re.findall(r"^(.*?:\d+):\d+: error: (.*)$", stderr, re.M):
             failures += 1
             print(f"FAIL {place}: {message}")

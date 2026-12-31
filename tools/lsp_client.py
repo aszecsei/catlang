@@ -3,12 +3,8 @@ import json
 import subprocess
 import tempfile
 import threading
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-CATC = ROOT / "compiler/bin/Release/net10.0/catc.dll"
-# The same compiler, with `purr` next to it.
-CATC_WITH_PURR = ROOT / "purr/bin/Release/net10.0/catc.dll"
+from compilers import CATC, command
 
 
 class Client:
@@ -20,7 +16,7 @@ class Client:
     def __init__(self, folder, *options, compiler=CATC, environment=None):
         # The server would wait if nobody read its log from a pipe.
         self.log = tempfile.TemporaryFile()
-        self.process = subprocess.Popen(["dotnet", str(compiler), "lsp", *options], stdin=subprocess.PIPE,
+        self.process = subprocess.Popen([*command(compiler), "lsp", *options], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=self.log, env=environment)
         self.count, self.versions, self.diagnostics, self.messages, self.progress = 0, {}, {}, [], []
         self.legend = self.request("initialize", {

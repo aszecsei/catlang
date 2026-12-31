@@ -1,9 +1,10 @@
 // Folders, and files as a whole. system.cat reads and writes the contents of files.
 
+import build.{WINDOWS}
 import list.{List}
 import paths.{parent_folder}
 import sorting
-import system.{IoError}
+import system.{Duration, IoError, sleep, write_file}
 import text
 import text.{StringBuilder}
 
@@ -15,6 +16,10 @@ extern "C" {
     private fn cat_sys_delete_file(path: *const u8) -> i32
     private fn cat_sys_delete_folder(path: *const u8) -> i32
     private fn cat_sys_move_file(from: *const u8, to: *const u8) -> i32
+    private fn cat_sys_file_info(path: *const u8, size: *u64, changed: *i64) -> i32
+    private fn cat_sys_lock_file(path: *const u8, waits: bool, lock: *isize) -> i32
+    private fn cat_sys_unlock_file(lock: isize)
+    private fn cat_sys_random() -> u64
     private fn cat_sys_read_folder(path: *const u8, entries: *?*u8, length: *usize) -> i32
     private fn cat_sys_full_path(path: *const u8, result: *?*u8) -> i32
     private fn cat_sys_temp_folder(result: *?*u8) -> i32
@@ -103,6 +108,68 @@ fn move_file(from: string, to: string) -> Result<(), IoError> {
     let c_to = copy_c_text(to, heap)?
     defer heap.free_slice(c_to)
     check_io(cat_sys_move_file(c_from.ptr(), c_to.ptr()))
+}
+
+/// Writes a file so that everyone who opens it gets either its old contents or the new ones, but never a part of them. On Windows,
+/// opening it can very rarely fail for a moment, because the system gives it the new name in two steps.
+fn replace_file(path: string, bytes: []const u8) -> Result<(), IoError> {
+    let heap: dyn Allocator = default()
+    // Several programs can replace the same file at once, so each of them needs a name of its own.
+    let new = f"{path}.{cat_sys_random()}.new".to_string(heap)
+    defer heap.free_slice(new.bytes())
+    errdefer { _ = delete_file(new) }
+    write_file(new, bytes)?
+    // On Windows, another program that replaces the file or searches it for viruses can be in the way for a moment. The waits
+    // are 127 milliseconds together.
+    var wait = 0.001
+    while WINDOWS && wait < 0.1 {
+        match move_file(new, path) {
+            case .Err(.AccessDenied) => sleep(Duration.from_seconds(wait))
+            case result => return result
+        }
+        wait *= 2.0
+    }
+    move_file(new, path)?
+}
+
+/// `changed` is in nanoseconds since the start of 1970, in UTC. Many disks store it less exactly.
+struct FileInfo { size: u64, changed: i64 }
+implement Equal for FileInfo
+
+fn file_info(path: string) -> Result<FileInfo, IoError> {
+    var info = FileInfo { size: 0, changed: 0 }
+    with_c_text(path, [&info] p => cat_sys_file_info(p, &info.size, &info.changed))?
+    info
+}
+
+/// The right to use something that only one program or thread at a time can use. A file stands for it.
+owned struct FileLock { private lock: isize }
+
+implement FileLock {
+    /// Waits until nobody else holds the lock. The file is created if it does not exist, and stays afterwards.
+    fn acquire(path: string) -> Result<FileLock, IoError> {
+        FileLock { lock: lock_file(path, true)? }
+    }
+    /// Gives `.None` if somebody else holds the lock.
+    fn try_acquire(path: string) -> Result<?FileLock, IoError> {
+        let lock = lock_file(path, false)?
+        if lock == NO_LOCK { return .Ok(.None) }
+        return .Ok(.Some(FileLock { lock }))
+    }
+}
+implement Free for FileLock {
+    fn free(self) {
+        let FileLock { lock } = self
+        cat_sys_unlock_file(lock)
+    }
+}
+
+private let NO_LOCK: isize = -1
+
+private fn lock_file(path: string, waits: bool) -> Result<isize, IoError> {
+    var lock = NO_LOCK
+    with_c_text(path, [&lock] p => cat_sys_lock_file(p, waits, &lock))?
+    lock
 }
 
 fn create_folder(path: string) -> Result<(), IoError> {

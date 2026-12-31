@@ -1,0 +1,47 @@
+// Counts jobs that are not finished yet, and remembers whether a thread sleeps until they are.
+
+private let AWAITED: usize = 1
+private let ONE_JOB: usize = 2  // the count is in the bits above `AWAITED`
+
+struct Latch { private state: Atomic<usize> }
+
+implement Latch {
+    fn init(count: usize) -> Latch { Latch { state: Atomic<usize>.init(count * ONE_JOB) } }
+
+    /// Only while something else keeps the latch from being done, or before anything waits for it. This is why the order
+    /// does not matter.
+    fn add(self: *Self) { _ = self.state.add(ONE_JOB, .Relaxed) }
+
+    /// Gives `true` if this was the last job and a thread sleeps, which then has to be woken. The latch can be gone when
+    /// this returns, because the thread that waits for it can go on.
+    fn finish(self: *Self) -> bool { self.state.sub(ONE_JOB, .Release) == ONE_JOB | AWAITED }
+
+    /// After this gives `true`, the thread sees everything that the jobs wrote.
+    fn is_done(self: *const Self) -> bool { self.state.load(.Acquire) < ONE_JOB }
+
+    /// Asks the last job to wake this thread. Gives `false` if all jobs are done already.
+    fn request_wake(self: *Self) -> bool {
+        var state = self.state.load(.Relaxed)
+        while state >= ONE_JOB {
+            if state & AWAITED != 0 || self.state.compare_swap(state, state | AWAITED, .Relaxed) { return true }
+            state = self.state.load(.Relaxed)
+        }
+        false
+    }
+}
+
+module tests {
+    @test
+    fn only_the_last_job_wakes_and_only_if_asked() {
+        var latch = Latch.init(1)
+        latch.add()
+        assert(latch.request_wake(), "two jobs are left")
+        assert(latch.request_wake(), "asking twice changes nothing")
+        assert(!latch.finish() && !latch.is_done(), "one job is left")
+        assert(latch.finish() && latch.is_done(), "this was the last job")
+        assert(!latch.request_wake(), "there is nothing to wait for")
+
+        var quiet = Latch.init(1)
+        assert(!quiet.finish() && quiet.is_done(), "nobody sleeps")
+    }
+}

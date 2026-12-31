@@ -1,0 +1,30 @@
+import fast_text.{mark_below_space, mark_byte}
+
+/// Marks the bytes that cannot be in a JSON string as they are: `"`, `\`, and everything below a space.
+@inline
+fn mark_special(word: u64) -> u64 { mark_byte(word, 34) | mark_byte(word, 92) | mark_below_space(word) }
+
+module tests {
+    import fast_text.{first_mark, load}
+    import std.testing.{equal}
+
+    @test
+    fn finds_the_first_special_byte() {
+        for special in [0, 10, 31, 34, 92] {
+            for place in usize(0)..8 {
+                var bytes: [8]u8 = [255, 33, 32, 128, 35, 93, 91, 127]
+                bytes[place] = special as! u8
+                equal(first_mark(mark_special(load(&bytes[0]))), place)
+            }
+        }
+    }
+
+    @test
+    fn ordinary_bytes_have_no_mark() {
+        for b in 32..256 {
+            if b == 34 || b == 92 { continue }
+            let word = (b as! u64) *% 0x0101010101010101
+            equal(mark_special(word), 0)
+        }
+    }
+}

@@ -1,0 +1,272 @@
+// Numbers, booleans, dates, and times. As in the rest of the parser, a zero byte after the text ends every loop.
+
+import bytes.{COLON, MINUS, PLUS, POINT, SPACE, UNDERSCORE, ZERO, is_digit}
+import fast_text.{load, to_double}
+import nodes.{Node, Payload, Stamp}
+import parser.{Failure}
+import times.{Date, DateTime, Time}
+import std.text
+
+/// Reads a value that is not a string, an array, or a table. Gives the place after it.
+@inline
+fn read_scalar(p: *u8, node: *Node) -> Result<*u8, Failure> {
+    if is_digit(*p) {
+        // Two digits and a `:`, or four digits and a `-`. No number starts like this.
+        let is_time = is_digit(*p.offset(1)) && *p.offset(2) == COLON
+        if is_time || *p.offset(4) == MINUS && two_digits(p) != 255 && two_digits(p.offset(2)) != 255 {
+            return read_date_or_time(p, node)
+        }
+        return read_number(p, node)
+    }
+    match *p {
+        case PLUS | MINUS => read_number(p, node)
+        case 116 if load(p) & 0xFFFFFFFF == 0x65757274 => {    // true
+            node.set(.Bool, Payload { truth: true })
+            p.offset(4)
+        }
+        case 102 if load(p) & 0xFFFFFFFFFF == 0x65736C6166 => {  // false
+            node.set(.Bool, Payload { truth: false })
+            p.offset(5)
+        }
+        case 105 | 110 => read_special(p, p, node)
+        default => .Err(Failure { problem: .ExpectedValue, at: p })
+    }
+}
+
+/// Reads `inf` or `nan` at `p`, after a sign at `start`.
+private fn read_special(start: *u8, p: *u8, node: *Node) -> Result<*u8, Failure> {
+    let word = load(p) & 0xFFFFFF
+    let value = if word == 0x666E69 { f64.INFINITY }
+        else if word == 0x6E616E { f64.INFINITY - f64.INFINITY }
+        else { return .Err(Failure { problem: if start == p { .ExpectedValue } else { .InvalidNumber }, at: p }) }
+    node.set(.Float, Payload { float: if *start == MINUS { -value } else { value } })
+    p.offset(3)
+}
+
+// --- Numbers ---
+
+private fn read_number(start: *u8, node: *Node) -> Result<*u8, Failure> {
+    let has_sign = !is_digit(*start)
+    let whole = if has_sign { start.offset(1) } else { start }
+    if *whole == ZERO {
+        let bits: u32 = match *whole.offset(1) {
+            case 120 => 4  // x
+            case 111 => 3  // o
+            case 98 => 1   // b
+            default => 0
+        }
+        if bits != 0 {
+            if has_sign { return .Err(Failure { problem: .InvalidNumber, at: start }) }
+            return read_with_base(start, bits, node)
+        }
+    } else if has_sign && !is_digit(*whole) {
+        return read_special(start, whole, node)
+    }
+    let end = read_decimal(start, node)?
+    if *end == UNDERSCORE { return read_separated(start, node) }
+    end
+}
+
+/// Reads a decimal number without `_`. If it has one, the result is the place of it, and the node has no meaning yet.
+private fn read_decimal(start: *u8, node: *Node) -> Result<*u8, Failure> {
+    let is_negative = *start == MINUS
+    let whole = if is_digit(*start) { start } else { start.offset(1) }
+
+    // Up to 19 digits always fit. `finish_long_number` reads longer numbers again.
+    var p = whole
+    var digits: u64 = 0
+    while is_digit(*p) {
+        digits = digits *% 10 +% (*p - ZERO)
+        p = p.offset(1)
+    }
+    if *p == UNDERSCORE { return p }
+    var count = p.address() - whole.address()
+    if count == 0 || count > 1 && *whole == ZERO { return .Err(Failure { problem: .InvalidNumber, at: whole }) }
+
+    if *p != POINT && *p | 32 != 101 {
+        if count > 19 { return finish_long_number(start, p, true, node) }
+        if !is_negative {
+            if digits >> 63 == 0 { node.set(.Integer, Payload { unsigned: digits }) }
+                else { node.set(.Unsigned, Payload { unsigned: digits }) }
+        } else {
+            if digits > 1 << 63 { return .Err(Failure { problem: .NumberTooLarge, at: start }) }
+            node.set(.Integer, Payload { unsigned: 0 -% digits })
+        }
+        return p
+    }
+
+    var exponent: i32 = 0
+    if *p == POINT {
+        p = p.offset(1)
+        let fraction = p
+        while is_digit(*p) {
+            digits = digits *% 10 +% (*p - ZERO)
+            p = p.offset(1)
+        }
+        if p == fraction { return .Err(Failure { problem: .InvalidNumber, at: p }) }
+        if *p == UNDERSCORE { return p }
+        let decimals = p.address() - fraction.address()
+        count += decimals
+        exponent = 0 - i32.wrap(decimals)
+    }
+    if *p | 32 == 101 {
+        p = p.offset(1)
+        let is_small = *p == MINUS
+        if is_small || *p == PLUS { p = p.offset(1) }
+        if !is_digit(*p) { return .Err(Failure { problem: .InvalidNumber, at: p }) }
+        var written: i32 = 0
+        while is_digit(*p) {
+            // The limit only prevents an overflow. No number of this size is finite, or different from 0.
+            if written < 100000000 { written = written * 10 + (*p - ZERO) }
+            p = p.offset(1)
+        }
+        if *p == UNDERSCORE { return p }
+        exponent += if is_small { -written } else { written }
+    }
+
+    if count <= 19 {
+        if let value = to_double(digits, exponent) {
+            node.set(.Float, Payload { float: if is_negative { -value } else { value } })
+            return p
+        }
+    }
+    finish_long_number(start, p, false, node)
+}
+
+/// A number with many digits, or one that is hard to round.
+@noinline
+private fn finish_long_number(start: *u8, end: *u8, is_integer: bool, node: *Node) -> Result<*u8, Failure> {
+    let first = if *start == PLUS { start.offset(1) } else { start }
+    let bytes: []const u8 = slice_from(first, end.address() - first.address())
+    let text = string.from_utf8(bytes)!
+    if is_integer {
+        let value = u64.parse(text) ?? return .Err(Failure { problem: .NumberTooLarge, at: start })
+        node.set(.Unsigned, Payload { unsigned: value })
+    } else {
+        let value = f64.parse(text) ?? return .Err(Failure { problem: .NumberTooLarge, at: start })
+        node.set(.Float, Payload { float: value })
+    }
+    end
+}
+
+/// Reads a decimal number with `_` between digits. It removes them from the copy of the text first.
+@noinline
+private fn read_separated(start: *u8, node: *Node) -> Result<*u8, Failure> {
+    var p = start
+    var to = start
+    while is_digit(*p) || *p == PLUS || *p == MINUS || *p == POINT || *p == UNDERSCORE || *p | 32 == 101 {
+        if *p != UNDERSCORE {
+            *to = *p
+            to = to.offset(1)
+        } else if p == start || !is_digit(*p.offset(-1)) || !is_digit(*p.offset(1)) {
+            return .Err(Failure { problem: .InvalidNumber, at: p })
+        }
+        p = p.offset(1)
+    }
+    *to = 0
+    // The places in the shorter number are not the ones in the text.
+    let end = read_decimal(start, node).map_error(failure => Failure { problem: failure.problem, at: start })?
+    if end != to { return .Err(Failure { problem: .InvalidNumber, at: start }) }
+    p
+}
+
+/// Reads a number with 1, 3, or 4 bits for each digit, such as `0xFF`.
+private fn read_with_base(start: *u8, bits: u32, node: *Node) -> Result<*u8, Failure> {
+    var p = start.offset(2)
+    var value: u64 = 0
+    var can_end = false  // a `_` has to be between two digits
+    while true {
+        let b = *p
+        if b == UNDERSCORE && can_end {
+            can_end = false
+        } else {
+            let digit: u8 = if is_digit(b) { b - ZERO }
+                else if (b | 32) -% 97 < 6 { (b | 32) - 87 }
+                else { 255 }
+            if digit >> bits != 0 { break }
+            if value >> (64 - bits) != 0 { return .Err(Failure { problem: .NumberTooLarge, at: start }) }
+            value = value << bits | digit
+            can_end = true
+        }
+        p = p.offset(1)
+    }
+    if !can_end { return .Err(Failure { problem: .InvalidNumber, at: p }) }
+    if value >> 63 == 0 { node.set(.Integer, Payload { unsigned: value }) }
+        else { node.set(.Unsigned, Payload { unsigned: value }) }
+    p
+}
+
+// --- Dates and times ---
+
+/// The value of two digits, or 255.
+@inline
+private fn two_digits(p: *const u8) -> u8 {
+    if is_digit(*p) && is_digit(*p.offset(1)) { (*p - ZERO) * 10 + (*p.offset(1) - ZERO) } else { 255 }
+}
+
+private struct TimeEnd { time: Time, next: *u8 }
+
+private fn read_date_or_time(start: *u8, node: *Node) -> Result<*u8, Failure> {
+    if *start.offset(2) == COLON {
+        let TimeEnd { time, next } = read_time(start)?
+        node.set(.Time, Payload { stamp: stamp_of(Date { year: 0, month: 0, day: 0 }, time) }, time.nanosecond)
+        return next
+    }
+
+    let date = Date {
+        year: u16(two_digits(start)) * 100 + two_digits(start.offset(2)), month: two_digits(start.offset(5)),
+        day: two_digits(start.offset(8))
+    }
+    if *start.offset(7) != MINUS || !date.is_valid() { return .Err(Failure { problem: .InvalidTime, at: start }) }
+    var p = start.offset(10)
+    // A space can also be the one before a comment.
+    if *p | 32 != 116 && !(*p == SPACE && is_digit(*p.offset(1))) {
+        node.set(.Date, Payload { stamp: stamp_of(date, Time { hour: 0 }) })
+        return p
+    }
+
+    let TimeEnd { time, next } = read_time(p.offset(1))?
+    p = next
+    var stamp = stamp_of(date, time)
+    if *p | 32 == 122 {
+        stamp.has_offset = true
+        p = p.offset(1)
+    } else if *p == PLUS || *p == MINUS {
+        let (hour, minute) = (two_digits(p.offset(1)), two_digits(p.offset(4)))
+        if hour > 23 || minute > 59 || *p.offset(3) != COLON { return .Err(Failure { problem: .InvalidTime, at: p }) }
+        let size = i16(hour) * 60 + minute
+        stamp.offset = if *p == MINUS { -size } else { size }
+        stamp.has_offset = true
+        p = p.offset(6)
+    }
+    node.set(.DateTime, Payload { stamp }, time.nanosecond)
+    p
+}
+
+/// Reads `07:32`, `07:32:00`, or `07:32:00.5`. Digits after the nanoseconds are dropped.
+private fn read_time(start: *u8) -> Result<TimeEnd, Failure> {
+    var time = Time { hour: two_digits(start), minute: two_digits(start.offset(3)) }
+    var p = start.offset(5)
+    if *p == COLON {
+        time.second = two_digits(p.offset(1))
+        p = p.offset(3)
+        if *p == POINT {
+            p = p.offset(1)
+            if !is_digit(*p) { return .Err(Failure { problem: .InvalidTime, at: p }) }
+            var unit: u32 = 100000000
+            while is_digit(*p) {
+                time.nanosecond += (*p - ZERO) * unit
+                unit = unit / 10
+                p = p.offset(1)
+            }
+        }
+    }
+    if *start.offset(2) != COLON || !time.is_valid() { return .Err(Failure { problem: .InvalidTime, at: start }) }
+    TimeEnd { time, next: p }
+}
+
+private fn stamp_of(date: Date, time: Time) -> Stamp {
+    Stamp {
+        year: date.year, month: date.month, day: date.day, hour: time.hour, minute: time.minute, second: time.second
+    }
+}

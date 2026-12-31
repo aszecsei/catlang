@@ -1,0 +1,65 @@
+/// What is wrong with a text that is not valid JSON.
+enum Problem {
+    EndOfText
+    NotUtf8
+    ExpectedValue
+    ExpectedKey
+    ExpectedColon
+    ExpectedCommaOrEnd
+    ExpectedEndOfText
+    InvalidNumber
+    NumberTooLarge
+    InvalidEscape
+    ControlCharacter
+    TooDeep
+}
+
+/// The line and the column start at 1. A column is one character, and the offset counts bytes from 0.
+struct ParseError {
+    problem: Problem
+    line: usize
+    column: usize
+    offset: usize
+}
+
+implement Equal for Problem
+implement Equal for ParseError
+
+implement Display for Problem {
+    fn display(self: *const Self, out: dyn Writer) {
+        out.write(match *self {
+            case .EndOfText => "the text ends too early"
+            case .NotUtf8 => "the text is not valid UTF-8"
+            case .ExpectedValue => "expected a value"
+            case .ExpectedKey => "expected a key in double quotes"
+            case .ExpectedColon => "expected a `:` after the key"
+            case .ExpectedCommaOrEnd => "expected a comma, or the end of the array or object"
+            case .ExpectedEndOfText => "expected nothing after the value"
+            case .InvalidNumber => "the number is not valid"
+            case .NumberTooLarge => "the number is too large"
+            case .InvalidEscape => "the escape sequence is not valid"
+            case .ControlCharacter => "a control character in a string has to be escaped"
+            case .TooDeep => "too many arrays and objects inside each other"
+        })
+    }
+}
+implement Display for ParseError {
+    fn display(self: *const Self, out: dyn Writer) {
+        f"line {self.line}, column {self.column}: {self.problem}".display(out)
+    }
+}
+
+fn error_at(source: []const u8, offset: usize, problem: Problem) -> ParseError {
+    var line: usize = 1
+    var column: usize = 1
+    for b in source[..offset] {
+        if b == 10 {
+            line += 1
+            column = 1
+        } else if b & 0xC0 != 0x80 {
+            column += 1
+        }
+    }
+    let is_end = offset == source.len() && problem != Problem.InvalidNumber
+    ParseError { problem: if is_end { .EndOfText } else { problem }, line, column, offset }
+}

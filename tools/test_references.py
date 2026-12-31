@@ -18,7 +18,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from lsp_client import CATC, CATC_WITH_PURR, ROOT, Client
+from compilers import CATC, CATC_WITH_PURR, ROOT, command
+from lsp_client import Client
 
 failures, count = [], 0
 
@@ -840,7 +841,7 @@ def rename_declarations(files, seconds):
     raylib = f"raylib={copy.folder / 'examples/raylib/src'}"
     for target in sorted(main.parent for main in (copy.folder / "examples").glob("*/src/main.cat")):
         for platform in ("windows", "linux", "macos"):
-            result = subprocess.run(["dotnet", str(copy.compiler), "check", str(target), "--lib", raylib, "--platform", platform],
+            result = subprocess.run([*command(copy.compiler), "check", str(target), "--lib", raylib, "--platform", platform],
                                     capture_output=True, text=True, encoding="utf-8")
             found.append((f"{target.parent.name} for {platform} after new names", (result.returncode, result.stderr[-2000:]), (0, "")))
     return found + copy.end(), number, len(refused), missed

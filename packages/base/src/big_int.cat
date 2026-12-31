@@ -1,0 +1,498 @@
+// Integers of any size, for literals and for evaluation during compilation. Almost all of them fit in 64 bits, so these need no
+// memory of their own.
+
+import std.math.{max}
+import std.{List}
+
+/// A function that gives a new number takes an allocator, and the number has memory of its own there if it needs any. `free_with`
+/// gives it back, which an arena makes unnecessary.
+struct BigInt {
+    private is_minus: bool
+    private low: u64              // the size of the number, if `parts` is empty
+    private parts: []const u32    // the lowest one first. There are at least three, and the last one is not 0
+}
+
+private let NO_PARTS: []const u32 = []
+
+implement BigInt {
+    fn from_u64(value: u64) -> BigInt { BigInt { is_minus: false, low: value, parts: NO_PARTS } }
+    fn from_i64(value: i64) -> BigInt {
+        if value < 0 { small(true, 0 -% u64.wrap(value)) } else { small(false, u64.wrap(value)) }
+    }
+    fn zero() -> BigInt { BigInt.from_u64(0) }
+
+    /// Reads digits with a base from 2 to 16. `_` can be between them. Gives `.None` if there is anything else.
+    fn parse(digits: string, base: u32, a: dyn Allocator) -> ?BigInt {
+        assert(base >= 2 && base <= 16, "`BigInt.parse` needs a base from 2 to 16")
+        let bytes = digits.bytes()
+        if bytes.len() == 0 { return .None }
+        // Each digit has at most four bits.
+        let parts = a.create_slice(bytes.len() / 8 + 1, u32(0))
+        errdefer a.free_slice(parts)
+        var length: usize = 0
+        var is_valid = true
+        // Several digits at once make the loop over the parts rare.
+        var group: u32 = 0
+        var factor: u32 = 1
+        for (i, b) in bytes.iter().enumerate() {
+            if b == 95 && i > 0 && i + 1 < bytes.len() && bytes[i - 1] != 95 { continue }
+            let digit = digit_of(b)
+            if digit >= base {
+                is_valid = false
+                break
+            }
+            group = group * base + digit
+            factor *= base
+            if factor > u32.MAX / 16 {
+                length = multiply_add(parts, length, factor, group)
+                group = 0
+                factor = 1
+            }
+        }
+        if !is_valid {
+            a.free_slice(parts)
+            return .None
+        }
+        length = multiply_add(parts, length, factor, group)
+        finish(false, parts, a)
+    }
+
+    /// Two multiplied by itself `exponent` times.
+    fn power_of_two(exponent: usize, a: dyn Allocator) -> BigInt {
+        if exponent < 64 { return BigInt.from_u64(1 << (exponent as! u32)) }
+        BigInt.from_u64(1).shift_left(exponent, a)
+    }
+    fn power(base: u32, exponent: usize, a: dyn Allocator) -> BigInt {
+        // Each factor adds at most 32 bits.
+        let parts = a.create_slice(exponent + 1, u32(0))
+        parts[0] = 1
+        var length: usize = 1
+        for _ in 0..exponent { length = multiply_add(parts, length, base, 0) }
+        finish(false, parts, a)
+    }
+
+    fn free_with(self, a: dyn Allocator) { if self.parts.len() != 0 { a.free_slice(self.parts) } }
+
+    fn is_zero(self: *const Self) -> bool { self.parts.len() == 0 && self.low == 0 }
+    fn is_negative(self: *const Self) -> bool { self.is_minus }
+
+    /// The number of bits of the size, without the sign. It is 0 for 0.
+    fn bit_length(self: *const Self) -> usize {
+        if self.parts.len() == 0 { return 64 - self.low.leading_zeros() }
+        self.parts.len() * 32 - self.parts[self.parts.len() - 1].leading_zeros()
+    }
+
+    fn to_u64(self: *const Self) -> ?u64 {
+        if self.is_minus || self.parts.len() != 0 { return .None }
+        self.low
+    }
+    fn to_i64(self: *const Self) -> ?i64 {
+        if self.parts.len() != 0 { return .None }
+        if !self.is_minus { return self.low as i64 }
+        if self.low > u64(1) << 63 { return .None }
+        i64.wrap(0 -% self.low)
+    }
+
+    fn negate(self: *const Self, a: dyn Allocator) -> BigInt { self.with_sign(!self.is_minus, a) }
+    fn copy_to(self: *const Self, a: dyn Allocator) -> BigInt { self.with_sign(self.is_minus, a) }
+    private fn with_sign(self: *const Self, is_minus: bool, a: dyn Allocator) -> BigInt {
+        if self.parts.len() == 0 { return small(is_minus, self.low) }
+        let parts = a.create_slice_uninit<u32>(self.parts.len())
+        for i in 0..parts.len() { parts[i] = self.parts[i] }
+        BigInt { is_minus, low: 0, parts }
+    }
+
+    fn add(self: *const Self, other: *const BigInt, a: dyn Allocator) -> BigInt { sum(self, other, other.is_minus, a) }
+    fn subtract(self: *const Self, other: *const BigInt, a: dyn Allocator) -> BigInt { sum(self, other, !other.is_minus, a) }
+
+    fn multiply(self: *const Self, other: *const BigInt, a: dyn Allocator) -> BigInt {
+        let is_minus = self.is_minus != other.is_minus
+        if self.parts.len() == 0 && other.parts.len() == 0 && self.bit_length() + other.bit_length() <= 64 {
+            return small(is_minus, self.low * other.low)
+        }
+        var space: [2]u32 = uninit
+        var other_space: [2]u32 = uninit
+        let left = self.all_parts(&space)
+        let right = other.all_parts(&other_space)
+        let result = a.create_slice(left.len() + right.len(), u32(0))
+        for i in 0..left.len() {
+            var carry: u64 = 0
+            for j in 0..right.len() {
+                carry += u64(left[i]) * right[j] + result[i + j]
+                result[i + j] = u32.wrap(carry)
+                carry = carry >> 32
+            }
+            result[i + right.len()] = u32.wrap(carry)
+        }
+        finish(is_minus, result, a)
+    }
+
+    /// The quotient without its fraction, and the rest, which has the sign of `self`. `other` cannot be 0.
+    fn divide(self: *const Self, other: *const BigInt, a: dyn Allocator) -> (BigInt, BigInt) {
+        assert(!other.is_zero(), "division by zero")
+        let is_minus = self.is_minus != other.is_minus
+        if self.parts.len() == 0 && other.parts.len() == 0 {
+            return (small(is_minus, self.low / other.low), small(self.is_minus, self.low % other.low))
+        }
+        if compare_sizes(self, other) == Ordering.Less { return (BigInt.zero(), self.copy_to(a)) }
+
+        var space: [2]u32 = uninit
+        var other_space: [2]u32 = uninit
+        let left = self.all_parts(&space)
+        let right = trimmed(other.all_parts(&other_space))
+        let quotient = a.create_slice(left.len() - right.len() + 1, u32(0))
+        let rest = a.create_slice(left.len() + 1, u32(0))
+        if right.len() == 1 {
+            var remainder: u64 = 0
+            var i = left.len()
+            while i > 0 {
+                i -= 1
+                let value = remainder << 32 | left[i]
+                quotient[i] = u32.wrap(value / right[0])
+                remainder = value % right[0]
+            }
+            rest[0] = u32.wrap(remainder)
+        } else {
+            divide_parts(left, right, quotient, rest, a)
+        }
+        (finish(is_minus, quotient, a), finish(self.is_minus, rest, a))
+    }
+
+    fn shift_left(self: *const Self, count: usize, a: dyn Allocator) -> BigInt {
+        if self.bit_length() + count <= 64 {
+            return small(self.is_minus, if count == 64 { 0 } else { self.low << (count as! u32) })
+        }
+        var space: [2]u32 = uninit
+        let parts = self.all_parts(&space)
+        let whole = count / 32
+        let bits = (count % 32) as! u32
+        let result = a.create_slice(parts.len() + whole + 1, u32(0))
+        for i in 0..parts.len() {
+            let value = u64(parts[i]) << bits
+            result[i + whole] = result[i + whole] | u32.wrap(value)
+            result[i + whole + 1] = u32.wrap(value >> 32)
+        }
+        finish(self.is_minus, result, a)
+    }
+
+    /// Rounds down, so a negative number stays negative, as with the integers of the language.
+    fn shift_right(self: *const Self, count: usize, a: dyn Allocator) -> BigInt {
+        var space: [2]u32 = uninit
+        let parts = self.all_parts(&space)
+        let whole = count / 32
+        let bits = (count % 32) as! u32
+        let length = if whole < parts.len() { parts.len() - whole } else { 0 }
+        // The last part is for a carry.
+        let result = a.create_slice(length + 1, u32(0))
+        for i in 0..length {
+            let higher = if i + whole + 1 < parts.len() { u64(parts[i + whole + 1]) << 32 } else { 0 }
+            result[i] = u32.wrap((higher | parts[i + whole]) >> bits)
+        }
+        if self.is_minus && self.has_low_bits(count) { add_one(result) }
+        finish(self.is_minus, result, a)
+    }
+    /// Whether one of the lowest `count` bits of the size is 1.
+    fn has_low_bits(self: *const Self, count: usize) -> bool {
+        if self.is_zero() { return false }
+        var space: [2]u32 = uninit
+        var zeros: usize = 0
+        for part in self.all_parts(&space) {
+            if part != 0 { return zeros + part.trailing_zeros() < count }
+            zeros += 32
+        }
+        false
+    }
+
+    // A negative number has the bits of its two's complement, with endless ones above them.
+    fn bit_and(self: *const Self, other: *const BigInt, a: dyn Allocator) -> BigInt { combine(self, other, (x, y) => x & y, a) }
+    fn bit_or(self: *const Self, other: *const BigInt, a: dyn Allocator) -> BigInt { combine(self, other, (x, y) => x | y, a) }
+    fn bit_xor(self: *const Self, other: *const BigInt, a: dyn Allocator) -> BigInt { combine(self, other, (x, y) => x ^ y, a) }
+
+    /// The value that an integer type with this many bits keeps, up to 64.
+    fn wrap(self: *const Self, bits: u32, is_signed: bool) -> BigInt {
+        assert(bits > 0 && bits <= 64, "an integer type has 1 to 64 bits")
+        var space: [2]u32 = uninit
+        let parts = self.all_parts(&space)
+        let size = u64(parts[0]) | u64(parts[1]) << 32
+        let all = if self.is_minus { 0 -% size } else { size }
+        // The highest bit of the type becomes the highest one of 64.
+        let high = all << (64 - bits)
+        if is_signed { BigInt.from_i64(i64.wrap(high) >> (64 - bits)) } else { BigInt.from_u64(high >> (64 - bits)) }
+    }
+
+    /// Writes the digits with a base from 2 to 16, and a `-` before a negative number.
+    fn write_in_base(self: *const Self, base: u32, out: dyn Writer) {
+        assert(base >= 2 && base <= 16, "`write_in_base` needs a base from 2 to 16")
+        let heap: dyn Allocator = default()
+        var digits = List<u8>.init(heap)
+        defer digits.free()
+        let names = "0123456789abcdef".bytes()
+        var space: [2]u32 = uninit
+        let parts = self.all_parts(&space)
+        let rest = heap.create_slice_uninit<u32>(parts.len())
+        defer heap.free_slice(rest)
+        for i in 0..parts.len() { rest[i] = parts[i] }
+        // Several digits at once make the loop over the parts rare.
+        var factor = base
+        var group: usize = 1
+        while factor <= u32.MAX / base {
+            factor *= base
+            group += 1
+        }
+        var length = trimmed(rest).len()
+        while length > 0 {
+            var remainder: u64 = 0
+            var i = length
+            while i > 0 {
+                i -= 1
+                let value = remainder << 32 | rest[i]
+                rest[i] = u32.wrap(value / factor)
+                remainder = value % factor
+            }
+            length = trimmed(rest[..length]).len()
+            for _ in 0..group {
+                if length == 0 && remainder == 0 { break }
+                digits.push(names[u32.wrap(remainder % base)])
+                remainder = remainder / base
+            }
+        }
+        if digits.len() == 0 { digits.push(48) }
+        if self.is_minus { digits.push(45) }
+        let bytes = digits.items()
+        for i in 0..bytes.len() / 2 {
+            let other = bytes[bytes.len() - 1 - i]
+            bytes[bytes.len() - 1 - i] = bytes[i]
+            bytes[i] = other
+        }
+        out.write(string.from_utf8(bytes)!)
+    }
+
+    /// The parts of any number. There are always two or more, which can be 0.
+    private fn all_parts(self: *const Self, space: *[2]u32) -> []const u32 {
+        if self.parts.len() != 0 { return self.parts }
+        (*space)[0] = u32.wrap(self.low)
+        (*space)[1] = u32.wrap(self.low >> 32)
+        (*space)[..]
+    }
+}
+
+implement Equal for BigInt {
+    fn equal(self: *const Self, other: *const Self) -> bool { self.compare(other) == Ordering.Equal }
+}
+implement Comparable for BigInt {
+    fn compare(self: *const Self, other: *const Self) -> Ordering {
+        if self.is_minus != other.is_minus { return if self.is_minus { .Less } else { .Greater } }
+        if self.is_minus { compare_sizes(other, self) } else { compare_sizes(self, other) }
+    }
+}
+implement Hash for BigInt {
+    fn hash(self: *const Self, hasher: dyn Hasher) {
+        self.is_minus.hash(hasher)
+        self.low.hash(hasher)
+        for part in self.parts { part.hash(hasher) }
+    }
+}
+implement Display for BigInt {
+    fn display(self: *const Self, out: dyn Writer) {
+        if self.is_minus || self.parts.len() != 0 { self.write_in_base(10, out) } else { self.low.display(out) }
+    }
+}
+
+private fn small(is_minus: bool, size: u64) -> BigInt { BigInt { is_minus: is_minus && size != 0, low: size, parts: NO_PARTS } }
+
+/// The parts without the zeros at the end.
+private fn trimmed(parts: []const u32) -> []const u32 {
+    var length = parts.len()
+    while length > 0 && parts[length - 1] == 0 { length -= 1 }
+    parts[..length]
+}
+
+/// Makes a number from parts, and takes over their memory.
+private fn finish(is_minus: bool, parts: []u32, a: dyn Allocator) -> BigInt {
+    let used = trimmed(parts)
+    if used.len() == parts.len() && used.len() > 2 { return BigInt { is_minus, low: 0, parts: used } }
+    defer a.free_slice(parts)
+    if used.len() <= 2 {
+        let low = if used.len() > 0 { u64(used[0]) } else { 0 }
+        let high = if used.len() > 1 { u64(used[1]) } else { 0 }
+        return small(is_minus, high << 32 | low)
+    }
+    let copy = a.create_slice_uninit<u32>(used.len())
+    for i in 0..used.len() { copy[i] = used[i] }
+    BigInt { is_minus, low: 0, parts: copy }
+}
+
+private fn compare_sizes(left: *const BigInt, right: *const BigInt) -> Ordering {
+    if left.parts.len() != right.parts.len() { return if left.parts.len() < right.parts.len() { .Less } else { .Greater } }
+    var i = left.parts.len()
+    while i > 0 {
+        i -= 1
+        if left.parts[i] != right.parts[i] { return if left.parts[i] < right.parts[i] { .Less } else { .Greater } }
+    }
+    left.low.compare(&right.low)
+}
+
+/// `left` and `right`, but with another sign for `right`.
+private fn sum(left: *const BigInt, right: *const BigInt, right_is_minus: bool, a: dyn Allocator) -> BigInt {
+    var space: [2]u32 = uninit
+    var other_space: [2]u32 = uninit
+    if left.is_minus == right_is_minus {
+        if left.parts.len() == 0 && right.parts.len() == 0 && left.low <= u64.MAX - right.low {
+            return small(left.is_minus, left.low + right.low)
+        }
+        let x = left.all_parts(&space)
+        let y = right.all_parts(&other_space)
+        let result = a.create_slice(max(x.len(), y.len()) + 1, u32(0))
+        var carry: u64 = 0
+        for i in 0..result.len() {
+            if i < x.len() { carry += x[i] }
+            if i < y.len() { carry += y[i] }
+            result[i] = u32.wrap(carry)
+            carry = carry >> 32
+        }
+        return finish(left.is_minus, result, a)
+    }
+
+    // The larger one decides the sign.
+    let is_left_larger = compare_sizes(left, right) != Ordering.Less
+    let (larger, smaller) = if is_left_larger { (left, right) } else { (right, left) }
+    let is_minus = if is_left_larger { left.is_minus } else { right_is_minus }
+    if larger.parts.len() == 0 { return small(is_minus, larger.low - smaller.low) }
+    let x = larger.all_parts(&space)
+    let y = smaller.all_parts(&other_space)
+    let result = a.create_slice_uninit<u32>(x.len())
+    var borrow: u64 = 0
+    for i in 0..result.len() {
+        let taken = borrow + if i < y.len() { u64(y[i]) } else { 0 }
+        borrow = if x[i] < taken { 1 } else { 0 }
+        result[i] = u32.wrap(x[i] -% taken)
+    }
+    finish(is_minus, result, a)
+}
+
+/// Combines the bits of two numbers.
+private fn combine<F: fn(u32, u32) -> u32>(left: *const BigInt, right: *const BigInt, change: F, a: dyn Allocator) -> BigInt {
+    var space: [2]u32 = uninit
+    var other_space: [2]u32 = uninit
+    let x = left.all_parts(&space)
+    let y = right.all_parts(&other_space)
+    // One part more has only copies of the sign.
+    let result = a.create_slice_uninit<u32>(max(x.len(), y.len()) + 1)
+    // The complement of a negative number is `~size + 1`.
+    var x_carry = true
+    var y_carry = true
+    for i in 0..result.len() {
+        let x_bits = bits_of(x, left.is_minus, i, &x_carry)
+        let y_bits = bits_of(y, right.is_minus, i, &y_carry)
+        result[i] = change(x_bits, y_bits)
+    }
+    let is_minus = result[result.len() - 1] >> 31 != 0
+    if is_minus {
+        for &part in result { *part = ~*part }
+        add_one(result)
+    }
+    finish(is_minus, result, a)
+}
+private fn bits_of(parts: []const u32, is_minus: bool, i: usize, carry: *bool) -> u32 {
+    let part = if i < parts.len() { parts[i] } else { 0 }
+    if !is_minus { return part }
+    let result = if *carry { ~part +% 1 } else { ~part }
+    *carry = *carry && part == 0
+    result
+}
+
+private fn add_one(parts: []u32) {
+    for &part in parts {
+        *part = *part +% 1
+        if *part != 0 { return }
+    }
+}
+
+/// Multiplies the first `length` parts, adds a number, and gives the new length.
+private fn multiply_add(parts: []u32, length: usize, factor: u32, amount: u32) -> usize {
+    var carry = u64(amount)
+    for i in 0..length {
+        carry += u64(parts[i]) * factor
+        parts[i] = u32.wrap(carry)
+        carry = carry >> 32
+    }
+    if carry == 0 { return length }
+    parts[length] = u32.wrap(carry)
+    length + 1
+}
+
+private fn digit_of(b: u8) -> u32 {
+    match b {
+        case 48..=57 => u32(b) - 48
+        case 65..=70 => u32(b) - 55
+        case 97..=102 => u32(b) - 87
+        default => 255
+    }
+}
+
+/// Long division: Donald E. Knuth, "The Art of Computer Programming", volume 2, algorithm D. `right` has at least two parts, and
+/// `left` is not smaller. `rest` has one part more than `left`.
+private fn divide_parts(left: []const u32, right: []const u32, quotient: []u32, rest: []u32, a: dyn Allocator) {
+    // The highest bit of the divisor has to be 1, so that the estimates below are at most two too large.
+    let shift = right[right.len() - 1].leading_zeros()
+    let divisor = a.create_slice_uninit<u32>(right.len())
+    defer a.free_slice(divisor)
+    var carry: u64 = 0
+    for i in 0..right.len() {
+        carry = carry | u64(right[i]) << shift
+        divisor[i] = u32.wrap(carry)
+        carry = carry >> 32
+    }
+    carry = 0
+    for i in 0..left.len() {
+        carry = carry | u64(left[i]) << shift
+        rest[i] = u32.wrap(carry)
+        carry = carry >> 32
+    }
+    rest[left.len()] = u32.wrap(carry)
+
+    let count = divisor.len()
+    let highest = u64(divisor[count - 1])
+    let next = u64(divisor[count - 2])
+    var place = left.len() - count + 1
+    while place > 0 {
+        place -= 1
+        let top = u64(rest[place + count]) << 32 | rest[place + count - 1]
+        var digit = top / highest
+        var remainder = top % highest
+        while digit >> 32 != 0 || digit * next > (remainder << 32 | rest[place + count - 2]) {
+            digit -= 1
+            remainder += highest
+            if remainder >> 32 != 0 { break }
+        }
+
+        var borrow: u64 = 0
+        carry = 0
+        for i in 0..count {
+            carry += digit * divisor[i]
+            let taken = (carry & u32.MAX) + borrow
+            borrow = if rest[place + i] < taken { 1 } else { 0 }
+            rest[place + i] = u32.wrap(rest[place + i] -% taken)
+            carry = carry >> 32
+        }
+        let taken = carry + borrow
+        let is_too_large = rest[place + count] < taken
+        rest[place + count] = u32.wrap(rest[place + count] -% taken)
+        if is_too_large {
+            digit -= 1
+            carry = 0
+            for i in 0..count {
+                carry += u64(rest[place + i]) + divisor[i]
+                rest[place + i] = u32.wrap(carry)
+                carry = carry >> 32
+            }
+            rest[place + count] = u32.wrap(rest[place + count] +% carry)
+        }
+        quotient[place] = u32.wrap(digit)
+    }
+
+    for i in 0..count {
+        rest[i] = u32.wrap((u64(rest[i + 1]) << 32 | rest[i]) >> shift)
+    }
+    rest[count] = rest[count] >> shift
+}

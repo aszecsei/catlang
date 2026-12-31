@@ -1,0 +1,179 @@
+// Text to floating-point numbers, with the same result on every platform and without the C library. `fast_text` decides almost all
+// numbers. The rest needs integers of any size.
+
+import big_int.{BigInt}
+import fast_text.{to_double}
+import std.{GrowingArena}
+
+private extern union DoubleBits { value: f64, bits: u64 }
+private extern union SingleBits { value: f32, bits: u32 }
+
+/// A floating-point type. `lowest` is the exponent of the last bit of its smallest number.
+private struct Format { precision: i64, lowest: i64, highest_bits: u64 }
+private let DOUBLE = Format { precision: 53, lowest: -1074, highest_bits: 0x7FEFFFFFFFFFFFFF }
+private let SINGLE = Format { precision: 24, lowest: -149, highest_bits: 0x7F7FFFFF }
+
+/// The numbers from this one on have all bits of an `f32`.
+private let SMALLEST_NORMAL: f64 = 1.1754943508222875e-38
+
+/// After this many digits, another one can only decide on which side of the middle between two numbers a number is. No middle has
+/// more than 768 digits.
+private let MOST_DIGITS: usize = 800
+
+/// The `f64` that is nearest to a number such as `1_000.5e-3`. If two are equally near, it is the one whose last bit is 0. Gives
+/// `.None` if the text is not a number, or the number is too large for the type.
+fn parse_f64(text: string) -> ?f64 {
+    let number = read_decimal(text)?
+    let size = if number.is_exact { to_double(number.digits, number.exponent) } else { .None }
+    let value = size ?? DoubleBits { bits: round_exactly(&number, DOUBLE)? }.value
+    if number.is_minus { -value } else { value }
+}
+
+/// The nearest `f32`. This can differ from the `f32` that is nearest to the nearest `f64`.
+fn parse_f32(text: string) -> ?f32 {
+    let number = read_decimal(text)?
+    let value = fast_single(&number) ?? SingleBits { bits: u32.wrap(round_exactly(&number, SINGLE)?) }.value
+    if number.is_minus { -value } else { value }
+}
+
+/// Rounding twice is right unless the first result is in the middle between two `f32`, because the text can be on either side of it.
+private fn fast_single(number: *const Decimal) -> ?f32 {
+    if !number.is_exact { return .None }
+    let double = to_double(number.digits, number.exponent)?
+    if double == 0.0 { return 0.0 }
+    let bits = DoubleBits { value: double }.bits
+    if double < SMALLEST_NORMAL || double > f32.MAX || bits & 0x1FFFFFFF == 0x10000000 { return .None }
+    f32(double)
+}
+
+/// A number that is digits * 10^exponent.
+private struct Decimal {
+    is_minus: bool
+    is_exact: bool        // whether `digits` has all digits
+    digits: u64
+    exponent: i32
+    whole: []const u8     // the text before and after the point
+    fraction: []const u8
+    written_exponent: i32
+}
+
+private fn read_decimal(text: string) -> ?Decimal {
+    var rest = text.bytes()
+    let is_minus = rest.len() > 0 && rest[0] == 45
+    if is_minus { rest = rest[1..] }
+    let whole = rest[..count_digits(rest)?]
+    rest = rest[whole.len()..]
+    var fraction: []const u8 = rest[..0]
+    if rest.len() > 0 && rest[0] == 46 {
+        rest = rest[1..]
+        fraction = rest[..count_digits(rest)?]
+        rest = rest[fraction.len()..]
+    }
+    var written: i32 = 0
+    if rest.len() > 0 && rest[0] | 32 == 101 {
+        rest = rest[1..]
+        let is_small = rest.len() > 0 && rest[0] == 45
+        if is_small || rest.len() > 0 && rest[0] == 43 { rest = rest[1..] }
+        let digits = rest[..count_digits(rest)?]
+        rest = rest[digits.len()..]
+        for b in digits {
+            // The limit only prevents an overflow. It is far beyond every number that is not 0 or too large.
+            if b != 95 && written < 100000000 { written = written * 10 + (b - 48) }
+        }
+        if is_small { written = -written }
+    }
+    if rest.len() != 0 { return .None }
+
+    var number = Decimal { is_minus, is_exact: true, digits: 0, exponent: written, whole, fraction, written_exponent: written }
+    for (part, is_fraction) in [(whole, false), (fraction, true)] {
+        for b in part {
+            if b == 95 { continue }
+            if number.digits > (u64.MAX - 9) / 10 {
+                number.is_exact = false
+                return number
+            }
+            number.digits = number.digits * 10 + (b - 48)
+            if is_fraction { number.exponent -= 1 }
+        }
+    }
+    number
+}
+
+/// The length of the digits at the start, which can have a `_` between two of them. There has to be a digit.
+private fn count_digits(bytes: []const u8) -> ?usize {
+    var count: usize = 0
+    while count < bytes.len() {
+        let is_digit = bytes[count] >= 48 && bytes[count] <= 57
+        let is_between = bytes[count] == 95 && count > 0 && bytes[count - 1] != 95 && count + 1 < bytes.len()
+            && bytes[count + 1] >= 48 && bytes[count + 1] <= 57
+        if !is_digit && !is_between { break }
+        count += 1
+    }
+    if count == 0 { .None } else { count }
+}
+
+/// The bits of the nearest number, without the sign.
+private fn round_exactly(number: *const Decimal, format: Format) -> ?u64 {
+    var arena = GrowingArena.init(4096)
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+
+    // The first digits that are not 0. If there are more than enough, a 1 stands for all the others.
+    let digits = a.create_slice_uninit<u8>(MOST_DIGITS + 1)
+    var count: usize = 0
+    var exponent = i64(number.written_exponent)
+    var has_more = false
+    for (part, is_fraction) in [(number.whole, false), (number.fraction, true)] {
+        for b in part {
+            if b == 95 { continue }
+            if count < MOST_DIGITS {
+                if is_fraction { exponent -= 1 }
+                if b != 48 || count > 0 {
+                    digits[count] = b
+                    count += 1
+                }
+            } else {
+                if !is_fraction { exponent += 1 }
+                has_more = has_more || b != 48
+            }
+        }
+    }
+    if count == 0 { return u64(0) }
+    if has_more {
+        digits[count] = 49
+        count += 1
+        exponent -= 1
+    }
+    // The number has this many digits before the point, so it is far too large or far too small for both types.
+    let magnitude = exponent + (count as! i64)
+    if magnitude > 400 { return .None }
+    if magnitude < -400 { return u64(0) }
+
+    // The number is top / bottom.
+    var top = BigInt.parse(string.from_utf8(digits[..count])!, 10, a)!
+    var bottom = BigInt.from_u64(1)
+    if exponent >= 0 { top = top.multiply(&BigInt.power(10, exponent as! usize, a), a) }
+        else { bottom = BigInt.power(10, -exponent as! usize, a) }
+
+    // Moves `top` so that the quotient has one or two bits more than the type.
+    let shift = format.precision + 2 - (top.bit_length() as! i64 - bottom.bit_length() as! i64)
+    if shift >= 0 { top = top.shift_left(shift as! usize, a) } else { bottom = bottom.shift_left(-shift as! usize, a) }
+    let (quotient, rest) = top.divide(&bottom, a)
+    let bits = quotient.to_u64()!
+
+    // The exponent of the last bit that the type keeps, and the number of bits after it.
+    let length = i64(64 - bits.leading_zeros())
+    let wanted = length - shift - format.precision
+    let last = if wanted > format.lowest { wanted } else { format.lowest }
+    let dropped = last + shift
+    if dropped > length { return u64(0) }
+    let places = dropped as! u32
+    var kept = bits >> places
+    let half = u64(1) << (places - 1)
+    let after = bits & ((half << 1) - 1)
+    if after > half || after == half && (!rest.is_zero() || kept & 1 == 1) { kept += 1 }
+
+    // The bits of the fraction and the exponent follow each other, so a fraction that becomes too large adds 1 to the exponent.
+    let result = kept + ((last - format.lowest) as! u64 << ((format.precision - 1) as! u32))
+    if result > format.highest_bits { .None } else { result }
+}
