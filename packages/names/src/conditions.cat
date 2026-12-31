@@ -2,11 +2,11 @@
 
 import base.{Name}
 import imports.{Module}
-import model.{Entry, GlobalId, GlobalKind, ModuleId, OutlineOf, Place, Target}
+import model.{Entry, GlobalId, GlobalKind, Import, ModuleId, OutlineOf, Place, Target}
 import std.{List}
 import std.iterators
 import std.text
-import syntax.{Kind, Node, SyntaxTree}
+import syntax.{Kind, Node, SyntaxTree, string_value}
 import work.{Work, can_use_private}
 
 /// The value of a constant in a condition.
@@ -42,7 +42,7 @@ implement Conditions {
             case .Literal => {
                 if e.has(.True) { return .Some(.Truth(true)) }
                 if e.has(.False) { return .Some(.Truth(false)) }
-                if let text = e.child(.String) { return .Some(.Text(text_of_literal(text.text(), self.work.a))) }
+                if let text = e.child(.String) { return .Some(.Text(string_value(text.text(), self.work.a))) }
             }
             case .Group => return self.compute(m, tree, operand(e, 0)!)
             case .Unary => if e.has(.Bang) { return .Some(.Truth(!self.truth(m, tree, operand(e, 0)!, NO_BOOL)?)) }
@@ -169,10 +169,19 @@ implement Conditions {
             let names = import_.names ?? continue
             if !names.iter().any(n => n.0 == name) { continue }
             let target = self.work.target_of(owner, import_)?
-            if let found = self.known_in(user, target, false, name, place) { return found }
-            if self.work.is_over() { return .None }
+            self.follow(owner, import_, name)?
+            let found = self.known_in(user, target, false, name, place)
+            _ = self.work.exporting.pop()
+            if found != .None || self.work.is_over() { return found }
         }
         return .None
+    }
+    /// Notices a name that goes around in a circle. What follows the import has to take the name out of `exporting` again.
+    private fn follow(self: *Self, owner: Module, import_: *const Import, name: Name) -> ?() {
+        let key = (owner.id(), name)
+        if self.work.exporting.iter().any(other => other == key) { return self.work.fail_circle(owner, import_, name) }
+        self.work.exporting.push(key)
+        return .Some(())
     }
 
     private fn module_named(self: *Self, m: Module, tree: *const SyntaxTree, e: Node) -> ?Module {
@@ -203,8 +212,11 @@ implement Conditions {
             if !import_.is_exported && !is_own { continue }
             if let names = import_.names {
                 if !names.iter().any(n => n.0 == name) { continue }
-                if let found = self.module_in(self.work.target_of(owner, import_)?, false, name) { return found }
-                if self.work.is_over() { return .None }
+                let target = self.work.target_of(owner, import_)?
+                self.follow(owner, import_, name)?
+                let found = self.module_in(target, false, name)
+                _ = self.work.exporting.pop()
+                if found != .None || self.work.is_over() { return found }
             } else if import_.path[import_.path.len() - 1].0 == name {
                 return self.work.target_of(owner, import_)
             }
@@ -225,16 +237,3 @@ fn operand(node: Node, index: usize) -> ?Node {
 }
 /// The value of a global variable.
 private fn value_of(item: Node) -> ?Node { operand(item, 0) }
-
-/// What a string literal means.
-private fn text_of_literal(literal: string, a: dyn Allocator) -> string {
-    let bytes = literal.bytes()
-    var text = List<u8>.init(a)
-    var i: usize = 1
-    while i + 1 < bytes.len() {
-        if bytes[i] == 92 { return literal }
-        text.push(bytes[i])
-        i += 1
-    }
-    string.from_utf8(text.items()) ?? literal
-}

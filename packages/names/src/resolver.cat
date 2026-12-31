@@ -16,7 +16,7 @@ import std.iterators
 import std.text
 import syntax.{Kind, Node}
 import tables.{add_bound_names, is_binding, is_built_in_function, is_built_in_type}
-import work.{Work}
+import work.{Work, find_second}
 
 /// Names of the standard library, for a hint if a program uses one without an import.
 private let STD_NAMES: []const string = const [
@@ -148,12 +148,14 @@ implement Resolver {
 
     // --- Mistakes ---
 
-    private fn place(self: *const Self, at: Node) -> Place { .Declaration(self.id, u32.wrap(at.start)) }
+    private fn place(self: *const Self, at: Node) -> Place { self.place_at(u32.wrap(at.start)) }
+    private fn place_at(self: *const Self, start: u32) -> Place { .Declaration(self.id, start) }
     private fn fail<T>(self: *Self, at: Node, message: dyn const Display) -> ?T { self.work.fail(self.place(at), message) }
     /// Reports a name that means nothing. The compiler in F# finds these only when it checks the types, so they do not hide the
     /// mistakes of `fail`.
-    private fn miss(self: *Self, at: Node, message: dyn const Display) -> ?() {
-        if !self.has_late { self.work.report(self.late_step, self.place(at), message) }
+    private fn miss(self: *Self, at: Node, message: dyn const Display) -> ?() { self.miss_at(u32.wrap(at.start), message) }
+    private fn miss_at(self: *Self, start: u32, message: dyn const Display) -> ?() {
+        if !self.has_late { self.work.report(self.late_step, self.place_at(start), message) }
         self.has_late = true
         return .Some(())
     }
@@ -415,6 +417,8 @@ implement Resolver {
             for parameter in parameters.children() { r.function_parameter(parameter, &names)? }
             return .Some(())
         })?
+        // `self` has a rule of its own.
+        self.no_seconds(parameters, .Parameter, "parameters")?
         for child in item.children() {
             if child.kind() == Kind.Private || child.kind() == Kind.Arrow { self.token(child, .FunctionItem) }
             if child.kind().is_type() { self.type_(child, .Type)? }
@@ -422,6 +426,15 @@ implement Resolver {
         let body = item.child(.Block) ?? return .Some(())
         self.has_late = self.has_late || has_wrong_requirement
         self.with_parameters(&names, r => r.block(body))
+    }
+    /// Reports a part of a declaration that has the name of one before it.
+    private fn no_seconds(self: *Self, list: Node, kind: Kind, what: string) -> ?() {
+        var parts = List<Node>.init(self.work.a)
+        for child in list.children() { if child.kind() == kind { parts.push(child.child(.Name)!) } }
+        let names = self.work.a.create_slice_uninit<Name>(parts.len())
+        for i in 0..names.len() { names[i] = self.name(parts[i]) }
+        let i = find_second(names, self.work.shared) ?? return .Some(())
+        self.miss(parts[i], f"there are two {what} `{parts[i].text()}`")
     }
     /// The new parameter becomes one of the `names`.
     private fn function_parameter(self: *Self, parameter: Node, names: *List<Visible>) -> ?() {
@@ -480,7 +493,8 @@ implement Resolver {
         let kind = node.kind()
         if kind.is_token() {
             // The name of a declaration is a part of its id.
-            if !(kind == Kind.Name && parent.is_declaration()) { self.token(node, parent) }
+            // Only the word `thread` is a name of its own in a `global thread var`.
+            if kind != Kind.Name || parent == Kind.GlobalItem || !parent.is_declaration() { self.token(node, parent) }
             return .Some(())
         }
         if kind.is_type() { return self.type_(node, .Type) }
@@ -495,6 +509,12 @@ implement Resolver {
             default => {}
         }
         if is_binding(kind) { return self.binding(node, false) }
+        match kind {
+            case .Fields => self.no_seconds(node, .Field, "fields")?
+            case .BitsFields => self.no_seconds(node, .BitsField, "fields")?
+            case .Variants => self.no_seconds(node, .Variant, "variants")?
+            default => {}
+        }
         self.node(kind, .None, node, r => {
             for child in node.children() { r.part(child, kind)? }
             return .Some(())
@@ -975,10 +995,12 @@ implement Resolver {
         self.node(.ForLoop, .None, e, r => {
             if let mark = e.child(.Ampersand) { r.token(mark, .ForLoop) }
             let first = r.visible.len()
-            r.binding(e.children().find(n => is_binding(n.kind()))!, true)?
+            let binding = e.children().find(n => is_binding(n.kind()))!
+            r.binding(binding, true)?
             let names = r.visible.items()[first..].iter().to_list(r.work.a)
             shorten(&r.visible, first)
             r.expr(e.children().find(n => n.kind().is_expression())!)?
+            r.no_second_names(binding, names.items(), e)?
             for name in names { r.visible.push(name) }
             r.in_loop(e, r => r.block(last_child(e)))?
             shorten(&r.visible, first)
@@ -996,12 +1018,17 @@ implement Resolver {
             }
             let first = r.visible.len()
             let parameters = e.child(.ClosureParameters)!
-            r.node(.ClosureParameters, .None, parameters, r => {
+            // Those of each parameter follow those of the one before it.
+            var ends = List<(Node, usize)>.init(r.work.a)
+            r.node(.ClosureParameters, .None, parameters, [&ends] r => {
                 for parameter in parameters.children() {
                     if parameter.kind() != Kind.ClosureParameter { continue }
-                    r.node(.ClosureParameter, .None, parameter, r => {
+                    r.node(.ClosureParameter, .None, parameter, [&ends] r => {
                         for child in parameter.children() {
-                            if is_binding(child.kind()) { r.binding_as(child, .Parameter)? }
+                            if is_binding(child.kind()) {
+                                r.binding_as(child, .Parameter)?
+                                ends.push((child, r.visible.len()))
+                            }
                             if child.kind().is_type() { r.type_(child, .Type)? }
                         }
                         return .Some(())
@@ -1009,6 +1036,13 @@ implement Resolver {
                 }
                 return .Some(())
             })?
+            var start = first
+            for (binding, end) in ends {
+                r.no_second_names(binding, r.visible.items()[start..end], e)?
+                start = end
+            }
+            let names = r.visible.items()[first..]
+            if let i = r.second(names) { r.miss(e, f"there are two parameters `{r.work.text(names[i].name)}`")? }
             let loops = r.loops
             r.loops = List.init(r.work.a)
             r.expr(last_child(e))?
@@ -1063,12 +1097,36 @@ implement Resolver {
         var names = List<Visible>.init(self.work.a)
         self.pattern_part(pattern, &names)?
         shorten(&self.visible, first)
-        for name in names {
-            // Every alternative of a pattern declares the same names, and the first one counts.
-            let is_new = !self.visible.items()[first..].iter().any(other => other.name == name.name)
-            if is_new { self.visible.push(name) }
-        }
+        self.not_twice(names.items(), pattern)?
+        for name in names { self.visible.push(name) }
         return .Some(())
+    }
+    private fn second(self: *const Self, names: []const Visible) -> ?usize {
+        let all = self.work.a.create_slice_uninit<Name>(names.len())
+        for i in 0..all.len() { all[i] = names[i].name }
+        find_second(all, self.work.shared)
+    }
+    /// Reports a name that a pattern declares again.
+    private fn not_twice(self: *Self, names: []const Visible, at: Node) -> ?() {
+        let i = self.second(names) ?? return .Some(())
+        self.miss(at, f"this pattern declares `{self.work.text(names[i].name)}` more than once")
+    }
+    /// The same for the names of a binding, which are in the order of their places. `around` is the value, or the loop or closure
+    /// that has the binding.
+    private fn no_second_names(self: *Self, binding: Node, names: []const Visible, around: Node) -> ?() {
+        var inner = binding
+        while inner.kind() == Kind.GroupBinding { inner = inner.children().find(n => is_binding(n.kind()))! }
+        match inner.kind() {
+            case .NameBinding => .Some(())
+            case .TupleBinding => {
+                let has_pack = inner.children().any(n => n.kind() == Kind.PackBinding)
+                if !has_pack { return self.not_twice(names, around) }
+                // The parts of a value pack are declared one at a time.
+                let i = self.second(names) ?? return .Some(())
+                self.miss_at(self.locals[names[i].number].start, f"this pattern declares `{self.work.text(names[i].name)}` more than once")
+            }
+            default => self.not_twice(names, inner)
+        }
     }
     private fn pattern_part(self: *Self, pattern: Node, names: *List<Visible>) -> ?() {
         let kind = pattern.kind()
@@ -1106,6 +1164,22 @@ implement Resolver {
                     return .Some(())
                 })?
             }
+            case .EitherPattern => self.node(kind, .None, pattern, r => {
+                var is_first = true
+                for child in pattern.children() {
+                    if !child.kind().is_pattern() { continue }
+                    if is_first {
+                        r.pattern_part(child, names)?
+                    } else {
+                        // Every alternative declares the same names, and those of the first one count.
+                        var others = List<Visible>.init(r.work.a)
+                        r.pattern_part(child, &others)?
+                        for other in others { if !names.iter().any(name => name.name == other.name) { names.push(other) } }
+                    }
+                    is_first = false
+                }
+                return .Some(())
+            })?
             case .VariantPattern => self.node(kind, .Text(self.name(pattern.child(.Name)!)), pattern, r => r.payload(pattern, names))?
             case .LiteralPattern => self.node(kind, .None, pattern, r => r.inside(pattern))?
             default => self.node(kind, .None, pattern, r => {
@@ -1266,6 +1340,9 @@ implement Resolver {
                     for child in statement.children() {
                         if child.kind().is_type() { r.type_(child, .Type)? }
                         if child.kind().is_expression() { r.expr(child)? }
+                    }
+                    if let binding = statement.children().find(n => is_binding(n.kind())) {
+                        r.no_second_names(binding, names.items(), last_child(statement))?
                     }
                     for name in names { r.visible.push(name) }
                     return .Some(())

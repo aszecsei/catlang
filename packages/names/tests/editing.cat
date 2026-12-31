@@ -83,3 +83,19 @@ fn a_tree_has_ids_instead_of_names() {
         ], &arena))
     })
 }
+
+@test
+fn a_variable_of_each_thread_is_not_a_global_one() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    with_program(&Files.init(&arena, "global var count = 0\nfn main() {}"), &arena, program => {
+        let before = program.trees()
+        program.change("main.cat", "global thread var count = 0\nfn main() {}")
+        let after = program.trees()
+        assert(after != before, "the tree has to tell the two apart")
+        program.change("main.cat", "global  thread  var count = 0 // A comment.\nfn main() {}")
+        equal(program.trees(), after)
+        program.change("main.cat", "global var count = 0\nfn main() {}")
+        equal(program.trees(), before)
+    })
+}

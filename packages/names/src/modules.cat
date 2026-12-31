@@ -4,11 +4,12 @@ import base.{Name}
 import files.{joined}
 import imports
 import model.{
-    GlobalKind, ModuleId, ModulePlace, Place, PlaceOfModule, PlainTable, Program, Root, ScopeOf, Shared, SourceFile, TableOf
+    FileTable, GlobalKind, ModuleId, ModulePlace, ParsedFile, Place, PlaceOfModule, PlainTable, Program, Root, ScopeOf, Shared, SourceFile
+    TableOf
 }
 import parsing.{CORE, c_path}
 import query.{Context}
-import std.{HashSet, List}
+import std.{HashSet, List, parent_folder}
 import std.iterators
 import std.text
 import work.{Work, last_dot, slice_text}
@@ -29,19 +30,30 @@ fn find_module(context: *Context<Shared>, key: (ModuleId, bool)) -> ?(?ModulePla
         let before = work.module_id(id.library, names[..names.len() - 1])
         if let around = *work.ask<PlaceOfModule>((before, is_plain))? {
             let table = if is_plain { work.ask<PlainTable>(around.file)? } else { work.ask<TableOf>(around.file)? }
-            for (i, module_) in table.modules.iter().enumerate() {
-                if module_.id == id { return .Some(.Some(ModulePlace { file: around.file, index: u32.wrap(i), others: [] })) }
-            }
+            if let found = place_in(table, around.file, id) { return .Some(.Some(found)) }
         }
     }
     let root = work.roots()?.find(id.library) ?? return .Some(.None)
     let folder = if names.len() > 0 { work.folder_of(root, names[..names.len() - 1])? } else { root.folder }
     let files = work.files_of(folder, if names.len() > 0 { names[names.len() - 1] } else { "index" })?
-    if files.len() == 0 { return .Some(.None) }
+    if files.len() == 0 {
+        if names.len() != 1 || work.text(id.library) == "" { return .Some(.None) }
+        // It can also be inside of the index.cat of its library, which is not needed for a module with a file of its own.
+        let around = *work.ask<PlaceOfModule>((work.module_id(id.library, []), is_plain))? ?? return .Some(.None)
+        return .Some(place_in(if is_plain { work.ask<PlainTable>(around.file)? } else { work.ask<TableOf>(around.file)? }, around.file, id))
+    }
     var others = List<Name>.init(work.a)
     for file in files[1..] { others.push(work.name(file)) }
     let file = SourceFile { path: work.inside(folder, files[0]), owner: id }
     return .Some(.Some(ModulePlace { file, index: 0, others: others.items() }))
+}
+
+/// A module that is inside of the one of a file. Nobody finds one that depends on a condition before its condition is known.
+private fn place_in(table: *const FileTable, file: SourceFile, id: ModuleId) -> ?ModulePlace {
+    for (i, module_) in table.modules.iter().enumerate() {
+        if module_.id == id && !module_.is_conditional { return ModulePlace { file, index: u32.wrap(i), others: [] } }
+    }
+    return .None
 }
 
 implement Work {
@@ -56,12 +68,12 @@ implement Work {
     }
 }
 
-private struct Finder { work: Work, seen: HashSet<SourceFile>, files: List<SourceFile> }
+private struct Finder { work: Work, seen: HashSet<SourceFile>, checked: HashSet<Name>, files: List<SourceFile> }
 
 fn find_program(context: *Context<Shared>, _: ()) -> ?Program {
     let work = Work.init(context)
     let a = work.a
-    var finder = Finder { work, seen: HashSet.init(a), files: List.init(a) }
+    var finder = Finder { work, seen: HashSet.init(a), checked: HashSet.init(a), files: List.init(a) }
     finder.find_all()?
     let Finder { work: done, files } = finder
     Program { files: files.items(), mistakes: done.mistakes.items() }
@@ -90,6 +102,10 @@ implement Finder {
             for file in self.work.ask<ScopeOf>(self.files[next])?.files { self.add(file)? }
             next += 1
         }
+        // Nothing that every file can use would be known without this one.
+        for mistake in self.work.ask<ParsedFile>(session.core)?.mistakes {
+            self.work.report(.Paths, .Program, f"core.cat: {mistake.message}")
+        }
         self.check_main(program)
     }
 
@@ -97,6 +113,7 @@ implement Finder {
         if self.seen.contains(file) { return .Some(()) }
         self.seen.add(file)
         self.files.push(file)
+        self.check_folders(file)?
         if let place = *self.work.ask<PlaceOfModule>((file.owner, false))? {
             for other in place.others {
                 let (path, name) = (self.work.text(file.owner.path), self.work.text(other))
@@ -105,6 +122,20 @@ implement Finder {
         }
         // The conditions of `@only` have already led to these.
         for inner in self.work.ask<TableOf>(file)?.files { self.add(inner)? }
+        return .Some(())
+    }
+    /// Reports the folders of a file, and those on the way to it, if nobody can read them.
+    private fn check_folders(self: *Self, file: SourceFile) -> ?() {
+        let root = self.work.roots()?.find(file.owner.library) ?? return .Some(())
+        let start = self.work.text(root.folder)
+        var folder = parent_folder(self.work.text(file.path))
+        while folder.bytes().len() >= start.bytes().len() {
+            let name = self.work.name(folder)
+            if self.checked.contains(name) { break }
+            self.checked.add(name)
+            _ = self.work.entries(name)?
+            folder = parent_folder(folder)
+        }
         return .Some(())
     }
     private fn add_module(self: *Self, id: ModuleId) -> ?() {

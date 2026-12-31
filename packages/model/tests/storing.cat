@@ -1,7 +1,9 @@
 // What a query keeps on disk has to come back as it was, and no number of a name can be in it.
 
 import base.{Decoder, Encoder}
-import model.{DeclarationId, GlobalId, Mistake, ModuleId, Place, ResolvedNode, ResolvedTree, Shared, Target}
+import model.{
+    DeclarationId, FileContents, FolderContents, FolderEntry, GlobalId, Mistake, ModuleId, Place, ResolvedNode, ResolvedTree, Shared, Target
+}
 import query.{Stored}
 import std.{GrowingArena, StringBuilder}
 import std.testing.{equal}
@@ -68,4 +70,18 @@ fn a_mistake_comes_back() {
     id.show(&shared, &text)
     equal(text.text(), "game.(implementCat)#1.meow#2")
     assert(id.around(&shared)! == DeclarationId { owner: id.owner, block: empty, block_number: 0, name: id.block, number: 1 }, "the block")
+}
+
+@test
+fn a_file_and_a_folder_come_back() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var shared = Shared.init(&arena)
+    equal(again(FileContents { text: "fn main() {}\n", problem: .None }, &shared, &arena).text, "fn main() {}\n")
+    equal(again(FileContents { text: "", problem: .Some("it is locked") }, &shared, &arena).problem, .Some("it is locked"))
+    let entries: []const FolderEntry = [FolderEntry { name: shared.name("a.cat"), is_folder: false }, FolderEntry { name: shared.name("b"), is_folder: true }]
+    let copy = again(FolderContents { entries, problem: .None }, &shared, &arena)
+    equal(copy.entries.len(), 2)
+    assert(copy.entries[1].name == entries[1].name && copy.entries[1].is_folder, "the folder is the same")
+    equal(again(FolderContents { entries: [], problem: .Some("it is locked") }, &shared, &arena).problem, .Some("it is locked"))
 }

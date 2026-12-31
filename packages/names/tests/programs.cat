@@ -2,7 +2,9 @@
 
 import base.{Name}
 import jobs.{JobSystem}
-import model.{CurrentSession, FileText, FolderEntry, Library, ResolvedTreeOf, Session, Shared, TableOf}
+import model.{
+    CurrentSession, FileContents, FileText, FolderContents, FolderEntry, Library, ResolvedTreeOf, Session, Shared, TableOf
+}
 import names.{Findings, add_queries, find_names}
 import query.{Engine}
 import std.{List, StringBuilder, file_name, parent_folder}
@@ -15,10 +17,11 @@ private let STD = "fn print(value: i32) {}\n"
 private let BUILD = "fn is_platform(name: string) -> bool { name == core_platform || name == core_base_platform }\n"
 
 /// The files of a program, whose paths start in its folder. Those of the library `lib` are in the folder `/lib`.
-struct Files { all: List<(string, string)>, a: dyn Allocator }
+/// Nobody can read the files and folders in `closed`.
+struct Files { all: List<(string, string)>, closed: List<string>, a: dyn Allocator }
 implement Files {
     fn init(a: dyn Allocator, main: string) -> Files {
-        var files = Files { all: List.init(a), a }
+        var files = Files { all: List.init(a), closed: List.init(a), a }
         files.write("/core.cat", CORE)
         files.write("/std/index.cat", STD)
         files.write("/std/build.cat", BUILD)
@@ -29,11 +32,16 @@ implement Files {
         self.all.push((if path.bytes()[0] == 47 { path } else { f"/program/{path}".to_string(self.a) }, text))
     }
 
-    private fn read(self: *const Self, path: string, a: dyn Allocator) -> ?string {
-        for (other, text) in self.all { if other == path { return .Some(text.to_string(a)) } }
-        return .None
+    private fn read(self: *const Self, path: string, a: dyn Allocator) -> FileContents {
+        if let problem = self.problem(path) { return FileContents { text: "", problem: .Some(problem) } }
+        for (other, text) in self.all { if other == path { return FileContents { text: text.to_string(a), problem: .None } } }
+        FileContents { text: "", problem: .Some("the file does not exist") }
     }
-    private fn entries(self: *const Self, folder: string, shared: *Shared, a: dyn Allocator) -> []const FolderEntry {
+    private fn problem(self: *const Self, path: string) -> ?string {
+        if self.closed.iter().any(other => other == path) { .Some("access to the file was denied") } else { .None }
+    }
+    private fn entries(self: *const Self, folder: string, shared: *Shared, a: dyn Allocator) -> FolderContents {
+        if let problem = self.problem(folder) { return FolderContents { entries: [], problem: .Some(problem) } }
         var found = List<FolderEntry>.init(a)
         for (path, _) in self.all {
             // Each folder on the way to a file is an entry of the one around it.
@@ -47,7 +55,7 @@ implement Files {
                 inner = around
             }
         }
-        found.items()
+        FolderContents { entries: found.items(), problem: .None }
     }
 }
 
@@ -58,7 +66,7 @@ implement Checked {
     fn change(self: *const Self, path: string, text: string) {
         let edit = self.engine.edit()
         defer edit.free()
-        edit.set<FileText>(self.shared.name(f"/program/{path}".to_string(self.a)), .Some(text))
+        edit.set<FileText>(self.shared.name(f"/program/{path}".to_string(self.a)), FileContents { text, problem: .None })
     }
 
     private fn with_findings<F: fn(*const Findings, *StringBuilder)>(self: *const Self, body: F) -> string {
@@ -120,7 +128,7 @@ implement Checked {
     private fn engine_text(self: *const Self, path: Name) -> string {
         let reading = self.engine.read()
         defer reading.free()
-        (*reading.ask<FileText>(path)!)!.to_string(self.a)
+        reading.ask<FileText>(path)!.text.to_string(self.a)
     }
 }
 

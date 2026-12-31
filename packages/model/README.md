@@ -8,6 +8,7 @@ What the parts of the compiler tell each other: ids, the values of queries, and 
 | `ModuleId`, `GlobalId`, `DeclarationId` | the path of a module, of everything with one name in it, and of one declaration |
 | `Session`, `Library`, `Roots` | what the command line decides, and what follows from it for the program and each library |
 | `Mistake`, `Place`, `Step` | a message, where it belongs, and which other mistakes it hides |
+| `FileContents`, `FolderContents` | what is on disk, or why nobody can read it |
 | `FileTable`, `FileScope`, `Meaning`, `Member` | what a file declares, what its imports mean, and what a name means in a module or in another one |
 | `DeclarationSource`, `Resolution`, `ResolvedTree` | a declaration alone, what its names mean, and its tree with ids instead of names |
 | `Target` | what a name means. `Unknown` stands for a name that means nothing |

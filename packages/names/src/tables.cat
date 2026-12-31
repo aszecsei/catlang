@@ -14,7 +14,7 @@ import std.{HashMap, HashSet, List}
 import std.iterators
 import std.text
 import syntax.{Kind, Node, SyntaxTree}
-import work.{Work}
+import work.{Work, find_second}
 
 fn find_table(context: *Context<Shared>, file: SourceFile) -> ?FileTable { read_table(context, file, false) }
 /// This never looks at a condition, so the conditions can use it without a circle.
@@ -35,6 +35,7 @@ private struct Draft {
     around: ?u32
     element: u32
     is_private: bool
+    is_conditional: bool
     entries: List<Entry>
     places: HashMap<Name, usize>      // of the entries
     imports: List<Import>
@@ -70,14 +71,14 @@ private fn read_table(context: *Context<Shared>, file: SourceFile, is_plain: boo
     let tree = work.ask<OutlineOf>(file.path)?
     let a = work.a
     var reader = Reader { work, file, tree, is_plain, core, is_c, modules: List.init(a) }
-    reader.add_module(Draft.init(file.owner, .None, 0, false, a))
+    reader.add_module(Draft.init(file.owner, .None, 0, false, false, a))
     reader.read_items(0, tree.root())?
     if reader.work.is_stopped { return .None }
 
     let modules = a.create_slice_uninit<ModuleTable>(reader.modules.len())
     for (i, draft) in reader.modules.items().iter().enumerate() {
         modules[i] = ModuleTable {
-            id: draft.id, around: draft.around, element: draft.element, is_private: draft.is_private
+            id: draft.id, around: draft.around, element: draft.element, is_private: draft.is_private, is_conditional: draft.is_conditional
             entries: draft.entries.items(), imports: draft.imports.items(), items: draft.items.items()
             left_out: draft.left_out.items(), left_out_values: draft.left_out_values.items()
         }
@@ -87,9 +88,9 @@ private fn read_table(context: *Context<Shared>, file: SourceFile, is_plain: boo
 }
 
 implement Draft {
-    fn init(id: ModuleId, around: ?u32, element: u32, is_private: bool, a: dyn Allocator) -> Draft {
+    fn init(id: ModuleId, around: ?u32, element: u32, is_private: bool, is_conditional: bool, a: dyn Allocator) -> Draft {
         Draft {
-            id, around, element, is_private, entries: List.init(a), places: HashMap.init(a), imports: List.init(a)
+            id, around, element, is_private, is_conditional, entries: List.init(a), places: HashMap.init(a), imports: List.init(a)
             items: List.init(a), numbers: HashMap.init(a), left_out: List.init(a), left_out_values: List.init(a)
             types: HashSet.init(a), aliases: HashSet.init(a), globals: HashSet.init(a), functions: HashSet.init(a)
         }
@@ -117,8 +118,12 @@ implement Reader {
                 kept.push(item)
                 continue
             }
+            if self.is_plain {
+                // The conditions inside of a module can use what it declares.
+                if item.kind() == Kind.ModuleItem { self.read_module(at, item, true)? }
+                continue
+            }
             let module_ = &self.modules[at]
-            if self.is_plain { continue }
             if item.kind() == Kind.ModuleItem {
                 module_.left_out.push(self.name_of(item.name()!))
             } else if item.kind() == Kind.ImportItem {
@@ -133,7 +138,7 @@ implement Reader {
         }
         for item in kept {
             match item.kind() {
-                case .ModuleItem => self.read_module(at, item)?
+                case .ModuleItem => self.read_module(at, item, false)?
                 case .ImportItem => self.read_import(at, item)
                 default => {
                     self.add_names(at, item)
@@ -161,7 +166,7 @@ implement Reader {
 
         // The conditions have a look at the modules as if there was no `@only`.
         let table = self.work.ask<PlainTable>(self.file)?
-        let user = self.module_like(table, at) ?? Module { file: self.file, all: table, index: 0, others: [] }
+        let user = self.module_like(table, at)
         var inner = Work.init(self.work.context, true)
         inner.files = self.work.files
         var conditions = Conditions.init(inner)
@@ -183,21 +188,16 @@ implement Reader {
         for use_ in done.uses { self.work.uses.push(use_) }
         is_kept
     }
-    /// The module in the table without `@only`. A module that has an `@only` itself is not there, and neither are those inside.
-    private fn module_like(self: *const Self, table: *const FileTable, at: usize) -> ?Module {
-        var number = at
-        while true {
-            for (i, module_) in table.modules.iter().enumerate() {
-                if module_.id == self.modules[number].id { return Module { file: self.file, all: table, index: i, others: [] } }
-            }
-            number = self.modules[number].around?
-        }
-        return .None
+    /// The same module in the `PlainTable`. Another one there can have the same path, but not the same place.
+    private fn module_like(self: *const Self, table: *const FileTable, at: usize) -> Module {
+        let element = self.modules[at].element
+        let index = table.modules.iter().enumerate().find(((_, module_)) => module_.element == element)!.0
+        Module { file: self.file, all: table, index: usize.wrap(index), others: [] }
     }
 
     // --- Declarations ---
 
-    private fn read_module(self: *Self, at: usize, item: Node) -> ?() {
+    private fn read_module(self: *Self, at: usize, item: Node, has_condition: bool) -> ?() {
         let name = item.name()!
         let outer = self.modules[at].id
         let path = f"{self.work.text(outer.path)}.{name.text()}".to_string(self.work.a)
@@ -213,13 +213,15 @@ implement Reader {
                 return .Some(())
             }
         }
-        if self.modules.iter().any(other => other.id == id) {
+        let is_conditional = has_condition || self.modules[at].is_conditional
+        // Two modules with a condition can have the same path if only one of them is there in the end.
+        if !is_conditional && self.modules.iter().any(other => other.id == id && !other.is_conditional) {
             if !self.is_plain { self.report(name, f"there are two modules `{path}`") }
             return .Some(())
         }
         let inner = self.modules.len()
-        self.add_module(Draft.init(id, u32.wrap(at), self.element(name), item.is_private(), self.work.a))
-        self.add_entry(at, name, .Module, item, item.is_private())
+        self.add_module(Draft.init(id, u32.wrap(at), self.element(name), item.is_private(), is_conditional, self.work.a))
+        if !has_condition { self.add_entry(at, name, .Module, item, item.is_private()) }
         self.read_items(inner, item.child(.Members)!)
     }
 
@@ -317,6 +319,11 @@ implement Reader {
                 let id = DeclarationId { owner: module_.id, block: own, block_number: number, name, number: *count }
                 *count += 1
                 module_.items.push(Item { id, element: self.element(member), block: element })
+            }
+            let types = members.children().filter(member => member.kind() == Kind.MemberTypeItem).map(member => member.name()!).to_list(a)
+            let texts = types.iter().map(at => self.name_of(at)).to_list(a)
+            if let i = find_second(texts.items(), self.work.shared) {
+                if !self.is_plain { self.work.report(.Declarations, self.place(types[i]), f"there are two member types `{types[i].text()}`") }
             }
         }
     }

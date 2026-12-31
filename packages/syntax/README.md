@@ -35,6 +35,7 @@ fnadd(a:i32b:i32)->i32
 | `Node` | an element of a tree, with its `kind`, its `text`, and its `children` |
 | `Kind` | what an element is: first all tokens, then all nodes |
 | `outline_of(tree)` | gives an `Outline`, which has the declarations without what others cannot see |
+| `string_value(literal, a)` | the text that a literal such as `"\u{61}\n"` stands for |
 | `MAX_DEPTH` | how many levels can be inside each other. Its comment and that of `parse_file` tell how much stack this needs |
 
 ## The tree

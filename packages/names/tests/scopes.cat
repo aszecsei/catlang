@@ -147,3 +147,80 @@ fn names_of_the_language_cannot_be_declared() {
         "main.cat:4: `twice` is already declared"
     ])
 }
+
+@test
+fn two_parameters_cannot_have_the_same_name() {
+    check_mistakes(["fn f(a: i32, b: i32, b: i32, a: i32) {}\nfn main() {}"], ["main.cat:1: there are two parameters `a`"])
+    check_mistakes(["fn f(_: i32, _: i32) {}\nfn main() { _ = (_: i32, _: i32) => 1 }"], [])
+    check_mistakes([
+        "struct Cat {}",
+        "implement Cat {",
+        "    fn feed(self, food: i32, food: i32) {}",
+        "}",
+        "extern \"C\" fn sum(x: i32, x: i32) -> i32",
+        "fn main() {}"
+    ], ["main.cat:3: there are two parameters `food`", "main.cat:5: there are two parameters `x`"])
+    check_mistakes(["interface Pet { fn feed(self, food: i32, food: i32) }\nfn main() {}"], ["main.cat:1: there are two parameters `food`"])
+    check_mistakes([
+        "fn main() {",
+        "    fn inner(a: i32, a: i32) {}",
+        "    let one = (a: i32, a: i32) => 1",
+        "    let two = (a: i32, (b, a): (i32, i32)) => 1",
+        "    let three = ((c, c): (i32, i32)) => 1",
+        "    let four = ((_, a): (i32, i32), (_, b): (i32, i32)) => a + b",
+        "}"
+    ], [
+        "main.cat:2: there are two parameters `a`",
+        "main.cat:3: there are two parameters `a`",
+        "main.cat:4: there are two parameters `a`",
+        "main.cat:5: this pattern declares `c` more than once"
+    ])
+}
+
+@test
+fn a_pattern_declares_a_name_once() {
+    check_mistakes([
+        "struct Point { x: i32, y: (i32, i32) }",
+        "fn main() {",
+        "    let (a, a) = (1, 2)",
+        "    var (b, (c, b)) = (1, (2, 3))",
+        "    let Point { x, y: (x, _) } = Point { x: 1, y: (2, 3) }",
+        "    let (d, ...d) = (1, 2)",
+        "    for (e, e) in [(1, 2)] {}",
+        "    match (1, 2) { case (f, f) => {} }",
+        "    if let .Some((g, g)) = Option.Some((1, 2)) {}",
+        "    let (_, _) = (1, 2)",
+        "    match (1, 2) { case (1, h) | (h, 1) => { _ = h }\n default => {} }",
+        "}"
+    ], [
+        "main.cat:3: this pattern declares `a` more than once",
+        "main.cat:4: this pattern declares `b` more than once",
+        "main.cat:5: this pattern declares `x` more than once",
+        "main.cat:6: this pattern declares `d` more than once",
+        "main.cat:7: this pattern declares `e` more than once",
+        "main.cat:8: this pattern declares `f` more than once",
+        "main.cat:9: this pattern declares `g` more than once"
+    ])
+}
+
+@test
+fn the_parts_of_a_type_have_different_names() {
+    check_mistakes([
+        "struct A { x: i32, x: i32 }",
+        "enum B { One, Two, One }",
+        "enum C { One { x: i32, x: i32 } }",
+        "bits D: u8 { x: bool at 0, x: bool at 1 }",
+        "extern union E { x: i32, x: f32 }",
+        "interface F { type T\n type T }",
+        "implement F for A { type T = i32\n type T = i32 }",
+        "fn main() {}"
+    ], [
+        "main.cat:1: there are two fields `x`",
+        "main.cat:2: there are two variants `One`",
+        "main.cat:3: there are two fields `x`",
+        "main.cat:4: there are two fields `x`",
+        "main.cat:5: there are two fields `x`",
+        "main.cat:7: there are two member types `T`",
+        "main.cat:9: there are two member types `T`"
+    ])
+}

@@ -69,6 +69,9 @@ struct ModuleTable {
     /// The name as an element of the outline, or 0 for the module of the file itself.
     element: u32
     is_private: bool
+    /// Whether it or a module around it has an `@only` that has no meaning yet. Only a `PlainTable` has such modules, for the
+    /// conditions inside of them. Nothing leads to them from outside.
+    is_conditional: bool
     entries: []const Entry
     imports: []const Import
     items: []const Item

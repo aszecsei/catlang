@@ -38,23 +38,42 @@ MOST_LINES = 12
 KNOWN = re.compile(
     r"there is no (variable|local variable|function|type|interface|struct|module|enclosing loop with the label) `[^`]*`"
     r"( here\..*|\. .*)?$"
-    r"|is not in scope|the module `.*` has no `|`.*` is a module\b|there are two (modules|type parameters) `|^`\w+` is private to the module"
+    r"|is not in scope|the module `.*` has no `|`.*` is a module\b|there are two (modules|parameters|type parameters|fields|variants|member types) `|this pattern declares `|^`\w+` is private to the module"
     r"|is already declared|is part of the language|is a built-in type|so it cannot be used to compute something|`_` is not a variable"
     r"|only exported in a circle|cannot be both private and exported|`@only`|and `\w+` is not a constant"
     r"|can use `maybe_owned`|and declares nothing|which declares nothing")
 # These do not hide each other in the same way for both compilers, because the one in F# finds them while it checks the types.
-LATE = re.compile(r"there is no [a-z ]+ `[^`]*`$|there are two type parameters|is already declared|so it cannot be used to compute something"
+LATE = re.compile(r"there is no [a-z ]+ `[^`]*`$|there are two (parameters|type parameters|fields|variants|member types) `|this pattern declares `|is already declared|so it cannot be used to compute something"
                   r"|`_` is not a variable|can use `maybe_owned`|which declares nothing|and declares nothing|`@only` is for a declaration")
 # A program can have mistakes of an earlier kind that the compiler in CatLang does not find yet. This one is only shown without them.
 LAST = "the program has no function `main`"
-# Where the compiler in CatLang can find more, and why.
-REASONS = {
-    "tests/5-interfaces/error_leading_dot.cat": "only the types tell that `.Some(m)` does not continue the line before it",
-    "tests/5-interfaces/never_arms.cat": "the compiler in F# does not look at arms that can never run",
+# Exactly what is different for a program, and why. In a changed copy of it, only the pattern says what can be different.
+MEMBER = "only the type of a value tells which field or method a name means, and whether it is private"
+DIFFERENCES = {
+    "tests/5-interfaces/error_leading_dot.cat": (
+        "only the types tell that `.Some(m)` does not continue the line before it", r"only CatLang: .*: there is no variable `",
+        ["only CatLang: {path}:7:11: there is no variable `m`"]),
+    "tests/5-interfaces/never_arms.cat": (
+        "the compiler in F# does not look at arms that can never run", r"only CatLang: ",
+        [f"only CatLang: never_arms.cat:{line}" for line in [
+            "14:19: level = 13:18", "15:19: level = 13:18", "16:19: level = 13:18", "22:55: width = 22:39", "22:74: name = 22:26",
+            "30:34: count = 30:18", "45:76: level = 45:12", "46:80: a = 46:13", "46:84: b = 46:16"]]),
+    "tests/6-programs/error_private": (
+        MEMBER, r"only F#: .* is private to the module `bank`$",
+        [f"only F#: {{path}}/main.cat:{place}: `{name}` is private to the module `bank`" for place, name in [
+            ("9:7", "balance"), ("10:37", "balance"), ("12:7", "audit"), ("13:26", "balance"), ("19:17", "audit"), ("22:10", "code"),
+            ("23:16", "code"), ("24:16", "code")]]),
+    "tests/6-programs/error_private_field_method.cat": (
+        MEMBER, r"only F#: .* is private to the module `",
+        [f"only F#: {{path}}:{place}: `{name}` is private to the module `error_private_field_method.door`" for place, name in [
+            ("15:11", "is_open"), ("16:11", "on_ring"), ("17:12", "on_knock")]]),
+    "tests/7-library/error_owned_private.cat": (
+        MEMBER, r"only F#: .* is private to the module `std\.ownership`$",
+        ["only F#: {path}:4:17: `value` is private to the module `std.ownership`"]),
+    # Some copies of these have such a mistake as well.
+    "tests/5-interfaces/error_free_private": (MEMBER, r"only F#: .* is private to the module `", []),
+    "tests/6-programs/private_field_method.cat": (MEMBER, r"only F#: .* is private to the module `", []),
 }
-# Only the type of a value tells which field or method a name means, and whether it is private.
-MEMBERS = {"tests/5-interfaces/error_free_private", "tests/6-programs/error_private", "tests/6-programs/error_private_field_method.cat",
-           "tests/6-programs/private_field_method.cat", "tests/7-library/error_owned_private.cat"}
 # A comment, a text, a name, or anything else.
 TOKEN = re.compile(r"//.*|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|\w+|[^\w]")
 NAME = re.compile(r"(?!(?:%s)\b)[A-Za-z_]\w*" % "|".join(KEYWORDS))
@@ -72,7 +91,8 @@ def run(program, options):
     for m in HEADER.finditer(text):
         # For the compiler in F#, a value in parentheses starts at the first one of them.
         around = len(m[5]) - len(m[5][int(m[3]) - 1:].lstrip("( ")) if m[5] else 0
-        mistakes.add((Path(m[1]).name, int(m[2]), max(int(m[3]), around + 1), re.sub(r"[^ -~]+", "?", m[4])))
+        # The compilers write the paths of files in folders with different slashes.
+        mistakes.add((m[1].replace("\\", "/"), int(m[2]), max(int(m[3]), around + 1), re.sub(r"[^ -~]+", "?", m[4])))
     return done.returncode, set(done.stdout.decode("utf-8").splitlines()), mistakes, text
 
 
@@ -87,8 +107,8 @@ def differences(name, options, is_changed=False):
     if expected_code not in (0, 1) or expected_code == 1 and not expected_mistakes:
         return [f"the compiler in F# ended with {expected_code}: {expected_text.strip()[-600:]}"]
 
-    more = set() if name in REASONS else {m for m in mistakes - expected_mistakes if m[3] != LAST or not expected_mistakes}
-    fewer = {m for m in expected_mistakes - mistakes if KNOWN.search(m[3]) and not (name in MEMBERS and "is private to" in m[3])}
+    more = {m for m in mistakes - expected_mistakes if m[3] != LAST or not expected_mistakes}
+    fewer = {m for m in expected_mistakes - mistakes if KNOWN.search(m[3])}
     lines = lambda found: [f"{file}:{line}:{column}: {message}" for file, line, column, message in sorted(found)]
     if is_changed:
         # Of the late ones, one in a common line is enough. Another mistake can hide them only for the compiler in F#, which also
@@ -102,8 +122,53 @@ def differences(name, options, is_changed=False):
     if code == 0 and expected_code == 0:
         # The compiler in F# does not know the module at the start of `import std.text` if nothing else needs that module.
         problems += [f"only CatLang: {line}" for line in sorted(names - expected_names)
-                     if name not in REASONS and not re.search(r": (\w+) = module \1$", line)]
+                     if not re.search(r": (\w+) = module \1$", line)]
         problems += [f"only F#: {line}" for line in sorted(expected_names - names)]
+    if name not in DIFFERENCES:
+        return problems
+    _, pattern, exact = DIFFERENCES[name]
+    if is_changed:
+        return [problem for problem in problems if not re.match(pattern, problem)]
+    exact = [line.replace("{path}", (ROOT / name).as_posix()) for line in exact]
+    return [problem for problem in problems if problem not in exact] + [f"no longer different: {line}" for line in exact if line not in problems]
+
+
+def close(path, is_closed):
+    """Takes away the right to read a file or a folder, or gives it back."""
+    if os.name != "nt":
+        path.chmod(0 if is_closed else 0o755)
+        return
+    # Everyone, and only the right to read what is inside.
+    rule = ["/deny", "*S-1-1-0:(RD)"] if is_closed else ["/remove:d", "*S-1-1-0"]
+    subprocess.run(["icacls", str(path), *rule], capture_output=True, check=True)
+
+
+def check_unreadable():
+    """A file or a folder that nobody can read must be a mistake for both compilers, and not an empty one."""
+    if os.name != "nt" and os.geteuid() == 0:
+        print("skipped the unreadable files, because root can read everything")
+        return []
+    problems = []
+    with tempfile.TemporaryDirectory() as folder:
+        # The name of a folder can be a short one on Windows, but the messages have the full one.
+        program = Path(folder).resolve() / "program"
+        (program / "inner").mkdir(parents=True)
+        (program / "main.cat").write_text("fn main() {}\n", encoding="utf-8")
+        (program / "shop.cat").write_text("fn price() -> i32 { missing() }\n", encoding="utf-8")
+        (program / "inner/part.cat").write_text("fn part() { missing() }\n", encoding="utf-8")
+        for path, message in [
+            ("main.cat", "this file cannot be read: access to the file was denied"),
+            ("shop.cat", "this file cannot be read: access to the file was denied"),
+            ("inner", f"the folder `{(program / 'inner').as_posix()}` cannot be read: access to the file was denied"),
+        ]:
+            close(program / path, True)
+            try:
+                results = {"CatLang": run(PROGRAM, [str(program)]), "F#": run(compilers.FSHARP, [str(program)])}
+            finally:
+                close(program / path, False)
+            for compiler, (code, _, mistakes, text) in results.items():
+                if code != 1 or [m[3] for m in mistakes] != [message]:
+                    problems.append(f"{path} for the compiler in {compiler}: {code}: {text.strip()[-600:]}")
     return problems
 
 
@@ -166,7 +231,8 @@ def check_changed(seed, programs):
     generator = random.Random(seed)
     name, path, options = generator.choice(programs)
     with tempfile.TemporaryDirectory() as folder:
-        copy = Path(folder) / path.name
+        # The compilers do not agree on the short name that this folder can have on Windows.
+        copy = Path(folder).resolve() / path.name
         shutil.copytree(path, copy) if path.is_dir() else shutil.copy(path, copy)
         file = generator.choice(sorted(copy.rglob("*.cat"))) if path.is_dir() else copy
         file.write_text(change(generator, file.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
@@ -204,6 +270,8 @@ def main():
         programs = [("std and math", [str(everything)]), *test_programs(), *packages(folder)]
         programs = [(name, options) for name, options in programs if not parts or any(part in name for part in parts)]
         jobs = [(name, lambda program=(name, options): differences(*program)) for name, options in programs]
+        if not parts:
+            jobs.append(("unreadable files", check_unreadable))
         if args.changed:
             originals = [(name, ROOT / name, options) for name, options in programs if name.startswith("tests/")]
             jobs = [(f"seed {seed}", lambda seed=seed: check_changed(seed, originals)) for seed in range(args.seed, args.seed + args.changed)]

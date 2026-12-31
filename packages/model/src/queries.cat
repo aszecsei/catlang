@@ -1,7 +1,7 @@
 // The questions about files and names. The package `names` has the functions that find the answers.
 
 import base.{Name}
-import files.{FileSyntax, FolderEntry, ModulePlace, SourceFile}
+import files.{FileContents, FileSyntax, FolderContents, ModulePlace, SourceFile}
 import ids.{DeclarationId, ModuleId, Shared}
 import query.{Query, QueryInfo}
 import resolved.{DeclarationSource, Resolution, ResolvedTree}
@@ -12,21 +12,21 @@ import tables.{FileScope, FileTable, Meaning, Member, Program}
 
 // The numbers of the queries are a part of what is kept on disk. Each package of the compiler has its own hundred.
 
-/// The text of a file with `\n` at the end of each line, or `.None` if it cannot be read. The keys of this query and of the next
-/// one are full paths, with `/` between their parts. Both are inputs that are loaded when something asks for them.
+/// The text of a file. The keys of this query and of the next one are full paths, with `/` between their parts. Both are inputs that
+/// are loaded when something asks for them.
 struct FileText {}
 implement Query<Shared> for FileText {
     type Key = Name
-    type Value = ?string
+    type Value = FileContents
     fn info() -> QueryInfo { QueryInfo { number: 0, name: "file text" } }
     fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
 }
 
-/// What is in a folder, or nothing if there is none.
+/// What is in a folder. Only a query that reports the problem of a folder should use this directly.
 struct FolderEntries {}
 implement Query<Shared> for FolderEntries {
     type Key = Name
-    type Value = []const FolderEntry
+    type Value = FolderContents
     fn info() -> QueryInfo { QueryInfo { number: 1, name: "folder" } }
     fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
 }
@@ -67,7 +67,8 @@ implement Query<Shared> for CurrentRoots {
     fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
 }
 
-/// The declarations and imports of a file without `@only`, which are all that a condition can use. It has no mistakes.
+/// The declarations and imports of a file without `@only`, which are all that a condition can use. A module with `@only` is only there
+/// for the conditions inside of it. The table has no mistakes.
 struct PlainTable {}
 implement Query<Shared> for PlainTable {
     type Key = SourceFile

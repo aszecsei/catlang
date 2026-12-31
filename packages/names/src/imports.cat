@@ -5,7 +5,7 @@ import base.{Name}
 import files
 import model.{
     Entry, FileTable, Found, GlobalId, GlobalKind, Import, Member, ModuleId, ModuleTable, Place, PlaceOfModule, PlainTable
-    Root, Roots, CurrentRoots, SourceFile, TableOf, FolderEntries
+    Root, Roots, CurrentRoots, SourceFile, TableOf
 }
 import std.{List}
 import std.iterators
@@ -71,7 +71,7 @@ implement Work {
             }
             for (other, entry) in self.exporting {
                 if other == m.id() && entry == name {
-                    return self.fail(m.place(last.1), f"`{self.text(name)}` is only exported in a circle, and no module declares it")
+                    return self.fail_circle(m, import_, name)
                 }
             }
             self.exporting.push((m.id(), name))
@@ -90,16 +90,20 @@ implement Work {
         return .None
     }
 
+    fn fail_circle<T>(self: *Self, m: Module, import_: *const Import, name: Name) -> ?T {
+        let place = m.place(import_.path[import_.path.len() - 1].1)
+        self.fail(place, f"`{self.text(name)}` is only exported in a circle, and no module declares it")
+    }
+
     /// What a module has under a name, for the modules that import it.
     fn find_member(self: *Self, m: Module, name: Name) -> ?Member {
         if let entry = m.entry(name) {
             let found = m.found(entry, self)
             return if entry.is_private { .Some(.Hidden(found)) } else { .Some(.Is(found)) }
         }
-        let count = self.mistakes.len()
         if let found = self.exported(m, name) { return .Some(.Is(found)) }
         if self.is_stopped { return .None }
-        if self.mistakes.len() > count { return .Some(.Broken(self.mistakes[self.mistakes.len() - 1])) }
+        if self.has_failed { return .Some(.Broken(self.mistakes[self.mistakes.len() - 1])) }
         if m.table().left_out.iter().any(other => other == name) { return .Some(.LeftOut) }
         for import_ in m.table().imports {
             let is_here = match import_.names {
@@ -197,7 +201,7 @@ implement Work {
             is_folder = is_folder || self.has_folder(folder, last)?
             if !is_folder {
                 // A file or a folder that contains the module on another platform.
-                for entry in *self.ask<FolderEntries>(folder)? {
+                for entry in self.entries(folder)? {
                     let name = self.text(entry.name)
                     if starts_with(name, f"{last}.".to_string(self.a)) && name != f"{last}.cat".to_string(self.a) {
                         return f" for the platform `{self.text(self.session()?.platforms[0])}`, only `{name}`".to_string(self.a)

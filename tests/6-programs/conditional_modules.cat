@@ -1,0 +1,40 @@
+// What a condition inside of a module can use, if the module has a condition as well.
+import conditional_modules.sizes.{IS_BIG, KIND}
+import std.{print}
+import std.build.{is_platform}
+
+let LEVEL = "one"
+let NAME = "\u{63}at"
+
+@only(if: NAME == "cat") module pets {
+    let LEVEL = "two"
+    @only(if: LEVEL == "two") fn level() -> string { "inside" }
+    @only(if: LEVEL != "two") fn level() -> string { "outside" }
+
+    module small {
+        @only(if: LEVEL == "two") fn level() -> string { "around" }
+        @only(if: LEVEL != "two") fn level() -> string { "outside" }
+    }
+}
+@only(if: NAME != "\u{000063}at") module pets {
+    let LEVEL = "three"
+    @only(if: LEVEL == "three") fn level() -> string { "another module" }
+}
+
+@only(if: "\"\\" == "\u{22}\u{5C}" && !is_platform("\"")) fn compare() -> string { "equal" }
+@only(if: "\"\\" != "\u{22}\u{5C}" || is_platform("\"")) fn compare() -> string { "different" }
+
+// A module without a condition can be in the same file as the condition that uses it.
+@only(if: IS_BIG && KIND == "big") fn size() -> string { "big" }
+@only(if: !IS_BIG || KIND != "big") fn size() -> string { "small" }
+module sizes {
+    let IS_BIG = true
+    let KIND = "big"
+}
+
+fn main() {
+    print(pets.level())             //> inside
+    print(pets.small.level())       //> around
+    print(compare())                //> equal
+    print(size())                   //> big
+}

@@ -1,0 +1,7 @@
+import a.{FLAG}
+import a.{inner}
+
+@only(if: FLAG) fn one() {}
+@only(if: inner.FLAG) fn two() {}
+
+fn main() {}

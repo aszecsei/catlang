@@ -3,7 +3,9 @@
 import arguments.{Arguments}
 import base.{Name}
 import jobs.{JobSystem}
-import model.{CurrentSession, FolderEntry, Library, ParsedFile, ResolvedTreeOf, Session, Shared, SourceFile, TableOf}
+import model.{
+    CurrentSession, FileContents, FolderContents, FolderEntry, Library, ParsedFile, ResolvedTreeOf, Session, Shared, SourceFile, TableOf
+}
 import names.{Findings, PlacedMistake, PlacedUse, add_queries, find_names}
 import query.{Engine, Reading}
 import report.{report}
@@ -58,27 +60,28 @@ fn check(path: string, arguments: *const Arguments) -> i32 {
     0
 }
 
-private fn load_text(path: Name, shared: *Shared, a: dyn Allocator) -> ?string {
+private fn load_text(path: Name, shared: *Shared, a: dyn Allocator) -> FileContents {
     match read_file(shared.text(path)) {
         case .Ok(bytes) => {
             let owner: dyn Allocator = default()
             defer owner.free_slice(bytes)
-            read_source(bytes, a)
+            FileContents { text: read_source(bytes, a), problem: .None }
         }
-        case .Err(_) => .None
+        case .Err(error) => FileContents { text: "", problem: .Some(error.to_string(a)) }
     }
 }
-private fn load_folder(path: Name, shared: *Shared, a: dyn Allocator) -> []const FolderEntry {
-    match read_folder(shared.text(path)) {
+private fn load_folder(path: Name, shared: *Shared, a: dyn Allocator) -> FolderContents {
+    let folder = shared.text(path)
+    match read_folder(folder) {
         case .Ok(found) => {
             defer found.free()
             let entries = a.create_slice_uninit<FolderEntry>(found.items().len())
             for (i, entry) in found.items().iter().enumerate() {
                 entries[i] = FolderEntry { name: shared.name(entry.name), is_folder: entry.is_folder }
             }
-            entries
+            FolderContents { entries, problem: .None }
         }
-        case .Err(_) => []
+        case .Err(error) => FolderContents { entries: [], problem: if folder_exists(folder) { .Some(error.to_string(a)) } else { .None } }
     }
 }
 

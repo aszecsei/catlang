@@ -4,7 +4,7 @@ import base.{Name}
 import files
 import model.{FileSyntax, FileText, ModuleId, ParsedFile, Session, Shared, SourceFile, SyntaxMistake}
 import query.{Context}
-import std.{StringBuilder}
+import std.{List, StringBuilder}
 import std.text
 import syntax.{Element, SyntaxTree, outline_of, parse_file}
 import work.{Work}
@@ -39,10 +39,13 @@ fn find_syntax(context: *Context<Shared>, path: Name) -> ?FileSyntax {
     var work = Work.init(context)
     let session = work.session()?
     var text = StringBuilder.init(work.a)
+    var problem: ?string = .None
     if path == c_path(&work, session) {
         write_c_types(session.long_bits, &text)
     } else {
-        if let file = *work.ask<FileText>(path)? { text.write(file) }
+        let contents = work.ask<FileText>(path)?
+        text.write(contents.text)
+        problem = contents.problem
         if path == session.core {
             let name = work.text(session.platforms[0])
             let base = work.text(session.platforms[session.platforms.len() - 1])
@@ -52,13 +55,15 @@ fn find_syntax(context: *Context<Shared>, path: Name) -> ?FileSyntax {
     }
     // Everything here belongs to the result, so nothing frees it one by one.
     let file = parse_file(text.text(), work.a)
-    let mistakes = work.a.create_slice_uninit<SyntaxMistake>(file.mistakes.len())
-    for i in 0..mistakes.len() {
-        let mistake = file.mistakes[i]
-        mistakes[i] = SyntaxMistake { position: u32.wrap(mistake.position), message: mistake.message }
+    var mistakes = List<SyntaxMistake>.init(work.a)
+    if let reason = problem {
+        mistakes.push(SyntaxMistake { position: 0, message: f"this file cannot be read: {reason}".to_string(work.a) })
+    }
+    for mistake in file.mistakes {
+        mistakes.push(SyntaxMistake { position: u32.wrap(mistake.position), message: mistake.message })
     }
     let outline = outline_of(file.tree, work.a)
-    FileSyntax { tree: file.tree, mistakes, outline: outline.tree, origins: outline.origins }
+    FileSyntax { tree: file.tree, mistakes: mistakes.items(), outline: outline.tree, origins: outline.origins }
 }
 
 fn find_outline(context: *Context<Shared>, path: Name) -> ?SyntaxTree {

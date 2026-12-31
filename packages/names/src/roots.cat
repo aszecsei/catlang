@@ -1,7 +1,8 @@
 // Decides which libraries there are, and what they are called in this program.
 
 import base.{Name}
-import model.{FolderEntries, Library, Root, Roots, Shared}
+import files
+import model.{Library, Root, Roots, Shared}
 import query.{Context}
 import std.{List}
 import std.text
@@ -67,7 +68,7 @@ implement Work {
     /// `find_program` reports.
     private fn separate(self: *Self, folder: Name, given: []const Library, imports: []const (Name, Name), names: []Name) -> ?() {
         var modules = List<Name>.init(self.a)
-        for entry in *self.ask<FolderEntries>(folder)? {
+        for entry in self.entries(folder)? {
             var parts = self.text(entry.name).split('.')
             modules.push(self.name(parts.next() ?? ""))
         }

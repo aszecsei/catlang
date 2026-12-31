@@ -1,0 +1,5 @@
+interface Pet {
+    fn feed(self: *Self, food: i32, food: i32)     // error: there are two parameters `food`
+}
+
+fn main() {}

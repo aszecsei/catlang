@@ -1,0 +1,21 @@
+// A condition cannot use a module that has a condition itself.
+import error_conditional_modules.pets.{IS_LOUD}     // error: there is no module `error_conditional_modules.pets`
+
+@only(if: true) module pets {
+    let IS_LOUD = true
+}
+@only(if: IS_LOUD) fn meow() {}
+
+@only(if: true) module toys {
+    module balls { let IS_ROUND = true }
+    // Not even inside of the module itself.
+    import error_conditional_modules.toys.balls.{IS_ROUND}   // error: there is no module `error_conditional_modules.toys.balls`
+    @only(if: IS_ROUND) fn roll() {}
+}
+
+// A function and a module cannot have the same name. An import of the module is a mistake as well, and nothing more.
+fn food() {}
+module food { fn eat() {} }                         // error: `food` is already declared
+import error_conditional_modules.food               // error: `food` is already declared in this module
+
+fn main() {}

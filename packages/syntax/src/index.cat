@@ -6,4 +6,5 @@ export import mistakes.{Mistake}
 export import outline.{Outline, outline_of}
 export import parser.{MAX_DEPTH}
 export import source.{read_source}
+export import strings.{string_value}
 export import tree.{Children, Element, MeaningfulChildren, Node, SyntaxTree}

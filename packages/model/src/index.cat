@@ -1,6 +1,6 @@
 //! What the parts of the compiler tell each other: ids, the values of queries, and the queries themselves. It has only data.
 
-export import files.{FileSyntax, FolderEntry, ModulePlace, SourceFile, SyntaxMistake}
+export import files.{FileContents, FileSyntax, FolderContents, FolderEntry, ModulePlace, SourceFile, SyntaxMistake}
 export import ids.{DeclarationId, GlobalId, ModuleId, Shared}
 export import mistakes.{Mistake, Place, Step}
 export import queries.{

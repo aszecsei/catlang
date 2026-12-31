@@ -4,6 +4,12 @@ import base.{Name}
 import ids.{ModuleId}
 import syntax.{SyntaxTree}
 
+/// The text of a file with `\n` at the end of each line. If the system does not let the compiler read it, `problem` says why.
+struct FileContents { text: string, problem: ?string }
+
+/// What is in a folder. It is empty and has no problem if there is no such folder.
+struct FolderContents { entries: []const FolderEntry, problem: ?string }
+
 /// The names are exactly as the disk has them, also if it ignores upper and lower case.
 struct FolderEntry { name: Name, is_folder: bool }
 

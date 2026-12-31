@@ -1,0 +1,13 @@
+// options: --lib shapes={dir}/shapes_library
+// The modules of a library can be inside of its index.cat. This file imports one of them without the library itself.
+import shapes.round
+import shapes.round.{IS_EXACT}
+import std.{print}
+
+@only(if: IS_EXACT) fn name() -> string { "exact" }
+@only(if: !IS_EXACT) fn name() -> string { "rounded" }
+
+fn main() {
+    print(round.area(2))      //> 12
+    print(name())             //> rounded
+}

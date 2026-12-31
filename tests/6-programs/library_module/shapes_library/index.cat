@@ -1,0 +1,4 @@
+module round {
+    let IS_EXACT = false
+    fn area(radius: i32) -> i32 { radius * radius * 3 }
+}

@@ -1,17 +1,27 @@
 // Finds the files of modules. What is written for the platform of the program replaces the general files.
 
 import base.{Name}
-import model.{FolderEntries, ModuleId, Root, Roots, Session}
+import model.{FolderEntries, FolderEntry, ModuleId, Root, Roots, Session}
 import std.{List}
 import std.sorting
 import std.text
 import work.{Work, ends_with, last_dot, slice_text}
 
 implement Work {
+    /// What is in a folder, which is nothing if it does not exist. A folder that nobody can read is a mistake in the program, because
+    /// something in it could be missing.
+    fn entries(self: *Self, folder: Name) -> ?[]const FolderEntry {
+        let contents = self.ask<FolderEntries>(folder)?
+        if let problem = contents.problem {
+            let message = f"the folder `{self.text(folder)}` cannot be read: {problem}".to_string(self.a)
+            if !self.mistakes.iter().any(mistake => mistake.message == message) { self.report(.Paths, .Program, message) }
+        }
+        contents.entries
+    }
     /// Whether a folder has something with exactly this name.
     private fn has(self: *Self, folder: Name, name: string, is_folder: bool) -> ?bool {
         let wanted = self.name(name)
-        for entry in *self.ask<FolderEntries>(folder)? { if entry.name == wanted && entry.is_folder == is_folder { return true } }
+        for entry in self.entries(folder)? { if entry.name == wanted && entry.is_folder == is_folder { return true } }
         false
     }
     fn has_file(self: *Self, folder: Name, name: string) -> ?bool { self.has(folder, name, false) }
@@ -66,7 +76,7 @@ implement Work {
         self.has_folder(root.folder, name)? && self.has_modules(folder)?
     }
     private fn has_modules(self: *Self, folder: Name) -> ?bool {
-        let entries = *self.ask<FolderEntries>(folder)?
+        let entries = self.entries(folder)?
         for entry in entries { if !entry.is_folder && ends_with(self.text(entry.name), ".cat") { return true } }
         for entry in entries { if entry.is_folder && self.has_modules(self.inside(folder, self.text(entry.name)))? { return true } }
         false
@@ -76,7 +86,7 @@ implement Work {
     fn modules_in(self: *Self, folder: Name, are_folders: bool, roots: *const Roots) -> ?[]const string {
         let session = self.session()?
         var names = List<string>.init(self.a)
-        for entry in *self.ask<FolderEntries>(folder)? {
+        for entry in self.entries(folder)? {
             if entry.is_folder != are_folders { continue }
             var name = self.text(entry.name)
             if are_folders {

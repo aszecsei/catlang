@@ -1,0 +1,16 @@
+struct Point { x: i32, y: (i32, i32) }
+
+fn main() {
+    let (a, a) = (1, 2)                                      // error: this pattern declares `a` more than once
+    let Point { x, y: (x, _) } = Point { x: 1, y: (2, 3) }   // error: this pattern declares `x` more than once
+    for (b, b) in [(1, 2)] {}                                // error: this pattern declares `b` more than once
+    match (1, 2) {
+        case (c, c) => {}                                    // error: this pattern declares `c` more than once
+    }
+    let one = (d: i32, d: i32) => 1                          // error: there are two parameters `d`
+    let two = (d: i32, (e, d): (i32, i32)) => 1              // error: there are two parameters `d`
+    let three = ((e, e): (i32, i32)) => 1                    // error: this pattern declares `e` more than once
+    fn inner(f: i32, f: i32) {}                              // error: there are two parameters `f`
+    let (_, _) = (1, 2)
+    let four = (_: i32, _: i32) => 1
+}

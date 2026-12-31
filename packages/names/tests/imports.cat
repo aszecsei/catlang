@@ -3,6 +3,7 @@
 import programs.{Files, join, lines, mistakes_of, with_program}
 import std.{GrowingArena}
 import std.testing.{equal}
+import std.text
 
 /// Checks a program with some more files than main.cat.
 private fn check(main: []const string, others: []const (string, string), expected: []const string) {
@@ -92,4 +93,160 @@ fn only_leaves_declarations_out() {
         "main.cat:5: there is no `large` here. `@only` leaves it out in a debug build for the platform `game`"
     ])
     check(["let A = B\nlet B = A\n@only(if: A) fn f() {}\nfn main() {}"], [], ["main.cat:2: the value of `A` depends on itself"])
+}
+
+@test
+fn a_condition_notices_exports_in_a_circle() {
+    let circle = [("a.cat", "export import b.{x}"), ("b.cat", "export import a.{x}")]
+    let mistakes: []const string = [
+        "a.cat:1: `x` is only exported in a circle, and no module declares it",
+        "b.cat:1: `x` is only exported in a circle, and no module declares it"
+    ]
+    // A constant, a module, and a name that only leads into the circle.
+    check(["import a.{x}\n@only(if: x) fn f() {}\nfn main() {}"], circle[..], mistakes)
+    check(["import a.{x}\n@only(if: x.ON) fn f() {}\nfn main() {}"], circle[..], mistakes)
+    check(["import c.{x}\n@only(if: x) fn f() {}\nfn main() {}"], [circle[0], circle[1], ("c.cat", "export import a.{x}")], mistakes)
+    // Two ways to the same constant are no circle.
+    check(["import a.{x, y}\n@only(if: x && y && x) fn f() {}\nfn main() { f() }"],
+        [("a.cat", "export import b.{x, y}"), ("b.cat", "let x = true\nlet y = true")], [])
+}
+
+@test
+fn a_module_can_be_in_the_index_file_of_a_library() {
+    let library = [("/lib/index.cat", "module inner {\n    fn helper() {}\n    let IS_ON = false\n}")]
+    check(["import lib\nfn main() { lib.inner.helper() }"], library[..], [])
+    check(["import lib.inner\nfn main() { inner.helper() }"], library[..], [])
+    check(["import lib.inner.{helper}\nfn main() { helper() }"], library[..], [])
+    check(["import lib.inner.{IS_ON}\n@only(if: IS_ON) fn f() {}\nfn main() { f() }"], library[..], [
+        "main.cat:3: there is no `f` here. `@only` leaves it out in a debug build for the platform `game`"
+    ])
+    check(["import lib.inner.{lost}\nimport lib.other\nfn main() {}"], library[..], [
+        "main.cat:1: the module `lib.inner` has no `lost`",
+        "main.cat:2: there is no module `lib.other`"
+    ])
+    // The names inside of the module belong to it, whether the program imports it or only its library.
+    for text in ["import lib", "import lib.inner"] {
+        check([text, "fn main() {}"], [("/lib/index.cat", "module inner {\n    fn f() { g(); h() }\n    fn g() {}\n}")],
+            ["index.cat:2: there is no function `h`"])
+    }
+    check(["import lib\nimport lib.inner\nfn main() {}"], [library[0], ("/lib/inner.cat", "fn helper() {}")],
+        ["index.cat:1: there are two modules `lib.inner`: this one and a file"])
+}
+
+@test
+fn a_condition_in_a_module_uses_the_names_of_the_module() {
+    // The conditions of the module itself come first, but do not hide what is inside from the conditions there.
+    check([
+        "let IS_ON = false",
+        "@only(if: true) module m {",
+        "    let IS_ON = true",
+        "    @only(if: IS_ON) fn f() {}",
+        "    module inner {",
+        "        @only(if: IS_ON) fn g() {}",
+        "        @only(if: !IS_ON) fn h() {}",
+        "    }",
+        "}",
+        "fn main() { m.f(); m.inner.g(); m.inner.h() }"
+    ], [], ["main.cat:10: the module `main.m.inner` has no `h`. `@only` leaves it out in a debug build for the platform `game`"])
+    // Only one of these is there, and each one has its own names.
+    check([
+        "@only(if: true) module m { let N = \"1\"\n @only(if: N == \"1\") fn f() {} }",
+        "@only(if: false) module m { let N = \"2\"\n @only(if: N == \"1\") fn f() {} }",
+        "fn main() { m.f() }"
+    ], [], [])
+    check([
+        "@only(if: false) module m { let N = \"2\"\n @only(if: N == \"1\") fn f() {} }",
+        "@only(if: true) module m { let N = \"1\"\n @only(if: N == \"1\") fn f() {} }",
+        "fn main() { m.f() }"
+    ], [], [])
+    check(["@only(if: true) module m {}\n@only(if: true) module m {}\nfn main() {}"], [], ["main.cat:2: there are two modules `main.m`"])
+}
+
+@test
+fn a_condition_does_not_see_a_module_with_a_condition() {
+    let message = "there is no such constant. The condition of `@only` can use only names whose own declarations and imports have no `@only`"
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    check([
+        "@only(if: true) module m { let IS_ON = true }",
+        "import main.m.{IS_ON}",
+        "@only(if: IS_ON) fn f() {}",
+        "fn main() {}"
+    ], [], ["main.cat:2: there is no module `main.m`"])
+    check([
+        "@only(if: true) module m { let IS_ON = true }",
+        "@only(if: m.IS_ON) fn f() {}",
+        "fn main() {}"
+    ], [], [f"main.cat:2: {message}".to_string(&arena)])
+}
+
+@test
+fn a_condition_compares_what_strings_mean() {
+    check([
+        "import std.build.{is_platform}",
+        "let NAME = \"g\\u{61}me\"",
+        "@only(if: NAME == \"game\") fn a() {}",
+        "@only(if: NAME == \"\\u{67}am\\u{000065}\") fn b() {}",
+        "@only(if: is_platform(\"g\\u{61}me\")) fn c() {}",
+        "@only(if: \"\\\"\" == \"\\u{22}\") fn d() {}",
+        "@only(if: \"\\\\u{61}\" == \"a\") fn e() {}",
+        "@only(if: \"\\\\\" == \"\\u{5C}\") fn f() {}",
+        "@only(if: \"\\n\" == \"n\") fn g() {}",
+        "fn main() { a(); b(); c(); d(); e(); f(); g() }"
+    ], [], [
+        "main.cat:10: there is no `e` here. `@only` leaves it out in a debug build for the platform `game`",
+        "main.cat:10: there is no `g` here. `@only` leaves it out in a debug build for the platform `game`"
+    ])
+}
+
+/// Checks that one of the mistakes has this message.
+private fn has_line(mistakes: string, message: string) {
+    for line in mistakes.lines() { if line.bytes().len() > message.bytes().len() && ends_with(line, message) { return } }
+    panic(mistakes)
+}
+private fn ends_with(text: string, end: string) -> bool { text.bytes()[text.bytes().len() - end.bytes().len()..] == end.bytes() }
+
+@test
+fn what_nobody_can_read_is_a_mistake() {
+    let main = "import shop\nfn main() {}"
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var files = Files.init(&arena, main)
+    files.write("shop/index.cat", "fn price() -> i32 { 3 }\n")
+    equal(mistakes_of(&files), "")
+    files.closed.push("/program/shop/index.cat")
+    with_program(&files, &arena, program => {
+        equal(program.mistakes(), "index.cat:1: this file cannot be read: access to the file was denied\n")
+        program.change("shop/index.cat", "fn price() -> i32 { 3 }\n")
+        equal(program.mistakes(), "")
+    })
+    files.closed.clear()
+
+    // Something in the folder could be missing.
+    files.closed.push("/program/shop")
+    let message = "the folder `/program/shop` cannot be read: access to the file was denied"
+    let found = mistakes_of(&files)
+    has_line(found, message)
+    files.closed.clear()
+    files.write("empty/notes.txt", "")
+    equal(mistakes_of(&files), "")
+    files.closed.push("/program/empty")
+    let other = mistakes_of(&files)
+    has_line(other, "the folder `/program/empty` cannot be read: access to the file was denied")
+    files.closed.clear()
+
+    files.closed.push("/core.cat")
+    let core = mistakes_of(&files)
+    has_line(core, "core.cat: this file cannot be read: access to the file was denied")
+}
+
+@test
+fn a_condition_uses_a_module_in_its_file() {
+    check([
+        "import main.sizes.{IS_BIG}",
+        "@only(if: IS_BIG) fn big() {}",
+        "@only(if: !IS_BIG) fn small() {}",
+        "module sizes { let IS_BIG = true }",
+        "fn main() { big(); small() }"
+    ], [], ["main.cat:5: there is no `small` here. `@only` leaves it out in a debug build for the platform `game`"])
 }

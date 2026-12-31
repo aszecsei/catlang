@@ -31,11 +31,15 @@ DOCUMENT_SUITES = {"grammar", "documents"}
 
 # The test programs whose mistakes are only about names.
 NAME_PROGRAMS = """
-    1-basics/error_import.cat 1-basics/error_names.cat 2-data/error_constant_broken.cat 2-data/error_constant_range_names.cat
+    1-basics/error_duplicate_names.cat 1-basics/error_duplicate_parameters.cat 1-basics/error_import.cat 1-basics/error_names.cat
+    2-data/error_constant_broken.cat 2-data/error_constant_range_names.cat 2-data/error_duplicate_parts.cat
     2-data/error_duplicates.cat 2-data/error_name_clash.cat 2-data/error_reserved_names.cat 4-generics/error_type_parameters.cat
-    5-interfaces/error_formatted_braces.cat 5-interfaces/error_member_type_parameters_modules.cat 6-programs/error_alias_interface.cat
-    6-programs/error_alias_parameters.cat 6-programs/error_constant_patterns_only 6-programs/error_exports
-    6-programs/error_global_pattern_names.cat 6-programs/error_global_pattern_types.cat 6-programs/error_link_condition.cat
+    5-interfaces/error_duplicate_parameters.cat 5-interfaces/error_formatted_braces.cat
+    5-interfaces/error_member_type_parameters_modules.cat 6-programs/error_alias_interface.cat
+    6-programs/error_alias_parameters.cat 6-programs/error_condition_circle 6-programs/error_constant_patterns_only
+    6-programs/error_conditional_modules.cat 6-programs/error_exports 6-programs/error_global_pattern_names.cat
+    6-programs/error_global_pattern_types.cat
+    6-programs/error_library_module 6-programs/error_library_module_names 6-programs/error_link_condition.cat
     6-programs/error_modules 6-programs/error_only_places.cat 6-programs/error_platform_code
     6-programs/error_thread_variable_condition.cat 6-programs/error_unlisted_library 9-owned/error_maybe_owned.cat
     9-owned/error_reserved.cat

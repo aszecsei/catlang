@@ -85,6 +85,16 @@ implement Work {
     }
 }
 
+/// Where something has the same name as something before it. If there are several, the one that comes back first counts, by the place
+/// where it is for the first time. `_` is no name.
+fn find_second(names: []const Name, shared: *const Shared) -> ?usize {
+    for i in 0..names.len() {
+        if shared.text(names[i]) == "_" { continue }
+        for j in i + 1..names.len() { if names[j] == names[i] { return j } }
+    }
+    return .None
+}
+
 /// Whether code in the first module can use what is private in the second one.
 fn can_use_private(shared: *const Shared, user: ModuleId, owner: ModuleId) -> bool {
     if user == owner { return true }
