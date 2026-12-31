@@ -80,7 +80,7 @@ def scopes_of(texts):
 
 
 def main():
-    files = sorted(p for p in ROOT.rglob("*.cat") if not {"bin", "obj"} & set(p.relative_to(ROOT).parts))
+    files = sorted(p for p in ROOT.rglob("*.cat") if not {"bin", "obj", "build"} & set(p.relative_to(ROOT).parts))
     sources, tokens, skipped = [], [], 0
     for path in files:
         text = path.read_text(encoding="utf-8")

@@ -15,8 +15,8 @@ import tree.{Element, SyntaxTree}
 /// - The body of a function is an empty `Block`, which only says that there is one.
 /// - A default value, the value of a variant, and the place of a `bits` field are an empty `LeftOut`. So is the value of a global
 ///   variable, unless the condition of an `@only` could need it.
-/// - There are no comments, blank space, commas, and semicolons, no `Mistake`, and no tokens outside of the declarations. The
-///   text has only the tokens that are left, so its places say nothing about the file.
+/// - There are no comments, blank space, commas, and semicolons, and no `Mistake`. The text has only the tokens that are left, so
+///   its places say nothing about the file.
 struct Outline {
     tree: SyntaxTree
     private memory: GrowingArena
@@ -76,8 +76,7 @@ fn outline_of(tree: SyntaxTree, a: dyn Allocator = default()) -> Outline {
 
         let Element { kind, size, length } = all[i]
         let parent = if open.len() > 0 { open[open.len() - 1] } else { OpenNode { kind: .File, at: 0, end: 0, is_fixed: false } }
-        // After a mistake, a file can also have a `}` or another token outside of the declarations.
-        if DROPPED.contains(kind) || parent.kind == Kind.File && kind.is_token() {
+        if DROPPED.contains(kind) {
             i += size
             position += length
         } else if let short = shortened(all[i..i + size], &parent) {

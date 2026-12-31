@@ -28,6 +28,7 @@ enum Kind: u8 {
     /// `:.2`
     HoleFormat
     HoleEnd
+    /// The `"` at the end, or an empty token if it is missing.
     FormatEnd
 
     // Only the parser sees these two, which have no text

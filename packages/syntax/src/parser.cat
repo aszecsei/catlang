@@ -79,13 +79,16 @@ implement Parser {
 
     private fn read_all<F: fn(*Parser) -> bool>(self: *Self, item: F) {
         self.items(item)
-        if self.kind() == Kind.End { return }
-        self.miss("end of file")
-        self.furthest.word = self.at
-        self.report_furthest()
-        let first = self.builder.len()
-        self.add_words(self.words.len())
-        self.builder.add_node(.Mistake, first)
+        while self.kind() != Kind.End {
+            // This is a `}` without a `{`. What follows it can still be read.
+            self.miss("end of file")
+            self.furthest.word = self.at
+            self.report_furthest()
+            let first = self.mark()
+            self.advance()
+            _ = self.finish(.Mistake, first)
+            self.items(item)
+        }
     }
 
     // --- Words ---

@@ -474,14 +474,13 @@ implement Lexer {
             if self.is_at_end() || b == 10 {
                 self.mistake(self.words[literal].start, "this string does not end")
                 self.end_text(start)
-                self.end_formatted(literal, NO_TOKEN)
+                self.end_formatted(literal, self.at)
                 return false
             }
             if b == 34 {
                 self.end_text(start)
                 self.at += 1
-                self.end_formatted(literal, u32.wrap(self.tokens.len()))
-                self.add_token(.FormatEnd, self.at - 1)
+                self.end_formatted(literal, self.at - 1)
                 return false
             }
             if b == 123 && next != 123 {
@@ -506,8 +505,11 @@ implement Lexer {
         false
     }
     fn end_text(self: *Self, start: usize) { if self.at > start { self.add_token(.FormatText, start) } }
-    fn end_formatted(self: *Self, literal: usize, token: u32) {
-        self.push_word(.FormatEnd, if token == NO_TOKEN { self.at } else { self.at - 1 }, token)
+    /// Adds the end of a literal, which is empty if there is no `"`. Without a token, the text before it would not belong to the
+    /// literal.
+    fn end_formatted(self: *Self, literal: usize, start: usize) {
+        self.push_word(.FormatEnd, start, u32.wrap(self.tokens.len()))
+        self.add_token(.FormatEnd, start)
         self.words[literal].next = u32.wrap(self.words.len())
     }
 }

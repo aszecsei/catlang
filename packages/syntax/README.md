@@ -47,7 +47,7 @@ fnadd(a:i32b:i32)->i32
 
 ## Mistakes
 
-There is always a tree. Something that cannot be read becomes a `Mistake`, and the parser continues after the next line end or `;`, so the other declarations and statements are complete.
+There is always a tree. Something that cannot be read becomes a `Mistake`, and the parser continues after the next line end or `;`, so the other declarations and statements are complete. A `}` too many is a `Mistake` of its own, and the file goes on after it.
 
 The messages are exactly those of the compiler in F#. The furthest word that any rule has reached is the place of the mistake. A rule in `parser.cat` therefore also has to mention what it did not find, even if that can be left out: `take` does this, and `skip` does not.
 

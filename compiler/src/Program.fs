@@ -77,9 +77,10 @@ let private reportAs (kind: string) (files: Modules.SourceFile list) (diagnostic
 
 let private report = reportAs "error"
 
+/// The code blocks that do not name a language. The name of another one can be any text, such as `c++`.
 let private codeBlocks (markdown: string) =
-    Regex.Matches(markdown, @"(?ms)^```(\w*)\n(.*?)^```")
-    |> Seq.filter (fun m -> m.Groups[1].Value = "")
+    Regex.Matches(markdown, @"(?ms)^```([^`\n]*)\n(.*?)^```")
+    |> Seq.filter (fun m -> m.Groups[1].Value.Trim(' ', '\t') = "")
     |> Seq.map (fun m -> m.Groups[2].Index, m.Groups[2].Value)
 
 let private parseOnly (paths: string list) =

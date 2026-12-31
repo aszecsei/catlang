@@ -39,7 +39,7 @@ implement Equal for SyntaxTree {
 implement SyntaxTree {
     fn root(self: *const Self) -> Node { Node { elements: self.elements, text: self.text.bytes(), start: 0 } }
 
-    /// Whether the lengths and sizes fit together. The parser only makes such trees.
+    /// Whether the lengths and sizes fit together, and no element ends inside of a character. The parser only makes such trees.
     fn is_sound(self: *const Self) -> bool {
         let elements = self.elements
         if elements.len() == 0 || usize(elements[0].size) != elements.len() { return false }
@@ -61,6 +61,14 @@ implement SyntaxTree {
                 inner += elements[inner].size
             }
             if inner != end || length != element.length { return false }
+        }
+        // The lengths of the tokens together are the one of the text now, so no place is outside of it.
+        let bytes = self.text.bytes()
+        var place: usize = 0
+        for element in elements {
+            if !element.kind.is_token() { continue }
+            if place < bytes.len() && bytes[place] & 0xC0 == 0x80 { return false }
+            place += element.length
         }
         true
     }
@@ -146,8 +154,23 @@ implement Node {
     fn child(self, kind: Kind) -> ?Node { self.children().find(node => node.kind() == kind) }
     fn has(self, kind: Kind) -> bool { self.child(kind) != .None }
 
-    /// The name of a declaration, or of another node that contains only one.
-    fn name(self) -> ?Node { self.child(.Name) }
+    /// The name that a declaration gives to something, or the one of another node that contains only one.
+    ///
+    /// A variable has one only if its declaration does not take a value apart: `let (a, b) = pair` has two names, and the nodes
+    /// inside of its binding lead to them. An `import`, an `implement` block, an `extern` block, and a `Mistake` have none.
+    fn name(self) -> ?Node {
+        match self.kind() {
+            // `thread` is a name, too.
+            case .GlobalItem | .LocalStatement => self.child(.NameBinding)?.child(.Name)
+            // The first name is the word `bits`.
+            case .BitsItem => {
+                var names = self.children().filter(node => node.kind() == Kind.Name).skip(1)
+                names.next()
+            }
+            case .Mistake => .None
+            default => self.child(.Name)
+        }
+    }
     fn is_private(self) -> bool { self.has(.Private) }
 
     /// The same part as a tree of its own.

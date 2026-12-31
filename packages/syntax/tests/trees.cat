@@ -7,7 +7,7 @@ import std.{GrowingArena, List, Random, StringBuilder}
 import std.iterators
 import std.testing.{equal}
 import std.text
-import syntax.{Kind, Node, SyntaxTree, parse_file, parse_snippet, read_source}
+import syntax.{Element, Kind, Node, SyntaxTree, outline_of, parse_file, parse_snippet, read_source}
 
 /// The names of the nodes with parentheses around their contents, and the text of the tokens that have one of their own.
 private fn write_short(node: Node, out: dyn Writer) -> () {
@@ -102,6 +102,76 @@ fn a_mistake_leaves_the_others_complete() {
     equal(body.children().filter(node => node.kind() == Kind.LocalStatement).count(), 2)
 }
 
+/// A `}` too many ends nothing, so the file goes on after it.
+@test
+fn a_closing_brace_too_many_hides_nothing() {
+    let file = parse_file("fn a() {}\n}\nfn b() {}\n} } fn c() {}")
+    defer file.free()
+    equal(file.mistakes.len(), 3)
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    equal(names_of(file.tree.root(), &arena), "FunctionItem a, Mistake -, FunctionItem b, Mistake -, Mistake -, FunctionItem c")
+    equal(names_of(outline_of(file.tree, &arena).tree.root(), &arena), "FunctionItem a, FunctionItem b, FunctionItem c")
+}
+
+/// The kinds of the nodes in a node, with their names.
+private fn names_of(node: Node, a: dyn Allocator) -> string {
+    var out = StringBuilder.init(a)
+    for (i, child) in node.children().enumerate() {
+        if i > 0 { out.write(", ") }
+        child.kind().display(&out)
+        out.write(" ")
+        if let name = child.name() { out.write(name.text()) } else { out.write("-") }
+    }
+    out.text()
+}
+
+@test
+fn declarations_have_their_own_names() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    for (text, expected) in [
+        ("fn f(a: i32) {}", "FunctionItem f"), ("@align(8) private struct S {}", "StructItem S"), ("enum E { A }", "EnumItem E"),
+        ("bits B: u8 { a: bool at 0 }", "BitsItem B"), ("private bits bits: u8 { at: bool at 0 }", "BitsItem bits"),
+        ("let y = 2", "GlobalItem y"), ("global var x: i32 = z", "GlobalItem x"), ("global thread var x = 1", "GlobalItem x"),
+        ("global var thread = 1", "GlobalItem thread"), ("let (a, b) = pair", "GlobalItem -"), ("let P { a } = p", "GlobalItem -"),
+        ("type T = U", "TypeItem T"), ("interface I {}", "InterfaceItem I"), ("module m {}", "ModuleItem m"),
+        ("extern union U { a: i32 }", "ExternUnionItem U"), ("extern \"C\" fn f()", "ExternItem -"), ("import a.b", "ImportItem -"),
+        ("implement I for T {}", "ImplementItem -"), ("fn 3() {}", "Mistake -"), ("fn f(", "Mistake -")
+    ] {
+        let file = parse_file(text, &arena)
+        equal(names_of(file.tree.root(), &arena), expected)
+        if file.mistakes.len() == 0 { equal(names_of(outline_of(file.tree, &arena).tree.root(), &arena), expected) }
+    }
+    let file = parse_file("fn f() {\n let a = 1\n var (b, c) = d\n var e: i32 = 1\n}", &arena)
+    let block = file.tree.root().child(.FunctionItem)!.child(.Block)!
+    equal(names_of(block, &arena), "OpenBrace -, LocalStatement a, LocalStatement -, LocalStatement e, CloseBrace -")
+}
+
+/// A literal without an end still has everything up to the end of its line, and the declaration after it has nothing of it.
+@test
+fn a_formatted_literal_without_an_end_keeps_its_text() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    // A hole can have several lines, so without a `}` it goes on after its line.
+    for (literal, is_in_hole) in [
+        ("f\"", false), ("f\"abc", false), ("f\"{a}", false), ("f\"{a} b", false), ("f\"{f\"a\"} b", false),
+        ("f\"a {b", true), ("f\"a {b:.2", true), ("f\"{f\"a", true)
+    ] {
+        let start = "let x = ".bytes().len()
+        for rest in ["", "\nfn ok() {}"] {
+            if is_in_hole && rest != "" { continue }
+            let file = parse_file(f"let x = {literal}{rest}".to_string(&arena), &arena)
+            let root = file.tree.root()
+            let value = root.child(.GlobalItem)!.child(.FormattedLiteral)!
+            equal(value.start, start)
+            equal(value.text(), literal)
+            equal(root.child(.GlobalItem)!.end(), start + literal.bytes().len())
+            equal(root.has(.FunctionItem), rest != "")
+        }
+    }
+}
+
 @test
 fn samples_can_leave_out_code() {
     for text in ["let a = ...\n...", "case .A => 1\ndefault => 2", "fn f() { ... }\nlet x = 1"] {
@@ -127,6 +197,8 @@ fn every_text_has_a_sound_tree() {
         assert(file.tree.is_sound(), f"the tree has wrong lengths for\n{text}")
         equal(file.tree.root().text(), text)
         assert(file.mistakes.len() > 0 || !file.tree.root().has(.Mistake), "a mistake needs a message")
+        let is_loose = file.tree.root().children().any(node => node.kind().is_token() && node.kind() != Kind.Semicolon)
+        assert(!is_loose, f"a token is outside of the declarations in\n{text}")
         // The leaves have the whole text in its order.
         var length: usize = 0
         for element in file.tree.elements { if element.kind.is_token() { length += element.length } }
@@ -145,6 +217,28 @@ fn a_tree_survives_the_disk() {
     var from = Decoder.init(out.bytes())
     let copy = SyntaxTree.decode(&from, &arena)!
     assert(from.is_complete() && copy == file.tree, "the copy is different")
+}
+
+/// A text is always UTF-8, so no token can have only a part of a character.
+@test
+fn a_token_with_half_a_character_is_refused() {
+    fn tree_of(first: u32, second: u32) -> ?SyntaxTree {
+        var out = Encoder.init()
+        defer out.free()
+        let elements = [
+            Element { kind: .File, size: 3, length: first + second },
+            Element { kind: .Name, size: 1, length: first }, Element { kind: .Name, size: 1, length: second }
+        ]
+        SyntaxTree { text: "\u{E9}\u{20AC}", elements: elements[..] }.encode(&out)
+        var from = Decoder.init(out.bytes())
+        let tree = SyntaxTree.decode(&from, default())?
+        let a: dyn Allocator = default()
+        a.free_slice(tree.elements)
+        tree
+    }
+    for first in u32(0)..=5 {
+        assert((tree_of(first, 5 - first) != .None) == (first == 0 || first == 2 || first == 5), f"{first} bytes in the first token")
+    }
 }
 
 /// Whoever reads the disk can meet any bytes. They have to give a sound tree, or none.
