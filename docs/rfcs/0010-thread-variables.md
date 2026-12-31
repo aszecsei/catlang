@@ -1,6 +1,6 @@
 # RFC 0010: Thread Variables
 
-**Status:** Accepted
+**Status:** Implemented
 
 `global thread var` declares a global variable of which every thread has its own copy:
 

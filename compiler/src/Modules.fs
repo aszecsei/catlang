@@ -182,7 +182,7 @@ let private declaredSymbol (item: Item) (name: Name) : Symbol option =
     | Enum _ -> make EnumSymbol
     | TypeAlias _ -> make AliasSymbol
     | Interface _ -> make InterfaceSymbol
-    | Global(isVar, _, _, _) -> make VariableSymbol |> Option.map (fun s -> { s with CanChange = isVar })
+    | Global(kind, _, _, _) -> make VariableSymbol |> Option.map (fun s -> { s with CanChange = (kind <> Fixed); IsThread = (kind = EachThread) })
     | _ -> None
 
 let rec private namesOf binding =
@@ -428,7 +428,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         | Name name when m.Root.Library = Some "std" && coreConstants.ContainsKey name -> coreConstants[name]
         | Name _ | Access _ ->
             match this.Constant m e with
-            | owner, { Declaration = Global(false, NameBinding name, _, start) } ->
+            | owner, { Declaration = Global(Fixed, NameBinding name, _, start) } ->
                 if not (computing.Add((owner.Path, name.Text))) then fail e.Pos $"the value of `{name.Text}` depends on itself"
 
                 try
@@ -1117,9 +1117,19 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
             | Closure(captures, parameters, body) ->
                 let names = parameters |> List.collect (fst >> namesOf)
                 let parameters = parameters |> List.map (fun (b, t) -> this.Binding env b, Option.map (this.Type env) t)
-                Closure(captures, parameters, this.Expr (bind names) body)
+                Closure(List.map (this.Capture env) captures, parameters, this.Expr (bind names) body)
 
         { e with Kind = kind }
+
+    /// A closure can only list local variables, but the checker has more to say about a `global thread var`.
+    member private this.Capture (env: Env) (name: Name) : Name =
+        if env.Locals.Contains name.Text then name
+        else
+            match this.Lookup env.Module name.Text with
+            | Some(Declared unique as found) when (match symbols.Global unique with Some s -> s.IsThread | None -> false) ->
+                this.Record name.Pos found
+                { name with Text = unique }
+            | _ -> name
 
     member private this.Condition env condition =
         match condition with
@@ -1328,7 +1338,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                         | other -> other)
 
                 Extern(abi, members)
-            | Global(isVar, binding, t, e) ->
+            | Global(kind, binding, t, e) ->
                 let rec rename binding =
                     match binding with
                     | NameBinding { Text = "_" } -> binding
@@ -1340,7 +1350,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                         StructBinding(path, List.map field fields)
 
                 let binding = match binding with NameBinding name -> NameBinding(unique name) | _ -> rename (this.Binding env binding)
-                Global(isVar, binding, Option.map (this.Type env) t, this.Expr env e)
+                Global(kind, binding, Option.map (this.Type env) t, this.Expr env e)
             | Import _ | Module _ | ElidedItem -> item.Declaration
 
         let annotations =
@@ -1511,8 +1521,8 @@ let loadAll (symbols: Recorder) (coreItems: Item list) (platform: Platform) (tar
         coreItems
         |> List.choose (fun item ->
             match item.Declaration with
-            | Global(false, NameBinding name, _, { Kind = Bool b }) -> Some(name.Text, Truth b)
-            | Global(false, NameBinding name, _, { Kind = String s }) -> Some(name.Text, Text s)
+            | Global(Fixed, NameBinding name, _, { Kind = Bool b }) -> Some(name.Text, Truth b)
+            | Global(Fixed, NameBinding name, _, { Kind = String s }) -> Some(name.Text, Text s)
             | _ -> None)
         |> Map.ofList
 

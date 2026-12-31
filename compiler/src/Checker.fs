@@ -416,7 +416,7 @@ type private GlobalInfo =
       Binding: Binding option
       /// The starting values of the variables that the pattern declares, once its type is known.
       mutable Parts: Map<string, TypedExpr>
-      IsVar: bool
+      Kind: GlobalKind
       Annotation: TypeExpr option
       Start: Expr
       /// Present once the starting value has been checked.
@@ -5034,7 +5034,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             match constant.Kind with
             | Access({ Kind = Name owner }, name) -> $"{owner}.{name.Text}"
             | Name name ->
-                if globals[name].IsVar then
+                if globals[name].Kind <> Fixed then
                     fail constant.Pos $"`{name}` is a global variable that can change, so it cannot be a pattern{hint}"
 
                 name
@@ -5978,7 +5978,13 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
         for name in byReference do
             findLocal scope name.Text |> Option.iter (fun v -> useLocal name.Pos v.Id)
-            if not (hasVariable scope name.Text) then fail name.Pos $"there is no local variable `{name.Text}`"
+
+            if not (hasVariable scope name.Text) then
+                // `Modules` gives only the name of a `global thread var`, and leaves the others as they are.
+                if globals.ContainsKey name.Text then
+                    fail name.Pos $"a closure does not capture `{name.Text}`, but uses the copy of the thread that runs it. To pass on this copy, store it in a local variable first"
+
+                fail name.Pos $"there is no local variable `{name.Text}`"
 
         /// Checks the body, which happens twice if the type of the result is not known.
         let check (result: Type option) =
@@ -6030,7 +6036,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let captured = List.ofSeq closure.Captured
         let fields = captured |> List.map (fun (name, v, _) -> name, v.Type)
         let names = List.map fst fields @ closure.ByReference
-        let id, _ = this.MadeType e (types @ [ result ] @ List.map snd fields) names "a closure" fields
+        let id, _ = this.MadeType e (types @ [ result ] @ List.map snd fields) names closureName fields
         let self = newVariable { Text = "self"; Pos = e.Pos } (NamedStruct id) false
 
         let copies =
@@ -7615,10 +7621,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                     { Id = newId ()
                       Name = g.Name.Text
                       Type = t
-                      CanChange = g.IsVar
+                      CanChange = (g.Kind <> Fixed)
                       IsGlobal = true }
                   Start = start
                   IsUnfinished = false
+                  IsThread = (g.Kind = EachThread)
                   Section = annotatedSections.TryFind g.Name }
 
             let divide (whole: TypedGlobal) =
@@ -7712,7 +7719,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
                     let v = { Id = newId (); Name = constExpression; Type = start.Type; CanChange = false; IsGlobal = true }
                     // A mistake in the value is reported at the `const`.
-                    let g = { Variable = v; Start = { start with Pos = pos }; IsUnfinished = false; Section = None }
+                    let g = { Variable = v; Start = { start with Pos = pos }; IsUnfinished = false; IsThread = false; Section = None }
                     constants[operand].Add((key, g))
                     constantsById.Add(v.Id, (operand, g))
                     g
@@ -8439,10 +8446,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         // `extern "C" fn f() { ... }`
         | Extern(_, [ FunctionMember([], false, ({ Body = Some _ } as f)) ]) -> this.FunctionAnnotations f item.Annotations
         | Extern _ -> this.Annotations "this declaration" [ "link" ] item.Annotations
-        | Global(_, binding, _, _) ->
+        | Global(kind, binding, _, _) ->
             this.Annotations "this declaration" [ "section" ] item.Annotations
 
             match item.Annotations, binding with
+            | [ a ], _ when kind = EachThread ->
+                fail a.Name.Pos "a `global thread var` cannot have `@section`, because each thread has its own copy, and the system decides where it is"
             | [ a ], NameBinding name -> annotatedSections <- annotatedSections.Add(name, a.Args.Head)
             | [ a ], _ -> fail a.Name.Pos "`@section` needs a single variable, not a pattern"
             | _ -> ()
@@ -8494,8 +8503,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             bitsDeclarations[id] <- (integer, positions)
             // C sees the integer.
             cStructs.Add id |> ignore
-        | Global(isVar, binding, t, start) ->
-            let declare (name: Name) isVar whole binding =
+        | Global(kind, binding, t, start) ->
+            let declare (name: Name) kind whole binding =
                 if globals.ContainsKey name.Text then fail name.Pos $"`{name.Text}` is already declared"
 
                 let info =
@@ -8503,7 +8512,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                       Whole = whole
                       Binding = binding
                       Parts = Map.empty
-                      IsVar = isVar
+                      Kind = kind
                       Annotation = t
                       Start = start
                       Result = None
@@ -8513,15 +8522,15 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 info
 
             match binding with
-            | NameBinding name -> declare name isVar None None |> ignore
+            | NameBinding name -> declare name kind None None |> ignore
             | _ ->
                 let names = boundNames binding
                 // A program cannot use this name. The spaces make it different from the names of similar patterns.
                 let shown = names |> List.map (fun n -> Modules.shortName n.Text) |> String.concat ", "
                 let mutable text = $"({shown})"
                 while globals.ContainsKey text do text <- text + " "
-                let whole = declare { Text = text; Pos = start.Pos } false None (Some binding)
-                for name in names do declare name isVar (Some whole) None |> ignore
+                let whole = declare { Text = text; Pos = start.Pos } Fixed None (Some binding)
+                for name in names do declare name kind (Some whole) None |> ignore
         | FunctionItem f ->
             if not (functions.ContainsKey f.Name.Text) then functions[f.Name.Text] <- ResizeArray()
             functions[f.Name.Text].Add f

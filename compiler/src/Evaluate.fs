@@ -196,6 +196,8 @@ type Source =
 type Evaluator(source: Source, maxSteps: int64) =
     let results = Dictionary<int, Cell>()
     let inProgress = HashSet<int>()
+    /// Whether a changing global variable is a `global thread var`, as far as somebody asked.
+    let threadVariables = Dictionary<int, bool>()
     /// The global variables whose mistakes are reported already.
     let failed = HashSet<int>()
     let mutable variables = Dictionary<int, Cell>()
@@ -355,14 +357,52 @@ type Evaluator(source: Source, maxSteps: int64) =
                 variables <- outer
                 inProgress.Remove g.Variable.Id |> ignore
 
+    /// The `global thread var` that a place is in, if any. What a pointer leads to is not a part of the variable that contains
+    /// the pointer.
+    member private this.ThreadVariable(place: TypedExpr) : Variable option =
+        match place.Kind with
+        | Read v when v.IsGlobal && v.CanChange ->
+            // A loop can need the same address many times.
+            if not (threadVariables.ContainsKey v.Id) then
+                source.Global v |> Option.iter (fun g -> threadVariables[v.Id] <- g.IsThread)
+
+            match threadVariables.TryGetValue v.Id with
+            | true, true -> Some v
+            | _ -> None
+        | Part(inner, _) | Contents(inner, _, _) | Constant inner | FromJoin inner -> this.ThreadVariable inner
+        | Element({ Type = SliceOf _ }, _, _) -> None
+        | Element(whole, _, _) -> this.ThreadVariable whole
+        | _ -> None
+
+    /// Runs the indexes in a place that is in a `global thread var`, because control can leave there. The variable itself is
+    /// not computed: its own starting value can contain the place.
+    member private this.IndexesIn(place: TypedExpr) =
+        match place.Kind with
+        | Part(inner, _) | Contents(inner, _, _) | Constant inner | FromJoin inner -> this.IndexesIn inner
+        | Element(whole, index, _) ->
+            this.IndexesIn whole
+
+            if leaving.IsStaying then
+                match this.Eval index, withoutConst whole.Type with
+                | IntegerResult index, ArrayOf(_, length) when leaving.IsStaying && index >= bigint length ->
+                    impossible place.Pos $"index {index} is out of bounds for the length {length}"
+                | _ -> ()
+        | _ -> ()
+
+    member private _.RefuseThreadAddress pos (v: Variable) : Value =
+        if leaving.IsStaying then impossible pos $"each thread has its own `{v.Name}`, so its address is not known"
+        UnitResult
+
     /// Finds the memory that a place names, to read or change it.
     member private this.Contents(e: TypedExpr) : Cell =
         let cell = this.Place e
-
-        if leaving.IsStaying && not (isNull cell.Owner) then
-            impossible e.Pos $"it uses `{cell.Owner}`, which can change while the program runs"
-
+        this.RequireKnown e.Pos cell
         cell
+
+    /// Stops if the contents of memory can change while the program runs.
+    member private _.RequireKnown pos (cell: Cell) =
+        if leaving.IsStaying && not (isNull cell.Owner) then
+            impossible pos $"it uses `{cell.Owner}`, which can change while the program runs"
 
     /// Finds the memory that a place names. The result means nothing if control left the expression.
     member private this.Place(e: TypedExpr) : Cell =
@@ -442,10 +482,12 @@ type Evaluator(source: Source, maxSteps: int64) =
             |> ignore
         | Store(target, value) when (bitsOf source.Layouts target).IsSome ->
             let whole, _, first, count = (bitsOf source.Layouts target).Value
-            let cell = this.Contents whole
+            let cell = this.Place whole
 
             if leaving.IsStaying then
                 this.Then value (fun value ->
+                    this.RequireKnown whole.Pos cell
+
                     match cell.Value with
                     | IntegerResult n -> cell.Value <- IntegerResult(intoBits target.Type first count value n)
                     | _ -> impossible target.Pos "it changes a part of memory that has no defined value"
@@ -453,10 +495,11 @@ type Evaluator(source: Source, maxSteps: int64) =
                     UnitResult)
                 |> ignore
         | Store(target, value) ->
-            let cell = this.Contents target
+            let cell = this.Place target
 
             if leaving.IsStaying then
                 this.Then value (fun value ->
+                    this.RequireKnown target.Pos cell
                     assign cell value
                     UnitResult)
                 |> ignore
@@ -496,8 +539,13 @@ type Evaluator(source: Source, maxSteps: int64) =
         | Read _ | Constant _ | Follow _ | Element _ | Temporary _ | Part _ | Contents _ ->
             this.ReadPlace e
         | AddressOf place ->
-            let cell = this.Place place
-            if leaving.IsStaying then PointerResult cell else UnitResult
+            match this.ThreadVariable place with
+            | Some v ->
+                this.IndexesIn place
+                this.RefuseThreadAddress e.Pos v
+            | None ->
+                let cell = this.Place place
+                if leaving.IsStaying then PointerResult cell else UnitResult
         | Uninitialized -> uninitialized e.Type
         | BuildArray values -> this.All values (fun values -> values |> List.map Cell |> List.toArray |> Parts)
         | TakeSlice(whole, start, stop, inclusive, _) ->
@@ -522,12 +570,18 @@ type Evaluator(source: Source, maxSteps: int64) =
                 this.Then whole (function
                     | SliceResult(cells, start, length) -> take (cells, start, length)
                     | _ -> failwith "this is not a slice")
-            | _ ->
-                let cell = this.Place whole
-                if not leaving.IsStaying then UnitResult
-                else
-                    let cells = cellsOf cell.Value
-                    take (cells, 0, cells.Length)
+            | t ->
+                match this.ThreadVariable whole, withoutConst t with
+                | Some v, ArrayOf(_, length) ->
+                    this.IndexesIn whole
+                    if leaving.IsStaying then take ([||], 0, length) |> ignore
+                    this.RefuseThreadAddress e.Pos v
+                | _ ->
+                    let cell = this.Place whole
+                    if not leaving.IsStaying then UnitResult
+                    else
+                        let cells = cellsOf cell.Value
+                        take (cells, 0, cells.Length)
         | Length slice ->
             this.Then slice (function
                 | SliceResult(_, _, length) -> IntegerResult(bigint length)
@@ -937,8 +991,9 @@ type Evaluator(source: Source, maxSteps: int64) =
             leaving <- Staying
             isTrue (this.Eval e))
 
-    /// Computes the starting value of every global variable.
-    member this.Globals (globals: TypedGlobal list) (lineOf: Pos -> Pos -> string) : Result<(Variable * Cell) list, Diagnostic list> =
+    /// Computes the starting value of every global variable. `mistakeIn` gives the reason why the threads cannot start with
+    /// copies of a value, if there is one.
+    member this.Globals (globals: TypedGlobal list) (mistakeIn: TypedGlobal -> Cell -> string option) (lineOf: Pos -> Pos -> string) : Result<(Variable * Cell) list, Diagnostic list> =
         let errors = ResizeArray<Diagnostic>()
 
         let values =
@@ -946,7 +1001,7 @@ type Evaluator(source: Source, maxSteps: int64) =
                   this.Reset()
 
                   match this.Try(fun () -> this.Start g) with
-                  | Ok value -> g.Variable, value
+                  | Ok value -> g, value
                   | Error(_, "") -> failed.Add g.Variable.Id |> ignore
                   | Error(pos, reason) ->
                       failed.Add g.Variable.Id |> ignore
@@ -955,4 +1010,8 @@ type Evaluator(source: Source, maxSteps: int64) =
                           { Pos = g.Start.Pos
                             Message = $"this value cannot be computed during compilation: {reason} ({lineOf g.Start.Pos pos})" } ]
 
-        if errors.Count = 0 then Ok values else Error(errors |> Seq.sortBy _.Pos |> List.ofSeq)
+        // The computation of a variable can still change memory that an earlier value refers to.
+        for g, value in values |> List.filter (fun (g, _) -> g.IsThread) do
+            mistakeIn g value |> Option.iter (fun message -> errors.Add { Pos = g.Start.Pos; Message = message })
+
+        if errors.Count = 0 then Ok(values |> List.map (fun (g, value) -> g.Variable, value)) else Error(errors |> Seq.sortBy _.Pos |> List.ofSeq)

@@ -496,6 +496,37 @@ let rec sizeAndAlignment (layouts: Layouts) t : int64 * int64 =
         | size, alignment -> size * int64 (max length 1), alignment
     | Parameter _ | MemberOf _ | PackOf _ | ExpansionOf _ -> failwith "the size of a type parameter is not known"
 
+/// The variants of an enum, or the types of a join, with the fields of each one.
+let variantsOf (layouts: Layouts) t =
+    match withoutConst t with
+    | NamedEnum id -> layouts.Enum id |> List.map (fun v -> v.Name, v.Fields)
+    | JoinOf types -> types |> List.map (fun t -> typeName t, [ ({ Name = "0"; Type = t }: FieldLayout) ])
+    | _ -> []
+
+/// Makes a function that finds out whether a type passes a test, or one of the types that its values contain. The test gives
+/// `None` if the parts of the type decide. This does not look behind pointers.
+let valuesContain (layouts: Layouts) (test: Type -> bool option) : Type -> bool =
+    let known = Dictionary<Type, bool>()
+
+    let rec search t =
+        let t = withoutConst t
+
+        match known.TryGetValue t with
+        | true, result -> result
+        | _ ->
+            let result =
+                match test t, t with
+                | Some result, _ -> result
+                | None, ArrayOf(t, length) -> length > 0 && search t
+                | None, TupleOf types -> List.exists search types
+                | None, NamedStruct id -> layouts.Struct id |> List.exists (fun f -> search f.Type)
+                | None, _ -> variantsOf layouts t |> List.exists (snd >> List.exists (fun f -> search f.Type))
+
+            known[t] <- result
+            result
+
+    search
+
 /// Whether a type contains a type parameter.
 let dependsOnParameter t = t |> containsType (function Parameter _ | MemberOf _ | ExpansionOf _ -> true | _ -> false)
 
@@ -653,6 +684,9 @@ type Variable =
       Type: Type
       CanChange: bool
       IsGlobal: bool }
+
+/// The name of the type of every closure, for messages.
+let closureName = "a closure"
 
 /// The name of the hidden global variable for a `const` expression. No variable of a program can have it.
 let constExpression = "const"
@@ -847,6 +881,8 @@ type TypedGlobal =
       Start: TypedExpr
       /// Whether the checker is still looking at the starting value. `Start` is then not the real one.
       IsUnfinished: bool
+      /// `global thread var`: every thread has its own copy.
+      IsThread: bool
       /// The part of the program's file that `@section` puts it in.
       Section: string option }
 

@@ -1,0 +1,31 @@
+global var score = 0
+global thread var current = 1
+global thread var small: u8 = 300                       // error: 300 does not fit in u8
+global thread var (a, b) = (1, 2, 3)                    // error: 3
+
+module inner {
+    private global thread var hidden = 1
+    fn closures() {
+        let f = [&current] () => current                // error: a closure does not capture `current`, but uses the copy of the thread that runs it. To pass on this copy, store it in a local variable first
+        let g = [&hidden] () => hidden                  // error: a closure does not capture `hidden`
+    }
+}
+
+fn main() {
+    let f = [&current] () => current                    // error: a closure does not capture `current`
+    let g = [&score] () => score                        // error: there is no local variable `score`
+    match 1 {
+        case current => {}                              // error: `current` is a global variable that can change, so it cannot be a pattern
+        default => {}
+    }
+    let current = 2
+    let h = [&current] () => current
+    match 1 {
+        case current => {}                              // a new variable, because `current` is a local one here
+    }
+}
+
+fn outer() {
+    let current = 1
+    fn inside() { let f = [&current] () => 1 }          // error: there is no local variable `current`
+}

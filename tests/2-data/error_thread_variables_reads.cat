@@ -1,0 +1,14 @@
+struct Link { next: ?*const Link }
+
+global thread var draw_calls = 1
+global thread var cat = (1, 2)
+
+let a = draw_calls + 1                                       // error: it uses `draw_calls`, which can change while the program runs
+global thread var b = cat.1                                  // error: it uses `cat`, which can change while the program runs
+let c = { draw_calls = 1; 1 }                                // error: it uses `draw_calls`, which can change while the program runs
+global thread var d: i32 = d                                 // error: the starting value of `d` depends on itself
+global thread var itself: Link = Link { next: .Some(&itself) }  // error: each thread has its own `itself`, so its address is not known
+global thread var first: ?*const i32 = .Some(&second)        // error: each thread has its own `second`
+global thread var second = { let p = first; 1 }              // `first` has a mistake, which is reported there
+
+fn main() {}

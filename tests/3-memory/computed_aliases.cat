@@ -1,0 +1,102 @@
+import std.{Thread, print}
+
+// Several pointers in a computed value can lead to the same memory, or to parts of it. While the program runs, they still do.
+
+struct Node { child: Child, part: ?*Child }
+struct Child { parent: ?*Node, n: i32 }
+
+fn node() -> *Node {
+    var a = Node { child: Child { parent: .None, n: 1 }, part: .None }
+    a.child.parent = .Some(&a)
+    a.part = .Some(&a.child)
+    &a
+}
+let NODE = node()
+
+// Which pointer comes first makes no difference.
+struct Both { part: *i32, whole: *[3]i32, all: []i32, rest: []i32 }
+struct Reversed { rest: []i32, all: []i32, whole: *[3]i32, part: *i32 }
+fn both() -> Both { var a = [1, 2, 3]; Both { part: &a[1], whole: &a, all: a[..], rest: a[1..] } }
+fn reversed() -> Reversed { var a = [1, 2, 3]; Reversed { rest: a[1..], all: a[..], whole: &a, part: &a[1] } }
+let BOTH = both()
+let REVERSED = reversed()
+
+// The memory can also be in a variant, an optional value, a tuple, or an array in an array.
+enum Shape { Empty, Box { sides: (i32, [2]i32) } }
+struct Deep { side: ?*i32, sides: ?*(i32, [2]i32), shape: *Shape, last: *i32, row: []i32, rows: [][2]i32, maybe: *?i32, some: ?*i32 }
+fn deep() -> Deep {
+    var shape = Shape.Box { sides: (1, [2, 3]) }
+    var rows = [[1, 2], [3, 4]]
+    var maybe: ?i32 = .Some(5)
+    var side: ?*i32 = .None
+    var sides: ?*(i32, [2]i32) = .None
+    var some: ?*i32 = .None
+    if let .Box { sides: &s } = shape { side = .Some(&s.1[1]); sides = .Some(s) }
+    if let .Some(&m) = maybe { some = .Some(m) }
+    Deep { side, sides, shape: &shape, last: &rows[1][1], row: rows[1][..], rows: rows[..], maybe: &maybe, some }
+}
+let DEEP = deep()
+
+// The elements of a slice, and what an interface value contains.
+interface Counter { fn count(self: *Self) -> i32 }
+implement Counter for Child { fn count(self: *Self) -> i32 { self.n += 1; self.n } }
+struct Shared { counter: dyn Counter, children: []Child, third: *i32 }
+fn shared() -> Shared {
+    var children = [Child { parent: .None, n: 1 }, Child { parent: .None, n: 2 }, Child { parent: .None, n: 3 }]
+    Shared { counter: &children[2], children: children[..], third: &children[2].n }
+}
+let SHARED = shared()
+
+// Two variables with the same memory, and with a part of a `global var`.
+let FIRST = BOTH.whole
+global var pair = (1, [2, 3])
+let PAIR = (&pair.1[1], &pair, pair.1[..])
+
+// Nothing can change this one, so each thread can have pointers to it.
+struct Ring { inner: Inner, part: ?*const Inner }
+struct Inner { outer: ?*const Ring, n: i32 }
+fn ring() -> *const Ring {
+    var a = Ring { inner: Inner { outer: .None, n: 1 }, part: .None }
+    a.inner.outer = .Some(&a)
+    a.part = .Some(&a.inner)
+    &a
+}
+fn is_same(r: *const Ring) -> bool { r.part! == &r.inner && r.part!.outer! == r }
+global thread var RING = ring()
+let IS_SAME = is_same(ring())
+
+// Memory without contents.
+global var unit = ()
+global thread var each = &unit
+let UNIT = &unit
+
+fn main() {
+    NODE.part!.n = 9
+    print(f"{NODE.child.n} {NODE.part!.parent!.child.n} {NODE.child.parent! == NODE}")  //> 9 9 true
+
+    *BOTH.part = 9
+    print(f"{(*BOTH.whole)[1]} {BOTH.all[1]} {BOTH.rest[0]} {(*FIRST)[1]}")  //> 9 9 9 9
+    REVERSED.rest[1] = 8
+    *REVERSED.part = 7
+    print(f"{(*REVERSED.whole)[1]} {REVERSED.all[1]} {REVERSED.all[2]}")  //> 7 7 8
+
+    *DEEP.side! = 30
+    print(match *DEEP.shape { case .Box { sides } => sides.1[1]; case .Empty => 0 })  //> 30
+    print(DEEP.sides!.1[1])                            //> 30
+    *DEEP.last = 40
+    print(f"{DEEP.row[1]} {DEEP.rows[1][1]}")          //> 40 40
+    *DEEP.some! = 50
+    print((*DEEP.maybe)!)                              //> 50
+
+    print(SHARED.counter.count())                      //> 4
+    *SHARED.third += 1
+    print(f"{SHARED.children[2].n} {SHARED.counter.count()}")  //> 5 6
+
+    *PAIR.0 = 6
+    print(f"{pair.1[1]} {PAIR.1.1[1]} {PAIR.2[1]}")    //> 6 6 6
+
+    print(f"{IS_SAME} {is_same(RING)} {Thread.start(() => is_same(RING)).join()}")  //> true true true
+
+    *each = ()
+    print(f"{each == UNIT} {each == &unit}")           //> true true
+}

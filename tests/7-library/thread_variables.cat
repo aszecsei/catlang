@@ -1,0 +1,135 @@
+import std.{List, Random, Thread, print}
+
+owned struct Sound { id: i32 }
+implement Sound { fn free(self) { let Sound { id } = self; print(f"free {id}") } }
+
+struct Worker { jobs: i32 }
+implement Worker {
+    fn count(self: *Self) -> i32 { self.jobs += 1; self.jobs }
+    fn seen(self: *const Self) -> i32 { self.jobs }
+}
+struct Settings { level: i32, names: [2]string }
+@align(64)
+struct Wide { value: i32 }
+enum Mode { Quiet, Loud { by: i32 } }
+extern union Raw { i: i32, f: f32 }
+bits Flags: u8 { a: bool at 0, count: i32 at 1..=4 }
+
+global var score = 0
+
+// `thread` is an ordinary name everywhere else.
+private global thread var current: ?*Worker = .None
+global thread var draw_calls = 0
+global thread var buffer: [4]u8 = uninit
+global thread var counts: [3]i32 = [1, 2, 3]
+global thread var (left, (name, _)): (i32, (string, bool)) = (1, ("start", true))
+global thread var settings = Settings { level: 3, names: ["a", "b"] }
+global thread var wide = Wide { value: 1 }
+global thread var mode: Mode = .Loud { by: 5 }
+global thread var raw = Raw { i: 7 }
+global thread var flags = Flags { a: true, count: 3 }
+global thread var nothing = ()
+global thread var music: ?Sound = .None
+global thread var random = Random.from_seed(1)
+global thread var made: List<i32> = uninit
+global thread var large: [1000]i32 = uninit
+
+module numbers {
+    private global var last = Atomic<u64>.init(0)
+    private global thread var id: u64 = 0
+
+    fn current_id() -> u64 {
+        if id == 0 { id = last.add(1, .Relaxed) + 1 }
+        id
+    }
+}
+
+fn run_worker(worker: *Worker) {
+    current = .Some(worker)
+    defer current = .None
+    for _ in 0..3 { work() }
+}
+fn work() { if let worker = current { _ = worker.count() } }
+
+// The parameter is a copy, so the change of the variable does not affect it.
+fn change(old: Settings) -> i32 {
+    settings.level = 100
+    old.level
+}
+fn next() -> i32 { draw_calls += 1; draw_calls }
+fn increase<T>(value: T, place: *i32) -> T { *place += 1; draw_calls += 1; value }
+fn with_default(n: i32 = draw_calls) -> i32 { n }
+
+fn main() {
+    // Every copy starts with the same value, and not with the one of the thread that starts the other one.
+    draw_calls = 5
+    let thread = Thread.start(() => { draw_calls += 1; draw_calls })
+    print(f"{thread.join()} {draw_calls}")             //> 1 5
+
+    // A closure uses the copy of the thread that runs it.
+    let read = () => draw_calls
+    print(Thread.start(read).join())                   //> 0
+    print(read())                                      //> 5
+    let passed = draw_calls
+    print(Thread.start(() => passed).join())           //> 5
+
+    // Another thread can use an address.
+    let place = &draw_calls
+    Thread.start(() => { *place += 10 }).join()
+    print(draw_calls)                                  //> 15
+    print(Thread.start(() => { let other = &draw_calls; other != place }).join())  //> true
+    print(increase("same", &draw_calls))               //> same
+    print(draw_calls)                                  //> 17
+    print(next() + draw_calls)                         //> 36
+    print(with_default())                              //> 18
+
+    var first = Worker { jobs: 0 }
+    var second = Worker { jobs: 10 }
+    let a = Thread.start([&first] () => run_worker(&first))
+    let b = Thread.start([&second] () => run_worker(&second))
+    a.join()
+    b.join()
+    print(f"{first.seen()} {second.seen()} {current == .None}")  //> 3 13 true
+
+    for i in 0..buffer.len() { buffer[i] = 1 }
+    for &c in counts { *c *= 2 }
+    print(f"{counts[0]} {counts[1]} {counts[..].len()}")  //> 2 4 3
+    print(Thread.start(() => counts[0] + counts[1]).join())  //> 3
+    name = "changed"
+    left += 1
+    print(f"{left} {name}")                            //> 2 changed
+    print(Thread.start(() => name).join())             //> start
+
+    print(change(settings))                            //> 3
+    print(f"{settings.level} {settings.names[1]}")     //> 100 b
+    print(Thread.start(() => (&wide as! *u8).address() % 64).join())  //> 0
+    print((&wide as! *u8).address() % 64)              //> 0
+
+    if let .Loud { by: &by } = mode { *by += 1 }
+    print(match mode { case .Loud { by } => by; case .Quiet => 0 })  //> 6
+    print(raw.i)                                       //> 7
+    flags.count = 7
+    print(Thread.start(() => flags.count).join())      //> 3
+    nothing = ()
+
+    forget(replace(&music, .Some(Sound { id: 1 })))
+    print(Thread.start(() => match music { case .Some(_) => 1; case .None => 0 }).join())  //> 0
+    if let old = replace(&music, .None) { old.free() }  //> free 1
+
+    // Equal starting values give equal numbers.
+    let number = random.range(0..1000)
+    print(Thread.start(() => random.range(0..1000)).join() == number)  //> true
+
+    made = List.init()
+    made.push(4)
+    print(made.len())                                  //> 1
+    made.free()
+    large[999] = 1
+    print(large[999])                                  //> 1
+
+    print(numbers.current_id())                        //> 1
+    print(Thread.start(numbers.current_id).join())     //> 2
+    print(Thread.start(() => numbers.current_id()).join())  //> 3
+    print(numbers.current_id())                        //> 1
+    score += 1
+}

@@ -1,0 +1,74 @@
+import std.{Thread, print}
+
+// Starting values that refer to memory: nothing can change it, it belongs to a `global var`, or there is none.
+
+struct Ring { next: ?*const Ring, n: i32 }
+struct Tree { children: []const Tree, parent: ?*const Tree, n: i32 }
+struct Empty {}
+interface Noisy { fn noise(self: *Self) -> i32 }
+implement Noisy for Empty { fn noise(self: *Self) -> i32 { 5 } }
+enum Weapon { Bow([]i32), None }
+
+global var score = 0
+global var numbers = [1, 2, 3]
+global var scores: (i32, [2]i32) = (1, [2, 3])
+let SCORE: *i32 = &score
+
+fn ring() -> *const Ring {
+    var a = Ring { next: .None, n: 1 }
+    var b = Ring { next: .Some(&a), n: 2 }
+    a.next = .Some(&b)
+    &a
+}
+fn tree() -> []const Tree {
+    var children = [Tree { children: [], parent: .None, n: 7 }]
+    var parent = Tree { children: children[..], parent: .None, n: 8 }
+    children[0].parent = .Some(&parent)
+    children[..]
+}
+fn quiet() -> dyn Noisy { var e = Empty {}; &e }
+fn units() -> []() { var u = [(), ()]; u[..] }
+
+global thread var primes: []const i32 = [2, 3, 5]
+global thread var rows: []const []const i32 = [[1], [2, 3]]
+global thread var bytes: []u8 = []
+global thread var none: []i32 = numbers[1..1]
+global thread var nothing = units()
+global thread var place = &score
+global thread var ours: []i32 = numbers[..]
+global thread var inside = &scores.1[1]
+global thread var shared: []const *i32 = [&score, SCORE]
+global thread var both = &SCORE
+global thread var silent = quiet()
+global thread var maybe: ?[]i32 = .None
+global thread var weapon: Weapon = .None
+global thread var text = "text"
+global thread var c_text: *const u8 = c"text"
+global thread var add: dyn fn(i32) -> i32 = { let p = &score; let n = 2; v => v + n + *p }
+global thread var heap: dyn Allocator = default()
+global thread var circle = ring()
+global thread var family = tree()
+let same_circle = ring()
+
+fn main() {
+    print(primes[2] + rows[1][1])                     //> 8
+    print(bytes.len() + none.len() + nothing.len())   //> 2
+    *place += 1
+    Thread.start(() => { *place += 1; ours[0] = 9; *inside = 4; **both += 1 }).join()
+    print(f"{score} {numbers[0]} {scores.1[1]}")      //> 3 9 4
+    *shared[0] += 1
+    *shared[1] += 1
+    print(score)                                      //> 5
+    print(silent.noise())                             //> 5
+    print(maybe == .None)                             //> true
+    print(match weapon { case .Bow(_) => 1; case .None => 0 })  //> 0
+    print(text)                                       //> text
+    print(*c_text)                                    //> 116
+    print(add(1))                                     //> 8
+    let slot = heap.create(3)
+    print(*slot)                                      //> 3
+    heap.free(slot)
+    print(circle.next!.next!.next!.n)                 //> 2
+    print(family[0].parent!.children[0].parent!.n)    //> 8
+    print(same_circle.next!.n)                        //> 2
+}

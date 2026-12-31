@@ -96,6 +96,8 @@ let level = loader.join()?
 
 If the system cannot start a thread, `start` stops the program, and `try_start` returns the failure.
 
+A closure can use a [`global thread var`](../spec.md#thread-variables), of which every thread has its own copy. When the thread ends, nothing frees what is in it.
+
 When `main` ends, the program ends, even if other threads are still running. A thread that must finish its work, such as writing a file, has to be joined. A failed runtime check on any thread stops the whole program.
 
 `cpu_count` gives the number of threads that the computer can run at the same time.

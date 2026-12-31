@@ -132,7 +132,7 @@ let check (options: Checker.Options) platform warnings coreItems (loaded: Module
               Global = global'
               Table = fun number -> snd tables[number] }
 
-        Evaluate.Evaluator(source, options.EvaluationSteps).Globals program.Globals describe
+        Evaluate.Evaluator(source, options.EvaluationSteps).Globals program.Globals (ThreadCopies.mistakeIn program) describe
         |> Result.bind (fun globals ->
             match systemMistakes platform loaded.Files program with
             | [] -> Ok(program, globals)

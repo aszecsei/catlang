@@ -212,6 +212,15 @@ type Item =
       Declaration: Declaration
       Pos: Pos }
 
+/// How a global variable is declared.
+and GlobalKind =
+    /// `let`
+    | Fixed
+    /// `global var`
+    | Changing
+    /// `global thread var`
+    | EachThread
+
 and Declaration =
     | Import of path: Name list * names: Name list option * isExported: bool
     | Module of Name * Item list
@@ -226,7 +235,7 @@ and Declaration =
     | Implement of TypeParam list * interfaceName: TypeExpr option * target: TypeExpr * ImplementBody
     | ExternUnion of Name * Field list
     | Extern of abi: string * Member list
-    | Global of isVar: bool * Binding * TypeExpr option * Expr
+    | Global of GlobalKind * Binding * TypeExpr option * Expr
     | ElidedItem
 
 and ImplementBody =

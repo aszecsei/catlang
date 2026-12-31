@@ -106,7 +106,7 @@ implement = 'implement' type-params? type-unary 'for' type-unary (functions / 'v
 extern = 'extern' 'union' NAME fields
        / 'extern' STRING (functions / function)
 
-global = 'global' 'var' binding (':' type)? '=' expr
+global = 'global' 'thread'? 'var' binding (':' type)? '=' expr
        / 'let' binding (':' type)? '=' expr
 ```
 

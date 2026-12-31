@@ -114,6 +114,14 @@
           }
         },
         {
+          "comment": "`thread` is a name everywhere else.",
+          "match": "\\b(global)\\s+(thread)(?=\\s+var\\b)",
+          "captures": {
+            "1": { "name": "storage.modifier.catlang" },
+            "2": { "name": "storage.modifier.catlang" }
+          }
+        },
+        {
           "name": "keyword.other.position.catlang",
           "match": "(?<=[\\w>)\\]] )at(?=\\s+(?!(?:as|if|else|in|via)\\b)\\w)"
         },

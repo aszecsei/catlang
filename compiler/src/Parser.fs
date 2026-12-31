@@ -45,6 +45,18 @@ let private elided: Parser<unit> = fun c p -> if c.Elide then symbol "..." c p e
 let private onlyIf (condition: Context -> int -> bool) (p: Parser<'a>) : Parser<'a> =
     fun c i -> if condition c i then p c i else Failure
 
+/// Accepts what a parser reads, but reports it. Another attempt to read the same tokens reports nothing.
+let private refused message (p: Parser<'a>) : Parser<'a> =
+    fun c i ->
+        let pos = c.Tokens[i].Pos
+        let reply = p c i
+
+        match reply with
+        | Success _ when c.Errors.TrueForAll(fun e -> e.Pos <> pos) -> c.Errors.Add { Pos = pos; Message = message }
+        | _ -> ()
+
+        reply
+
 let private path: Parser<Name list> =
     fun c p ->
         match name c p with
@@ -986,10 +998,32 @@ and private assignmentOrExpr c p : Reply<StatementKind> =
         c
         p
 
+/// `global thread let`, which does not exist.
+and private fixedThreadVariable c p : Reply<unit> =
+    parser {
+        do! keyword "global"
+        do! word "thread"
+        do! keyword "let"
+    }
+    |> onlyIf (fun c p -> isAt c p "global" && isAt c (p + 1) "thread" && isAt c (p + 2) "let")
+    |> refused "`global thread let` is not possible. A fixed variable never changes, so all threads can share it. Write `let`"
+    |> fun parser -> parser c p
+
+/// A `global thread var` in a function, where a program could expect that it is possible, as `static` is in C.
+and private localThreadVariable c p : Reply<unit> =
+    parser {
+        do! keyword "global"
+        do! word "thread"
+        do! keyword "var"
+    }
+    |> refused "a `global thread var` must be outside of functions. Move it to the module, with `private` if only this file needs it"
+    |> fun parser -> parser c p
+
 and private statement c p : Reply<Statement> =
     let kind =
         match c.Tokens[p].Kind, c.Tokens[p].Text with
         | Keyword, ("let" | "var") -> local
+        | Keyword, "global" when isAt c (p + 1) "thread" -> local
         | Keyword, ("defer" | "errdefer") ->
             parser {
                 let! onlyOnError =
@@ -1020,7 +1054,13 @@ and private statement c p : Reply<Statement> =
 
 and private local c p : Reply<StatementKind> =
     (parser {
-        let! isVar = choice [ keyword "let" |> map (fun () -> false); keyword "var" |> map (fun () -> true) ]
+        let! isVar =
+            choice
+                [ keyword "let" |> map (fun () -> false)
+                  keyword "var" |> map (fun () -> true)
+                  fixedThreadVariable |> map (fun () -> false)
+                  localThreadVariable |> map (fun () -> true) ]
+
         let! binding = binding
         let! t = typeAnnotation
         do! symbol "="
@@ -1289,21 +1329,21 @@ let private externDeclaration: Parser<Declaration> =
     }
 
 let private globalDeclaration: Parser<Declaration> =
-    parser {
-        let! isVar =
-            choice
-                [ parser {
-                      do! keyword "global"
-                      do! keyword "var"
-                      return true
-                  }
-                  keyword "let" |> map (fun () -> false) ]
+    let changing =
+        parser {
+            do! keyword "global"
+            let! isThread = isPresent (word "thread")
+            do! keyword "var"
+            return if isThread then EachThread else Changing
+        }
 
+    parser {
+        let! kind = choice [ fixedThreadVariable |> map (fun () -> Fixed); changing; keyword "let" |> map (fun () -> Fixed) ]
         let! binding = binding
         let! t = typeAnnotation
         do! symbol "="
         let! value = expr
-        return Global(isVar, binding, t, value)
+        return Global(kind, binding, t, value)
     }
 
 let private importDeclaration: Parser<Declaration> =

@@ -1,0 +1,37 @@
+import std.{Thread, print}
+import state
+import state.{reveal, where}
+import again
+
+global var shared = 2
+let TABLE = [&shared, &shared]
+
+// The default values are used where the struct is made and where the function is called.
+struct Def { p: ?*i32 = .Some(&again.level), n: i32 = state.level }
+fn generic<T: Display>(value: T, n: i32 = state.level) -> i32 { print(value); state.level += 1; n }
+
+global thread var table = TABLE
+global thread var add: extern "C" fn(i32) -> i32 = n => n + state.level
+fn deep() -> dyn fn() -> i32 { const (() => state.level) }
+
+fn main() {
+    state.level = 10
+    print(again.level)                          //> 10
+    print(reveal() + reveal())                  //> 13
+    print(Thread.start(reveal).join())          //> 6
+    print(where.bytes().len() > 0)              //> true
+    let d = Def {}
+    *d.p! += 1
+    print(d.n + state.level)                    //> 21
+    print(add(1))                               //> 12
+    *table[1] += 1
+    print(shared)                               //> 3
+    print(generic("x") + generic(2))
+    //> x
+    //> 2
+    //> 23
+    print(deep()())                             //> 13
+    print(Thread.start(deep()).join())          //> 1
+    let outer = () => { let inner = () => state.level; Thread.start(inner).join() + inner() }
+    print(outer())                              //> 14
+}

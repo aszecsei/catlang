@@ -151,6 +151,7 @@ They are listed in the order in which they are compiled, so each one uses only t
 | `Derive.fs` | writes the automatic implementations, and those of the built-in types |
 | `Coverage.fs` | whether the arms of a `match` cover every value, which the checker uses |
 | `Evaluate.fs` | runs parts of the checked program to compute global variables, and the lengths of arrays for the checker |
+| `ThreadCopies.fs` | whether every thread can start with a copy of the value that was computed for a `global thread var` |
 | `Solver.fs` | finds the types that type parameters stand for |
 | `Checker.fs` | the syntax tree to the checked program |
 | `EmitC.fs` | the checked program to C. A `@shared` function becomes one C function, which finds sizes, offsets, and functions in a table for each combination of type arguments |

@@ -37,6 +37,8 @@ export default function addCatLang(Prism) {
     annotation: {pattern: /@\s*[a-z_]\w*/, alias: 'attr-name'},
     'function-definition': {pattern: /(\bfn\s+)[\p{L}_]\w*/u, lookbehind: true, alias: 'function'},
     keyword: [
+      // `thread` is a name everywhere else. This comes first, because it needs the words around it.
+      {pattern: /(\bglobal\s+)thread(?=\s+var\b)/, lookbehind: true},
       /\b(?:as|break|case|const|continue|defer|dyn|else|embed|enum|errdefer|export|extern|fn|for|global|if|implement|import|in|interface|let|match|module|owned|params|private|return|self|struct|type|unchecked|uninit|union|var|via|while)\b/,
       /\bdefault(?=\s*=>)/,
       // `bits` and `at` are names everywhere else.
