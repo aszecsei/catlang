@@ -1,0 +1,55 @@
+import parse.{Representation, parse_files}
+import std.{List, Thread, args, exit, file_exists, print, print_error}
+
+private let USAGE = "usage: catc parse <file> ... [--dump <what>]\n       catc --help | --version\n\ncommands:\n  parse    check only the syntax of .cat files, and of the code blocks in .md files\n\noptions:\n  --dump <what>      also print what the compiler has read: `syntax` is the tree, `outline` the part of it that\n                     other declarations see, and `text` the text of the tree\n\nThis is the new compiler, which is not finished. compiler/README.md describes the one that is."
+
+/// `parse_file` needs up to 12 MB.
+private let STACK_SIZE: usize = 64 * 1024 * 1024
+
+fn main() {
+    let code = Thread.start(run, default(), STACK_SIZE).join()
+    if code != 0 { exit(code) }
+}
+
+private fn fail(message: dyn const Display) -> i32 {
+    print_error(message)
+    1
+}
+
+/// Runs the command, and gives the exit code.
+private fn run() -> i32 {
+    var words = args()
+    let command = words.next() ?? return fail(USAGE)
+    var files = List<string>.init()
+    defer files.free()
+    var dump: ?Representation = .None
+    while let word = words.next() {
+        if word == "--dump" {
+            let name = words.next() ?? ""
+            dump = Representation.named(name) ?? return fail("--dump needs `syntax`, `outline`, or `text`")
+        } else if word.bytes().len() > 0 && word.bytes()[0] == 45 {
+            return fail(f"unknown option {word}")
+        } else {
+            files.push(word)
+        }
+    }
+
+    if files.len() == 0 {
+        match command {
+            case "--help" | "-h" => {
+                print(USAGE)
+                return 0
+            }
+            case "--version" => {
+                print("catc in CatLang, which has no release yet")
+                return 0
+            }
+            default => return fail(USAGE)
+        }
+    }
+    if let missing = files.iter().find(file => !file_exists(file)) { return fail(f"there is no file {missing}") }
+    match command {
+        case "parse" => parse_files(files.items(), dump)
+        default => fail(USAGE)
+    }
+}

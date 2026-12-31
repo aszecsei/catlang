@@ -1470,18 +1470,20 @@ let private runFrom (first: Pos) (elide: bool) (p: Parser<'a list>) (src: string
           Furthest = Furthest()
           Errors = errors }
 
-    let values =
-        match p context 0 with
+    let rec read earlier start =
+        match p context start with
+        | Success(values, next) when context.Tokens[next].Kind = End -> List.concat (List.rev (values :: earlier))
         | Success(values, next) ->
-            if context.Tokens[next].Kind <> End then
-                expected "end of file" context next |> ignore<Reply<unit>>
-                context.Furthest.Index <- next
-                reportFurthest context
-
-            values
+            // This is a `}` without a `{`. What follows it can still be read.
+            expected "end of file" context next |> ignore<Reply<unit>>
+            context.Furthest.Index <- next
+            reportFurthest context
+            read (values :: earlier) (next + 1)
         | Failure ->
             reportFurthest context
-            []
+            List.concat (List.rev earlier)
+
+    let values = read [] 0
 
     values, errors |> Seq.sortBy _.Pos |> Seq.toList
 
@@ -1498,7 +1500,8 @@ let parseFile (first: Pos) (src: string) : Item list * Diagnostic list = runFrom
 
 /// Checks a code block of the documentation: a mix of declarations and statements, or the arms of a `match`.
 let checkSnippet (src: string) : Diagnostic list =
-    let src = src.Replace("<unnamed>", "Unnamed")
+    // Both have the same length, so that positions stay correct.
+    let src = src.Replace("<unnamed>", "Unnamed  ")
     let part: Parser<unit> = choice [ item |> map ignore; statement |> map ignore ]
     let errors = run true (items part) src |> snd
     if errors.IsEmpty || (run true (items arm) src |> snd).IsEmpty then [] else errors

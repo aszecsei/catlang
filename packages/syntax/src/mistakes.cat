@@ -1,0 +1,41 @@
+// The mistakes that the lexer and the parser find.
+
+import std.{HashSet, List}
+
+/// The position counts bytes from the start of the text.
+struct Mistake { position: usize, message: string }
+
+struct Mistakes { private items: List<Mistake>, private places: HashSet<usize> }
+
+implement Mistakes {
+    fn init(a: dyn Allocator) -> Mistakes { Mistakes { items: List.init(a), places: HashSet.init(a) } }
+
+    fn len(self: *const Self) -> usize { self.items.len() }
+
+    /// The message is not copied.
+    fn add(self: *Self, position: usize, message: string) {
+        self.items.push(Mistake { position, message })
+        _ = self.places.add(position)
+    }
+    /// The same, unless there is a mistake at this place already. The first one usually causes the others.
+    fn add_first(self: *Self, position: usize, message: string) {
+        if !self.places.contains(position) { self.add(position, message) }
+    }
+
+    /// `add_first` reports nothing at this place from now on.
+    fn ignore(self: *Self, position: usize) { _ = self.places.add(position) }
+
+    /// Copies the mistakes and their messages. They have the order of the text, and those at the same place the order in which
+    /// they were found.
+    fn sorted(self: *const Self, a: dyn Allocator) -> []const Mistake {
+        var order = List<(usize, usize)>.init()
+        defer order.free()
+        for (i, mistake) in self.items.iter().enumerate() { order.push((mistake.position, i)) }
+        order.items().sort()
+        let copies = a.create_slice_uninit<Mistake>(self.items.len())
+        for (place, (position, i)) in order.items().iter().enumerate() {
+            copies[place] = Mistake { position, message: self.items[i].message.to_string(a) }
+        }
+        copies
+    }
+}

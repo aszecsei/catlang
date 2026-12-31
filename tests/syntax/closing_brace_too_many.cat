@@ -1,0 +1,7 @@
+fn first() {
+}
+}                              // error: unexpected }, expected end of file
+
+fn second() { let = 1 }        // error: unexpected =
+} fn third() { let a = 1 }     // error: unexpected }, expected end of file
+fn fourth() { let = 1 }        // error: unexpected =

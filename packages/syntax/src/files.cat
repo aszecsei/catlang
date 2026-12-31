@@ -1,0 +1,54 @@
+import lexer.{tokenize}
+import mistakes.{Mistake, Mistakes}
+import parser.{Parser}
+import std.{GrowingArena}
+import tree.{SyntaxTree}
+
+/// The tree of a text, and the mistakes in it. The text is not copied, so it has to stay alive.
+struct ParsedFile {
+    tree: SyntaxTree
+    /// In the order of the text.
+    mistakes: []const Mistake
+    private memory: GrowingArena
+}
+implement Free for ParsedFile {
+    fn free(self) {
+        var memory = self.memory
+        memory.free_all()
+    }
+}
+
+/// Parses the declarations of a source file.
+///
+/// There is always a tree, and it always contains the whole text. A `Mistake` in it stands for a declaration or a statement that
+/// could not be read, and the others are complete.
+///
+/// `MAX_DEPTH` levels inside each other need up to 12 MB of stack on Windows in a debug build, and 1 MB in a release build.
+fn parse_file(text: string, a: dyn Allocator = default()) -> ParsedFile { parse(text, false, p => p.read_file(), a) }
+
+/// Parses a code block of the documentation, where `...` stands for code that is left out. It is a mix of declarations and
+/// statements, or the arms of a `match`.
+fn parse_snippet(text: string, a: dyn Allocator = default()) -> ParsedFile {
+    let mix = parse(text, true, p => p.read_snippet(), a)
+    if mix.mistakes.len() == 0 { return mix }
+    let arms = parse(text, true, p => p.read_arms(), a)
+    if arms.mistakes.len() == 0 {
+        mix.free()
+        return arms
+    }
+    arms.free()
+    mix
+}
+
+private fn parse<F: fn(*Parser)>(text: string, can_elide: bool, read: F, a: dyn Allocator) -> ParsedFile {
+    var temporary = GrowingArena.init(65536, a)
+    defer temporary.free_all()
+    var mistakes = Mistakes.init(&temporary)
+    let lexed = tokenize(text, &mistakes, &temporary)
+    var parser = Parser.init(text, lexed, can_elide, &mistakes, &temporary)
+    read(&parser)
+
+    var memory = GrowingArena.init(65536, a)
+    let elements = parser.elements(&memory)
+    ParsedFile { tree: SyntaxTree { text, elements }, mistakes: mistakes.sorted(&memory), memory }
+}

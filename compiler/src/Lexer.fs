@@ -76,6 +76,8 @@ type private Reader(src: string, start: Pos, inHole: bool, errors: ResizeArray<D
     let at offset = if pos + offset < src.Length then src[pos + offset] else '\000'
     let startsWith (text: string) = String.CompareOrdinal(src, pos, text, 0, text.Length) = 0
     let error at message = errors.Add { Pos = at; Message = message }
+    /// The length of the character here. One that does not fit in 16 bits has two parts.
+    let characterLength () = if Char.IsHighSurrogate(at 0) && Char.IsLowSurrogate(at 1) then 2 else 1
 
     let add kind (text: string) tokenPos =
         let last = if tokens.Count > 0 then Some tokens[tokens.Count - 1] else None
@@ -149,7 +151,8 @@ type private Reader(src: string, start: Pos, inHole: bool, errors: ResizeArray<D
         else
             let start = pos
             let escape = at 1
-            pos <- min src.Length (pos + 2)
+            pos <- pos + 1
+            pos <- min src.Length (pos + characterLength ())
 
             match escape with
             | 'n' -> int '\n'
@@ -326,8 +329,9 @@ type private Reader(src: string, start: Pos, inHole: bool, errors: ResizeArray<D
                     pos <- pos + symbol.Length
                     add Symbol symbol start
                 | None ->
-                    error pos $"unexpected character '{c}'"
-                    pos <- pos + 1
+                    let length = characterLength ()
+                    error pos $"unexpected character '{src.Substring(pos, length)}'"
+                    pos <- pos + length
 
         tokens.Add { Kind = End; Text = (if inHole then "end of the expression" else "end of file"); Pos = pos }
         tokens.ToArray()

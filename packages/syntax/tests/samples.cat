@@ -1,0 +1,55 @@
+// What the tests of this package share.
+
+import std.{List, Random, RandomSource, StringBuilder, Thread, min, read_file}
+import std.text
+import syntax.{SyntaxTree, parse_file, read_source}
+
+/// A program with most kinds of declarations, statements, expressions, types, and patterns.
+///
+/// Its tree and its outline are in the two other files. After a change on purpose, write them again with
+/// `catc parse program.txt --dump syntax > program.syntax.txt`, and the same for `outline`.
+fn program(a: dyn Allocator) -> string { stored("program.txt", a) }
+fn stored(name: string, a: dyn Allocator) -> string { read_source(read_file(f"tests/data/{name}".to_string(a), a)!, a) }
+
+/// Runs a test with as much stack as the deepest text needs.
+fn with_large_stack<F: fn()>(body: F) { Thread.start(body, default(), 32 * 1024 * 1024).join() }
+
+fn lines_of(tree: *const SyntaxTree, a: dyn Allocator) -> string {
+    var out = StringBuilder.init(a)
+    tree.write_lines(&out)
+    out.text()
+}
+
+/// The messages with their positions, one on each line.
+fn messages(text: string, a: dyn Allocator) -> string {
+    let file = parse_file(text, a)
+    defer file.free()
+    var out = StringBuilder.init(a)
+    for mistake in file.mistakes { f"{mistake.position}: {mistake.message}\n".display(&out) }
+    out.text()
+}
+
+fn repeat(text: string, count: usize, a: dyn Allocator) -> string {
+    var out = StringBuilder.init(a)
+    for _ in 0..count { out.write(text) }
+    out.text()
+}
+
+/// The program after a few random changes. The result is often no longer UTF-8.
+fn changed_program(random: *Random, a: dyn Allocator) -> []const u8 {
+    var bytes = List<u8>.init(a)
+    for byte in program(a).bytes() { bytes.push(byte) }
+    for _ in 0..random.range(1..6) {
+        let from: usize = random.range(0..bytes.len())
+        let end = min(from + random.range(0..20), bytes.len())
+        let to: usize = random.range(0..bytes.len())
+        match random.range(0..4) {
+            case 0 => { for _ in from..end { _ = bytes.remove(from) } }
+            case 1 => { for i in from..end { bytes.insert(to, bytes[i]) } }
+            case 2 => { bytes[to] = u8.wrap(random.range(0..256) as! u32) }
+            default => bytes.insert(to, "(){}[]<>\"'\\/*\n.,:;=!?&f@".bytes()[random.range(0..24) as! usize])
+        }
+        if bytes.len() == 0 { bytes.push(10) }
+    }
+    bytes.items()
+}

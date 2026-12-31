@@ -32,7 +32,7 @@ A source file is UTF-8 text. It is divided into tokens from left to right, and e
 | `CHAR` | one character or escape sequence in single quotes |
 | `NL` | the end of a line, if it ends a statement |
 
-Digits in a number can be separated by `_`, as in `1_000_000`.
+The letters and digits of a `NAME` are those of Unicode, up to the code point U+FFFF. Digits in a number can be separated by `_`, as in `1_000_000`.
 
 There are three exceptions to the rule that a token is as long as possible:
 
@@ -90,7 +90,7 @@ field = 'private'? 'embed'? NAME ':' type ('=' expr)?
 enum = 'enum' NAME type-params? (':' type)? '{' NL* (variant (comma-or-nl variant)* comma-or-nl?)? '}'
 variant = NAME (fields / '(' type (',' type)* ','? ')')? ('=' expr)?
 
-bits = 'bits' NAME ':' type '{' NL* bits-field (comma-or-nl bits-field)* comma-or-nl? '}'
+bits = 'bits' NAME ':' type '{' NL* (bits-field (comma-or-nl bits-field)* comma-or-nl?)? '}'
 bits-field = 'private'? NAME ':' type 'at' expr
 
 type-alias = 'type' NAME type-params? '=' type

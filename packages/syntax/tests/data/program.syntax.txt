@@ -1,0 +1,1073 @@
+File
+  Comment //! A game
+  ImportItem
+    Import
+    Path
+      Name std
+    ImportNames
+      Dot
+      OpenBrace
+      Name List
+      Comma
+      Name print
+      Comma
+      CloseBrace
+  ImportItem
+    Export
+    Import
+    Path
+      Name game
+      Dot
+      Name enemies
+  BlockComment /* one /* two */ */
+  GlobalItem
+    Annotation
+      At
+      Name only
+      Arguments
+        OpenParen
+        AnnotationCondition
+          If
+          Colon
+          Binary
+            Unary
+              Bang
+              Access
+                NameValue
+                  Name build
+                Dot
+                Name WINDOWS
+            AndAnd
+            Call
+              NameValue
+                Name is_platform
+              Arguments
+                OpenParen
+                Literal
+                  String "gba"
+                CloseParen
+        CloseParen
+    Let
+    NameBinding
+      Name IS_SMALL
+    Assign
+    Literal
+      True
+  GlobalItem
+    Let
+    NameBinding
+      Name LIMIT
+    Colon
+    PathType
+      PathPart
+        Name u8
+    Assign
+    Literal
+      Int 0x1F
+  GlobalItem
+    Private
+    Global
+    Name thread
+    Var
+    TupleBinding
+      OpenParen
+      NameBinding
+        Name a
+      Comma
+      NameBinding
+        Name b
+      CloseParen
+    Colon
+    TupleType
+      OpenParen
+      PathType
+        PathPart
+          Name i32
+      Comma
+      PathType
+        PathPart
+          Name i32
+      CloseParen
+    Assign
+    Tuple
+      OpenParen
+      Literal
+        Int 1
+      Comma
+      Literal
+        Int 2
+      CloseParen
+  DocComment /// An enemy
+  StructItem
+    Annotation
+      At
+      Name align
+      Arguments
+        OpenParen
+        AnnotationName
+          Int 16
+        CloseParen
+    Struct
+    Name Enemy
+    TypeParameters
+      Less
+      TypeParameter
+        Name T
+        Requirements
+          Colon
+          PathType
+            PathPart
+              Name Hash
+          Plus
+          PathType
+            PathPart
+              Name Equal
+      Comma
+      TypeParameter
+        Ellipsis
+        Name Ts
+      Greater
+    Fields
+      OpenBrace
+      Field
+        Private
+        Embed
+        Name health
+        Colon
+        PathType
+          PathPart
+            Name i32
+        Assign
+        Literal
+          Int 3
+      Comma
+      Field
+        Name name
+        Colon
+        PathType
+          PathPart
+            Name string
+      Comma
+      Field
+        Name hit
+        Colon
+        FunctionType
+          Fn
+          Parameters
+            OpenParen
+            PathType
+              PathPart
+                Name i32
+            Comma
+            PointerType
+              Star
+              PathType
+                PathPart
+                  Name T
+            CloseParen
+          Arrow
+          PathType
+            PathPart
+              Name bool
+      Field
+        Name rows
+        Colon
+        ArrayType
+          OpenBracket
+          Binary
+            NameValue
+              Name LIMIT
+            Plus
+            Literal
+              Int 1
+          CloseBracket
+          SliceType
+            OpenBracket
+            CloseBracket
+            ConstType
+              Const
+              OptionType
+                Question
+                PointerType
+                  Star
+                  ConstType
+                    Const
+                    PathType
+                      PathPart
+                        Name T
+      CloseBrace
+  StructItem
+    Owned
+    Struct
+    Name File
+    Fields
+      OpenBrace
+      Field
+        Name handle
+        Colon
+        PathType
+          PathPart
+            Name usize
+      CloseBrace
+  EnumItem
+    Enum
+    Name Shape
+    Colon
+    PathType
+      PathPart
+        Name u8
+    Variants
+      OpenBrace
+      Variant
+        Name Dot
+        Assign
+        Literal
+          Int 1
+      Comma
+      Variant
+        Name Circle
+        VariantTypes
+          OpenParen
+          PathType
+            PathPart
+              Name f32
+          Comma
+          PathType
+            PathPart
+              Name f32
+          CloseParen
+      Comma
+      Variant
+        Name Box
+        Fields
+          OpenBrace
+          Field
+            Name size
+            Colon
+            PathType
+              PathPart
+                Name f32
+          CloseBrace
+      CloseBrace
+  BitsItem
+    Name bits
+    Name Flags
+    Colon
+    PathType
+      PathPart
+        Name u16
+    BitsFields
+      OpenBrace
+      BitsField
+        Name a
+        Colon
+        PathType
+          PathPart
+            Name bool
+        Name at
+        Literal
+          Int 0
+      Comma
+      BitsField
+        Private
+        Name b
+        Colon
+        PathType
+          PathPart
+            Name u8
+        Name at
+        Range
+          Literal
+            Int 1
+          DotDotEquals
+          Literal
+            Int 3
+      CloseBrace
+  TypeItem
+    Type
+    Name Pair
+    Assign
+    TupleType
+      OpenParen
+      PathType
+        PathPart
+          Name i32
+      Comma
+      DynType
+        Dyn
+        ConstType
+          Const
+          PathType
+            PathPart
+              Name Display
+      CloseParen
+  ExternUnionItem
+    Extern
+    Union
+    Name Value
+    Fields
+      OpenBrace
+      Field
+        Name i
+        Colon
+        PathType
+          PathPart
+            Name i32
+      Comma
+      Field
+        Name f
+        Colon
+        PathType
+          PathPart
+            Name f32
+      CloseBrace
+  ExternItem
+    Extern
+    String "C"
+    Members
+      OpenBrace
+      FunctionItem
+        Fn
+        Name printf
+        Parameters
+          OpenParen
+          Parameter
+            Name format
+            Colon
+            PointerType
+              Star
+              ConstType
+                Const
+                PathType
+                  PathPart
+                    Name u8
+          Comma
+          OpenParameter
+            Ellipsis
+          CloseParen
+        Arrow
+        PathType
+          PathPart
+            Name i32
+      CloseBrace
+  ExternItem
+    Extern
+    String "C"
+    FunctionItem
+      Fn
+      Name puts
+      Parameters
+        OpenParen
+        Parameter
+          Name text
+          Colon
+          PointerType
+            Star
+            ConstType
+              Const
+              PathType
+                PathPart
+                  Name u8
+        CloseParen
+  InterfaceItem
+    Interface
+    Name Named
+    Requirements
+      Colon
+      PathType
+        PathPart
+          Name Display
+    Members
+      OpenBrace
+      MemberTypeItem
+        Type
+        Name Item
+        Requirements
+          Colon
+          PathType
+            PathPart
+              Name Equal
+      FunctionItem
+        Fn
+        Name name
+        Parameters
+          OpenParen
+          SelfParameter
+            SelfWord
+            Colon
+            PointerType
+              Star
+              ConstType
+                Const
+                SelfType
+                  SelfTypeWord
+          CloseParen
+        Arrow
+        PathType
+          PathPart
+            Name string
+      FunctionItem
+        Fn
+        Name twice
+        Parameters
+          OpenParen
+          SelfParameter
+            SelfWord
+            Colon
+            PointerType
+              Star
+              ConstType
+                Const
+                SelfType
+                  SelfTypeWord
+          CloseParen
+        Block
+          OpenBrace
+          Call
+            NameValue
+              Name print
+            Arguments
+              OpenParen
+              Call
+                Access
+                  SelfValue
+                    SelfWord
+                  Dot
+                  Name name
+                Arguments
+                  OpenParen
+                  CloseParen
+              CloseParen
+          CloseBrace
+      CloseBrace
+  ImplementItem
+    Implement
+    TypeParameters
+      Less
+      TypeParameter
+        Name T
+        Requirements
+          Colon
+          PathType
+            PathPart
+              Name Hash
+      Greater
+    PathType
+      PathPart
+        Name Named
+    For
+    PathType
+      PathPart
+        Name Enemy
+        TypeArguments
+          Less
+          PathType
+            PathPart
+              Name T
+          Greater
+    ViaField
+      Via
+      Name name
+  ImplementItem
+    Implement
+    PathType
+      PathPart
+        Name Iterator
+    For
+    PathType
+      PathPart
+        Name List
+        TypeArguments
+          Less
+          PathType
+            PathPart
+              Name List
+              TypeArguments
+                Less
+                PathType
+                  PathPart
+                    Name i32
+                Greater
+          Greater
+    Members
+      OpenBrace
+      MemberTypeItem
+        Type
+        Name Item
+        Assign
+        PathType
+          PathPart
+            Name i32
+      Semicolon
+      FunctionItem
+        Fn
+        Name next
+        Parameters
+          OpenParen
+          SelfParameter
+            SelfWord
+            Colon
+            PointerType
+              Star
+              SelfType
+                SelfTypeWord
+          CloseParen
+        Arrow
+        OptionType
+          Question
+          PathType
+            PathPart
+              Name i32
+        Block
+          OpenBrace
+          VariantValue
+            Dot
+            Name None
+          CloseBrace
+      CloseBrace
+  ModuleItem
+    Module
+    Name inner
+    Members
+      OpenBrace
+      FunctionItem
+        Private
+        Fn
+        Name hidden
+        Parameters
+          OpenParen
+          CloseParen
+        Block
+          OpenBrace
+          CloseBrace
+      CloseBrace
+  FunctionItem
+    Fn
+    Name main
+    TypeParameters
+      Less
+      TypeParameter
+        Name F
+        Requirements
+          Colon
+          FunctionType
+            Fn
+            Parameters
+              OpenParen
+              PathType
+                PathPart
+                  Name i32
+              CloseParen
+            Arrow
+            PathType
+              PathPart
+                Name i32
+      Greater
+    Parameters
+      OpenParen
+      SelfParameter
+        SelfWord
+      Comma
+      Parameter
+        Name count
+        Colon
+        PathType
+          PathPart
+            Name i32
+        Assign
+        Literal
+          Int 2
+      Comma
+      Parameter
+        Name all
+        Colon
+        Params
+        SliceType
+          OpenBracket
+          CloseBracket
+          ConstType
+            Const
+            PathType
+              PathPart
+                Name i32
+      CloseParen
+    Arrow
+    PathType
+      PathPart
+        Name Result
+        TypeArguments
+          Less
+          PathType
+            PathPart
+              Name i32
+          Comma
+          PathType
+            PathPart
+              Name Error
+          Greater
+    Block
+      OpenBrace
+      LocalStatement
+        Let
+        StructBinding
+          Path
+            Name Enemy
+          OpenBrace
+          BindingField
+            Name health
+          Comma
+          BindingField
+            Name name
+            Colon
+            TupleBinding
+              OpenParen
+              NameBinding
+                Name x
+              Comma
+              NameBinding
+                Name _
+              CloseParen
+          CloseBrace
+        Assign
+        NameValue
+          Name enemy
+      Semicolon
+      LocalStatement
+        Var
+        NameBinding
+          Name total
+        Colon
+        PathType
+          PathPart
+            Name i32
+        Assign
+        Unary
+          Minus
+          Literal
+            Int 1
+      DeferStatement
+        Defer
+        Call
+          NameValue
+            Name free
+          Arguments
+            OpenParen
+            NameValue
+              Name total
+            CloseParen
+      ForLoop
+        Label
+          Name outer
+          Colon
+        For
+        TupleBinding
+          OpenParen
+          NameBinding
+            Name i
+          Comma
+          NameBinding
+            Name e
+          CloseParen
+        In
+        Call
+          Access
+            Call
+              Access
+                NameValue
+                  Name xs
+                Dot
+                Name iter
+              Arguments
+                OpenParen
+                CloseParen
+            Dot
+            Name enumerate
+          Arguments
+            OpenParen
+            CloseParen
+        Block
+          OpenBrace
+          IfValue
+            If
+            Binary
+              Binary
+                Cast
+                  NameValue
+                    Name i
+                  As
+                  PathType
+                    PathPart
+                      Name usize
+                GreaterEquals
+                Literal
+                  Int 3
+              OrOr
+              Binary
+                NameValue
+                  Name e
+                Equals
+                VariantValue
+                  Dot
+                  Name None
+            Block
+              OpenBrace
+              ContinueValue
+                Continue
+                Name outer
+              CloseBrace
+            Else
+            IfValue
+              If
+              LetCondition
+                Let
+                VariantPattern
+                  Dot
+                  Name Some
+                  PatternValues
+                    OpenParen
+                    NamePattern
+                      Name n
+                    CloseParen
+                Assign
+                Call
+                  NameValue
+                    Name next
+                  Arguments
+                    OpenParen
+                    CloseParen
+              Block
+                OpenBrace
+                AssignStatement
+                  NameValue
+                    Name total
+                  AddAssign
+                  NameValue
+                    Name n
+                CloseBrace
+              Else
+              Block
+                OpenBrace
+                BreakValue
+                  Break
+                CloseBrace
+          CloseBrace
+      ForLoop
+        For
+        Ampersand
+        NameBinding
+          Name x
+        In
+        NameValue
+          Name xs
+        Block
+          OpenBrace
+          AssignStatement
+            Access
+              NameValue
+                Name x
+              Dot
+              Name y
+            SubtractAssign
+            Literal
+              Int 1
+          CloseBrace
+      WhileLoop
+        While
+        Binary
+          Binary
+            Binary
+              NameValue
+                Name total
+              ShiftLeft
+              Literal
+                Int 2
+            Less
+            Literal
+              Int 100
+          AndAnd
+          Unary
+            Bang
+            NameValue
+              Name done
+        Block
+          OpenBrace
+          AssignStatement
+            NameValue
+              Name total
+            Assign
+            Binary
+              Binary
+                Group
+                  OpenParen
+                  Binary
+                    NameValue
+                      Name total
+                    Plus
+                    Literal
+                      Int 1
+                  CloseParen
+                Star
+                Literal
+                  Int 2
+              Percent
+              Literal
+                Int 7
+          CloseBrace
+      LocalStatement
+        Let
+        NameBinding
+          Name t
+        Assign
+        MatchValue
+          Match
+          NameValue
+            Name total
+          OpenBrace
+          Arm
+            Case
+            EitherPattern
+              LiteralPattern
+                Int 0
+              Bar
+              RangePattern
+                LiteralPattern
+                  Minus
+                  Int 1
+                DotDotEquals
+                LiteralPattern
+                  Int 3
+              Bar
+              LiteralPattern
+                Char 'a'
+            FatArrow
+            Literal
+              String "zero"
+          Arm
+            Case
+            VariantPattern
+              Dot
+              Name Circle
+              PatternValues
+                OpenParen
+                NamePattern
+                  Name r
+                Comma
+                NamePattern
+                  Name _
+                CloseParen
+            Guard
+              If
+              Binary
+                NameValue
+                  Name r
+                Greater
+                Literal
+                  Float 1.5e3
+            FatArrow
+            FormattedLiteral
+              FormatStart f"
+              HoleStart {
+              NameValue
+                Name r
+              HoleFormat :.2
+              HoleEnd }
+              FormatText  {{and}} 
+              HoleStart {
+              FormattedLiteral
+                FormatStart f"
+                HoleStart {
+                NameValue
+                  Name x
+                HoleEnd }
+                FormatEnd "
+              HoleEnd }
+              FormatEnd "
+          Arm
+            Case
+            PathPattern
+              Path
+                Name Enemy
+              PatternFields
+                OpenBrace
+                PatternField
+                  Name health
+                  Colon
+                  LiteralPattern
+                    Int 3
+                CloseBrace
+            FatArrow
+            Block
+              OpenBrace
+              Literal
+                String "three"
+              CloseBrace
+          DefaultArm
+            Name default
+            FatArrow
+            Literal
+              CString c"none"
+          CloseBrace
+      Index
+        Call
+          Access
+            Call
+              Access
+                NameValue
+                  Name xs
+                Dot
+                Name map
+              Arguments
+                OpenParen
+                Closure
+                  ClosureParameters
+                    ClosureParameter
+                      NameBinding
+                        Name x
+                  FatArrow
+                  Binary
+                    NameValue
+                      Name x
+                    Star
+                    Literal
+                      Int 2
+                CloseParen
+            Dot
+            Name fold
+          Arguments
+            OpenParen
+            Literal
+              Int 0
+            Comma
+            Closure
+              ClosureParameters
+                OpenParen
+                ClosureParameter
+                  NameBinding
+                    Name a
+                Comma
+                ClosureParameter
+                  NameBinding
+                    Name b
+                  Colon
+                  PathType
+                    PathPart
+                      Name i32
+                CloseParen
+              FatArrow
+              Binary
+                NameValue
+                  Name a
+                Plus
+                NameValue
+                  Name b
+            CloseParen
+        OpenBracket
+        Range
+          Literal
+            Int 1
+          DotDot
+        CloseBracket
+      LocalStatement
+        Let
+        NameBinding
+          Name all
+        Assign
+        Fallback
+          Force
+            TupleAccess
+              TupleAccess
+                Array
+                  OpenBracket
+                  Literal
+                    Int 1
+                  Comma
+                  Literal
+                    Int 2
+                  Comma
+                  Expansion
+                    Ellipsis
+                    NameValue
+                      Name rest
+                  CloseBracket
+                Dot
+                Int 0
+              Dot
+              Int 1
+            Bang
+          QuestionQuestion
+          Binary
+            Propagate
+              Call
+                TypeArgumentsValue
+                  NameValue
+                    Name parse
+                  TypeArguments
+                    Less
+                    PathType
+                      PathPart
+                        Name i32
+                    Greater
+                Arguments
+                  OpenParen
+                  Literal
+                    String "12\n"
+                  CloseParen
+              Question
+            Greater
+            Greater
+            Literal
+              Int 1
+      UncheckedBlock
+        Unchecked
+        Block
+          OpenBrace
+          AssignStatement
+            Unary
+              Star
+              NameValue
+                Name p
+            Assign
+            Unary
+              Ampersand
+              Index
+                NameValue
+                  Name q
+                OpenBracket
+                Range
+                  DotDot
+                  NameValue
+                    Name n
+                CloseBracket
+          CloseBrace
+      ReturnValue
+        Return
+        Call
+          VariantValue
+            Dot
+            Name Ok
+          Arguments
+            OpenParen
+            StructValue
+              NameValue
+                Name Point
+              OpenBrace
+              ValueField
+                Name x
+                Colon
+                Literal
+                  Float 1.0
+              Comma
+              ValueField
+                Name y
+                Colon
+                Unary
+                  Const
+                  Call
+                    NameValue
+                      Name f
+                    Arguments
+                      OpenParen
+                      CloseParen
+              CloseBrace
+            CloseParen
+      CloseBrace

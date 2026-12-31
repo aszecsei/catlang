@@ -1,0 +1,83 @@
+// The kinds of characters that a program is made of.
+
+import character_ranges.{DIGITS, LETTERS}
+
+/// A character of a text, and how many bytes it has.
+struct Character { code: u32, size: usize }
+
+/// The character at `i`, which has to be the start of one in valid UTF-8.
+fn character_at(bytes: []const u8, i: usize) -> Character {
+    let first = u32(bytes[i])
+    if first < 0x80 { return Character { code: first, size: 1 } }
+    let next = (offset: usize) => u32(bytes[i + offset]) & 0x3F
+    if first < 0xE0 { return Character { code: (first & 0x1F) << 6 | next(1), size: 2 } }
+    if first < 0xF0 { return Character { code: (first & 0x0F) << 12 | next(1) << 6 | next(2), size: 3 } }
+    Character { code: (first & 0x07) << 18 | next(1) << 12 | next(2) << 6 | next(3), size: 4 }
+}
+
+@inline
+fn is_digit(b: u8) -> bool { b -% 48 <= 9 }
+@inline
+fn is_hex_digit(b: u8) -> bool { is_digit(b) || (b | 32) -% 97 <= 5 }
+
+/// ASCII letters, digits, and `_`.
+private fn name_bytes() -> [256]bool {
+    var table: [256]bool = default()
+    for b in u8(0)..128 { table[b] = is_digit(b) || (b | 32) -% 97 <= 25 || b == 95 }
+    table
+}
+let IS_NAME_BYTE = name_bytes()
+
+private fn is_in(ranges: []const (u16, u16), code: u32) -> bool {
+    var start: usize = 0
+    var end = ranges.len()
+    while start < end {
+        let middle = (start + end) / 2
+        let (first, last) = ranges[middle]
+        if code < first {
+            end = middle
+        } else if code > last {
+            start = middle + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a name can begin with this character, which is not ASCII.
+fn is_letter(code: u32) -> bool { is_in(LETTERS, code) }
+/// Whether this character, which is not ASCII, can be in a name after the first one.
+fn is_letter_or_digit(code: u32) -> bool { is_letter(code) || is_in(DIGITS, code) }
+
+/// Blank space in Unicode.
+fn is_blank(code: u32) -> bool {
+    match code {
+        case 9..=13 | 32 | 0x85 | 0xA0 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 => true
+        default => false
+    }
+}
+
+module tests {
+    import std.testing.{equal}
+
+    @test
+    fn reads_characters() {
+        let bytes = "a\u{E9}\u{20AC}\u{1F431}".bytes()
+        var i: usize = 0
+        for code in [u32(97), 0xE9, 0x20AC, 0x1F431] {
+            let character = character_at(bytes, i)
+            equal(character.code, code)
+            i += character.size
+        }
+        equal(i, bytes.len())
+    }
+
+    @test
+    fn knows_letters() {
+        assert(is_letter(0xE9) && is_letter(0x4E00) && is_letter(0xAC00), "letters of several languages")
+        assert(!is_letter(0x663) && is_letter_or_digit(0x663), "a digit is not a letter")
+        assert(!is_letter_or_digit(0x20AC) && !is_letter_or_digit(0x1D431), "a sign, and a letter with more than 16 bits")
+        assert(IS_NAME_BYTE[95] && IS_NAME_BYTE[122] && !IS_NAME_BYTE[64] && !IS_NAME_BYTE[200], "only ASCII")
+    }
+}

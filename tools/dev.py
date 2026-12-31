@@ -31,7 +31,8 @@ DOCUMENT_SUITES = {"grammar", "documents"}
 
 # What the compiler in CatLang has to pass, in the form of `suites`. A part of the test programs can be a suite of its own, as in
 # ("basics", ["run_tests.py", "--no-build", "1-basics"]). This list only grows, until it has everything that `suites` gives.
-CATLANG_SUITES = []
+# "syntax" compares the two compilers, so it is only here.
+CATLANG_SUITES = [("grammar", ["check_grammar.py"]), ("documents", ["check_docs.py", "--syntax"]), ("syntax", ["test_syntax.py"])]
 
 
 def suites(is_all):
@@ -57,10 +58,7 @@ def build():
     if done.returncode:
         sys.exit(done.stdout + done.stderr)
     if is_catlang():
-        folder = ROOT / "packages/catc"
-        if not folder.exists():
-            sys.exit("there is no compiler in CatLang yet. It will be the package packages/catc")
-        done = subprocess.run(["dotnet", str(PURR), "build", "--release"], cwd=folder)
+        done = subprocess.run(["dotnet", str(PURR), "build", "--release"], cwd=ROOT / "packages/catc")
         if done.returncode:
             sys.exit(done.returncode)
 

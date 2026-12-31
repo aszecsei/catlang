@@ -1,0 +1,42 @@
+// Shows mistakes to a person.
+
+import fast_text.{text_from}
+import std.{StringBuilder, print_error}
+import syntax.{Mistake}
+
+/// Writes each mistake with its place, the line of the code, and a marker below it.
+fn report(path: string, text: string, mistakes: []const Mistake) {
+    if mistakes.len() == 0 { return }
+    var out = StringBuilder.init()
+    defer out.free()
+    // The mistakes have the order of the text, so the lines are counted only once.
+    var line: usize = 1
+    var start: usize = 0
+    let bytes = text.bytes()
+    for (i, mistake) in mistakes.iter().enumerate() {
+        for place in start..mistake.position {
+            if bytes[place] == 10 {
+                line += 1
+                start = place + 1
+            }
+        }
+        if i > 0 { out.write("\n") }
+        write_mistake(path, bytes, line, start, mistake, &out)
+    }
+    // One call for all of them, because the output has no buffer.
+    print_error(out.text())
+}
+
+private fn write_mistake(path: string, bytes: []const u8, line: usize, start: usize, mistake: Mistake, out: dyn Writer) {
+    var end = mistake.position
+    while end < bytes.len() && bytes[end] != 10 { end += 1 }
+    let before = part_of(bytes, start, mistake.position)
+    var column: usize = 1
+    // A character that does not fit in 16 bits counts as two, as in most editors. It is also twice as wide in most fonts.
+    for c in before.chars() { column += if u32(c) > 0xFFFF { 2 } else { 1 } }
+    f"{path}:{line}:{column}: error: {mistake.message}\n    {part_of(bytes, start, end)}\n    ".display(out)
+    for c in before.chars() { out.write(if c == '\t' { "\t" } else if u32(c) > 0xFFFF { "  " } else { " " }) }
+    out.write("^")
+}
+
+private fn part_of(bytes: []const u8, start: usize, end: usize) -> string { text_from(bytes.ptr().offset(start), end - start) }
