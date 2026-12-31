@@ -32,7 +32,7 @@ owned params private return self Self struct true type unchecked uninit union
 var via while
 ```
 
-`default` is a keyword at the start of a `match` arm, and the name of a function everywhere else (see [Default Values](#default-values)). `bits` and `at` have a meaning only in a [`bits` declaration](#bits), and are ordinary names everywhere else.
+`default` is a keyword at the start of a `match` arm, and the name of a function everywhere else (see [Default Values](#default-values)). `bits` and `at` have a meaning only in a [`bits` declaration](#bits), and are ordinary names everywhere else. So is `thread`, except between `global` and `var` (see [Thread Variables](#thread-variables)).
 
 ### Statement Endings
 
@@ -2233,6 +2233,8 @@ fn start(next: Game) {
 }
 ```
 
+The [starting value](#starting-values-for-each-thread) of a `global thread var` cannot contain an owned value, because every thread would own the same one.
+
 #### Owned Values on the Heap
 
 An allocator can store an owned value and give it back:
@@ -2422,6 +2424,8 @@ return [1, 2, 3]                  // error, if the function returns a slice
 return &find_enemy()              // error: the value is gone when the function returns
 ```
 
+An array literal cannot become a `[]T` in the starting value of a `global thread var`, because [all threads would change the same array](#starting-values-for-each-thread). It can become a `[]const T`.
+
 `[]` needs no storage, so it converts to a slice [everywhere](#arrays-slices-and-ranges). After [`const`](#const-expressions), an array literal converts to a slice everywhere, and a value converts to `dyn const I`, because the storage is kept until the program ends.
 
 `&` on a value without a variable is also an error in two cases where it would hide a mistake. If a `*T` is expected, a change through the pointer would be lost. If the value is an element that [`lookup`](#indexing) gives, as in `&pool[handle]`, the pointer would refer to a copy and not to the element.
@@ -2585,6 +2589,90 @@ global var (score, lives) = (0, 3)
 
 A global variable that needs a value from runtime can have an [option](#option) type, start as missing, and be assigned later.
 
+### Thread Variables
+
+`global thread var` declares a global variable of which every thread has its own copy. A name always refers to the copy of the thread that runs the code:
+
+```
+global thread var draw_calls = 0
+
+fn main() {
+    draw_calls = 5
+    let thread = Thread.start(() => {
+        draw_calls += 1
+        draw_calls
+    })
+    print(f"{thread.join()} {draw_calls}")  // 1 5
+}
+```
+
+The copy of every thread begins with the starting value, including the one of the thread that runs `main` and those of threads that a C library starts. A new thread does not take over the value of the thread that started it. Because the starting values are equal, `global thread var random = Random.from_seed(1)` gives every thread the same random numbers.
+
+A closure does not capture the variable, and uses the copy of the thread that runs it. To pass on a value, store it in a local variable first.
+
+Everything else follows the rules for `global var`. The declaration can be `private`, and can have a type or a pattern. It must be outside of functions. There is no `global thread let`, because threads can share a value that never changes.
+
+Each thread needs memory for its copies, also for those that it never uses. On some platforms, this memory is a part of the thread's stack, so a large variable does not suit a thread with a small stack. On a platform without an operating system, there is only one copy, but all rules stay the same.
+
+#### Addresses of Copies
+
+`&draw_calls` is the address of the copy of the current thread. Other threads can use it under the usual rules for [shared memory](#concurrency). It dangles when the thread that it belongs to ends, and debug builds do not detect that.
+
+The address is different in each thread, so nothing can use it [during compilation](#compile-time-evaluation). This applies to every way to refer to the variable or a part of it, also to a slice and to a method that takes `self` as a pointer:
+
+```
+global var score = 0
+global thread var buffer: [64]u8 = uninit
+
+global thread var a = &score            // allowed: all threads refer to the same `score`
+let b = &buffer[0]                      // error
+global thread var c: []u8 = buffer[..]  // error, also from one `global thread var` to another
+```
+
+#### Starting Values for Each Thread
+
+The starting value is computed once, and every thread gets a copy. The compiler refuses two kinds of values that threads cannot copy. It looks at the computed value, so the result of a function counts too.
+
+An [owned value](#owned-structs) would have several owners:
+
+```
+global thread var music: ?Sound = .None                   // allowed: there is no `Sound` yet
+global thread var click: ?Sound = .Some(Sound { id: 1 })  // error: every thread would own the same `Sound`
+```
+
+Memory that the program can change would look separate for each thread, although all copies refer to the same memory. It is therefore an error if a pointer, a slice, or a `dyn` value without `const` leads to memory that does not belong to a `global var`. The compiler follows every reference in the value, including those behind a `const` and those that a closure captured:
+
+```
+global var numbers = [0, 0, 0]
+let SHARED: []i32 = [0, 0, 0]
+
+global thread var counts: [3]i32 = [0, 0, 0]        // allowed: each thread has its own array
+global thread var primes: []const i32 = [2, 3, 5]   // allowed: nothing can change the array
+global thread var ours: []i32 = numbers[..]         // allowed: `numbers` is a `global var`
+global thread var bytes: []u8 = []                  // allowed: there is nothing to change
+global thread var shared: []i32 = [0, 0, 0]         // error: all threads would change the same array
+global thread var rows: []const []i32 = [[0], [0]]  // error: the inner arrays can change
+global thread var mine = SHARED                     // error
+```
+
+#### The End of a Thread
+
+When a thread ends, its copies are gone. No code runs for them, so a `List` or an owned value in a `global thread var` is not freed. The function of the thread should therefore own such a value, and the variable should only refer to it:
+
+```
+private global thread var scratch: ?*Arena = .None
+
+fn load_in_background(path: string) {
+    var arena = Arena.init(1024 * 1024)
+    defer arena.free_all()
+    scratch = &arena
+    defer scratch = .None
+    load_level(path)  // everything that it calls can use `scratch`
+}
+```
+
+If a C library pauses a function and continues it on another thread, the function can keep using the copy of the old thread. A function that can be paused in this way must not use a `global thread var`.
+
 ### Annotations
 
 An annotation tells the compiler how to compile a declaration. It is written as `@` and a name before the declaration, and can take arguments:
@@ -2605,7 +2693,7 @@ struct Vertex { ... }
 | `@layout(c)` | structs | the struct has the memory layout that C uses |
 | `@layout(c, pack: n)` | structs | the same, but with less space between the fields (see [Packed Structs](#packed-structs)) |
 | `@align(n)` | structs | the address of the struct is a multiple of `n` bytes |
-| `@section("name")` | functions, global variables | the linker places it in the section with this name |
+| `@section("name")` | functions, global variables except `global thread var` | the linker places it in the section with this name |
 | `@only(if: condition)` | declarations in a module | the declaration exists only if the condition is true (see [Platform-Specific Code](#platform-specific-code)) |
 | `@test` | functions in a module | the function is a test (see [Tests](#tests)) |
 | `@setup` | functions in a module | the function runs before each test of the module |
@@ -2617,7 +2705,7 @@ An annotation is a requirement. If the compiler cannot do what it asks, the prog
 
 `@inline` covers the calls whose function is known during compilation. A call through a [`dyn` value](#interface-values) or a C function pointer, or from a [`@shared`](#generics) function that looks the function up, is not inlined. The annotation therefore does not limit how a function can be used.
 
-The name in `@section` has no meaning for the language. The script for the linker says where the section belongs, for example in faster memory. A function with `@section` is not inlined, and cannot have `@inline` or `@shared`. A global variable with `@section` stays in the program even if nothing uses it. A function stays only if the program uses it or if it is `extern "C"`, which a function that only assembly code or the script refers to has to be. The object files of macOS name a section together with its segment, as in `__DATA,maps`.
+The name in `@section` has no meaning for the language. The script for the linker says where the section belongs, for example in faster memory. A function with `@section` is not inlined, and cannot have `@inline` or `@shared`. A global variable with `@section` stays in the program even if nothing uses it. A [`global thread var`](#thread-variables) cannot have the annotation, because it has a place in memory for each thread, and the system decides where. A function stays only if the program uses it or if it is `extern "C"`, which a function that only assembly code or the script refers to has to be. The object files of macOS name a section together with its segment, as in `__DATA,maps`.
 
 A function has at most one of `@inline`, `@noinline`, and `@shared`. `@shared` on a function without type parameters is a compile error. The type parameters of the block or the interface around a function count too.
 
@@ -2694,6 +2782,7 @@ The following are not possible during compilation:
 - calling a C function
 - allocating or freeing memory
 - reading or changing a global variable that is declared with `global var` (its address is known, so `let p = &score` is allowed)
+- reading or changing a `global thread var`, or using [its address](#addresses-of-copies), which is different in each thread
 - an operation that fails a [runtime check](#runtime-checks)
 
 If an evaluation reaches one of these, it is a compile error. The error is reported at the expression that needs the value, and names the line that caused it. If a `panic` or `assert` stops the evaluation, the error shows its message.
@@ -3195,7 +3284,7 @@ fn describe(message: u32) -> string {
 A bare name in a pattern is looked up like a name in an expression:
 
 - If it refers to a fixed global variable, it is a constant, and declares nothing.
-- If it refers to a `global var`, it is a compile error, because the value can change.
+- If it refers to a `global var` or a `global thread var`, it is a compile error, because the value can change.
 - Otherwise, it is a new variable. This includes a name that a local variable already has, even if there is also a constant with this name.
 
 The names of functions, types, and modules do not count, so `case length` declares a variable even if there is a function `length`. If [`@only`](#declarations-for-some-platforms) leaves out the global variable or the import that a bare name would refer to, the name is a compile error.
@@ -4331,6 +4420,14 @@ Without a keyword, an arm that starts with `.` would continue the line above it.
 ### Not purely functional
 
 Functional syntax often makes code easier to read, but a purely functional language is too rigid when performance is critical. CatLang takes the syntax and first-class functions, and leaves out the purity requirement.
+
+### Variables for each thread
+
+A function that any thread can call sometimes has to know something about the current one, such as the queue of its worker in a job system. Without a `global thread var`, every function in between has to pass this along, and a closure can easily capture the worker of another thread.
+
+The word `global` stays, so a search for it still finds every global variable that can change. `thread` is not an annotation, because the code that uses the variable has to know about it. The cost is that the signature of a function does not show that its result depends on the thread.
+
+Nothing is freed when a thread ends. Code that runs at this point would be hidden, in an order that is hard to know.
 
 ### Permitting error-prone constructs
 

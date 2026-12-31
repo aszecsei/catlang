@@ -180,6 +180,10 @@ def test_references(client):
     _ = «size»
 }
 ''')
+    find("a variable for each thread", '''global thread var «¦count» = 0
+fn next() -> i32 { «count» += 1; «count» }
+fn main() { let count = next() }
+''')
     find("without the declaration", '''fn main() {
     let ¦size = 1
     _ = «size»

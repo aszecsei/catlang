@@ -312,8 +312,13 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
     /// Defines the type of the values at an address, which C needs to access them, and to compute the address of another one.
     let needDefinition t = cType t |> ignore
 
-    /// Memory that computed values refer to, and that belongs to no global variable: its name, its type, and the rest of its declaration.
-    let constants = List<string * string * string>()
+    /// Memory that computed values refer to, and that belongs to no global variable: its name, its type, the length
+    /// of an array in brackets, and its value.
+    let constants = List<string * string * string * string>()
+    /// The ones whose value is not complete yet, and the ones that it refers to anyway, because the memory forms a circle. C
+    /// needs a declaration of these before.
+    let incomplete = HashSet<string>()
+    let circular = HashSet<string>()
     /// The ones that the program can change, because a pointer without `const` leads there.
     let changing = HashSet<string>()
     let constantNames = Dictionary<Cell[], string>(HashIdentity.Reference)
@@ -384,6 +389,7 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
         | PointerResult cell, PointerTo(t, isConst) ->
             let named name =
                 if not isConst then changing.Add name |> ignore
+                if incomplete.Contains name then circular.Add name |> ignore
                 $"&{name}"
 
             match findInGlobals (fun _ other path -> if obj.ReferenceEquals(other, cell) then Some path else None) with
@@ -394,13 +400,16 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                 | _ ->
                     let name = $"constant{constantNames.Count + singleNames.Count + 1}"
                     singleNames.Add(cell, name)
+                    incomplete.Add name |> ignore
                     let content = if hasValue t then initializer t cell.Value else "0"
                     let c = if hasValue t then cType t else "char"
-                    constants.Add((name, c, $"{name} = {content};\n"))
+                    incomplete.Remove name |> ignore
+                    constants.Add((name, c, "", content))
                     named name
         | SliceResult(cells, start, length), SliceOf(t, isConst) ->
             let from name =
                 if not isConst then changing.Add name |> ignore
+                if incomplete.Contains name then circular.Add name |> ignore
                 $"{name} + {start}"
 
             let isElements t (cell: Cell) path =
@@ -419,8 +428,10 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
                         | _ ->
                             let name = $"constant{constantNames.Count + singleNames.Count + 1}"
                             constantNames.Add(cells, name)
+                            incomplete.Add name |> ignore
                             let content = elements t cells
-                            constants.Add((name, cType t, $"{name}[{cells.Length}] = {{ {content} }};\n"))
+                            incomplete.Remove name |> ignore
+                            constants.Add((name, cType t, $"[{cells.Length}]", $"{{ {content} }}"))
                             from name
 
             $"{{ {elementsPath}, {length} }}"
@@ -1604,18 +1615,36 @@ type private Emitter(program: TypedProgram, globals: (Variable * Cell) list, loc
             | true, name -> $" __attribute__((used, section(\"{name}\")))"
             | _ -> ""
 
+        // No other starting value can contain their address, so they do not have to be declared first.
+        let threads = set [ for g in program.Globals do if g.IsThread then g.Variable.Id ]
+        let isThread (v: Variable) = threads.Contains v.Id
         let start canChange t = if canChange then $"static {t}" else $"static {t} const"
+
         // The variables can refer to each other, so all of them are declared first.
-        let announced = variables |> List.map (fun (v, _) -> $"{start v.CanChange (cType v.Type)} {variableName v}{placeOf v};\n") |> String.concat ""
+        let announced =
+            variables
+            |> List.filter (fst >> isThread >> not)
+            |> List.map (fun (v, _) -> $"{start v.CanChange (cType v.Type)} {variableName v}{placeOf v};\n")
+            |> String.concat ""
 
         let started =
             variables
-            |> List.map (fun (v, cell) -> $"{start v.CanChange (cType v.Type)} {variableName v}{placeOf v} = {initializer v.Type cell.Value};\n")
+            |> List.map (fun (v, cell) ->
+                let storage = if isThread v then $"static CAT_EACH_THREAD {cType v.Type}" else start v.CanChange (cType v.Type)
+                $"{storage} {variableName v}{placeOf v} = {initializer v.Type cell.Value};\n")
             |> String.concat ""
 
-        let constants = constants |> Seq.map (fun (name, t, rest) -> $"{start (changing.Contains name) t} {rest}") |> String.concat ""
+        let declared (name, t, length, _) = $"{start (changing.Contains name) t} {name}{length}"
 
-        $"{declarations}{definitions}{prototypes}{announced}{constants}{started}{out}"
+        let circles =
+            constants
+            |> Seq.filter (fun (name, _, _, _) -> circular.Contains name)
+            |> Seq.map (fun c -> $"{declared c};\n")
+            |> String.concat ""
+
+        let constants = constants |> Seq.map (fun (_, _, _, value as c) -> $"{declared c} = {value};\n") |> String.concat ""
+
+        $"{declarations}{definitions}{prototypes}{announced}{circles}{constants}{started}{out}"
 
 /// `locationOf` gives the file and the line of a position as a C expression, for the messages of runtime checks.
 /// With `lineOf`, which gives the full path of the file and the line, the C code tells a debugger what it was made from.

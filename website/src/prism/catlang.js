@@ -41,6 +41,8 @@ export default function addCatLang(Prism) {
       /\bdefault(?=\s*=>)/,
       // `bits` and `at` are names everywhere else.
       /\bbits(?=\s+[\p{L}_]\w*\s*:)/u,
+      // The same applies to `thread`.
+      {pattern: /(\bglobal\s+)thread(?=\s+var\b)/, lookbehind: true},
       {pattern: /([\w>)\]] )at(?=\s+(?!(?:as|if|else|in|via)\b)\w)/, lookbehind: true},
     ],
     boolean: /\b(?:true|false)\b/,

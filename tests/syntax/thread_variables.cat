@@ -1,0 +1,23 @@
+global thread var fine = 1
+private global thread var (a, b): (i32, i32) = (1, 2)
+global thread let fixed = 1     // error: `global thread let` is not possible. A fixed variable never changes, so all threads can share it. Write `let`
+global thread missing = 1       // error: unexpected missing, expected var
+global let other = 1            // error: unexpected let
+module inner {
+    global thread let deep = 1  // error: `global thread let` is not possible
+}
+
+fn thread(thread: i32) -> i32 {
+    let thread = thread
+    thread.thread(thread)
+}
+
+fn main() {
+    global thread var count = 1  // error: a `global thread var` must be outside of functions. Move it to the module, with `private` if only this file needs it
+    global thread let limit = 1  // error: `global thread let` is not possible
+    global var total = 1         // error: unexpected global
+    let f = () => {
+        if true { global thread var inside = 1 }  // error: a `global thread var` must be outside of functions
+    }
+    thread = 1
+}

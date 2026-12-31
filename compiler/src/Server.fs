@@ -162,7 +162,12 @@ let private signature (src: string) (symbol: Symbol) offset =
             depth < 0 || (depth = 0 && isSymbol "," t))
     | ParameterSymbol -> withType symbol.Name
     | VariableSymbol ->
-        let word = match symbol.IsGlobal, symbol.CanChange with | true, true -> "global var" | _, true -> "var" | _ -> "let"
+        let word =
+            match symbol.IsGlobal, symbol.CanChange with
+            | true, true -> if symbol.IsThread then "global thread var" else "global var"
+            | _, true -> "var"
+            | _ -> "let"
+
         withType $"{word} {symbol.Name}"
     | FieldSymbol -> withType symbol.Name
     | VariantSymbol -> $"""{typeText}.{written 0 (isSymbol ",")}"""
@@ -296,11 +301,11 @@ let private outline (src: string) =
             | TypeAlias(name, _, _) -> whole OutlineKind.Class name []
             | Interface(name, _, _, members) -> whole OutlineKind.Interface name (memberEntries members)
             | Extern(_, members) -> memberEntries members
-            | Global(isVar, binding, _, start) ->
+            | Global(kind, binding, _, start) ->
                 let last = endFrom start.Pos anything
 
                 boundNames binding
-                |> List.map (fun name -> named (if isVar then OutlineKind.Variable else OutlineKind.Constant) name item.Pos last [])
+                |> List.map (fun name -> named (if kind = Fixed then OutlineKind.Constant else OutlineKind.Variable) name item.Pos last [])
             | Implement(_, written, target, body) ->
                 let first = (defaultArg written target).Pos
                 let stops t = isSymbol "{" t || (t.Kind = Keyword && t.Text = "via")

@@ -1,0 +1,46 @@
+struct Cat { age: i32, name: string = "Tom" }
+implement Cat {
+    fn age(self: *const Self) -> i32 { 1 }
+    fn birthday(self: *Self) { self.age += 1 }
+    fn copied(self) -> i32 { self.age }
+}
+interface Animal { fn noise(self: *const Self) -> i32 }
+implement Animal for Cat { fn noise(self: *const Self) -> i32 { self.age } }
+
+struct Def { p: ?*i32 = .Some(&draw_calls) }
+
+global var score = 0
+global thread var draw_calls = 0
+global thread var buffer: [64]u8 = uninit
+global thread var pair = (1, [Cat { age: 1 }])
+global thread var cat = Cat { age: 1 }
+global thread var none: [0]i32 = []
+
+let a: *i32 = if false { &draw_calls } else { &score }  // the address is not needed
+let size: [buffer.len()]u8 = uninit                     // neither is the one of an array for its length
+
+let b = &draw_calls                                     // error: this value cannot be computed during compilation: each thread has its own `draw_calls`, so its address is not known
+global thread var c = &draw_calls                       // error: each thread has its own `draw_calls`
+global var c2 = &draw_calls                             // error: each thread has its own `draw_calls`
+global thread var d: []u8 = buffer[..]                  // error: each thread has its own `buffer`
+let e = &draw_calls == &draw_calls                      // error: each thread has its own `draw_calls`
+let f = buffer[2..4].len()                              // error: each thread has its own `buffer`
+let g = &buffer[3]                                      // error: each thread has its own `buffer`
+let h = &pair.1[0].name                                 // error: each thread has its own `pair`
+let i = cat.age()                                       // error: each thread has its own `cat`
+let j = { cat.birthday(); 1 }                           // error: each thread has its own `cat`
+let k: dyn const Animal = &cat                          // error: each thread has its own `cat`
+let l = none[..].len()                                  // error: each thread has its own `none`
+let m = &const &draw_calls                              // error: each thread has its own `draw_calls`
+let n = (() => &draw_calls)()                           // error: each thread has its own `draw_calls`
+let default_field = Def {}                               // error: each thread has its own `draw_calls`
+let o = later(1)                                        // error: each thread has its own `draw_calls`, so its address is not known (line 41)
+
+fn later(n: i32) -> i32 {
+    let ignored = 1
+    let p = &draw_calls
+    n
+}
+fn main() {
+    let p = const &draw_calls                           // error: each thread has its own `draw_calls`
+}

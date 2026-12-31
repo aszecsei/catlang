@@ -335,8 +335,12 @@ ACCEPT_FILES = [
     "extern union V { i: i32, f: f32 }",
     "private bits B: u8 { private a: bool at 0, b: List<u8> at 1..=2\n c: u8 at A + 1 }",
     "fn at(bits: i32) -> i32 { let at = bits\n at }",
+    "private global thread var (a, b): (i32, i32) = (1, 2)\nglobal var thread = 1",
+    "fn thread(thread: i32) -> i32 { let thread = thread\n thread.thread(thread) }",
 ]
-REJECT_FILES = ["var a = 1", "fn f()\n{ }", "bits B: u8 {}", "bits B { a: u8 at 0 }", "bits B: u8 { a: u8\n at 0 }"]
+REJECT_FILES = ["var a = 1", "fn f()\n{ }", "bits B: u8 {}", "bits B { a: u8 at 0 }", "bits B: u8 { a: u8\n at 0 }",
+                "global thread let a = 1", "global thread a = 1", "thread var a = 1", "thread global var a = 1",
+                "fn f() { global thread var a = 1 }"]
 
 
 def main():

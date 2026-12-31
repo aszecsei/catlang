@@ -462,6 +462,24 @@ void cat_platform_free(void *memory, size_t size) { free(memory); }
             code, out, err = run(program, *options)
             check(f"{program} without a system {options}", (code, out.splitlines(), err), (0, [line.rstrip() for line in wanted], ""))
 
+    # There is only one thread, so these are ordinary variables, but the rules are the same.
+    (folder / "copies.cat").write_text("""import std.{print}
+global var score = 1
+global thread var place = &score
+global thread var counts = [1, 2]
+fn main() {
+    *place += 1
+    counts[0] += score
+    print(counts[0])
+}
+""", encoding="utf-8")
+    check("a `global thread var` without a system", run(folder / "copies.cat"), (0, "3\n", ""))
+    check("its C code", [line.split()[:2] for line in (folder / "copies.c").read_text(encoding="utf-8").splitlines() if re.search(r"copiescounts = ", line)],
+          [["static", "CAT_EACH_THREAD"]])
+    (folder / "shared.cat").write_text("global thread var shared: []i32 = [0]\nfn main() {}\n", encoding="utf-8")
+    code, _, err = catc("check", "shared.cat", "--platform", "toy", "--no-system", folder=folder)
+    check("a mistake in a `global thread var` without a system", (code, "all threads would change the same array through `shared`" in err), (1, True))
+
     (folder / "stop.cat").write_text("fn main() {\n    let items = [1, 2, 3]\n    var i: usize = 12\n    let x = items[i]\n}\n", encoding="utf-8")
     check("a check without a system", run(folder / "stop.cat"), (2, "", "stop.cat:4: stopped: index 12 is out of bounds for the length 3\n"))
     (folder / "slice.cat").write_text("fn main() {\n    let items = [1, 2, 3]\n    var i: usize = 10\n    let x = items[i..1000]\n}\n", encoding="utf-8")

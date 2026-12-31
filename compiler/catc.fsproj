@@ -25,6 +25,7 @@
     <Compile Include="src/Derive.fs" />
     <Compile Include="src/Coverage.fs" />
     <Compile Include="src/Evaluate.fs" />
+    <Compile Include="src/ThreadCopies.fs" />
     <Compile Include="src/Ownership.fs" />
     <Compile Include="src/Solver.fs" />
     <Compile Include="src/Checker.fs" />

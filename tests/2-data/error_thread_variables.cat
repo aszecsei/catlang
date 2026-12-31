@@ -1,0 +1,11 @@
+global var score = 0
+global thread var current = 1
+global thread var current = 2                           // error: `current` is already declared
+@section(".data")                                       // error: a `global thread var` cannot have `@section`, because each thread has its own copy
+global thread var placed = 1
+@section(".data")                                       // error: a `global thread var` cannot have `@section`
+global thread var (c, d) = (1, 2)
+@align(16)                                              // error: `@align` is for a struct
+global thread var aligned = 1
+
+fn main() {}

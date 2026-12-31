@@ -28,12 +28,14 @@ type Symbol =
       Pos: Pos
       CanChange: bool
       IsGlobal: bool
+      /// `global thread var`
+      IsThread: bool
       /// The type of a variable, a parameter, or a field, and the result of a function. For a variant it is the enum, and
       /// for a module its path. It is empty if it is not known. The names in it can contain their modules.
       Type: Lazy<string> }
 
 let symbol kind (name: Name) : Symbol =
-    { Kind = kind; Name = name.Text; Pos = name.Pos; CanChange = false; IsGlobal = false; Type = lazy "" }
+    { Kind = kind; Name = name.Text; Pos = name.Pos; CanChange = false; IsGlobal = false; IsThread = false; Type = lazy "" }
 
 /// The position of something that no source text declares.
 let nowhere: Pos = Int32.MinValue

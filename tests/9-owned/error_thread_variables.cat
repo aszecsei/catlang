@@ -1,0 +1,21 @@
+owned struct Sound { id: i32 }
+owned struct Level { music: Sound }
+struct Handle { sound: *const Sound }
+
+fn load() -> Result<Sound, string> { .Ok(Sound { id: 1 }) }
+fn missing() -> Result<Sound, string> { .Err("missing") }
+
+global thread var a: ?Sound = .None
+global thread var b: ?Sound = .Some(Sound { id: 1 })    // error: every thread would own the same `Sound`. Start without one, as with `?Sound = .None`, and assign it later
+global thread var c = Sound { id: 1 }                   // error: every thread would own the same `Sound`
+global thread var d = Level { music: Sound { id: 1 } }  // error: every thread would own the same `Level`
+global thread var e: (i32, ?Sound) = (1, .Some(Sound { id: 1 }))  // error: every thread would own the same `Sound`
+global thread var f = load()                            // error: every thread would own the same `Sound`
+global thread var g = missing()
+global thread var j: ?*const Sound = .None
+global var one = Sound { id: 1 }
+global thread var k = Handle { sound: &one }
+global var owned_once: ?Sound = .Some(Sound { id: 1 })
+global thread var l: *?Sound = &owned_once
+
+fn main() {}

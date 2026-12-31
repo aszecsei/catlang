@@ -654,6 +654,9 @@ type Variable =
       CanChange: bool
       IsGlobal: bool }
 
+/// The name of the type of every closure, for messages.
+let closureName = "a closure"
+
 /// The name of the hidden global variable for a `const` expression. No variable of a program can have it.
 let constExpression = "const"
 let isConstExpression (v: Variable) = v.IsGlobal && v.Name = constExpression
@@ -847,6 +850,8 @@ type TypedGlobal =
       Start: TypedExpr
       /// Whether the checker is still looking at the starting value. `Start` is then not the real one.
       IsUnfinished: bool
+      /// `global thread var`: every thread has its own copy.
+      IsThread: bool
       /// The part of the program's file that `@section` puts it in.
       Section: string option }
 

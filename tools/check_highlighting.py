@@ -26,7 +26,8 @@ KINDS = {
 }
 
 # Names that are keywords in some places.
-CONTEXTUAL = {"default": ("keyword.control",), "bits": ("storage.type",), "at": ("keyword.other.position",)}
+CONTEXTUAL = {"default": ("keyword.control",), "bits": ("storage.type",), "at": ("keyword.other.position",),
+              "thread": ("storage.modifier.catlang",)}
 
 # Texts with the last scope that a part of them must have.
 SAMPLES = [
@@ -45,6 +46,9 @@ SAMPLES = [
     ("a: List<u8> at 0..=2", "at", "keyword.other.position"), ("a: u8 at FIRST", "at", "keyword.other.position"),
     ("let bits = at + 1", "bits", "variable.other"), ("let bits = at + 1", "at", "variable.other"),
     ("case at if x", "at", "variable.other"), ("bits: i32", "bits", "variable.other"),
+    ("global thread var a = 1", "global", "storage.modifier"), ("global thread var a = 1", "thread", "storage.modifier"),
+    ("global thread var a = 1", "var", "storage.type"), ("let thread = 1", "thread", "variable.other"),
+    ("global var thread = 1", "thread", "variable.other"),
 ]
 
 

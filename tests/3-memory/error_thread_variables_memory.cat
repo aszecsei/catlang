@@ -1,0 +1,53 @@
+struct Pair { a: []const i32, b: []i32 }
+struct Link { next: ?*const Link, data: ?[]i32 }
+enum Weapon { Sword { edges: []i32 }, Bow([]i32), None }
+interface Noisy { fn noise(self: *Self) -> i32 }
+struct Cat { n: i32 }
+struct Fixed { items: const []i32 }
+implement Noisy for Cat { fn noise(self: *Self) -> i32 { self.n += 1; self.n } }
+
+let SHARED: []i32 = [0, 0, 0]
+let LAST = Link { next: .None, data: .Some(SHARED) }
+
+fn cat() -> dyn Noisy { var c = Cat { n: 1 }; &c }
+fn local() -> *i32 { var n = 1; &n }
+fn make() -> ([3]i32, []i32) { var a = [1, 2, 3]; (a, a[..]) }
+fn ring(data: []i32) -> *const Link {
+    var a = Link { next: .None, data: .None }
+    var b = Link { next: .Some(&a), data: .None }
+    a.next = .Some(&b)
+    a.data = .Some(data)
+    &b
+}
+fn chain(data: []i32) -> Link {
+    var links: [200]Link = uninit
+    links[0] = Link { next: .None, data: .Some(data) }
+    for i in 1..links.len() { links[i] = Link { next: .Some(&links[i - 1]), data: .None } }
+    links[199]
+}
+
+global thread var shared: []i32 = [0, 0, 0]                  // error: all threads would change the same array through `shared`. Write `[3]i32` to give each thread its own
+global thread var rows: []const []i32 = [[0], [0]]           // error: all threads would change the same memory through `rows[0]`. Refer to a `global var` if this is intended
+global thread var second: []const []i32 = [[], [0]]          // error: through `second[1]`
+global thread var mine = SHARED                              // error: all threads would change the same memory through `mine`. Refer to a `global var` if this is intended
+global thread var part = SHARED[1..]                         // error: through `part`
+global thread var behind = &SHARED                           // error: through `*behind`
+global thread var indexed = &[SHARED]                        // error: through `(*indexed)[0]`
+global thread var pair = Pair { a: [1], b: [2] }             // error: through `pair.b`
+global thread var tuple = (1, (SHARED, 2))                   // error: through `tuple.1.0`
+global thread var last = Link { next: .Some(&LAST), data: .None }  // error: through `last.next!.data!`
+global thread var sword = Weapon.Sword { edges: SHARED }     // error: through `sword.Sword.edges`
+global thread var bow = Weapon.Bow(SHARED)                   // error: through `bow.Bow.0`
+global thread var (left, right) = make()                     // error: through `right`
+global thread var closure: dyn fn() -> i32 = { let kept = SHARED; () => kept[0] }  // error: through `kept` in the closure `closure`
+global thread var noisy = cat()                              // error: through `noisy`
+global thread var good: Result<[]i32, i32> = .Ok(SHARED)     // error: through `good!`
+global thread var bad: Result<i32, []i32> = .Err(SHARED)     // error: through `bad.Err.0`
+global thread var joined: i32 | []i32 = SHARED               // error: through `joined as []i32`
+global thread var pointer = local()                          // error: through `pointer`
+global thread var circle = ring(SHARED)                      // error: through `circle.next!.data!`
+global thread var long = chain(SHARED)                       // error: next...`. Refer to a `global var` if this is intended
+global thread var fixed = Fixed { items: [3] }               // error: through `fixed.items`
+global thread var deep: ?*const ?*const []i32 = { let i = SHARED; let a: ?*const []i32 = .Some(&i); .Some(&a) }  // error: through `*(*deep!)!`
+
+fn main() {}

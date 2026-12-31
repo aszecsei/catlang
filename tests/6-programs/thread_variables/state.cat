@@ -1,0 +1,9 @@
+import std.build
+global thread var level = 1
+private global thread var secret = 5
+fn reveal() -> i32 { secret += 1; secret }
+@only(if: build.WINDOWS)
+global thread var where = "windows"
+@only(if: !build.WINDOWS)
+global thread var where = "other"
+let KIND = 3

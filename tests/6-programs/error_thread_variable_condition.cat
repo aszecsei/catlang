@@ -1,0 +1,6 @@
+global thread var is_ready = true
+
+@only(if: is_ready)                                     // error: the condition of `@only` can use only constants, and this is not one
+fn start() {}
+
+fn main() {}

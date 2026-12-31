@@ -27,6 +27,8 @@ import std.terminal
 /// everything moves.
 let SPEED = 2.5
 global var total = 0
+/// Not shared.
+global thread var drawn = 0
 
 /// Something with a name.
 struct Pet {
@@ -58,6 +60,7 @@ fn main() {
     let area = area_of(square) * SPEED
     let add = (n: i32) => n + pet.age
     total += add(biggest(1, 2)) + pick(3)
+    drawn += 1
     _ = pick(pet.name)
     _ = shapes_text(area)
     var list: List<Pet> = List.init()
@@ -128,6 +131,7 @@ def test_answers():
         check("a declaration", hover("let square", "square"), code("let square: Shape"))
         check("a global constant", hover("* SPEED", "SPEED"), code("let SPEED: f32", "How fast\neverything moves."))
         check("a global variable", hover("total += "), code("global var total: i32"))
+        check("a variable for each thread", hover("drawn += "), code("global thread var drawn: i32", "Not shared."))
         check("a method", hover("pet.grow(2)", "grow"), code("fn grow(self: *Self, years: i32 = 1)", "Makes it older."))
         check("an inferred result", hover("pet.next_age()", "next_age"), code("fn next_age(self: *const Self) -> i32"))
         check("an overloaded function", hover("pick(pet.name)"), code("fn pick(x: string) -> string"))
@@ -170,7 +174,7 @@ def test_answers():
             return [(e["name"], names(e["children"])) if e["children"] else e["name"] for e in entries]
 
         check("the outline", names(client.about("documentSymbol", main)), [
-            "SPEED", "total", ("Pet", ["name", "age"]), ("Pet", ["grow", "next_age"]), "biggest", "pick", "pick", "main",
+            "SPEED", "total", "drawn", ("Pet", ["name", "age"]), ("Pet", ["grow", "next_age"]), "biggest", "pick", "pick", "main",
             "print_all", "shapes_text"])
         client.open(shapes)
         check("the outline of an enum", names(client.about("documentSymbol", shapes)), [("Shape", ["Square", "Box"]), "area_of"])
