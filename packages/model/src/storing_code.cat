@@ -169,6 +169,8 @@ implement Stored<Shared> for Variable {
         self.type_.write(shared, out)
         self.can_change.write(shared, out)
         self.start.write(shared, out)
+        self.is_hidden.write(shared, out)
+        self.apart.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Variable { return .None }
 }
@@ -529,6 +531,7 @@ implement Stored<Shared> for Arm {
         self.bindings.write(shared, out)
         self.guard.write(shared, out)
         self.body.write(shared, out)
+        self.apart.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Arm { return .None }
 }

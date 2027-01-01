@@ -13,10 +13,11 @@ import model.{
     BodyOf, ContentsOf, ImplementationOf, KnownType, MainBody, ProgramCheck, ResultOf, Shared, SignatureOf, SlotsOf, WhyEndless
     WhyMissing
 }
+import ownership.{find_lost}
 import programs.{find_main_body, find_program_check}
 import queries.{
     AliasOf, AllBlocks, BoundsOf, CheckOf, CircleBody, CircleResults, DeclaredAs, FittingOf, GlobalOf, HeaderOf, ImplementationsOf, InferredOf
-    InterfaceOf, InterfacesWith, MemberMeaning, MembersOf, MethodsNamed, OwnParameters, RequirementsOf, TypeInfoOf, UsableModules
+    InterfaceOf, InterfacesWith, LostIn, MemberMeaning, MembersOf, MethodsNamed, OwnParameters, RequirementsOf, TypeInfoOf, UsableModules
 }
 import query.{Engine}
 import resolving.{find_alias, find_bounds, find_requirements}
@@ -55,6 +56,7 @@ fn add_queries(engine: *Engine<Shared>) {
     engine.add_query<KnownType>(find_known_type)
     engine.add_query<WhyEndless>(find_why_endless)
     engine.add_query<WhyMissing>(find_why_missing)
+    engine.add_query<LostIn>(find_lost)
     engine.add_query<MainBody>(find_main_body)
     engine.add_query<ProgramCheck>(find_program_check)
 }

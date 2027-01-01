@@ -265,7 +265,7 @@ implement Checker {
                     default => false
                 }
                 if !is_struct {
-                    return self.fail(self.part_of(part, .Name)!, f"only a struct can be embedded, but this is {self.shared.show(inner)}")
+                    return self.fail(self.part_of(part, .Name)!, f"only a struct can be embedded, but this is {self.shared.show_full(inner)}")
                 }
             }
             fields.push(field)
@@ -303,7 +303,7 @@ implement Checker {
         }
         let type_ = self.resolve(written)?
         let kind = self.integer_of(type_) ?? {
-            return self.fail(written, f"the numbers of an enum need an integer type, but this is {self.shared.show(type_)}")
+            return self.fail(written, f"the numbers of an enum need an integer type, but this is {self.shared.show_full(type_)}")
         }
         if self.parameters.len() > 0 { return self.fail(written, "an enum with numbers has no type parameters") }
         var names = List<Name>.init(self.a)
@@ -348,7 +348,7 @@ implement Checker {
         let type_ = self.resolve(written)?
         let kind = match self.integer_of(type_) {
             case .Some(kind) if !kind.is_signed() && kind != .USize => kind
-            default => return self.fail(written, f"a `bits` type needs u8, u16, u32, or u64, but this is {self.shared.show(type_)}")
+            default => return self.fail(written, f"a `bits` type needs u8, u16, u32, or u64, but this is {self.shared.show_full(type_)}")
         }
         if fields.len() == 0 { return self.fail_at(self.name_start()?, "a `bits` type needs at least one field") }
         let size = kind.bits(64)
@@ -400,7 +400,7 @@ implement Checker {
     /// Reports a field of a `bits` type whose type does not fit its number of bits.
     private fn check_bits_field(self: *Self, at: u32, field: *const FieldContents, count: u32) -> ?() {
         let type_ = self.shared.without_const(field.type_)
-        let (name, shown) = (self.text(field.name), self.shared.show(type_))
+        let (name, shown) = (self.text(field.name), self.shared.show_full(type_))
         let have = quantity(usize(count), "bit", self.a)
         if type_ == UNKNOWN { return .Some(()) }
         match *self.shape(type_) {

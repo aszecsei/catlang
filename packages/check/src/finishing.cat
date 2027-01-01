@@ -45,6 +45,8 @@ implement Moving {
         self.variables.push(self.c.variables[usize(number)])
         let new = (self.variables.len() - 1) as! u32
         self.variable_numbers[usize(number)] = .Some(new)
+        // They read the variable.
+        self.variables[usize(new)].apart = self.all(self.variables[usize(new)].apart)
         new
     }
     private fn constant(self: *Self, number: u32) -> u32 {
@@ -90,7 +92,7 @@ implement Moving {
             bindings[i] = (self.variable(arm.bindings[i].0), value)
         }
         let guard = self.maybe(arm.guard)
-        Arm { test, bindings, guard, body: self.expression(arm.body) }
+        Arm { test, bindings, guard, body: self.expression(arm.body), apart: self.all(arm.apart) }
     }
     private fn code(self: *Self, code: Code) -> Code {
         let parameters = self.c.a.create_slice_uninit<u32>(code.parameters.len())

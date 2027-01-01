@@ -136,7 +136,7 @@ implement Checker {
             pack = .Some(parameter)
         }
         if pack == .None || pack == self.own_pack(callee) { return "" }
-        f"because its pack `{self.shared.show(self.element_parameter(pack!))}` is not the last type parameter".to_string(self.a)
+        f"because its pack `{self.shared.show_full(self.element_parameter(pack!))}` is not the last type parameter".to_string(self.a)
     }
     /// The candidate with as many elements in its own pack as the program states types for it.
     fn with_stated(self: *Self, c: Candidate, stated: []const Type) -> ?Candidate {
@@ -163,7 +163,7 @@ implement Checker {
             return self.fail_at(at, f"`{name}` needs at least {quantity(count, "type argument", self.a)}, but this call has {stated.len()}")
         }
         let elements = self.elements_in(c, pack)?
-        let shown = self.shared.show(self.element_parameter(pack))
+        let shown = self.shared.show_full(self.element_parameter(pack))
         if self.shared.has_expansion(elements) {
             return self.fail_at(at, f"this call states the types for the pack `{shown}`, but the number of elements in its expansion is not known")
         }
@@ -245,7 +245,7 @@ implement Checker {
 
         for parameter in wanted {
             if solver.meaning(parameter) != .None { continue }
-            let shown = self.shared.show(self.element_parameter(parameter))
+            let shown = self.shared.show_full(self.element_parameter(parameter))
             let place = self.place_of(scope, at, parameter, pairs)?
             let mistake = f"the type `{shown}` of `{what}` is not known here".to_string(self.a)
             var patterns = List<Type>.init(self.a)
@@ -253,7 +253,7 @@ implement Checker {
             for pair in pairs { patterns.push(pair.0) }
             if self.shared.pack_parts(parameter) == .None {
                 if let inner = self.hidden_in(patterns.items(), parameter) {
-                    let reason = f"{mistake}, because `{self.shared.show(inner)}` does not decide it. Write the type arguments".to_string(self.a)
+                    let reason = f"{mistake}, because `{self.shared.show_full(inner)}` does not decide it. Write the type arguments".to_string(self.a)
                     let other = self.owner_for(scope, &solver, parameter, inner, pairs)? ?? return self.fail_at(place, reason)
                     var types = List<Type>.init(self.a)
                     if wanted.iter().any(own => own != parameter && solver.meaning(own) == .None) { return self.fail_at(place, reason) }
@@ -277,7 +277,7 @@ implement Checker {
                 default => self.unmet_reason(bound, type_)?
             }
             let place = self.place_of(scope, at, parameter, pairs)?
-            return self.fail_at(place, f"`{what}` needs a type that implements `{self.shared.show(bound)}`, but {self.shared.show(type_)} does not{reason}")
+            return self.fail_at(place, f"`{what}` needs a type that implements `{self.shared.show_full(bound)}`, but {self.shared.show_full(type_)} does not{reason}")
         }
         solver.state()
     }
@@ -351,7 +351,7 @@ implement Checker {
         let reason = self.why_not_stated(c.callee)
         for pack in c.empty {
             if !self.stated_for(pack)?.iter().any(bound => self.bound_mentions(&bound, [parameter])) { continue }
-            let shown = self.shared.show(pack)
+            let shown = self.shared.show_full(pack)
             let written = if let type_ = c.callee.result { self.mentions(self.replace(type_, c.bound)?, [parameter]) } else { false }
             let help = match (reason == "", written) {
                 case (true, true) => f". Write the type arguments, {example}, or the type of the result".to_string(self.a)
@@ -359,7 +359,7 @@ implement Checker {
                 case (false, true) => ". Write the type of the result"
                 case (false, false) => f". So `{name}` needs an argument for `{shown}`".to_string(self.a)
             }
-            let why = f"because the pack `{shown}` is empty, and only its elements would decide `{self.shared.show(parameter)}`".to_string(self.a)
+            let why = f"because the pack `{shown}` is empty, and only its elements would decide `{self.shared.show_full(parameter)}`".to_string(self.a)
             return self.fail_at(at, f"{mistake}, {why}{help}")
         }
         if reason == "" { return self.fail_at(at, f"{mistake}. Write the type arguments, {example}") }
@@ -592,7 +592,7 @@ implement Checker {
         }
         var types = ""
         for (i, value) in known.iter().enumerate() {
-            let shown = if let e = value { self.shared.show(self.type_of(e)).to_string(self.a) } else { "a value that depends on the parameter" }
+            let shown = if let e = value { self.shared.show_full(self.type_of(e)).to_string(self.a) } else { "a value that depends on the parameter" }
             types = f"{types}{if i == 0 { "" } else { ", " }}{shown}".to_string(self.a)
         }
         if applicable.len() == 0 { return self.fail_at(at, f"no function `{name}` accepts ({types})") }
@@ -691,7 +691,7 @@ implement Checker {
             let elements = self.elements_in(&candidates[0], self.pack_of(candidates[0].callee))?
             if !self.shared.has_expansion(elements) { takes = quantity(least! + elements.len(), "argument", self.a) }
             else if given >= least! {
-                let repeated = self.shared.show(elements[elements.len() - 1])
+                let repeated = self.shared.show_full(elements[elements.len() - 1])
                 return self.fail_at(at, f"`{name}` takes the elements of `{repeated}` here, whose number is not known, so its last argument must be an expansion")
             }
         }
@@ -726,7 +726,7 @@ implement Checker {
             let type_ = find_meaning(parameter, found) ?? continue
             if self.is_maybe_owned(parameter)? { continue }
             if name == "free" && self.text(callee.id.owner.path) == "core.cat" && self.is_owned(type_)? {
-                return self.fail_at(at, f"`free` would free the memory and lose the value, but {self.shared.show(type_)} is owned. `take` moves the value out, and frees the memory too")
+                return self.fail_at(at, f"`free` would free the memory and lose the value, but {self.shared.show_full(type_)} is owned. `take` moves the value out, and frees the memory too")
             }
             self.refuse_owned_argument(self.place_of(scope, at, parameter, pairs)?, name, type_)?
         }

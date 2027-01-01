@@ -290,6 +290,15 @@ implement Query<Shared> for UsableModules {
     fn show_key(key: *const ModuleId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }
 
+/// The owned values of a declaration that are lost, or used after they were moved. Its code has no other mistakes.
+struct LostIn {}
+implement Query<Shared> for LostIn {
+    type Key = DeclarationId
+    type Value = []const Mistake
+    fn info() -> QueryInfo { QueryInfo { number: 132, name: "owned values" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
 /// The mistakes in everything of a declaration except for its body.
 struct CheckOf {}
 implement Query<Shared> for CheckOf {

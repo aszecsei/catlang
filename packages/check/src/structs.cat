@@ -132,11 +132,11 @@ implement Checker {
                     return .Some(place)
                 }
                 if self.has_method(type_, name)? {
-                    return self.fail(name_node, f"`{text}` is a method. Call it, or write `{self.shared.show(type_)}.{text}` to use it as a value")
+                    return self.fail(name_node, f"`{text}` is a method. Call it, or write `{self.shared.show_full(type_)}.{text}` to use it as a value")
                 }
                 self.fail(name_node, f"`{self.text(named.id.name)}` has no field `{text}`{self.variant_hint(name)}")
             }
-            default => self.fail(name_node, f"{self.shared.show(type_)} has no field `{text}`{self.variant_hint(name)}")
+            default => self.fail(name_node, f"{self.shared.show_full(type_)} has no field `{text}`{self.variant_hint(name)}")
         }
     }
     /// Explains a mistake that is easy to make: a block that ends with a variant on a line of its own.

@@ -118,7 +118,7 @@ implement Checker {
         var parameters = List<u32>.init(self.a)
         var statements = List<Statement>.init(self.a)
         if captured.len() > 0 {
-            let own = self.add_variable(self.name("self"), type_, false, at)
+            let own = self.add_hidden("self", type_, false, at)
             parameters.push(own)
             for (i, one) in captured.iter().enumerate() {
                 let part = self.make(.Part(self.read(own, at), i as! u32), self.variables[usize(one.variable)].type_, at)
@@ -173,7 +173,7 @@ implement Checker {
                 if let number = self.local_of(binding) { self.bind(&inside, number, variables[i]) }
                 continue
             }
-            variables[i] = self.add_variable(self.name("_"), types[i], false, at)
+            variables[i] = self.add_hidden("_", types[i], false, at)
             for (variable, part) in self.divide(&inside, false, binding, variables[i], at)? { declared.push(.Declare(variable, part)) }
         }
 

@@ -50,7 +50,7 @@ implement Checker {
         let matching = self.start_matching(inner, condition)?
         let (arm, inside) = self.failing_arm(inner, &matching, condition + 1, "while")?
         let arms = [
-            Arm { test: arm.test, bindings: arm.bindings, guard: .None, body: self.unit_block(inside, body)? },
+            Arm { test: arm.test, bindings: arm.bindings, guard: .None, body: self.unit_block(inside, body)?, apart: arm.apart },
             Arm { test: .None, bindings: [], guard: .None, body: self.leave_loop(number, at)? }
         ]
         let step = self.finish_matching(&matching, self.make(.Select(self.copy(arms[..])), UNIT, at))
@@ -120,7 +120,7 @@ implement Checker {
             return .Some(self.copy([Statement.Declare(variable, value)]))
         }
         var result = List<Statement>.init(self.a)
-        let whole = self.add_variable(self.name("_"), self.type_of(value), false, self.offset_of(value))
+        let whole = self.add_hidden("_", self.type_of(value), false, self.offset_of(value))
         result.push(.Declare(whole, value))
         for (variable, part) in self.divide(scope, false, binding, whole, self.offset_of(value))? { result.push(.Declare(variable, part)) }
         result.items()
@@ -132,7 +132,7 @@ implement Checker {
     ) -> ?Typed {
         let at = self.start_of(node)
         let (declare, slice) = self.hold("elements", whole)
-        let index = self.add_variable(self.name("i"), USIZE, false, at)
+        let index = self.add_hidden("i", USIZE, false, at)
         let place = self.place(.Element(slice, self.read(index, at), false), element, at)
         let value = if by_reference { self.make(.AddressOf(place), self.shared.pointer(element, is_const), at) } else { place }
         var (scope, number) = self.enter_loop(outer, node)
@@ -150,7 +150,7 @@ implement Checker {
     ) -> ?Typed {
         let type_ = self.type_of(sequence)
         let place = self.offset_of(sequence)
-        let shown = self.shared.show(type_)
+        let shown = self.shared.show_full(type_)
         let can_change = self.is_place(sequence) && self.obstacle(sequence) == .None
         let (interface_, function, is_const) = if !by_reference {
             if !self.can_loop(type_)? {
@@ -174,7 +174,7 @@ implement Checker {
         let address = self.make(.AddressOf(self.as_place(sequence)?), self.shared.pointer(type_, is_const), place)
         let start = self.core_call(interface_, function, type_, [address], at)?
         let iterator_type = self.type_of(start)
-        let iterator = self.add_variable(self.name("iterator"), iterator_type, true, at)
+        let iterator = self.add_hidden("iterator", iterator_type, true, at)
         let pointer = self.make(.AddressOf(self.read(iterator, at)), self.shared.pointer(iterator_type, false), at)
         let next = self.core_call("Iterator", "next", iterator_type, [pointer], at)?
         let element = self.shared.optional(self.type_of(next)) ?? return .None

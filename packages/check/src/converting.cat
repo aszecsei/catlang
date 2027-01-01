@@ -220,14 +220,14 @@ implement Checker {
 
     private fn refuse_conversion(self: *Self, e: Typed, target: Type) -> ?Typed {
         let hint = self.conversion_hint(self.type_of(e), target)?
-        self.fail_at(self.offset_of(e), f"expected {self.shared.show(target)}, but this is {self.shared.show(self.type_of(e))}{hint}")
+        self.fail_at(self.offset_of(e), f"expected {self.shared.show_full(target)}, but this is {self.shared.show_full(self.type_of(e))}{hint}")
     }
     private fn conversion_hint(self: *Self, from: Type, target: Type) -> ?string {
         let shared = self.shared
         let (source, wanted) = (*self.shape(from), *self.shape(target))
         if self.is_number(from) {
-            if target == F32 || target == F64 { return .Some(f". Write `{shared.show(target)}(...)` to round it".to_string(self.a)) }
-            if self.integer_of(target) != .None { return .Some(f". Write `as! {shared.show(target)}` if it always fits".to_string(self.a)) }
+            if target == F32 || target == F64 { return .Some(f". Write `{shared.show_full(target)}(...)` to round it".to_string(self.a)) }
+            if self.integer_of(target) != .None { return .Some(f". Write `as! {shared.show_full(target)}` if it always fits".to_string(self.a)) }
         }
         match (source, wanted) {
             case (.Array(a, _), .Slice(b, _)) if a == b => return .Some(". Add `[..]` to take a slice of the array")
@@ -241,7 +241,7 @@ implement Checker {
         }
         match source {
             case .Join(types) if types.iter().any(part => part == target) => {
-                return .Some(f". Write `as! {shared.show(target)}` if it always holds one".to_string(self.a))
+                return .Some(f". Write `as! {shared.show_full(target)}` if it always holds one".to_string(self.a))
             }
             case .Pointer(a, _) if a == target => return .Some(". Add `*` before it to read the value")
             default => {}
@@ -257,16 +257,16 @@ implement Checker {
             case .Dyn(bound, _) => match source {
                 case .Dyn(_, _) => return .Some("")
                 case .Pointer(inner, _) => {
-                    if !self.meets(bound, inner)? { return .Some(f", which does not implement `{shared.show(bound)}`".to_string(self.a)) }
+                    if !self.meets(bound, inner)? { return .Some(f", which does not implement `{shared.show_full(bound)}`".to_string(self.a)) }
                     if self.is_owned(inner)? && self.takes_value(inner, bound)? {
-                        let text = f". {shared.show(inner)} is owned, and a function of `{shared.show(bound)}` takes `self`, which would move the value from behind the pointer"
+                        let text = f". {shared.show_full(inner)} is owned, and a function of `{shared.show_full(bound)}` takes `self`, which would move the value from behind the pointer"
                         return .Some(text.to_string(self.a))
                     }
                     return .Some(". The pointer cannot change the value, so this needs a `dyn const`")
                 }
                 default => {
                     if self.meets(bound, from)? { return .Some(". Store the value in a variable, and add `&` before the name") }
-                    return .Some(f", which does not implement `{shared.show(bound)}`".to_string(self.a))
+                    return .Some(f", which does not implement `{shared.show_full(bound)}`".to_string(self.a))
                 }
             }
             default => {}
@@ -276,7 +276,7 @@ implement Checker {
             case .Expansion(_, _) => true
             default => false
         })
-        if has_expansion && f"{shared.show(from)}".to_string(self.a) == f"{shared.show(target)}".to_string(self.a) {
+        if has_expansion && f"{shared.show_full(from)}".to_string(self.a) == f"{shared.show_full(target)}".to_string(self.a) {
             return .Some(". Their packs can have different numbers of elements")
         }
         return .Some("")
@@ -285,7 +285,7 @@ implement Checker {
     // --- Literals ---
 
     fn integer_literal(self: *Self, offset: u32, value: BigInt, target: Type) -> ?Typed {
-        let shown = self.shared.show(target)
+        let shown = self.shared.show_full(target)
         match *self.shape(target) {
             case .Integer(kind) if self.fits_in(&value, kind) => self.make(.Integer(value), target, offset)
             case .F32 | .F64 => {
@@ -308,7 +308,7 @@ implement Checker {
         let plain = string.from_utf8(digits[..count])!
         // They give nothing if the number is too large.
         let is_finite = if target == F32 { parse_f32(plain) != .None } else { parse_f64(plain) != .None }
-        if !is_finite { return self.fail_at(offset, f"{text} does not fit in {self.shared.show(target)}") }
+        if !is_finite { return self.fail_at(offset, f"{text} does not fit in {self.shared.show_full(target)}") }
         self.make(.Float(self.name(plain)), target, offset)
     }
 }

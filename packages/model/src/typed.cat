@@ -14,6 +14,10 @@ struct Variable {
     type_: Type
     can_change: bool
     start: u32
+    /// Whether the program does not name it.
+    is_hidden: bool = false
+    /// The owned structs that the pattern of a declaration takes apart, if this holds the whole value.
+    apart: []const Id<Expression> = []
 }
 
 /// How an operation with integers treats a result that does not fit.
@@ -183,6 +187,8 @@ struct Arm {
     bindings: []const (u32, Id<Expression>)
     guard: ?Id<Expression>
     body: Id<Expression>
+    /// The owned structs that the pattern takes apart, so that only their fields are left.
+    apart: []const Id<Expression> = []
 }
 
 enum Statement {

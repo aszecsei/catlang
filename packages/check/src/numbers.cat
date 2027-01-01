@@ -137,7 +137,7 @@ implement Checker {
         match *self.shape(type_) {
             case .Integer(_) | .Unknown | .Never => return .Some(value)
             case .Struct(named) if named.id == self.core("Range") && self.integer_of(named.args[0]) != .None => return .Some(value)
-            default => self.fail(node, f"a position is an integer or a range of integers, but this is {self.shared.show(type_)}")
+            default => self.fail(node, f"a position is an integer or a range of integers, but this is {self.shared.show_full(type_)}")
         }
     }
     /// The body of a part, whose value is the first of the `const` expressions.

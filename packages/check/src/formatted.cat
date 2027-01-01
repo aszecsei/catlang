@@ -68,7 +68,7 @@ implement Checker {
             if self.kind(part) == Kind.FormatText || self.kind(part) == Kind.HoleFormat { continue }
             let value = self.infer(scope, .None, part)?
             if self.is_owned(self.type_of(value))? {
-                let shown = self.shared.show(self.type_of(value))
+                let shown = self.shared.show_full(self.type_of(value))
                 return self.fail_at(self.offset_of(value), f"a formatted literal copies its values, but {shown} is owned. Write `&` before it to show it without a copy")
             }
             values.push(value)
@@ -84,8 +84,8 @@ implement Checker {
         let type_ = self.made_type(.Formatted, number)?
 
         let display = self.callees_of(self.function_in("Display", "display")?)?[0]
-        let pointer = self.add_variable(self.name("self"), self.shared.pointer(type_, true), false, at)
-        let out = self.add_variable(self.name("out"), display.values[1], false, at)
+        let pointer = self.add_hidden("self", self.shared.pointer(type_, true), false, at)
+        let out = self.add_hidden("out", display.values[1], false, at)
         let write = self.function_in("Writer", "write")?
         var statements = List<Statement>.init(self.a)
         var next: u32 = 0
@@ -113,7 +113,7 @@ implement Checker {
                 continue
             }
             if !self.implements("Display", shown)? {
-                return self.fail(part, f"{self.shared.show(shown)} does not implement `Display`, so it cannot be converted to text")
+                return self.fail(part, f"{self.shared.show_full(shown)} does not implement `Display`, so it cannot be converted to text")
             }
             let address = self.make(.AddressOf(place), self.shared.pointer(shown, true), offset)
             let use_ = self.shared.use_(.Declared(display.id), [shown])
@@ -140,7 +140,7 @@ implement Checker {
     private fn formatted_value(self: *Self, value: Typed, text: string, out: Typed) -> ?Typed {
         let at = self.offset_of(value)
         let type_ = self.type_of(value)
-        let shown = self.shared.show(type_)
+        let shown = self.shared.show_full(type_)
         let format = read_format(text) ?? {
             return self.fail_at(at, f"there is no format `{text}`. A format is an alignment (`<`, `>`, or `^`) or a `0`, a width, a number of decimal places such as `.2`, and `x` or `b`")
         }

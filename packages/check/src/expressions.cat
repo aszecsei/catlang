@@ -333,7 +333,7 @@ implement Checker {
             case .Char => self.make(.Char(self.character(token)), CHAR, at)
             case .Uninit => {
                 let type_ = expected ?? return self.fail(node, "`uninit` needs a type, as in `var x: i32 = uninit`")
-                if self.is_owned(type_)? { return self.fail(node, f"{self.shared.show(type_)} is owned, so it cannot be `uninit`") }
+                if self.is_owned(type_)? { return self.fail(node, f"{self.shared.show_full(type_)} is owned, so it cannot be `uninit`") }
                 self.make(.Uninit, type_, at)
             }
             default => .None
@@ -369,7 +369,7 @@ implement Checker {
         })?
         let type_ = self.type_of(value)
         if self.is_owned(type_)? {
-            return self.fail(node, f"a copy in an expansion cannot give an owned value, but {self.shared.show(type_)} is owned. The values before it would be lost if a later copy fails")
+            return self.fail(node, f"a copy in an expansion cannot give an owned value, but {self.shared.show_full(type_)} is owned. The values before it would be lost if a later copy fails")
         }
         self.make(.Spread(value, decider), type_, self.start_of(node))
     }
@@ -464,14 +464,14 @@ implement Checker {
         let type_ = self.type_of(value)
         match *self.shape(type_) {
             case .Tuple(types) if self.shared.has_expansion(types) && index + 1 >= types.len() => {
-                self.fail(node, f"only the elements before the expansion have a position in {self.shared.show(type_)}. Take it apart with a declaration, as in `let (...values) = row`")
+                self.fail(node, f"only the elements before the expansion have a position in {self.shared.show_full(type_)}. Take it apart with a declaration, as in `let (...values) = row`")
             }
             case .Tuple(types) if index < types.len() => {
                 let i = index as! usize
                 self.place(.Part(value, i as! u32), types[i], self.start_of(node))
             }
             case .Never | .Unknown => value
-            default => self.fail(node, f"{self.shared.show(type_)} has no element {index}")
+            default => self.fail(node, f"{self.shared.show_full(type_)} has no element {index}")
         }
     }
     fn array_value(self: *Self, scope: Scope, expected: ?Type, node: u32, becomes_slice: bool) -> ?Typed {
@@ -584,7 +584,7 @@ implement Checker {
         let value = self.variable(outside, local, at)?
         let is_reference = closure.by_reference.iter().any(other => other == local)
         if !is_reference && self.is_owned(self.type_of(value))? {
-            let (name, shown) = (self.text(self.names.locals[local].name), self.shared.show(self.type_of(value)))
+            let (name, shown) = (self.text(self.names.locals[local].name), self.shared.show_full(self.type_of(value)))
             return self.fail_at(at, f"the closure would copy `{name}`, but {shown} is owned. Write `[&{name}]` before the parameters to refer to it")
         }
         let has_value = self.type_of(value) != NEVER && self.type_of(value) != UNKNOWN
@@ -715,7 +715,7 @@ implement Checker {
             }
             case .Never | .Unknown => return .Some(value)
             case .String => return self.fail_at(at, "a string has no `[]`. Use `bytes()`")
-            default => return self.fail_at(at, f"{self.shared.show(type_)} has no elements")
+            default => return self.fail_at(at, f"{self.shared.show_full(type_)} has no elements")
         }
         self.make(.TakeSlice(model.SliceParts { whole: value, start, end, includes_end, is_checked }), result, at)
     }
@@ -756,7 +756,7 @@ implement Checker {
         let (first, last) = self.combine(at, .Less, a, b)?
         match self.shape_of(first) {
             case .Integer(_) | .Never | .Unknown => (first, last)
-            default => self.fail_at(at, f"a range needs integers, but these are {self.shared.show(self.type_of(first))}")
+            default => self.fail_at(at, f"a range needs integers, but these are {self.shared.show_full(self.type_of(first))}")
         }
     }
     private fn range_value(self: *Self, scope: Scope, expected: ?Type, at: u32, start: u32, end: u32, includes_end: bool) -> ?Typed {

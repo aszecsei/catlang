@@ -22,7 +22,7 @@ export import session.{Library, Root, Roots, Session}
 export import tables.{
     Entry, FileScope, FileTable, Found, GlobalKind, Import, Item, Meaning, Member, ModuleScope, ModuleTable, Program, Target, Use
 }
-export import showing.{Shown, ShownBound, ShownFunction, ShownUse, write_bound, write_type}
+export import showing.{Shown, ShownBound, ShownFunction, ShownUse, readable, write_bound, write_type}
 export import showing_steps.{write_steps}
 export import typed.{
     Arm, Body, Code, DeferKind, Expression, ExpressionKind, InnerFunction, Operation, Operator, Overflow, RangeLoop, SliceParts, Statement

@@ -171,7 +171,7 @@ implement Checker {
                 failures.push(error)
             }
             success = self.common_type(success, inner)? ?? {
-                return self.fail_at(at, f"{name} returns {self.shared.show(inner)} here, but {self.shared.show(success)} elsewhere")
+                return self.fail_at(at, f"{name} returns {self.shared.show_full(inner)} here, but {self.shared.show_full(success)} elsewhere")
             }
         }
         if can_be_missing && self.shared.optional(success) == .None { success = self.shared.option(success) }

@@ -1,9 +1,9 @@
 // How a message shows a type, and what needs the names of types.
 
 import base.{Encoder, Fingerprint, Name}
-import ids.{Shared}
+import ids.{GlobalId, Shared}
 import query.{Stored}
-import std.{GrowingArena, List}
+import std.{GrowingArena, List, StringBuilder}
 import std.iterators
 import std.sorting
 import std.text
@@ -12,27 +12,68 @@ import storing_types
 import types.{Bound, FunctionId, FunctionUse, NEVER, Named, Type}
 
 implement Shared {
-    fn name_of(self: *Self, type_: Type, a: dyn Allocator) -> string { self.show(type_).to_string(a) }
-    fn show(self: *Self, type_: Type) -> Shown { Shown { shared: self, type_ } }
-    fn show(self: *Self, bound: Bound) -> ShownBound { ShownBound { shared: self, bound } }
+    fn name_of(self: *Self, type_: Type, a: dyn Allocator) -> string { self.show_full(type_).to_string(a) }
+    fn show(self: *Self, type_: Type) -> Shown { Shown { shared: self, type_, is_full: false } }
+    fn show(self: *Self, bound: Bound) -> ShownBound { ShownBound { shared: self, bound, is_full: false } }
+    /// The same with the module of each name, for `readable`.
+    fn show_full(self: *Self, type_: Type) -> Shown { Shown { shared: self, type_, is_full: true } }
+    fn show_full(self: *Self, bound: Bound) -> ShownBound { ShownBound { shared: self, bound, is_full: true } }
 }
 
 /// A type in a formatted literal.
-struct Shown { private shared: *Shared, private type_: Type }
-struct ShownBound { private shared: *Shared, private bound: Bound }
+struct Shown { private shared: *Shared, private type_: Type, private is_full: bool }
+struct ShownBound { private shared: *Shared, private bound: Bound, private is_full: bool }
 
-implement Display for Shown { fn display(self: *const Self, out: dyn Writer) { write_type(self.shared, self.type_, out) } }
-implement Display for ShownBound { fn display(self: *const Self, out: dyn Writer) { write_bound(self.shared, self.bound, out) } }
+implement Display for Shown { fn display(self: *const Self, out: dyn Writer) { write_type(self.shared, self.is_full, self.type_, out) } }
+implement Display for ShownBound { fn display(self: *const Self, out: dyn Writer) { write_bound(self.shared, self.is_full, self.bound, out) } }
 
-fn write_type(shared: *Shared, type_: Type, out: dyn Writer) -> () {
+/// Stands between the path of a module and a name in it. No source text contains it.
+private let SEPARATOR: u8 = 1
+
+private fn write_name(shared: *Shared, is_full: bool, id: GlobalId, name: string, out: dyn Writer) {
+    let path = shared.text(id.owner.path)
+    if is_full && path != "core.cat" { f"{path}\u{1}".display(out) }
+    out.write(name)
+}
+private fn is_part_of_path(byte: u8) -> bool {
+    byte == 46 || byte == 95 || byte >= 48 && byte <= 57 || byte >= 65 && byte <= 90 || byte >= 97 && byte <= 122 || byte >= 128
+}
+/// Writes the names in a message as a program does. Only names that would look the same get the path of their module.
+fn readable(message: string, a: dyn Allocator) -> string {
+    let bytes = message.bytes()
+    if !bytes.iter().any(byte => byte == SEPARATOR) { return message }
+    var names = List<(string, string)>.init(a)
+    var pieces = List<string>.init(a)
+    var end: usize = 0
+    for (i, byte) in bytes.iter().enumerate() {
+        if byte != SEPARATOR { continue }
+        var (start, last) = (i, i + 1)
+        while start > end && is_part_of_path(bytes[start - 1]) { start -= 1 }
+        while last < bytes.len() && is_part_of_path(bytes[last]) && bytes[last] != 46 { last += 1 }
+        pieces.push(text_of(bytes[end..start]))
+        names.push((text_of(bytes[start..i]), text_of(bytes[i + 1..last])))
+        end = last
+    }
+    var text = StringBuilder.init(a)
+    for (i, (path, name)) in names.items().iter().enumerate() {
+        text.write(pieces[i])
+        if names.items().iter().any(other => other.1 == name && other.0 != path) { f"{path}.".display(&text) }
+        text.write(name)
+    }
+    text.write(text_of(bytes[end..]))
+    text.text()
+}
+private fn text_of(bytes: []const u8) -> string { string.from_utf8(bytes)! }
+
+fn write_type(shared: *Shared, is_full: bool, type_: Type, out: dyn Writer) -> () {
     /// A join after an operator needs parentheses.
     let operand = (inner: Type) => match *shared.shape(inner) {
         case .Join(_) => {
             out.write("(")
-            write_type(shared, inner, out)
+            write_type(shared, is_full, inner, out)
             out.write(")")
         }
-        default => write_type(shared, inner, out)
+        default => write_type(shared, is_full, inner, out)
     }
     match *shared.shape(type_) {
         case .Integer(kind) => out.write(kind.name())
@@ -46,7 +87,7 @@ fn write_type(shared: *Shared, type_: Type, out: dyn Writer) -> () {
         case .Unknown => out.write("?")
         case .Tuple(types) => {
             out.write("(")
-            write_list(shared, types, ", ", out)
+            write_list(shared, is_full, types, ", ", out)
             out.write(")")
         }
         case .Pointer(inner, is_const) => {
@@ -61,31 +102,31 @@ fn write_type(shared: *Shared, type_: Type, out: dyn Writer) -> () {
             f"[{length}]".display(out)
             operand(inner)
         }
-        case .Struct(named) => write_named(shared, named, out)
+        case .Struct(named) => write_named(shared, is_full, named, out)
         case .Enum(named) => match shared.optional(type_) {
             case .Some(inner) => {
                 out.write("?")
                 operand(inner)
             }
-            case .None => write_named(shared, named, out)
+            case .None => write_named(shared, is_full, named, out)
         }
-        case .Join(types) => write_list(shared, types, " | ", out)
+        case .Join(types) => write_list(shared, is_full, types, " | ", out)
         case .Parameter(id) => out.write(shared.text(id.name))
         case .Open(_, name) => out.write(shared.text(name))
         case .Member(member) => {
-            write_type(shared, member.of, out)
+            write_type(shared, is_full, member.of, out)
             out.write(".")
-            write_with(shared, member.name, member.own, out)
+            write_with(shared, is_full, member.name, member.own, out)
         }
         case .Dyn(bound, is_const) => {
             out.write(if is_const && bound.interface_.id != shared.function_interface() { "dyn const " } else { "dyn " })
-            write_bound(shared, bound, out)
+            write_bound(shared, is_full, bound, out)
         }
         case .CFunction(parameters, result) => {
             out.write("extern \"C\" fn(")
-            write_list(shared, parameters, ", ", out)
+            write_list(shared, is_full, parameters, ", ", out)
             out.write(")")
-            write_result(shared, result, out)
+            write_result(shared, is_full, result, out)
         }
         case .Const(inner) => {
             out.write("const ")
@@ -104,57 +145,61 @@ fn write_type(shared: *Shared, type_: Type, out: dyn Writer) -> () {
                 out.write("`")
             }
         }
-        case .Pack(types) => write_list(shared, types, ", ", out)
+        case .Pack(types) => write_list(shared, is_full, types, ", ", out)
         case .Expansion(inner, _) => {
             out.write("...")
-            write_type(shared, inner, out)
+            write_type(shared, is_full, inner, out)
         }
     }
 }
 
-fn write_bound(shared: *Shared, bound: Bound, out: dyn Writer) -> () {
+fn write_bound(shared: *Shared, is_full: bool, bound: Bound, out: dyn Writer) -> () {
     let args = bound.interface_.args
     if bound.interface_.id == shared.function_interface() {
         out.write("fn(")
-        write_list(shared, args[..args.len() - 1], ", ", out)
+        write_list(shared, is_full, args[..args.len() - 1], ", ", out)
         out.write(")")
-        write_result(shared, args[args.len() - 1], out)
+        write_result(shared, is_full, args[args.len() - 1], out)
         return
     }
-    out.write(shared.text(bound.interface_.id.name))
+    write_name(shared, is_full, bound.interface_.id, shared.text(bound.interface_.id.name), out)
     if args.len() + bound.members.len() == 0 { return }
     out.write("<")
-    write_list(shared, args, ", ", out)
+    write_list(shared, is_full, args, ", ", out)
     for (i, member) in bound.members.iter().enumerate() {
         if i + args.len() > 0 { out.write(", ") }
-        write_with(shared, member.name, member.own, out)
+        write_with(shared, is_full, member.name, member.own, out)
         out.write(" = ")
-        write_type(shared, member.type_, out)
+        write_type(shared, is_full, member.type_, out)
     }
     out.write(">")
 }
 
-private fn write_named(shared: *Shared, named: Named, out: dyn Writer) {
+private fn write_named(shared: *Shared, is_full: bool, named: Named, out: dyn Writer) {
     // The iterators of slices have no name in a program.
     let bytes = shared.text(named.id.name).bytes()
     let is_hidden = named.args.len() > 0 && bytes.len() > 5 && bytes[..5] == "core_".bytes()
-    write_with(shared, if is_hidden { shared.name(string.from_utf8(bytes[5..])!) } else { named.id.name }, named.args, out)
+    write_name(shared, is_full, named.id, if is_hidden { text_of(bytes[5..]) } else { shared.text(named.id.name) }, out)
+    write_arguments(shared, is_full, named.args, out)
 }
 /// `Item`, or `Of<i32>`
-private fn write_with(shared: *Shared, name: Name, args: []const Type, out: dyn Writer) {
+private fn write_with(shared: *Shared, is_full: bool, name: Name, args: []const Type, out: dyn Writer) {
     out.write(shared.text(name))
+    write_arguments(shared, is_full, args, out)
+}
+private fn write_arguments(shared: *Shared, is_full: bool, args: []const Type, out: dyn Writer) {
     if args.len() == 0 { return }
     out.write("<")
-    write_list(shared, args, ", ", out)
+    write_list(shared, is_full, args, ", ", out)
     out.write(">")
 }
-private fn write_result(shared: *Shared, result: Type, out: dyn Writer) {
+private fn write_result(shared: *Shared, is_full: bool, result: Type, out: dyn Writer) {
     if *shared.shape(result) == .Unit { return }
     out.write(" -> ")
-    write_type(shared, result, out)
+    write_type(shared, is_full, result, out)
 }
 /// The types in a pack are written in the same list.
-private fn write_list(shared: *Shared, types: []const Type, separator: string, out: dyn Writer) {
+private fn write_list(shared: *Shared, is_full: bool, types: []const Type, separator: string, out: dyn Writer) {
     var is_first = true
     for type_ in types {
         match *shared.shape(type_) {
@@ -163,7 +208,7 @@ private fn write_list(shared: *Shared, types: []const Type, separator: string, o
         }
         if !is_first { out.write(separator) }
         is_first = false
-        write_type(shared, type_, out)
+        write_type(shared, is_full, type_, out)
     }
 }
 

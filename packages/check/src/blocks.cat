@@ -5,6 +5,7 @@ import contents
 import endless
 import implementing.{Match}
 import bodies
+import model.{readable}
 import model.{
     Bound, DeclarationId, FunctionId, FunctionUse, GlobalId, NEVER, Named, Parameter, Shape, Shared, Signature, SignatureOf, Type
     TypeParameter, UNKNOWN
@@ -80,7 +81,7 @@ implement Checker {
                         case .Some(part) => self.start_of(part)
                         case .None => at
                     }
-                    return self.fail_at(place, f"`{name}` returns {self.shared.show(result)} in `{interface_name}`, but {self.shared.show(written)} here")
+                    return self.fail_at(place, f"`{name}` returns {self.shared.show_full(result)} in `{interface_name}`, but {self.shared.show_full(written)} here")
                 }
             }
             if self.is_thorough { self.check_own_requirements(at, interface_name, own, self.copies_of(others, outer).types)? }
@@ -106,7 +107,7 @@ implement Checker {
         }
     }
     /// Types with a comma between them.
-    fn list_of(self: *const Self, types: []const Type) -> string { f"{self.shared.show(self.add(.Pack(types)))}".to_string(self.a) }
+    fn list_of(self: *const Self, types: []const Type) -> string { f"{self.shared.show_full(self.add(.Pack(types)))}".to_string(self.a) }
     /// The implementation cannot require more than the interface says.
     private fn check_own_requirements(self: *Self, at: u32, interface_: string, own: []const Type, copies: []const Type) -> ?() {
         let meanings = self.shared.meanings_at(self.meanings(own, copies), 0, self.a)
@@ -114,7 +115,7 @@ implement Checker {
             let parameter = self.element_parameter(whole)
             for bound in self.required_of(parameter)? {
                 if self.meets(self.replace(bound, meanings)?, find_meaning(parameter, meanings)!)? { continue }
-                return self.fail_at(at, f"`{self.shared.show(parameter)}` requires `{self.shared.show(bound)}` here, but not in `{interface_}`")
+                return self.fail_at(at, f"`{self.shared.show_full(parameter)}` requires `{self.shared.show_full(bound)}` here, but not in `{interface_}`")
             }
         }
         return .Some(())
@@ -199,7 +200,7 @@ implement Checker {
         let interface_ = self.ask<InterfaceOf>(GlobalId { owner: block.owner, name: block.name })?
         let args = self.shared.types_in(use_.args)
         let found = self.most_specific(self.find(Named { id: interface_.id, args: args[1..1 + interface_.parameters.len()] }, args[0])?)?
-        let (shown, name) = (self.shared.show(args[0]), self.text(interface_.id.name))
+        let (shown, name) = (self.shared.show_full(args[0]), self.text(interface_.id.name))
         if found.len() == 0 { return .Some(f"{shown} does not implement `{name}`".to_string(self.a)) }
         if found.len() == 1 { return .Some("") }
         return .Some(f"several implementations of `{name}` apply to {shown}, and none is more specific than the others".to_string(self.a))
@@ -240,11 +241,11 @@ fn find_slots(context: *Context<Shared>, type_: Type) -> ?[]const FunctionUse {
 }
 fn find_why_endless(context: *Context<Shared>, type_: Type) -> ?string {
     var c = start_checker(context, contents.declaration_of(context.shared, UNKNOWN))?
-    c.why_endless(type_)
+    readable(c.why_endless(type_)?, c.a)
 }
 fn find_why_missing(context: *Context<Shared>, use_: FunctionUse) -> ?string {
     var c = start_checker(context, contents.declaration_of(context.shared, UNKNOWN))?
-    c.why_missing(use_)
+    readable(c.why_missing(use_)?, c.a)
 }
 fn find_known_type(context: *Context<Shared>, type_: Type) -> ?Type {
     var c = start_checker(context, contents.declaration_of(context.shared, UNKNOWN))?

@@ -110,7 +110,7 @@ implement Checker {
             }
             return self.finish_body(.None, [], globals.items())
         }
-        let whole = self.add_variable(self.name("_"), type_, false, self.offset_of(value))
+        let whole = self.add_hidden("_", type_, false, self.offset_of(value))
         let parts = self.divide_global(binding, whole) ?? return self.finish_body(.None)
         for (variable, part) in self.name_parts(binding, parts) {
             let all = self.moved(self.sequence([Statement.Declare(whole, value)], part), self.offset_of(value))
@@ -182,7 +182,7 @@ implement Checker {
         }
         let type_ = self.resolve(node)?
         if self.kind(binding) == Kind.NameBinding { return self.variable_named(id, type_) }
-        let whole = self.add_variable(self.name("_"), type_, false, 0)
+        let whole = self.add_hidden("_", type_, false, 0)
         for (variable, _) in self.name_parts(binding, self.divide_global(binding, whole)?) { if variable.id == id { return variable } }
         return .None
     }

@@ -45,11 +45,11 @@ implement Checker {
         if let found = self.find_endless(&visit, type_)? {
             return .Some(match found {
                 case .ContainsItself(inner) => {
-                    f"`{self.shared.show(inner)}` contains itself, so it would have no fixed size. Store a pointer to it instead".to_string(self.a)
+                    f"`{self.shared.show_full(inner)}` contains itself, so it would have no fixed size. Store a pointer to it instead".to_string(self.a)
                 }
                 case .HasNoMeaning(member) => self.no_end(member)
                 case .HasTooManyTypes => {
-                    f"{self.shared.show(type_)} contains more than {MOST_PARTS} other types, so the compiler does not compute its size".to_string(self.a)
+                    f"{self.shared.show_full(type_)} contains more than {MOST_PARTS} other types, so the compiler does not compute its size".to_string(self.a)
                 }
             })
         }
@@ -58,7 +58,7 @@ implement Checker {
         return .Some("")
     }
     private fn no_end(self: *const Self, member: Type) -> string {
-        f"the member type `{self.shared.show(member)}` has no end, because its meaning always leads to another member type".to_string(self.a)
+        f"the member type `{self.shared.show_full(member)}` has no end, because its meaning always leads to another member type".to_string(self.a)
     }
     private fn start_visit(self: *const Self) -> Visit {
         Visit { path: List.init(self.a), finished: HashSet.init(self.a), count: 0, is_whole: true }

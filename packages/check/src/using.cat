@@ -40,7 +40,7 @@ implement Checker {
         for stated in self.stated_for(parameter)? {
             let bound = self.replace(stated, meanings)?
             if self.bound_mentions(&bound, self.unknown_parameters) || self.meets(bound, type_)? { continue }
-            let (shown, needed) = (self.shared.show(type_), self.shared.show(bound))
+            let (shown, needed) = (self.shared.show_full(type_), self.shared.show_full(bound))
             if bound.interface_.id == self.core("core_AtomicValue") {
                 return self.fail_at(offset, f"an `Atomic` can hold an integer, a bool, a `bits` type, or a pointer, but not {shown}")
             }
@@ -93,7 +93,7 @@ implement Checker {
             }
             default => {}
         }
-        self.fail_at(offset, f"{self.shared.show(type_)} has no equivalent in C{hint}")
+        self.fail_at(offset, f"{self.shared.show_full(type_)} has no equivalent in C{hint}")
     }
 
     /// Whether some block or interface gives a type a function with this name.

@@ -263,7 +263,7 @@ implement Checker {
             }
             // The methods of the embedded struct need a pointer to it.
             if fields[i].is_embedded && self.alignment_of(element)? > self.contents(type_)?.pack! {
-                let shown = self.shared.show(element)
+                let shown = self.shared.show_full(element)
                 return self.fail(name, f"{shown} cannot be embedded here, because its address may not be aligned in a packed struct")
             }
         }
@@ -290,7 +290,7 @@ implement Checker {
             let at = self.start_of(self.parts(node).find(part => self.kind(part).is_type())!)
             if is_union { self.refuse_owned(at, "a union", found)? }
             else if self.is_owned(found)? && !self.is_declared_owned(id)? {
-                let shown = self.shared.show(self.shared.without_const(found))
+                let shown = self.shared.show_full(self.shared.without_const(found))
                 return self.fail_at(at, f"{shown} is owned, so `{self.text(id.name)}` must be declared with `owned struct` to hold it")
             }
         }
@@ -356,7 +356,7 @@ implement Checker {
                     var types = List<Type>.init(self.a)
                     replacing.types_of_bound(&bound, &types)
                     if !types.iter().any(type_ => self.contains(type_, inner => self.is_member_of_self(inner))) { continue }
-                    let shown = self.shared.show(parameter)
+                    let shown = self.shared.show_full(parameter)
                     return self.fail_at(at, f"what `{shown}` requires cannot mention `{name}`, because `{shown}` belongs to it")
                 }
             }
@@ -377,7 +377,7 @@ implement Checker {
         let own = self.ask<queries.OwnParameters>(self.at)?
         if written == .None || list != .None {
             var all = ""
-            for (i, type_) in own.iter().enumerate() { all = f"{all}{if i == 0 { "" } else { ", " }}{self.shared.show(type_)}".to_string(self.a) }
+            for (i, type_) in own.iter().enumerate() { all = f"{all}{if i == 0 { "" } else { ", " }}{self.shared.show_full(type_)}".to_string(self.a) }
             let whole = if own.len() == 0 { name } else { f"{name}<{all}>".to_string(self.a) }
             return self.fail_at(at, f"an implementation states the type, as in `type {whole} = i32`")
         }
@@ -408,7 +408,7 @@ implement Checker {
         for (i, parameter) in own.iter().enumerate() {
             for required in self.required_of(parameter)? {
                 if self.meets(self.replace(required, meanings)?, any[i])? { continue }
-                let (shown, needed) = (self.shared.show(parameter), self.shared.show(required))
+                let (shown, needed) = (self.shared.show_full(parameter), self.shared.show_full(required))
                 return self.fail_at(self.name_start()?, f"`{shown}` requires `{needed}` here, but not in `{self.text(named.id.name)}`")
             }
         }
@@ -416,7 +416,7 @@ implement Checker {
         let member = self.add(.Member(model.MemberType { of: header.target, interface_: named, name: declared.id.name, own: any }))
         for required in self.required_of(member)? {
             if self.meets(required, type_)? { continue }
-            let (shown, needed) = (self.shared.show(type_), self.shared.show(required))
+            let (shown, needed) = (self.shared.show_full(type_), self.shared.show_full(required))
             return self.fail_at(self.name_start()?, f"`{self.text(declared.id.name)}` must implement `{needed}`, but {shown} does not")
         }
         return .Some(())
@@ -433,12 +433,12 @@ implement Checker {
     private fn check_block(self: *Self, header: *const Header) -> ?() {
         var solver = Solver.init(self, [], header.parameters)
         solver.learn([.Expected(header.target, header.target)])?
-        let shown = self.shared.show(header.target)
+        let shown = self.shared.show_full(header.target)
         for parameter in header.parameters {
             let node = self.node_of(parameter)
-            let name = self.shared.show(self.element_parameter(parameter))
+            let name = self.shared.show_full(self.element_parameter(parameter))
             if let inner = self.hidden_in([header.target], parameter) {
-                return self.fail(node, f"`{name}` appears only in the member type `{self.shared.show(inner)}`, so a call could not tell what it is")
+                return self.fail(node, f"`{name}` appears only in the member type `{self.shared.show_full(inner)}`, so a call could not tell what it is")
             }
             if solver.meaning(parameter) == .None {
                 if self.shared.pack_parts(parameter) != .None {
@@ -464,7 +464,7 @@ implement Checker {
         let interface_ = self.ask<InterfaceOf>(bound.interface_.id)?
         let name = self.text(interface_.id.name)
         let target = header.target
-        let (shown, shown_bound) = (self.shared.show(target), self.shared.show(bound))
+        let (shown, shown_bound) = (self.shared.show_full(target), self.shared.show_full(bound))
         if let node = self.part_of(0, .ViaField) {
             if self.is_owned(target)? && (name == "Free" || self.takes_value(target, bound)?) {
                 return self.fail(node, f"a function of `{name}` takes `self`, and `via` would pass only a part of the value. {shown} is owned, so the rest would be lost")
@@ -486,11 +486,11 @@ implement Checker {
         let all = self.join(self.copy([target]), bound.interface_.args)
         for parameter in header.parameters {
             let hidden = self.hidden_in(all, parameter)
-            let text = self.shared.show(self.element_parameter(parameter))
+            let text = self.shared.show_full(self.element_parameter(parameter))
             let is_pack = self.shared.pack_parts(parameter) != .None
             if let inner = self.hidden_in([target], parameter) {
                 let place = if hidden == .None { f"in {shown}, ".to_string(self.a) } else { "" }
-                return self.fail_at(at, f"{place}`{text}` appears only in the member type `{self.shared.show(inner)}`, so a use could not tell what it is")
+                return self.fail_at(at, f"{place}`{text}` appears only in the member type `{self.shared.show_full(inner)}`, so a use could not tell what it is")
             }
             // A tuple does not decide a pack.
             if hidden == .None && all.iter().any(type_ => if is_pack { self.is_visible(parameter, type_) } else { self.mentions(type_, [parameter]) }) { continue }
@@ -501,7 +501,7 @@ implement Checker {
                 return self.fail_at(at, f"nothing decides the pack `{text}` in {shown}. A tuple does not, because its one element could be a tuple as well. Use a struct with the pack")
             }
             if let inner = hidden {
-                return self.fail_at(at, f"`{text}` appears only in the member type `{self.shared.show(inner)}`, so a use could not tell what it is")
+                return self.fail_at(at, f"`{text}` appears only in the member type `{self.shared.show_full(inner)}`, so a use could not tell what it is")
             }
             return self.fail_at(at, f"`{text}` does not appear in {shown} or `{shown_bound}`, so a use could not tell what it is")
         }
@@ -523,7 +523,7 @@ implement Checker {
         for required in self.with_required(target, bound)?[1..] {
             if self.meets(required, target)? { continue }
             let reason = self.unmet_reason(required, target)?
-            return self.fail_at(at, f"`{name}` requires `{self.shared.show(required)}`, but {shown} does not implement it{reason}")
+            return self.fail_at(at, f"`{name}` requires `{self.shared.show_full(required)}`, but {shown} does not implement it{reason}")
         }
         // Every pair is looked at once.
         for block in *self.ask<ImplementationsOf>(interface_.id)? {
@@ -563,7 +563,7 @@ implement Checker {
     /// Checks an implementation with `via`.
     private fn check_passed(self: *Self, interface_: *const DeclaredInterface, header: *const Header, bound: Bound, node: u32) -> ?() {
         let text = self.text(self.text_of(node))
-        let shown = self.shared.show(header.target)
+        let shown = self.shared.show_full(header.target)
         let (_, inner) = self.passed_to(header)? ?? {
             match *self.shape(header.target) {
                 case .Struct(named) => {
@@ -576,7 +576,7 @@ implement Checker {
             }
         }
         if !self.meets(bound, inner)? {
-            return self.fail(node, f"the type of `{text}` ({self.shared.show(inner)}) does not implement `{self.shared.show(bound)}`")
+            return self.fail(node, f"the type of `{text}` ({self.shared.show_full(inner)}) does not implement `{self.shared.show_full(bound)}`")
         }
         if let reason = self.misfit_of(header.target, inner, bound.interface_)? {
             return self.fail(node, f"the member types of `{text}` do not fit here, because {reason}")
@@ -611,7 +611,7 @@ implement Checker {
         match *self.shape(target) {
             case .Struct(_) | .Enum(_) => {}
             default => {
-                return self.fail_at(at, f"an implementation without a body is for a struct or an enum, but this is {self.shared.show(target)}")
+                return self.fail_at(at, f"an implementation without a body is for a struct or an enum, but this is {self.shared.show_full(target)}")
             }
         }
         let contents = self.contents(target)?
@@ -636,7 +636,7 @@ implement Checker {
             for field in variant.fields {
                 if name == "Default" && field.default_ != .None { continue }
                 if self.meets(bound, self.shared.without_const(field.type_))? { continue }
-                let (text, type_) = (self.text(field.name), self.shared.show(field.type_))
+                let (text, type_) = (self.text(field.name), self.shared.show_full(field.type_))
                 return self.fail_at(at, f"`{name}` cannot be automatic here, because the type of `{text}` ({type_}) does not implement it")
             }
         }
@@ -660,8 +660,8 @@ implement Checker {
                 var reason = ""
                 for j in 0..first.len() {
                     if let (a, b) = self.difference(first[j], second[j]) {
-                        let same = self.shared.show(self.replace(a, meanings)?)
-                        reason = f", because `{self.shared.show(a)}` and `{self.shared.show(b)}` are both {same}".to_string(self.a)
+                        let same = self.shared.show_full(self.replace(a, meanings)?)
+                        reason = f", because `{self.shared.show_full(a)}` and `{self.shared.show_full(b)}` are both {same}".to_string(self.a)
                         break
                     }
                 }

@@ -102,7 +102,7 @@ implement Checker {
                             if has_default { return r.fail(parameter, "a parameter with `params` cannot have a default value") }
                             match *r.shape(type_) {
                                 case .Slice(_, _) => type_
-                                default => r.fail(parameter, f"`params` needs a slice type, but this is {r.shared.show(type_)}")
+                                default => r.fail(parameter, f"`params` needs a slice type, but this is {r.shared.show_full(type_)}")
                             }
                         })?
                         if needs_default && !has_default {

@@ -7,6 +7,7 @@ import numbers
 import model
 import base.{BigInt, Name, bits_of, float_of, known_f64}
 import building
+import owning
 import contents
 import converting
 import coverage.{Constructor, Cover}
@@ -30,7 +31,13 @@ import work.{Checker, Scope, Typed}
 struct Binding { variable: u32, value: Typed, locals: []const u32 }
 
 /// What is known about a pattern. `test` is `.None` if it always matches.
-struct Matched { test: ?Typed, bindings: []const Binding, cover: Cover }
+struct Matched {
+    test: ?Typed
+    bindings: []const Binding
+    cover: Cover
+    /// The owned structs that it takes apart.
+    apart: []const Typed = []
+}
 
 /// What comes after the name of a variant.
 private enum Payload { Nothing, Values([]const u32), Fields([]const u32) }
@@ -66,7 +73,7 @@ implement Checker {
             }
             return Matched { test: self.compare(.Equal, subject, value, at), bindings: [], cover: .Built(constructor, []) }
         }
-        let shown = self.shared.show(type_)
+        let shown = self.shared.show_full(type_)
         let kind = self.kind(node)
         match kind {
             case .NamePattern | .NameBinding => return self.name_pattern(subject, node)
@@ -76,7 +83,7 @@ implement Checker {
                 if let part = self.part_of(node, .PackBinding) { return self.pattern(subject, part) }
                 match self.shape_of(subject) {
                     case .Tuple(types) if self.shared.has_expansion(types) => {
-                        return self.fail(node, f"a pattern cannot match {self.shared.show(self.type_of(subject))}, because its number of elements is not known here. Take it apart with a declaration, as in `let (...values) = row`")
+                        return self.fail(node, f"a pattern cannot match {self.shared.show_full(self.type_of(subject))}, because its number of elements is not known here. Take it apart with a declaration, as in `let (...values) = row`")
                     }
                     default => {}
                 }
@@ -135,7 +142,9 @@ implement Checker {
                     }
                 }
                 let found = self.field_patterns(self.text(id.name), layout, fields, i => self.place(.Part(subject, i), layout[i].type_, at))?
-                return self.built(.Whole, found, .None, at)
+                var whole = self.built(.Whole, found, .None, at)?
+                if self.is_owned(type_)? { whole.apart = self.join(self.copy([subject]), whole.apart) }
+                return whole
             }
             default => return self.fail(node, f"`{path}` cannot match {shown}")
         }
@@ -169,6 +178,7 @@ implement Checker {
     private fn built(self: *Self, constructor: Constructor, parts: []const ?Matched, holds: ?Typed, at: u32) -> ?Matched {
         var test: ?Typed = .None
         var bindings = List<Binding>.init(self.a)
+        var apart: []const Typed = []
         let covers = self.a.create_slice<Cover>(parts.len(), .Anything)
         // The tests run in the order in which the parts are written, which is the order of their expressions.
         let order = self.a.create_slice_uninit<usize>(parts.len())
@@ -178,15 +188,16 @@ implement Checker {
             test = self.both(test, part.test, at)
             for binding in part.bindings { bindings.push(binding) }
             covers[i] = part.cover
+            apart = self.join(apart, part.apart)
         }
-        Matched { test: self.both(holds, test, at), bindings: bindings.items(), cover: .Built(constructor, covers) }
+        Matched { test: self.both(holds, test, at), bindings: bindings.items(), cover: .Built(constructor, covers), apart }
     }
 
     private fn name_pattern(self: *Self, subject: Typed, node: u32) -> ?Matched {
         let at = self.start_of(node)
         let by_reference = self.part_of(node, .Ampersand) != .None
         let type_ = self.type_of(subject)
-        let shown = self.shared.show(type_)
+        let shown = self.shared.show_full(type_)
         if let written = self.parts(node).find(part => self.kind(part).is_type()) {
             let types = match *self.shape(type_) {
                 case .Join(types) => types
@@ -196,14 +207,14 @@ implement Checker {
             let covers = List<Cover>.init(self.a)
             var all = covers
             for member in self.members_of(wanted) {
-                let index = index_of(types, member) ?? return self.fail(written, f"{shown} does not include {self.shared.show(member)}")
+                let index = index_of(types, member) ?? return self.fail(written, f"{shown} does not include {self.shared.show_full(member)}")
                 all.push(.Built(.Variant(index), self.copy([Cover.Anything])))
             }
             if by_reference && self.is_place(subject) {
                 match *self.shape(wanted) {
                     // A smaller join has a layout of its own, so a pointer to it would point to a copy.
                     case .Parameter(_) | .Member(_) => {
-                        return self.fail(node, f"{self.shared.show(wanted)} can be a join, and the value is then a copy, so `&` in the pattern has nothing to point to")
+                        return self.fail(node, f"{self.shared.show_full(wanted)} can be a join, and the value is then a copy, so `&` in the pattern has nothing to point to")
                     }
                     default => {}
                 }
@@ -267,7 +278,7 @@ implement Checker {
         let own = self.type_of(value)
         // The mistake is in the starting value.
         if own == NEVER || own == UNKNOWN { return .None }
-        let (shown, wanted) = (self.shared.show(own), self.shared.show(type_))
+        let (shown, wanted) = (self.shared.show_full(own), self.shared.show_full(type_))
         if !self.is_simple(own) {
             return self.fail_at(at, f"`{text}` is a constant of the type {shown}, and only a number, a string, a character, or a bool can be a pattern{hint}")
         }
@@ -384,7 +395,7 @@ implement Checker {
         let high = self.end_of_range(type_, last)?
         let (a, b) = match (self.constructor_of(low, self.start_of(first))?, self.constructor_of(high, self.start_of(last))?) {
             case (.Numbers(a, _), .Numbers(b, _)) => (a, b)
-            default => return self.fail(node, f"a range pattern needs integers or characters, but this is {self.shared.show(type_)}")
+            default => return self.fail(node, f"a range pattern needs integers or characters, but this is {self.shared.show_full(type_)}")
         }
         let end = if includes_end { b } else { b.subtract(&BigInt.from_u64(1), self.a) }
         if end < a { return self.fail(node, "this range is empty, so it never matches") }
@@ -432,7 +443,7 @@ implement Checker {
         let name = self.text(self.text_of(node))
         let is_variant = self.kind(node) == Kind.VariantPattern
         var found: ?u32 = .None
-        let shown = self.shared.show(self.type_of(subject))
+        let shown = self.shared.show_full(self.type_of(subject))
         let what = if is_variant { f"a variant `{name}`".to_string(self.a) } else { f"the name `{name}`".to_string(self.a) }
         for (i, type_) in types.iter().enumerate() {
             let fits = match *self.shape(type_) {
@@ -448,7 +459,7 @@ implement Checker {
         let i = found ?? return self.fail(node, f"no type in {shown} has {what}")
         let holds = self.make(.HoldsType(subject, types[i]), BOOL, at)
         let inner = self.pattern(self.make(.FromJoin(subject), types[i], at), node)?
-        Matched { test: self.both(holds, inner.test, at), bindings: inner.bindings, cover: .Built(.Variant(i), self.copy([inner.cover])) }
+        Matched { test: self.both(holds, inner.test, at), bindings: inner.bindings, cover: .Built(.Variant(i), self.copy([inner.cover])), apart: inner.apart }
     }
 
     /// `name_at` is where the name of the variant is, and `at` the start of the pattern.
@@ -539,7 +550,7 @@ implement Checker {
                 let other = results[i].bindings.iter().find(b => name_of(b) == name_of(binding))!
                 let own = self.variables[usize(other.variable)].type_
                 if own != type_ {
-                    return self.fail(part, f"`{text}` is {self.shared.show(own)} here, but {self.shared.show(type_)} in another alternative")
+                    return self.fail(part, f"`{text}` is {self.shared.show_full(own)} here, but {self.shared.show_full(type_)} in another alternative")
                 }
                 for local in other.locals { locals.push(local) }
                 values.push((results[i].test, other.value))
@@ -562,7 +573,12 @@ implement Checker {
             if i == 0 { continue }
             test = if let (.Some(a), .Some(b)) = (test, result.test) { self.make(.ShortCircuit(false, a, b), BOOL, at) } else { .None }
         }
-        Matched { test, bindings, cover: .OneOf(covers) }
+        // Another alternative could match the same struct as a whole.
+        var apart = List<Typed>.init(self.a)
+        for place in results[0].apart {
+            if results.items()[1..].iter().all(other => other.apart.iter().any(same => self.is_same_place(same, place))) { apart.push(place) }
+        }
+        Matched { test, bindings, cover: .OneOf(covers), apart: apart.items() }
     }
 
     // --- Constants that look like variables ---

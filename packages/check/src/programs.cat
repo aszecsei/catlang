@@ -16,7 +16,7 @@ import model.{
     ResolutionOf, ResultOf, Shared, SignatureOf, SourceFile, TableOf, Type, UNIT, ValueOf, WholeProgram
 }
 import numbers
-import queries.{CheckOf, CircleBody, DeclaredAs}
+import queries.{CheckOf, CircleBody, DeclaredAs, LostIn}
 import query.{Context}
 import std.{List}
 import std.iterators
@@ -88,10 +88,11 @@ fn find_program_check(context: *Context<Shared>, _: ()) -> ?CheckedProgram {
     }
     let main: ?DeclarationId = if mains.len() > 0 { mains[0] } else { .None }
     if let id = main { for mistake in context.ask<model.MainBody>(())?.mistakes { mistakes.push(mistake) } }
-    // Nothing is computed from code with a mistake in its names.
-    var can_compute = mistakes.len() == 0
-    for id in ids { if can_compute && context.ask<ResolutionOf>(id)?.mistakes.len() > 0 { can_compute = false } }
-    if can_compute { for id in ids { check_values(context, id, &mistakes)? } }
+    // Nothing else is said about code with a mistake in its names.
+    var can_go_on = mistakes.len() == 0
+    for id in ids { if can_go_on && context.ask<ResolutionOf>(id)?.mistakes.len() > 0 { can_go_on = false } }
+    if can_go_on { for id in ids { for mistake in *context.ask<LostIn>(id)? { mistakes.push(mistake) } } }
+    if can_go_on && mistakes.len() == 0 { for id in ids { check_values(context, id, &mistakes)? } }
     CheckedProgram { mistakes: mistakes.items(), warnings: warnings.items(), main }
 }
 
@@ -174,13 +175,13 @@ implement Checker {
         if let (type_, error) = self.shared.outcome(result) {
             if type_ == UNIT || type_ == NEVER {
                 if !self.implements("Display", error)? {
-                    return self.fail_at(at, f"`main` can fail with {self.shared.show(error)}, which does not implement `Display`")
+                    return self.fail_at(at, f"`main` can fail with {self.shared.show_full(error)}, which does not implement `Display`")
                 }
                 let finish = self.core_declaration("core_finish")
                 return self.call(self.shared.use_(.Declared(finish), [type_, error]), [run], I32, at)
             }
         }
-        self.fail_at(at, f"`main` returns {self.shared.show(result)}, but it must return nothing or a Result<(), E>")
+        self.fail_at(at, f"`main` returns {self.shared.show_full(result)}, but it must return nothing or a Result<(), E>")
     }
 }
 

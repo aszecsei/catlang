@@ -759,8 +759,8 @@ implement Checker {
         if bound.interface_.id == self.shared.function_interface() || self.find(bound.interface_, type_)?.len() == 0 { return .Some("") }
         for member in bound.members {
             let (arg, required) = self.unmet_argument(type_, bound.interface_, member.name, member.own)? ?? continue
-            let shown = self.shared.show(self.add(.Pack(member.own)))
-            return .Some(f", because `{self.text(member.name)}<{shown}>` needs a type that implements `{self.shared.show(required)}`, but {self.shared.show(arg)} does not".to_string(self.a))
+            let shown = self.shared.show_full(self.add(.Pack(member.own)))
+            return .Some(f", because `{self.text(member.name)}<{shown}>` needs a type that implements `{self.shared.show_full(required)}`, but {self.shared.show_full(arg)} does not".to_string(self.a))
         }
         return .Some("")
     }
@@ -799,8 +799,8 @@ implement Checker {
             let name = self.text(declared.id.name)
             let any = self.any_arguments_of(type_, named, &declared)?
             if let (arg, required) = self.unmet_by_implementation(source, named, declared.id.name, any)? {
-                let (shown, needed) = (self.shared.show(arg), self.shared.show(required))
-                let (from, to) = (self.shared.show(source), self.shared.show(type_))
+                let (shown, needed) = (self.shared.show_full(arg), self.shared.show_full(required))
+                let (from, to) = (self.shared.show_full(source), self.shared.show_full(type_))
                 return .Some(.Some(f"`{shown}` of `{name}` must implement `{needed}` for {from}, but not for {to}".to_string(self.a)))
             }
             let meaning = self.member_type(source, named, declared.id.name, any)?
@@ -810,7 +810,7 @@ implement Checker {
                 if any.len() == 0 && !self.bound_mentions(&stated, [interface_.self_type]) { continue }
                 let required = self.replace(stated, meanings)?
                 if self.meets(required, meaning)? { continue }
-                let text = f"`{name}` must implement `{self.shared.show(required)}`, but {self.shared.show(meaning)} does not"
+                let text = f"`{name}` must implement `{self.shared.show_full(required)}`, but {self.shared.show_full(meaning)} does not"
                 return .Some(.Some(text.to_string(self.a)))
             }
         }

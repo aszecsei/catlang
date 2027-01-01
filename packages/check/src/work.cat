@@ -10,6 +10,7 @@ import model.{
     ParameterId, Resolution
     ResolutionOf, ResolvedNode, SELF, Session, Shape, Shared, Step, Type, Value, Variable
 }
+import model.{readable}
 import query.{Context, Query}
 import queries.{DeclaredInterface, Header, TypeUse}
 import std.{HashMap, HashSet, List}
@@ -345,13 +346,13 @@ implement Checker {
 
     fn report(self: *Self, node: u32, message: dyn const Display) { self.report_at(self.start_of(node), message) }
     fn report_at(self: *Self, offset: u32, message: dyn const Display) {
-        let text = message.to_string(self.a)
+        let text = readable(message.to_string(self.a), self.a)
         // An expression can be checked several times.
         for other in self.mistakes { if other.place == .Declaration(self.at.whole(), offset) && other.message == text { return } }
         self.mistakes.push(Mistake { step: self.step, place: .Declaration(self.at.whole(), offset), message: text })
     }
     fn warn_at(self: *Self, offset: u32, message: dyn const Display) {
-        let text = message.to_string(self.a)
+        let text = readable(message.to_string(self.a), self.a)
         for other in self.warnings { if other.place == .Declaration(self.at.whole(), offset) && other.message == text { return } }
         self.warnings.push(Mistake { step: self.step, place: .Declaration(self.at.whole(), offset), message: text })
     }

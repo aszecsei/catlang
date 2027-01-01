@@ -37,6 +37,7 @@ implement Checker {
             return self.fail(binding, "this pattern does not match every value. Use `if let` or `match`")
         }
         for one in found.bindings { self.variables[usize(one.variable)].can_change = can_change }
+        self.variables[usize(whole)].apart = found.apart
         self.bind_all(scope, found.bindings)
     }
 

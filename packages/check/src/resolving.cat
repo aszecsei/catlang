@@ -463,16 +463,16 @@ implement Checker {
             }
         }
         if found.len() > 1 {
-            return self.fail(part, f"{self.shared.show(type_)} has several member types `{self.text(name)}`, because it implements several interfaces with one")
+            return self.fail(part, f"{self.shared.show_full(type_)} has several member types `{self.text(name)}`, because it implements several interfaces with one")
         }
         if found.len() == 0 {
             if type_ == NEVER && is_declared { return .Some(NEVER) }
-            return self.fail(part, f"{self.shared.show(type_)} has no member type `{self.text(name)}`")
+            return self.fail(part, f"{self.shared.show_full(type_)} has no member type `{self.text(name)}`")
         }
         let (interface_, is_open) = found[0]
         if is_open {
-            let shown = self.shared.show(Bound { interface_, members: [] })
-            return self.fail(part, f"{self.shared.show(type_)} implements `{shown}` for more than one type, so it is not known here which `{self.text(name)}` this is")
+            let shown = self.shared.show_full(Bound { interface_, members: [] })
+            return self.fail(part, f"{self.shared.show_full(type_)} implements `{shown}` for more than one type, so it is not known here which `{self.text(name)}` this is")
         }
         self.member_with(part, name, type_, interface_, list)
     }
@@ -573,7 +573,7 @@ implement Checker {
                     if other.name != member || other.own != own { continue }
                     var shown = self.text(member)
                     for (i, arg) in own.iter().enumerate() {
-                        shown = f"{shown}{if i == 0 { "<" } else { ", " }}{self.shared.show(arg)}".to_string(self.a)
+                        shown = f"{shown}{if i == 0 { "<" } else { ", " }}{self.shared.show_full(arg)}".to_string(self.a)
                     }
                     return self.fail(named, f"the member type `{shown}{if own.len() > 0 { ">" } else { "" }}` is stated twice")
                 }

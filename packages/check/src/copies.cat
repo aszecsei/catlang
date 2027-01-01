@@ -157,7 +157,7 @@ implement Copies {
             case (.Parts(values), shape) => {
                 let contents = c.contents(type_)?
                 if is_own && contents.is_owned {
-                    let shown = c.shared.show(type_)
+                    let shown = c.shared.show_full(type_)
                     return .Some(.Some(self.keep(f"every thread would own the same `{shown}`. Start without one, as with `?{shown} = .None`, and assign it later")))
                 }
                 let is_closure = match shape {
@@ -184,7 +184,7 @@ implement Copies {
                 }
             }
             case (.Joined(inner, values), _) => {
-                let text = self.keep(f"{path.text} as {c.shared.show(inner)}")
+                let text = self.keep(f"{path.text} as {c.shared.show_full(inner)}")
                 for value in values {
                     self.search(Waiting { type_: inner, value, of, path: Path { text, is_closed: false, around: path.around }, is_own })?
                 }
@@ -216,7 +216,7 @@ implement Copies {
         let c = self.checker
         if self.is_literal {
             if let (.Slice(_, length), .Slice(inner, false)) = (self.waiting[0].value, *c.shape(c.shared.without_const(self.variable.type_))) {
-                let array = c.shared.show(c.add(.Array(inner, length)))
+                let array = c.shared.show_full(c.add(.Array(inner, length)))
                 return self.keep(f"all threads would change the same array through `{item.path.text}`. Write `{array}` to give each thread its own")
             }
         }
@@ -265,7 +265,7 @@ implement Copies {
             }
         }
         // The same address can be the one of a value and of its first part.
-        key = self.keep(f"{key} {c.shared.show(type_)}")
+        key = self.keep(f"{key} {c.shared.show_full(type_)}")
         if self.found.contains(key) { return .Some(()) }
         self.found.add(key)
         self.search(Waiting { type_, value, of: owner, path, is_own: false })

@@ -227,7 +227,7 @@ implement Checker {
         if let type_ = self.type_named(scope, owner)? {
             let found = self.methods_of(type_, name_node)?
             if found.len() > 0 { return .Some(found) }
-            return self.fail(name_node, f"{self.shared.show(type_)} has no function `{self.text(name)}`{self.import_hint(type_, name)?}")
+            return self.fail(name_node, f"{self.shared.show_full(type_)} has no function `{self.text(name)}`{self.import_hint(type_, name)?}")
         }
         let id = match self.value(owner) {
             case .Target(.Global(id)) => id

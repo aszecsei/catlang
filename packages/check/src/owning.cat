@@ -59,7 +59,7 @@ implement Checker {
 
     fn refuse_owned(self: *Self, at: u32, holder: string, type_: Type) -> ?() {
         if !self.is_owned(type_)? { return .Some(()) }
-        self.fail_at(at, f"{holder} cannot hold an owned value, but {self.shared.show(type_)} is owned")
+        self.fail_at(at, f"{holder} cannot hold an owned value, but {self.shared.show_full(type_)} is owned")
     }
     /// The same for everything in the meaning of an alias. The mistake is where the program uses the alias.
     fn refuse_owned_inside(self: *Self, at: u32, type_: Type) -> ?() {
@@ -78,7 +78,7 @@ implement Checker {
     fn refuse_owned_argument(self: *Self, at: u32, what: string, type_: Type) -> ?() {
         for part in self.parts_of_pack(type_) {
             if !self.is_owned(part)? { continue }
-            return self.fail_at(at, f"`{what}` needs a type that can be copied, but {self.shared.show(part)} is owned")
+            return self.fail_at(at, f"`{what}` needs a type that can be copied, but {self.shared.show_full(part)} is owned")
         }
         return .Some(())
     }
@@ -184,7 +184,7 @@ implement Checker {
                 if freeing == .Freed { has_freed = true }
                 if freeing != .NotFreed { continue }
                 let type_ = self.shared.without_const(field.type_)
-                let (name, shown) = (self.text(field.name), self.shared.show(type_))
+                let (name, shown) = (self.text(field.name), self.shared.show_full(type_))
                 let is_option = self.shared.optional(type_) != .None || self.shared.outcome(type_) != .None
                 if !is_option && self.is_freed_for_others(type_)? {
                     let declared: Type = match *self.shape(type_) {
@@ -192,12 +192,12 @@ implement Checker {
                         case .Enum(named) => self.add(.Enum(Named { id: named.id, args: self.ask<TypeInfoOf>(named.id)?.parameters }))
                         default => type_
                     }
-                    return self.fail_at(at, f"`{name}` ({shown}) may have to be freed. `Free` is implemented for some types `{self.shared.show(declared)}`, but not for this one")
+                    return self.fail_at(at, f"`{name}` ({shown}) may have to be freed. `Free` is implemented for some types `{self.shared.show_full(declared)}`, but not for this one")
                 }
                 return self.fail_at(at, f"`{name}` ({shown}) may have to be freed, but does not implement `Free`")
             }
         }
         if has_freed { return .Some(()) }
-        self.fail_at(at, f"{self.shared.show(target)} has no field that implements `Free`. Write the body of `free`")
+        self.fail_at(at, f"{self.shared.show_full(target)} has no field that implements `Free`. Write the body of `free`")
     }
 }
