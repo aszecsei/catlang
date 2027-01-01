@@ -31,7 +31,7 @@ The messages are those of the compiler in F#, and those of `compiler/runtime/run
 
 ## Known conditions
 
-`KeptCodeOf` gives the steps of a function without the ones that a known condition excludes, as in `if is_platform("windows")`. `choosing` computes the condition like any other value. The finished program has only these steps, so it needs no library that only the other side of the `if` uses. An evaluation during compilation has all steps of `CodeOf`, because a condition can need the function that it is in.
+`KeptCodeOf` gives the steps of a function without the ones that a known condition excludes, as in `if is_platform("windows")`. `choosing` computes the condition like any other value. The finished program has only these steps, so it needs no library that only the other side of the `if` uses. A condition is known only as a whole. With `false && flag`, where `flag` can change, both sides stay, and the program needs their libraries, although the `if` gets the value `false`. An evaluation during compilation has all steps of `CodeOf`, because a condition can need the function that it is in.
 
 ## What a whole program cannot do
 

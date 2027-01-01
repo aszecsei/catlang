@@ -2,19 +2,22 @@
 //
 // The package `lower` marks the conditions that can be known. If all of their global variables are ones that cannot change, the steps
 // that compute them run here.
+//
+// The condition `false && flag` is not known if `flag` can change, so the program still needs what its branches use. But its value is
+// decided, so the step gets it, and then the C compiler leaves out the branch that never runs.
 
 import constants.{constant_of}
 import machine.{Machine}
 import model.{Action, BOOL, CodeOf, Compute, FunctionUse, LocalSlot, Lowered, NO_TYPES, Operand, PlaceOf, Shared, UNIT}
 import query.{Context}
-import std.{GrowingArena, List}
+import std.{GrowingArena, HashSet, List}
 
 fn find_kept(context: *Context<Shared>, use_: FunctionUse) -> ??Lowered {
     let code = context.ask<CodeOf>(use_)?
     let steps = code.steps ?? return .Some(.None)
     var arena = GrowingArena.init()
     defer arena.free_all()
-    var choosing = Choosing { context, scratch: &arena, code, assigned: List.init(&arena), has_changed: false }
+    var choosing = Choosing { context, scratch: &arena, code, assigned: List.init(&arena), undecided: HashSet.init(&arena), has_changed: false }
     let kept = choosing.list(steps)?
     if !choosing.has_changed { return .Some(.None) }
     var copy = *code
@@ -31,6 +34,8 @@ private struct Choosing {
     code: *const Lowered
     /// The steps before the current one, as far back as nothing else can have run in between.
     assigned: List<Assigned>
+    /// The slots that would get a value that is not known from code that is left out.
+    undecided: HashSet<u32>
     has_changed: bool
 }
 
@@ -58,9 +63,22 @@ implement Choosing {
                     kept.push(step)
                 }
                 case .If(condition, first, second) => {
-                    if let is_true = self.value_of(condition)? {
+                    if let (is_true, is_whole) = self.value_of(condition)? {
+                        let (chosen, other) = if is_true { (first, second) } else { (second, first) }
                         self.has_changed = true
-                        self.add(if is_true { first } else { second }, kept)?
+                        self.find_undecided(other)?
+                        if is_whole {
+                            self.add(chosen, kept)?
+                            continue
+                        }
+                        // The chosen steps certainly run, so what comes after them can use their values.
+                        let before = self.scratch.create_slice_uninit<Assigned>(self.assigned.len())
+                        for i in 0..before.len() { before[i] = self.assigned[i] }
+                        let never = self.list(other)?
+                        for assigned in before { self.assigned.push(assigned) }
+                        var always = List<Action>.init(self.context.allocator)
+                        self.add(chosen, &always)?
+                        kept.push(.If(.Bool(is_true), if is_true { always.items() } else { never }, if is_true { never } else { always.items() }))
                         continue
                     }
                     kept.push(.If(condition, self.list(first)?, self.list(second)?))
@@ -72,13 +90,34 @@ implement Choosing {
         }
         return .Some(())
     }
+    /// Notes the slots to which steps that never run would give a value that is not known.
+    private fn find_undecided(self: *Self, steps: []const Action) -> ?() {
+        let before = self.assigned.len()
+        for step in steps {
+            match step {
+                case .Set(place, value, _) => if let .Local(slot) = place.base {
+                    let is_certain = place.path.len() == 0 && !self.undecided.contains(slot)
+                    self.assigned.push(Assigned { slot, value: if is_certain { value } else { .None } })
+                    if !self.is_known(slot, self.assigned.len(), [])? { self.undecided.add(slot) }
+                }
+                case .If(_, first, second) => {
+                    self.find_undecided(first)?
+                    self.find_undecided(second)?
+                }
+                default => {}
+            }
+        }
+        while self.assigned.len() > before { _ = self.assigned.pop() }
+        return .Some(())
+    }
     /// A slot can change through its address.
     private fn note_address(self: *Self, value: Compute) {
         if let .AddressOf(place) = value { if let .Local(slot) = place.base { self.assigned.push(Assigned { slot, value: .None }) } }
     }
 
-    /// The inner `.None` means that the condition is not known, or that computing it is a mistake, which is reported somewhere else.
-    private fn value_of(self: *Self, condition: Operand) -> ??bool {
+    /// The value, and whether the whole condition is known, also the parts that do not decide it. The inner `.None` means that the value
+    /// is not known, or that computing it is a mistake, which is reported somewhere else.
+    private fn value_of(self: *Self, condition: Operand) -> ??(bool, bool) {
         let first = match condition {
             case .Local(slot) if self.code.slots[slot].is_known => slot
             default => return .Some(.None)
@@ -89,9 +128,11 @@ implement Choosing {
         // The slots keep their numbers. The ones that the condition does not need have no size.
         let slots = self.scratch.create_slice<LocalSlot>(self.code.slots.len(), LocalSlot { name: self.code.name, type_: UNIT })
         var steps = List<Action>.init(self.scratch)
+        var is_whole = true
         for (i, is_needed) in needed.iter().enumerate() {
             if !is_needed { continue }
             let Assigned { slot, value } = self.assigned[i]
+            if self.undecided.contains(slot) { is_whole = false }
             let type_ = self.code.slots[slot].type_
             slots[slot].type_ = type_
             steps.push(.Set(PlaceOf { base: .Local(slot), path: [], type_ }, value!, 0))
@@ -113,12 +154,12 @@ implement Choosing {
         }
         let result = constant_of(&machine, self.scratch, self.scratch) ?? return .Some(.None)
         match result.0 {
-            case .Bool(is_true) => return .Some(.Some(is_true))
+            case .Bool(is_true) => return .Some(.Some((is_true, is_whole)))
             default => return .Some(.None)
         }
     }
 
-    /// Whether the value that a slot has before a step is known. Marks the steps that compute it.
+    /// Whether the value that a slot has before a step is known. Marks the steps that compute it, unless the slice is empty.
     private fn is_known(self: *Self, slot: u32, before: usize, needed: []bool) -> ?bool {
         var i = before
         while i > 0 {
@@ -138,7 +179,7 @@ implement Choosing {
                 }
                 default => false
             }
-            if is_known { needed[i] = true }
+            if is_known && i < needed.len() { needed[i] = true }
             return is_known
         }
         false

@@ -1078,9 +1078,14 @@ implement Pass {
         self.value(code.value)
     }
 
+    /// The first owned type in a type argument, which can be a pack of types.
+    private fn owned_in(self: *Self, arg: Type) -> ?Type {
+        for type_ in self.c.parts_of_pack(arg) { if self.is_owned(type_) { return type_ } }
+        return .None
+    }
     private fn check_call(self: *Self, at: u32, use_: *const FunctionUse) {
         let args = self.c.shared.types_in(use_.args)
-        if !args.iter().any(type_ => self.is_owned(type_)) { return }
+        if !args.iter().any(type_ => self.owned_in(type_) != .None) { return }
         var first: usize = 0
         match use_.function {
             case .Declared(id) | .FillsIn(id, _) => {
@@ -1090,13 +1095,14 @@ implement Pass {
                     if self.is_owned(args[0]) { self.check_provided(at, use_.function, args) }
                 }
                 for i in first..args.len() {
-                    if !self.is_owned(args[i]) || signature.type_parameters[i - first].is_maybe_owned { continue }
-                    self.fail(at, f"`{self.c.text(id.name)}` needs a type that can be copied, but {self.show(args[i])} is owned")
+                    let type_ = self.owned_in(args[i]) ?? continue
+                    if signature.type_parameters[i - first].is_maybe_owned { continue }
+                    self.fail(at, f"`{self.c.text(id.name)}` needs a type that can be copied, but {self.show(type_)} is owned")
                     return
                 }
             }
-            case .Inner(_, number) => for type_ in args {
-                if !self.is_owned(type_) { continue }
+            case .Inner(_, number) => for arg in args {
+                let type_ = self.owned_in(arg) ?? continue
                 let name = self.c.text(self.body.inner[usize(number)].name)
                 self.fail(at, f"`{name}` needs a type that can be copied, but {self.show(type_)} is owned")
                 return

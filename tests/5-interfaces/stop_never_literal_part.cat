@@ -1,0 +1,11 @@
+import std.{print}
+
+interface Loader { type Settings }
+
+// The same for a literal in another value, but `show` needs a value of `Never.Settings`, which is `Never`.
+fn show<L: Loader>(settings: ?L.Settings) { print("not printed") }
+fn give<L: Loader<Settings = string>>() {
+    print("before")                 //> before
+    show<L>(.Some("one"))           // stops: this needs a value of the type `Never`, which has none
+}
+fn main() { give<Never>() }

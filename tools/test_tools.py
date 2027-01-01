@@ -341,6 +341,12 @@ fn main() { panic(if SIZES[0] == LAST || SIGNED[0] == 0 { "x" } else if ANSWER =
           (1, "", "the platform `toy` has no operating system, and tests need one to start\n"))
     check("check tests without an operating system", catc("check", "files.cat", "--platform", "toy", "--no-system", "--tests", folder=folder), (0, "", ""))
 
+    has("links.cat", '@link("cat_system", if: false)\nextern "C" { fn abs(x: i32) -> i32 }\n'
+                     '@link("cat_system", if: true)\nextern "C" { fn labs(x: i32) -> i32 }\nfn main() { _ = abs(-1) + labs(-1) }\n')
+    check("a library whose condition is false", catc("check", "links.cat", "--platform", "toy", "--no-system", folder=folder),
+          (1, "", "links.cat:5:27: error: `labs` needs an operating system, and the platform `toy` has none\n"
+                  "    fn main() { _ = abs(-1) + labs(-1) }\n" + " " * 30 + "^\n"))
+
     # The mistake is at the call that leaves the user's code, however the program gets there. Code without a use does not count.
     has("uses.cat", """import std.{Instant, args, print, read_file}
 import std.build.{is_platform}
@@ -443,6 +449,21 @@ fn main() {
 """)
     check("code that computed conditions leave out", catc("check", "circle.cat", "--platform", "toy", "--no-system", folder=folder), (0, "", ""))
     check("the hint about `const`", sorted((int(line), hint) for line, hint in found), wanted)
+
+
+def test_known_conditions(folder):
+    """Code that a known condition excludes needs no libraries. A condition is known only as a whole, also if its left side decides it."""
+    uses = {"changes": "false && flag", "inner": "false && (flag && true)", "either": "!(true || flag)", "nested": "true && (false && flag)",
+            "twice": "(false && flag) && FIXED", "fixed": "false && FIXED", "known": "!(true || FIXED)", "right": "flag && false"}
+    code = "global var flag = false\nlet FIXED = true\n"
+    code += "".join(f'@link("lib_{name}")\nextern "C" {{ fn {name}() }}\n' for name in [*uses, "operand"])
+    code += "fn main() {\n" + "".join(f"    if {condition} {{ {name}() }}\n" for name, condition in uses.items())
+    # The right side is code that the left side excludes, also if the whole condition is not known.
+    code += "    if false && is_zero() { }\n}\nfn is_zero() -> bool {\n    operand()\n    true\n}\n"
+    (folder / "conditions.cat").write_text(code, encoding="utf-8")
+    _, out, err = catc("emit-c", "conditions.cat", folder=folder)
+    libraries = re.findall(r"lib_(\w+)", out.splitlines()[0]) if out else err
+    check("libraries of excluded code", libraries, ["changes", "inner", "either", "nested", "twice", "right"])
 
 
 def test_without_system(folder):
@@ -763,13 +784,14 @@ def test_hidden_imports(folder):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="catlang-tools-", ignore_cleanup_errors=True) as temporary:
-        first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh, twelfth, last = (Path(temporary).resolve() / name for name in "abcdefghijklm")
-        for folder in (first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh, twelfth, last):
+        first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh, twelfth, thirteenth, last = (Path(temporary).resolve() / name for name in "abcdefghijklmn")
+        for folder in (first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth, eleventh, twelfth, thirteenth, last):
             folder.mkdir()
         with stand_ins(second), ThreadPoolExecutor() as pool:
             jobs = [pool.submit(test_command_line, first), pool.submit(test_readme, third), pool.submit(test_tests, fourth), pool.submit(test_libraries, fifth),
                     pool.submit(test_platforms, sixth), pool.submit(test_without_system, seventh), pool.submit(test_no_console, eighth), pool.submit(test_debug, ninth),
-                    pool.submit(test_vectorized, tenth), pool.submit(test_lines, eleventh), pool.submit(test_generated_program, twelfth), pool.submit(test_hidden_imports, last),
+                    pool.submit(test_vectorized, tenth), pool.submit(test_lines, eleventh), pool.submit(test_generated_program, twelfth), pool.submit(test_known_conditions, thirteenth),
+                    pool.submit(test_hidden_imports, last),
                     pool.submit(test_install, second, "--all" in sys.argv)]
             for job in jobs:
                 if problem := job.exception():

@@ -6,4 +6,17 @@ implement Numbered for Sound { fn number(self: *const Self) -> i32 { self.id } }
 owned struct Level { embed music: Sound, other: Sound }
 implement Numbered for Level via music
 implement Release for Level via music  // error: a function of `Release` takes `self`, and `via` would pass only a part of the value
+
+// The same for functions that cannot be called through a `dyn` value.
+interface Give { fn give<T>(self, value: T) -> T }
+implement Give for Sound {
+    fn give<T>(self, value: T) -> T {
+        let Sound { id: _ } = self
+        value
+    }
+}
+implement Give for Level via music  // error: a function of `Give` takes `self`, and `via` would pass only a part of the value
+interface Look { fn look<T>(self: *const Self, value: T) -> T }
+implement Look for Sound { fn look<T>(self: *const Self, value: T) -> T { value } }
+implement Look for Level via music
 fn main() {}

@@ -3,8 +3,8 @@
 import contents
 import implementing
 import declarations.{can_use_private}
-import model.{Bound, GlobalId, NEVER, Named, ResolvedTreeOf, SELF, Shape, SignatureOf, Type, UNKNOWN}
-import queries.{BoundsOf, DeclaredAs, HeaderOf, ImplementationsOf, InterfaceOf, TypeInfoOf}
+import model.{Bound, GlobalId, NEVER, Named, ResolvedTreeOf, SELF, Shape, Signature, SignatureOf, Type, UNKNOWN}
+import queries.{BoundsOf, DeclaredAs, DeclaredInterface, HeaderOf, ImplementationsOf, InterfaceOf, TypeInfoOf}
 import replacing
 import std.{List}
 import std.iterators
@@ -15,6 +15,10 @@ import work.{Checker}
 /// What an automatic implementation of `Free` does with a part of a type.
 enum Freeing { Ignored, Freed, NotFreed }
 implement Equal for Freeing
+
+/// What a method takes as `self`: the value, or a pointer that can change it or not.
+enum Receiving { Value, Pointer, ConstPointer }
+implement Equal for Receiving
 
 implement Checker {
     /// Only owned structs, `Option`, `Result`, and tuples can hold an owned value.
@@ -82,7 +86,8 @@ implement Checker {
         }
         return .Some(())
     }
-    private fn parts_of_pack(self: *const Self, type_: Type) -> []const Type {
+    /// The types of a pack, or the one type if it is not a pack.
+    fn parts_of_pack(self: *const Self, type_: Type) -> []const Type {
         match *self.shape(type_) {
             case .Pack(types) => types
             default => self.copy([type_])
@@ -96,6 +101,22 @@ implement Checker {
         }
         return .Some(())
     }
+    /// Whether an interface has a function that takes `self`, and not a pointer to it. `via` passes on all of them, also the ones that
+    /// cannot be called through a `dyn` value.
+    fn passes_value(self: *Self, interface_: *const DeclaredInterface) -> ?bool {
+        for function in interface_.functions {
+            let signature = self.ask<SignatureOf>(function)?
+            if signature.has_self && self.receives(signature) == .Value { return .Some(true) }
+        }
+        return .Some(false)
+    }
+    /// How a method takes its `self`.
+    fn receives(self: *const Self, signature: *const Signature) -> Receiving {
+        match *self.shape(signature.parameters[0].type_) {
+            case .Pointer(_, is_const) => if is_const { .ConstPointer } else { .Pointer }
+            default => .Value
+        }
+    }
     /// Whether an interface, or one that it requires, has a function for a `dyn` value that takes `self`, and not a pointer to it.
     fn takes_value(self: *Self, type_: Type, bound: Bound) -> ?bool {
         if bound.interface_.id == self.shared.function_interface() { return .Some(false) }
@@ -104,10 +125,7 @@ implement Checker {
             for function in interface_.functions {
                 let signature = self.ask<SignatureOf>(function)?
                 if !self.is_dynamic(interface_, signature, false)? { continue }
-                match *self.shape(signature.parameters[0].type_) {
-                    case .Pointer(_, _) => {}
-                    default => return .Some(true)
-                }
+                if self.receives(signature) == .Value { return .Some(true) }
             }
         }
         return .Some(false)

@@ -1,0 +1,9 @@
+struct Bad { embed inner: Bad }      // error: `Bad` contains itself, so it would have no fixed size
+struct First { embed second: Second } // error: `First` contains itself
+struct Second { embed first: First }  // error: `Second` contains itself
+// The mistake is not here, although this struct has all of their fields too.
+struct Outer { embed bad: Bad, embed first: First, number: i32 }
+fn main() {
+    let outer: Outer = uninit
+    _ = outer.number
+}

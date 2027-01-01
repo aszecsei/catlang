@@ -18,8 +18,8 @@ for the folder, and `{temp}` for a new folder that is deleted afterwards. If the
 can use them with `@link("native")`.
 
 A program must have exactly the warnings in its comments. One with an `error` comment must have exactly those mistakes. Every other program runs twice: in a debug build and
-in a release build. With `--interpret`, it runs once without being compiled, which only the compiler in CatLang can do. This leaves out
-the programs that the interpreter cannot run: those that call functions of C or of the system, and the programs of tests.
+in a release build. With `--interpret`, it runs once without being compiled, which only the compiler in CatLang can do. The programs in
+NOT_INTERPRETED must be exactly the ones that the interpreter cannot run.
 
 Usage: python tools/run_tests.py [--no-build] [--interpret] [part of a path ...]
 """
@@ -37,7 +37,20 @@ from compilers import command
 ROOT = Path(__file__).resolve().parent.parent
 SECONDS = 60
 # What `interpret` says about a program that it cannot run.
-NOT_INTERPRETED = re.compile(r"stopped: the interpreter cannot call the function `\w+`$|^`interpret` cannot run tests$", re.M)
+CANNOT_INTERPRET = re.compile(r"stopped: the interpreter cannot call the function `\w+`$|^`interpret` cannot run tests$", re.M)
+# The programs in tests/ for which it says this. They call functions of C or of the system, or are programs of tests.
+NOT_INTERPRETED = {
+    "3-memory/computed_aliases.cat", "3-memory/thread_variables_memory.cat",
+    "6-programs/bits", "6-programs/c_function_inference.cat", "6-programs/c_library", "6-programs/libc.cat", "6-programs/link_condition.cat",
+    "6-programs/packed_structs", "6-programs/tests_equal.cat", "6-programs/tests_fail.cat", "6-programs/tests_list.cat",
+    "6-programs/tests_of_library", "6-programs/tests_run.cat", "6-programs/tests_setup.cat", "6-programs/tests_shows.cat",
+    "6-programs/tests_shows_frees.cat", "6-programs/tests_teardown_after_failure.cat", "6-programs/thread_variables", "6-programs/unused_library.cat",
+    "7-library/atomics.cat", "7-library/crypto.cat", "7-library/files.cat", "7-library/input.cat", "7-library/input_last_line.cat",
+    "7-library/move_file.cat", "7-library/numbers.cat", "7-library/processes.cat", "7-library/replace_file.cat", "7-library/system.cat",
+    "7-library/terminal_missing.cat", "7-library/thread_not_joined.cat", "7-library/thread_stack.cat", "7-library/thread_variables.cat",
+    "7-library/threads.cat",
+    "8-math/colors.cat", "8-math/matrices.cat", "8-math/quaternions.cat", "8-math/vectors.cat",
+}
 
 
 def run(*args, given=b""):
@@ -99,7 +112,7 @@ def check_errors(path, options, errors, warnings):
 def check_run(path, options, given, printed, stops, fails, warnings, leaks=(), word="run"):
     """The problems of a program, or `None` if the interpreter cannot run it."""
     code, stdout, stderr = run(*command(), word, path, *options, given=given)
-    if word == "interpret" and code and NOT_INTERPRETED.search(stderr):
+    if word == "interpret" and code and CANNOT_INTERPRET.search(stderr):
         return None
     problems = compare_reports("warning", stderr, warnings)
     # The rest of the output is from the program. A warning also shows its line and a marker.
@@ -150,7 +163,13 @@ def check(path, lines, options, errors):
         debug_stops, leaks = marked(lines, "debug stops:"), marked(lines, "leaks:")
         given = input_from(lines)
         if "--interpret" in sys.argv:
-            return check_run(path, options, given, printed, stops or debug_stops, fails, warnings, leaks, "interpret")
+            problems = check_run(path, options, given, printed, stops or debug_stops, fails, warnings, leaks, "interpret")
+            is_expected = path.relative_to(ROOT / "tests").as_posix() in NOT_INTERPRETED
+            if problems is None and not is_expected:
+                return ["the interpreter cannot run this. If that is right, add it to NOT_INTERPRETED"]
+            if problems is not None and is_expected:
+                return ["the interpreter runs this now. Remove it from NOT_INTERPRETED"] + problems
+            return problems
         problems = [f"debug build: {problem}" for problem in check_run(path, options, given, printed, stops or debug_stops, fails, warnings, leaks)]
         # What a release build does after a mistake that only a debug build detects is undefined.
         if not debug_stops:
@@ -184,6 +203,9 @@ def main():
     tests = [p for p in sorted(programs)
              if not filters or any(f in p.relative_to(ROOT).as_posix() for f in filters)]
     with ThreadPoolExecutor(max(2, (os.cpu_count() or 2) // 2)) as pool:
+        if missing := [name for name in sorted(NOT_INTERPRETED) if not (ROOT / "tests" / name).exists()]:
+            failures += 1
+            print(f"FAIL NOT_INTERPRETED has programs that do not exist: {', '.join(missing)}")
         for path, problems in zip(tests, pool.map(test, tests)):
             left_out += problems is None
             if problems:

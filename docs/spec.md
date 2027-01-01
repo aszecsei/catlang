@@ -578,7 +578,7 @@ implement Damageable for Player {
 }
 ```
 
-If a function cannot be passed on in this way, for example because it returns a `Self` or has a type parameter such as `F: fn(Self)`, the short form is a compile error.
+If a function cannot be passed on in this way, for example because it returns a `Self` or has a type parameter such as `F: fn(Self)`, the short form is a compile error. So is passing on a function that takes `self: *Self` to a field whose type is `const`, because the function could change it.
 
 ### Methods
 

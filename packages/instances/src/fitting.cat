@@ -4,8 +4,8 @@
 
 import base.{BigInt}
 import model.{
-    Action, BOOL, Compute, ContentsOf, FunctionUse, LocalSlot, LoweredOf, NEVER, Operand, PlaceOf, PlacePart, Shared
-    Type, UNIT, USIZE
+    Action, BOOL, CHAR, Compute, ContentsOf, FunctionUse, LocalSlot, LoweredOf, NEVER, Operand, PlaceOf, PlacePart, Shared
+    STRING, Type, U16, U8, UNIT, USIZE
 }
 import query.{Context}
 import replacing.{Replacer}
@@ -74,11 +74,16 @@ implement Fitting {
         self.slots.push(LocalSlot { name: self.shared.name(""), type_: own })
         PlaceOf { base: .Local(number), path: [], type_: own }
     }
-    private fn type_of(self: *const Self, value: Operand) -> ?Type {
+    private fn type_of(self: *const Self, value: Operand) -> Type {
         match value {
-            case .Local(slot) => .Some((*self.slots)[slot].type_)
-            case .Uninit(type_) => .Some(type_)
-            default => .None
+            case .Local(slot) => (*self.slots)[slot].type_
+            case .Integer(_, type_) | .Float(_, type_) | .Uninit(type_) => type_
+            case .Bool(_) => BOOL
+            case .Char(_) => CHAR
+            case .Text(_) => STRING
+            case .CText(_) => self.shared.pointer(U8, true)
+            case .WideText(_) => self.shared.pointer(U16, true)
+            case .Unit => UNIT
         }
     }
     private fn part(self: *const Self, place: PlaceOf, part: PlacePart, type_: Type) -> PlaceOf {
@@ -110,10 +115,7 @@ implement Fitting {
         }
         var type_ = match place.base {
             case .Local(slot) => (*self.slots)[slot].type_
-            case .Target(pointer) | .Element(pointer, _) => match self.type_of(pointer) {
-                case .Some(found) => inner(shared.without_const(found))
-                case .None => return .Some(.Some(place.type_))
-            }
+            case .Target(pointer) | .Element(pointer, _) => inner(shared.without_const(self.type_of(pointer)))
             case .Fixed(_) | .Global(_) => return .Some(.Some(place.type_))
         }
         for part in place.path {
@@ -226,11 +228,17 @@ implement Fitting {
         }
     }
     private fn fit_value(self: *const Self, value: Operand, wanted: Type, out: *List<Action>) -> ?Operand {
-        let type_ = self.type_of(value) ?? return .Some(value)
+        let type_ = self.type_of(value)
         if !self.conflict(type_, wanted) { return .Some(value) }
         let from = match value {
             case .Local(slot) => PlaceOf { base: .Local(slot), path: [], type_: self.shared.without_const(type_) }
-            default => return .Some(.Uninit(wanted))
+            case .Uninit(_) if type_ == NEVER || wanted != NEVER => return .Some(.Uninit(wanted))
+            // A literal has a type too, such as an `i32` that a function takes as an `L.Settings`.
+            default => {
+                let place = self.slot(type_)
+                out.push(.Set(place, .Use(value), self.offset))
+                place
+            }
         }
         let to = self.slot(wanted)
         self.fit(from, to, out)?
@@ -287,7 +295,11 @@ implement Fitting {
                 if self.conflict(real, place.type_) { .Some(.None) } else { self.same(wanted, compute) }
             }
             // A type argument can be `Never`, which is not part of any join.
-            case .Use(value) | .Convert(value) | .IntoJoin(value) if self.type_of(value) == .Some(NEVER) => self.same(wanted, .Use(.Uninit(wanted)))
+            case .Use(value) | .Convert(value) | .IntoJoin(value) if self.type_of(value) == NEVER => self.same(wanted, .Use(.Uninit(wanted)))
+            case .Use(value) => {
+                let type_ = self.type_of(value)
+                return .Some(.Some((compute, if self.conflict(type_, wanted) { type_ } else { wanted })))
+            }
             case .HoldsType(_, type_) if type_ == NEVER => self.same(wanted, .Use(.Bool(false)))
             case .HoldsType(place, type_) => self.same(wanted, .HoldsType(self.tested(place)? ?? return .Some(.None), type_))
             case .HoldsVariant(place, variant) => self.same(wanted, .HoldsVariant(self.tested(place)? ?? return .Some(.None), variant))

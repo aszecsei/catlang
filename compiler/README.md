@@ -301,11 +301,11 @@ python tools/test_packages.py        the tests of the packages in `packages/`, i
 python tools/test_tools.py           the command line, and install.py in a temporary folder; --all also installs the extension
 python tools/test_syntax.py          the parser in CatLang, against the one in F#; runs only with `--compiler cat`
 python tools/test_names.py           what names mean for the compiler in CatLang, against the one in F#; also only with `--compiler cat`
-python tools/test_messages.py        every message of the compiler in CatLang, against the one in F#; also only with `--compiler cat`
+python tools/test_messages.py        every whole message of the compiler in CatLang, against the one in F#; also only with `--compiler cat`
 python tools/test_examples.py        the programs in `examples/`, with the compiler in CatLang; some are played in a terminal
 ```
 
-GitHub runs the quick versions for every pull request, on Windows, Linux, and macOS. It leaves out the colors, which need VS Code, and on macOS also `std.terminal`. The [nightly release](#every-night) runs the rest. If a pull request changes only `docs/`, `website/`, and `compiler/README.md`, GitHub runs only `test --docs`, on Linux.
+GitHub runs the quick versions for every pull request, on Windows, Linux, and macOS, with a job for each of the two compilers. It leaves out the colors, which need VS Code, and on macOS also `std.terminal`. The [nightly release](#every-night) runs the rest. If a pull request changes only `docs/`, `website/`, and `compiler/README.md`, GitHub runs only `test --docs`, on Linux.
 
 A test is a CatLang program in `tests/`, in the folder of the stage that it belongs to. Its comments say what must happen:
 
@@ -348,7 +348,7 @@ A program with mistakes or warnings must have exactly the ones in its comments. 
 
 Each suite that starts `catc` can also test this one. `CATLANG_SUITES` in `tools/dev.py` has the ones that it must pass, and `python tools/dev.py --compiler cat test` runs them.
 
-With `--interpret`, `run_tests.py` runs the test programs without compiling them. Only the new compiler can do this, so it is the suite "interpreter" of `--compiler cat`. It leaves out the programs that call functions of C or start threads, and the programs of tests.
+With `--interpret`, `run_tests.py` runs the test programs without compiling them. Only the new compiler can do this, so it is the suite "interpreter" of `--compiler cat`. It cannot run the programs that call functions of C or start threads, and the programs of tests. `NOT_INTERPRETED` in the script must list exactly these.
 
 `test_syntax.py` lets both compilers read every `.cat` file and every document, and thousands of files with random changes. They have to report the same mistakes, and a tree has to contain the whole text of its file. `--minutes 60` looks for new failures for an hour, and `--debug` uses a debug build, which finds more mistakes. The nightly run does both.
 

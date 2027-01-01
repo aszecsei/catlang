@@ -1,9 +1,11 @@
 // What uses an operating system in a program for a platform that has none.
 
-import base.{Id}
+import base.{Id, Name}
 import hints.{find_hint}
 import measures.{Measures}
-import model.{CurrentRoots, CurrentSession, DeclarationId, FunctionUse, Mistake, NO_TYPES, Place, PlaceOfModule, Shared, SignatureOf, TableOf}
+import model.{
+    CurrentRoots, CurrentSession, DeclarationId, FunctionUse, Mistake, NO_TYPES, Place, PlaceOfModule, Shared, SignatureOf, TableOf, ValueOf
+}
 import query.{Context}
 import std.{HashMap, HashSet, List}
 import std.iterators
@@ -15,6 +17,22 @@ struct UsedAt { user: ?FunctionUse, place: Place, used: FunctionUse }
 /// The library in `@link` that stands for system.c.
 let SYSTEM = "cat_system"
 
+/// The libraries in the `@link` of a declaration, without the ones whose condition is false.
+fn libraries_of(context: *Context<Shared>, id: DeclarationId) -> ?[]const Name {
+    var used = List<Name>.init(context.allocator)
+    for (name, condition) in context.ask<SignatureOf>(id)?.libraries {
+        if let use_ = condition {
+            match context.ask<ValueOf>(use_)?.value {
+                case .Some(.Bool(true)) => {}
+                default => continue
+            }
+        }
+        used.push(name)
+    }
+    let names: []const Name = used.items()
+    names
+}
+
 /// The mistakes are where the user's code calls something that leads to a function of system.c, directly or through the libraries of the
 /// compiler. `.None` means that the query has to stop.
 fn find_system_uses(context: *Context<Shared>, measures: *Measures, uses: []const UsedAt, mistakes: *List<Mistake>) -> ?() {
@@ -25,7 +43,7 @@ fn find_system_uses(context: *Context<Shared>, measures: *Measures, uses: []cons
     var (waiting, need) = (List<FunctionUse>.init(a), HashSet<FunctionUse>.init(a))
     for use_ in uses {
         if let .Declared(id) = use_.used.function {
-            if !need.contains(use_.used) && context.ask<SignatureOf>(id)?.libraries.iter().any(((library, _)) => library == name) {
+            if !need.contains(use_.used) && libraries_of(context, id)?.iter().any(library => library == name) {
                 need.add(use_.used)
                 waiting.push(use_.used)
             }

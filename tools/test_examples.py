@@ -32,7 +32,8 @@ def snake(session):
     session.send(b"w")
     wait_for(session, b"Game over")
     session.send(b"q")
-    return b"Your score: "
+    # The console of Windows can write the space after it as a move of the cursor.
+    return b"Your score:"
 
 
 def prompt(session):

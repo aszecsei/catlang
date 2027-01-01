@@ -11,7 +11,7 @@ import query.{Context, Query}
 import std.{HashMap, HashSet, List}
 import std.iterators
 import std.text
-import systems.{SYSTEM, UsedAt, find_system_uses}
+import systems.{SYSTEM, UsedAt, find_system_uses, libraries_of}
 
 /// How often the types of a function can grow on the way to a copy of it.
 private let MOST_GROWTH: u32 = 64
@@ -478,15 +478,8 @@ implement Search {
             for module_ in self.ask<TableOf>(file)?.modules {
                 for item in module_.items {
                     if self.numbers[FunctionUse { function: .Declared(item.id), args: NO_TYPES }] == .None { continue }
-                    for (name, condition) in self.ask<SignatureOf>(item.id)?.libraries {
-                        if names.iter().any(other => other == name) { continue }
-                        if let use_ = condition {
-                            match self.ask<ValueOf>(use_)?.value {
-                                case .Some(.Bool(true)) => {}
-                                default => continue
-                            }
-                        }
-                        names.push(name)
+                    for name in libraries_of(self.context, item.id)? {
+                        if !names.iter().any(other => other == name) { names.push(name) }
                     }
                 }
             }

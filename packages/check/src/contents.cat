@@ -471,7 +471,8 @@ implement Checker {
         if self.kind(0) != Kind.StructItem { return .Some(()) }
         // The fields of embedded structs must not have the same name as another field.
         var names = List<Name>.init(self.a)
-        self.add_names(type_, &names)?
+        path.clear()
+        self.add_names(type_, &names, &path)?
         for i in 1..names.len() {
             if !names.items()[..i].iter().any(other => other == names[i]) { continue }
             let (name, field) = (self.text(self.at.name), self.text(names[i]))
@@ -480,11 +481,15 @@ implement Checker {
         return .Some(())
     }
     /// The names of the fields that can be used on a struct, also of the ones in embedded structs.
-    private fn add_names(self: *Self, type_: Type, names: *List<Name>) -> ?() {
+    /// The path has the structs around this one. One that embeds itself is a mistake in its own declaration, and then this is `.None`.
+    private fn add_names(self: *Self, type_: Type, names: *List<Name>, path: *List<Type>) -> ?() {
+        if path.iter().any(other => other == type_) { return .None }
+        path.push(type_)
         for field in self.fields_of(type_)? {
             names.push(field.name)
-            if field.is_embedded { self.add_names(self.shared.without_const(field.type_), names)? }
+            if field.is_embedded { self.add_names(self.shared.without_const(field.type_), names, path)? }
         }
+        _ = path.pop()
         return .Some(())
     }
     /// Whether a value contains one of a declared type, without a pointer between them.

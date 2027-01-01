@@ -713,8 +713,11 @@ type private Pass(program: Program, known: Map<int, Type>, report: Pos -> string
             if e.Type = NeverType && not e.Kind.IsSpread then state <- None
 
     member private _.RefuseOwned pos id start (typeArgs: Type list) =
-        match typeArgs |> List.indexed |> List.tryFind (fun (i, t) -> i >= start && isOwned t && not (program.AcceptsOwned id i)) with
-        | Some(_, t) -> fail pos $"`{program.NameOf id}` needs a type that can be copied, but {typeName t} is owned"
+        let ownedIn t = match t with PackOf types -> List.tryFind isOwned types | _ -> if isOwned t then Some t else None
+        let checkedArgs = typeArgs |> List.indexed |> List.filter (fun (i, _) -> i >= start && not (program.AcceptsOwned id i))
+
+        match checkedArgs |> List.tryPick (fun (_, t) -> ownedIn t) with
+        | Some t -> fail pos $"`{program.NameOf id}` needs a type that can be copied, but {typeName t} is owned"
         | None -> ()
 
     /// `step` follows one step, and gives the state in which the loop ends without a `break`.

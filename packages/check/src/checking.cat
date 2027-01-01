@@ -1,6 +1,7 @@
 // The thorough checks: everything that can be wrong in a declaration besides its body.
 
 import owning
+import owning.{Receiving}
 import calls
 import blocks
 import numbers
@@ -494,7 +495,7 @@ implement Checker {
         let target = header.target
         let (shown, shown_bound) = (self.shared.show_full(target), self.shared.show_full(bound))
         if let node = self.part_of(0, .ViaField) {
-            if self.is_owned(target)? && (name == "Free" || self.takes_value(target, bound)?) {
+            if self.is_owned(target)? && (name == "Free" || self.passes_value(interface_)?) {
                 return self.fail(node, f"a function of `{name}` takes `self`, and `via` would pass only a part of the value. {shown} is owned, so the rest would be lost")
             }
         }
@@ -592,7 +593,7 @@ implement Checker {
     private fn check_passed(self: *Self, interface_: *const DeclaredInterface, header: *const Header, bound: Bound, node: u32) -> ?() {
         let text = self.text(self.text_of(node))
         let shown = self.shared.show_full(header.target)
-        let (_, inner) = self.passed_to(header)? ?? {
+        let (number, inner) = self.passed_to(header)? ?? {
             match *self.shape(header.target) {
                 case .Struct(named) => {
                     if self.fields_of(header.target)?.iter().any(field => .Some(field.name) == header.field) {
@@ -609,10 +610,16 @@ implement Checker {
         if let reason = self.misfit_of(header.target, inner, bound.interface_)? {
             return self.fail(node, f"the member types of `{text}` do not fit here, because {reason}")
         }
+        let is_const = match *self.shape(self.fields_of(header.target)?[usize(number)].type_) {
+            case .Const(_) => true
+            default => false
+        }
         for function in interface_.functions {
             let signature = self.ask<SignatureOf>(function)?
-            if signature.has_self && !self.has_other_self(signature, interface_.self_type)? { continue }
-            return self.fail(node, f"`{self.text(function.name)}` cannot be passed on to `{text}`, because it has another `Self` or no `self`")
+            let why = if !signature.has_self || self.has_other_self(signature, interface_.self_type)? { "it has another `Self` or no `self`" }
+                else if is_const && self.receives(signature) == .Pointer { "it takes a `*Self`, and the field is `const`" }
+                else { continue }
+            return self.fail(node, f"`{self.text(function.name)}` cannot be passed on to `{text}`, because {why}")
         }
         return .Some(())
     }

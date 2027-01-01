@@ -1,0 +1,17 @@
+struct Id { number: i32 }
+interface Count { fn count(self: *Self) -> i32 }
+implement Count for Id {
+    fn count(self: *Self) -> i32 {
+        self.number += 1
+        self.number
+    }
+}
+interface Read { fn read(self: *const Self) -> i32 }
+implement Read for Id { fn read(self: *const Self) -> i32 { self.number } }
+
+struct Enemy { embed id: const Id }
+implement Read for Enemy via id
+implement Count for Enemy via id    // error: `count` cannot be passed on to `id`, because it takes a `*Self`, and the field is `const`
+struct Player { embed id: Id }
+implement Count for Player via id
+fn main() {}
