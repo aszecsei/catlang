@@ -11,8 +11,8 @@ import model.{
     ResolutionOf, ResolvedNode, SELF, Session, Shape, Shared, Step, Type, Value, Variable
 }
 import query.{Context, Query}
-import queries.{DeclaredInterface, Header}
-import std.{HashMap, List}
+import queries.{DeclaredInterface, Header, TypeUse}
+import std.{HashMap, HashSet, List}
 import std.iterators
 import std.text
 import syntax.{Kind}
@@ -89,6 +89,15 @@ struct Checker {
     /// Whether `replace` also looks for the meanings of member types that mention no type parameter.
     finds_members: bool
     contents_of: HashMap<Type, *const Contents>
+    /// The member types whose meaning leads to others without end.
+    endless: HashSet<Type>
+    /// Why a type has no end, or an empty text, and the types for which everything that they lead to has one.
+    ends: HashMap<Type, string>
+    ends_behind: HashSet<Type>
+    /// The types that the meaning of an alias uses, while it is found.
+    alias_uses: ?*List<TypeUse>
+    /// Type parameters that can mean anything, because this is the declaration of an alias.
+    unknown_parameters: []const Type
 
     // --- Code ---
     expressions: List<Expression>
@@ -262,7 +271,8 @@ fn start_checker(context: *Context<Shared>, at: DeclarationId) -> ?Checker {
         callees: HashMap.init(a), inferring: a.create(start_inferring(false, a))
         local_functions: HashMap.init(a), unfinished: List.init(a), searches: List.init(a), joins: List.init(a), is_endless: false, replacing: 0
         replaced: 0, has_no_end: false, finds_members: false
-        contents_of: HashMap.init(a), expressions: List.init(a), variables: List.init(a), locals: [], inner: List.init(a)
+        contents_of: HashMap.init(a), endless: HashSet.init(a), ends: HashMap.init(a), ends_behind: HashSet.init(a), alias_uses: .None
+        unknown_parameters: [], expressions: List.init(a), variables: List.init(a), locals: [], inner: List.init(a)
         constants: List.init(a), constant_keys: List.init(a), kept_constants: 0, expected_result: .None, returned: List.init(a), known: HashMap.init(a)
         made: List.init(a), ignored: [], hides_self: false, hidden_parameters: 0, enclosing: [], expansion: .None, value_packs: List.init(a), pack_arguments: List.init(a)
         changing: List.init(a), copies: List.init(a), next_scope: 1, next_loop: 0

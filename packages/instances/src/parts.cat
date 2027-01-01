@@ -5,7 +5,7 @@ import measures.{MOST_PARTS, Measures}
 import model.{
     Action, Address, BodyOf, CodeOf, Compute, Constant, ContentsOf, DeclarationId, FunctionId, FunctionUse, GlobalId, GlobalKind, LinesOf, Lowered
     LoweredOf, Mistake, NO_TYPES, Operand, Place, PlaceOf, ProgramParts, Shared, SignatureOf, SourceOf, Step, StopReason, TableFor, TableOf
-    Type, UNIT, ValueOf, WholeProgram
+    Type, UNIT, ValueOf, WholeProgram, WhyEndless, WhyMissing
 }
 import query.{Context, Query}
 import std.{HashMap, HashSet, List}
@@ -133,8 +133,22 @@ implement Search {
         // The types of a copy come from its use, so a mistake in them is there.
         let is_copy = self.shared.types_in(found.use_.args).len() > 0
         self.place = found.place
+        if code.steps == .None {
+            let reason = *self.ask<WhyMissing>(found.use_)?
+            if reason != "" {
+                self.report(found.place, reason)
+                return .Some(())
+            }
+        }
         for i in 0..=code.slots.len() {
             let type_ = if i == code.slots.len() { code.result } else { code.slots[i].type_ }
+            if is_copy {
+                let reason = *self.ask<WhyEndless>(type_)?
+                if reason != "" {
+                    self.report(found.place, reason)
+                    return .Some(())
+                }
+            }
             if !self.measures.of(type_).is_unknown { continue }
             let place: Place = match code.source {
                 case .Some(id) => .Declaration(id, 0)

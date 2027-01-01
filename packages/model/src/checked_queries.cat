@@ -87,6 +87,24 @@ implement Query<Shared> for KnownType {
     fn show_key(key: *const Type, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
 }
 
+/// Why a type has no size or a member type without a meaning, because something in it leads to more types without end. An empty text means
+/// that this is not so.
+struct WhyEndless {}
+implement Query<Shared> for WhyEndless {
+    type Key = Type
+    type Value = string
+    fn info() -> QueryInfo { QueryInfo { number: 109, name: "end of type" } }
+    fn show_key(key: *const Type, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+}
+/// Why `ImplementationOf` has no function.
+struct WhyMissing {}
+implement Query<Shared> for WhyMissing {
+    type Key = FunctionUse
+    type Value = string
+    fn info() -> QueryInfo { QueryInfo { number: 131, name: "missing implementation" } }
+    fn show_key(key: *const FunctionUse, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+}
+
 /// The body of `FunctionId.Main`.
 struct MainBody {}
 implement Query<Shared> for MainBody {

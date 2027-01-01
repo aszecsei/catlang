@@ -85,7 +85,6 @@ implement Emitter {
             case .Enum(named) => shared.add(.Enum(Named { id: named.id, args: self.plain_list(named.args) }))
             case .CFunction(types, end) => shared.add(.CFunction(self.plain_list(types), self.plain(end)))
             case .Dyn(bound, _) => shared.add(.Dyn(bound, false))
-            case .Never => UNIT
             default => type_
         }
         self.plains.set(type_, result)

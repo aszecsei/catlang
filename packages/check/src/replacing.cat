@@ -93,10 +93,12 @@ implement Checker {
         false
     }
     /// The number of parts of a type. It stops at 10000, because a type can double with each step.
-    fn is_huge(self: *const Self, type_: Type) -> bool {
+    fn count_parts(self: *const Self, type_: Type) -> u32 {
         var left: u32 = 10000
-        self.count_down(type_, &left)
+        _ = self.count_down(type_, &left)
+        10000 - left
     }
+    fn is_huge(self: *const Self, type_: Type) -> bool { self.count_parts(type_) == 10000 }
     private fn count_down(self: *const Self, type_: Type, left: *u32) -> bool {
         if *left == 0 { return true }
         *left -= 1

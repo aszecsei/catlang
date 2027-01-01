@@ -59,12 +59,15 @@ implement Checker {
             case .TypeItem => {
                 self.step = .Signatures
                 for parameter in self.parameters { self.check_requirements(parameter)? }
+                let unknown = self.a.create_slice_uninit<Type>(self.parameters.len())
+                for i in 0..unknown.len() { unknown[i] = self.element_parameter(self.parameters[i]) }
+                self.unknown_parameters = unknown
                 _ = self.resolve(self.parts(0).find(part => self.kind(part).is_type())!)?
                 return .Some(())
             }
             case .InterfaceItem => self.check_interface()
             case .ImplementItem => {
-                self.step = .Signatures
+                if self.names_type_as_interface()? { self.step = .Declarations } else { self.step = .Signatures }
                 for parameter in self.parameters { self.check_requirements(parameter)? }
                 let header = self.read_header()?
                 self.self_type = .Some(header.target)
@@ -75,6 +78,16 @@ implement Checker {
             case .MemberTypeItem => self.check_member()
             case .ExternItem => self.check_extern()
             default => .Some(())
+        }
+    }
+
+    /// Whether a block is for something that is no interface.
+    private fn names_type_as_interface(self: *Self) -> ?bool {
+        let first = self.parts(0).find(part => self.kind(part).is_type())!
+        if first == self.target_node() { return .Some(false) }
+        match self.value(first) {
+            case .Target(.Global(id)) => .Some(self.ask<DeclaredAs>(id)?.kind != GlobalKind.Interface)
+            default => .Some(false)
         }
     }
 
@@ -307,7 +320,17 @@ implement Checker {
             self.step = .Interfaces
             for parameter in self.parameters { self.check_requirements(parameter)? }
             if written != .None { return self.fail_at(at, "an interface only names a member type. Each implementation states which type it is") }
+            if self.ask<RequirementsOf>(self.at)?.is_circle { return self.fail_at(at, f"what `{name}` requires depends on itself") }
             _ = self.resolve_requirements(list)?
+            for parameter in *self.ask<queries.OwnParameters>(self.at)? {
+                for bound in self.stated_for(parameter)? {
+                    var types = List<Type>.init(self.a)
+                    replacing.types_of_bound(&bound, &types)
+                    if !types.iter().any(type_ => self.contains(type_, inner => self.is_member_of_self(inner))) { continue }
+                    let shown = self.shared.show(parameter)
+                    return self.fail_at(at, f"what `{shown}` requires cannot mention `{name}`, because `{shown}` belongs to it")
+                }
+            }
             return .Some(())
         }
         self.step = .Signatures
@@ -335,6 +358,16 @@ implement Checker {
         }
         let meaning = self.resolve_variable(written!)?
         self.check_member_type(header, bound.interface_, &declared, *own, meaning)
+    }
+    /// Whether a type is the member type that this declaration declares in an interface.
+    private fn is_member_of_self(self: *const Self, type_: Type) -> bool {
+        match *self.shape(type_) {
+            case .Member(member) => {
+                let interface_ = self.around!
+                member.of == interface_.self_type && member.interface_.id == interface_.id && member.name == self.at.name
+            }
+            default => false
+        }
     }
     /// Checks that a member type of an implementation fits the interface, for every type argument that a use could have.
     private fn check_member_type(
@@ -402,6 +435,10 @@ implement Checker {
         let name = self.text(interface_.id.name)
         let target = header.target
         let (shown, shown_bound) = (self.shared.show(target), self.shared.show(bound))
+
+        for member in header.members {
+            if self.ask<MemberMeaning>(member.id)?.is_circle { return self.fail_at(at, "a member type depends on itself") }
+        }
 
         // --- The type parameters ---
 

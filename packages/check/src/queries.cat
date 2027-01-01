@@ -107,13 +107,20 @@ implement Query<Shared> for HeaderOf {
 }
 
 /// The type that a block states for a member type of an interface.
+struct StatedType {
+    type_: Type
+    /// Whether it depends on itself, which is a mistake.
+    is_circle: bool
+}
 struct MemberMeaning {}
 implement Query<Shared> for MemberMeaning {
     type Key = DeclarationId
-    type Value = Type
+    type Value = StatedType
     fn info() -> QueryInfo { QueryInfo { number: 125, name: "member type" } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
-    fn in_circle(key: DeclarationId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Type { UNKNOWN }
+    fn in_circle(key: DeclarationId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?StatedType {
+        StatedType { type_: UNKNOWN, is_circle: true }
+    }
 }
 
 /// All blocks of the program that implement an interface.
@@ -171,6 +178,17 @@ struct Alias {
     parameters: []const Type
     meaning: Type
     is_circle: bool
+    /// The types with type arguments in its meaning. What their declarations require is checked where the program uses the alias.
+    uses: []const TypeUse = []
+}
+/// A type with type arguments, as the program writes it.
+struct TypeUse {
+    name: Name
+    declared: []const Type
+    args: []const Type
+    /// For a member type, what `Self` and the type parameters of its interface mean.
+    outer: []const (Type, Type) = []
+    is_member: bool = false
 }
 struct AliasOf {}
 implement Query<Shared> for AliasOf {

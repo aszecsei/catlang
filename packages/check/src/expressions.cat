@@ -10,6 +10,7 @@ import building
 import calling
 import closures
 import converting
+import endless
 import formatted
 import functions
 import globals
@@ -190,6 +191,12 @@ implement Checker {
     fn infer(self: *Self, scope: Scope, context: ?Type, given: u32) -> ?Typed {
         let node = self.strip(given)
         let at = self.start_of(node)
+        let value = self.infer_kind(scope, context, node, at)?
+        // The arguments of a generic function can decide a type that the program does not write.
+        self.require_end(at, self.type_of(value))?
+        value
+    }
+    private fn infer_kind(self: *Self, scope: Scope, context: ?Type, node: u32, at: u32) -> ?Typed {
         let kind = self.kind(node)
         var expected = context
         if let type_ = context {

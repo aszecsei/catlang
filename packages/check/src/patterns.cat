@@ -151,7 +151,9 @@ implement Checker {
             let variable = self.add_variable(self.text_of(part), NEVER, false, self.start_of(part))
             bindings.push(Binding { variable, value: subject, locals })
         }
-        Matched { test: .None, bindings: bindings.items(), cover: if self.is_only_names(node) { .Anything } else { .Built(.Unnamed, []) } }
+        let cover: Cover = if self.is_only_names(node) { .Anything }
+            else { .Built(.One(f"the pattern {node}".to_string(self.a)), []) }
+        Matched { test: .None, bindings: bindings.items(), cover }
     }
     private fn is_only_names(self: *const Self, given: u32) -> bool {
         let node = self.strip_pattern(given)

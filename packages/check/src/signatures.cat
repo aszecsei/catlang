@@ -10,7 +10,7 @@ import model.{
     Bound, DeclarationId, GlobalId, Linkage, OutlineOf, Parameter, PlaceOfModule, ResolvedNode, ResolvedTreeOf, Shape, Shared, Signature
     SignatureOf, TableOf, Type, TypeParameter, UNIT, UNKNOWN
 }
-import queries.{BoundsOf, DeclaredAs, Header, OwnParameters, Requirements}
+import queries.{BoundsOf, DeclaredAs, Header, OwnParameters, Requirements, StatedType}
 import query.{Context}
 import resolving.{enter}
 import std.{List}
@@ -221,10 +221,10 @@ implement Checker {
         match *self.shape(self.element_parameter(parameter)) {
             case .Parameter(id) if id.owner == self.at => {
                 let node = resolving.parameter_node(self, id.number) ?? return .Some(())
-                _ = self.requirements_of(node)?
                 if self.ask<BoundsOf>((id.owner, id.number))?.is_circle {
-                    return self.fail(node, f"the requirements of `{self.text(id.name)}` depend on themselves")
+                    return self.fail(node, f"what `{self.text(id.name)}` requires depends on itself")
                 }
+                _ = self.requirements_of(node)?
             }
             default => {}
         }
@@ -286,10 +286,10 @@ implement Checker {
 }
 
 /// The type that a block states for a member type.
-fn find_member_meaning(context: *Context<Shared>, id: DeclarationId) -> ?Type {
+fn find_member_meaning(context: *Context<Shared>, id: DeclarationId) -> ?StatedType {
     var c = enter(context, id)?
-    let node = c.parts(0).find(part => c.kind(part).is_type()) ?? return .Some(UNKNOWN)
+    let node = c.parts(0).find(part => c.kind(part).is_type()) ?? return .Some(StatedType { type_: UNKNOWN, is_circle: false })
     let meaning = c.resolve_variable(node)
     if c.is_stopped { return .None }
-    meaning ?? UNKNOWN
+    StatedType { type_: meaning ?? UNKNOWN, is_circle: false }
 }

@@ -1,0 +1,329 @@
+// Code for `Never`. Two types that are the same in generic code can be different in a copy. With `S: Loader<Settings = i32>`, generic code
+// uses `S.Settings` as an `i32`. If `S` is `Never`, the functions and the types that do not have this requirement still use
+// `Never.Settings`, which is `Never`.
+
+import base.{BigInt}
+import model.{
+    Action, BOOL, Compute, ContentsOf, FunctionUse, LocalSlot, LoweredOf, NEVER, Operand, PlaceOf, PlacePart, Shared
+    Type, UNIT, USIZE
+}
+import query.{Context}
+import replacing.{Replacer}
+import std.{List}
+import std.iterators
+
+/// Whether `Never` is somewhere in a type.
+fn mentions_never(shared: *const Shared, type_: Type) -> bool {
+    let any = (types: []const Type) => types.iter().any(inner => mentions_never(shared, inner))
+    match *shared.shape(type_) {
+        case .Never => true
+        case .Const(inner) | .Pointer(inner, _) | .Slice(inner, _) | .Array(inner, _) => mentions_never(shared, inner)
+        case .Tuple(types) | .Join(types) | .Pack(types) => any(types)
+        case .Struct(named) | .Enum(named) => any(named.args)
+        case .CFunction(types, result) => any(types) || mentions_never(shared, result)
+        case .Made(made) => any(made.args)
+        case .Dyn(bound, _) => any(bound.interface_.args) || bound.members.iter().any(member => mentions_never(shared, member.type_))
+        default => false
+    }
+}
+
+/// Whether two types that are the same in generic code are different in a copy.
+private fn is_conflict(shared: *const Shared, a: Type, b: Type) -> bool {
+    let (left, right) = (shared.without_const(a), shared.without_const(b))
+    if left == right { return false }
+    if left == NEVER || right == NEVER { return true }
+    let any = (first: []const Type, second: []const Type) => {
+        if first.len() != second.len() { return false }
+        for i in 0..first.len() { if is_conflict(shared, first[i], second[i]) { return true } }
+        false
+    }
+    match (*shared.shape(left), *shared.shape(right)) {
+        case (.Join(first), .Join(second)) => {
+            first.len() != second.len() || !first.iter().all(type_ => second.iter().any(other => other == type_))
+        }
+        case (.Join(_), _) | (_, .Join(_)) => true
+        case (.Tuple(first), .Tuple(second)) | (.Pack(first), .Pack(second)) => any(first, second)
+        case (.Pointer(first, _), .Pointer(second, _)) | (.Slice(first, _), .Slice(second, _)) | (.Array(first, _), .Array(second, _)) => {
+            is_conflict(shared, first, second)
+        }
+        case (.Struct(first), .Struct(second)) | (.Enum(first), .Enum(second)) => any(first.args, second.args)
+        case (.CFunction(first, end), .CFunction(second, other_end)) => any(first, second) || is_conflict(shared, end, other_end)
+        case (.Dyn(first, _), .Dyn(second, _)) => any(first.interface_.args, second.interface_.args)
+        default => false
+    }
+}
+
+/// Changes the steps of a copy in which a type argument mentions `Never`.
+struct Fitting {
+    context: *Context<Shared>
+    shared: *Shared
+    a: dyn Allocator
+    slots: *List<LocalSlot>
+    offset: u32
+}
+
+// `.None` always means that the query has to stop.
+implement Fitting {
+    private fn conflict(self: *const Self, a: Type, b: Type) -> bool { is_conflict(self.shared, a, b) }
+    private fn message(self: *const Self) -> Action {
+        .Stop(.Message(self.shared.name("this needs a value of the type `Never`, which has none")), self.offset)
+    }
+    private fn slot(self: *const Self, type_: Type) -> PlaceOf {
+        let own = self.shared.without_const(type_)
+        let number = u32.wrap(self.slots.len())
+        self.slots.push(LocalSlot { name: self.shared.name(""), type_: own })
+        PlaceOf { base: .Local(number), path: [], type_: own }
+    }
+    private fn type_of(self: *const Self, value: Operand) -> ?Type {
+        match value {
+            case .Local(slot) => .Some((*self.slots)[slot].type_)
+            case .Uninit(type_) => .Some(type_)
+            default => .None
+        }
+    }
+    private fn part(self: *const Self, place: PlaceOf, part: PlacePart, type_: Type) -> PlaceOf {
+        let path = self.a.create_slice_uninit<PlacePart>(place.path.len() + 1)
+        for i in 0..place.path.len() { path[i] = place.path[i] }
+        path[place.path.len()] = part
+        PlaceOf { base: place.base, path, type_: self.shared.without_const(type_) }
+    }
+    private fn fields(self: *const Self, type_: Type, variant: u32) -> ?[]const Type {
+        match *self.shared.shape(type_) {
+            case .Tuple(types) => return types
+            default => {}
+        }
+        let contents = self.context.ask<ContentsOf>(type_)?
+        if variant >= contents.variants.len() { return .Some([]) }
+        let fields = contents.variants[variant].fields
+        let types = self.a.create_slice_uninit<Type>(fields.len())
+        for i in 0..types.len() { types[i] = fields[i].type_ }
+        types
+    }
+
+    /// The type that the value at a place has in this copy, which can be another one than the code expects. `.Some(.None)` is a place
+    /// in something that does not exist.
+    private fn real_type(self: *const Self, place: PlaceOf) -> ??Type {
+        let shared = self.shared
+        let inner = (type_: Type) => match *shared.shape(type_) {
+            case .Pointer(inner, _) | .Slice(inner, _) | .Array(inner, _) => inner
+            default => NEVER
+        }
+        var type_ = match place.base {
+            case .Local(slot) => (*self.slots)[slot].type_
+            case .Target(pointer) | .Element(pointer, _) => match self.type_of(pointer) {
+                case .Some(found) => inner(shared.without_const(found))
+                case .None => return .Some(.Some(place.type_))
+            }
+            case .Fixed(_) | .Global(_) => return .Some(.Some(place.type_))
+        }
+        for part in place.path {
+            type_ = shared.without_const(type_)
+            if type_ == NEVER { return .Some(.None) }
+            let (variant, index) = match part {
+                case .Field(index) => (0, index)
+                case .VariantField(variant, index) => (variant, index)
+                case .Element(_) => {
+                    type_ = inner(type_)
+                    continue
+                }
+                case .Joined(target) => {
+                    type_ = target
+                    continue
+                }
+                case .Listed(_, _, _) => panic("a copy has the number of each element")
+            }
+            let fields = self.fields(type_, variant)?
+            if index >= fields.len() { return .Some(.None) }
+            type_ = fields[index]
+        }
+        return .Some(.Some(shared.without_const(type_)))
+    }
+
+    /// Copies a value to a place with another type. A value that contains no value of the type `Never`, such as `.None`, can have the
+    /// other type too. Any other one stops the program. So does a pointer, because what it points to cannot change its type.
+    private fn fit(self: *const Self, from: PlaceOf, to: PlaceOf, out: *List<Action>) -> ?() {
+        let shared = self.shared
+        if !self.conflict(from.type_, to.type_) {
+            out.push(.Set(to, .Read(from), self.offset))
+            return .Some(())
+        }
+        // The program never comes to this.
+        if from.type_ == NEVER {
+            out.push(.Set(to, .Use(.Uninit(to.type_)), self.offset))
+            return .Some(())
+        }
+        match (*shared.shape(from.type_), *shared.shape(to.type_)) {
+            case (.Tuple(_), .Tuple(_)) | (.Struct(_), .Struct(_)) => {
+                let (old, new) = (self.fields(from.type_, 0)?, self.fields(to.type_, 0)?)
+                for i in 0..old.len() {
+                    let part = PlacePart.Field(u32.wrap(i))
+                    self.fit(self.part(from, part, old[i]), self.part(to, part, new[i]), out)?
+                }
+            }
+            case (.Enum(_), .Enum(_)) => {
+                for variant in 0..u32.wrap(self.context.ask<ContentsOf>(from.type_)?.variants.len()) {
+                    let (old, new) = (self.fields(from.type_, variant)?, self.fields(to.type_, variant)?)
+                    var steps = List<Action>.init(self.a)
+                    let values = self.a.create_slice_uninit<(u32, Operand)>(old.len())
+                    for i in 0..old.len() {
+                        let number = u32.wrap(i)
+                        let value = self.slot(new[i])
+                        self.fit(self.part(from, .VariantField(variant, number), old[i]), value, &steps)?
+                        values[i] = (number, self.value(value))
+                    }
+                    steps.push(.Set(to, .BuildVariant(variant, values), self.offset))
+                    let condition = self.slot(BOOL)
+                    out.push(.Set(condition, .HoldsVariant(from, variant), self.offset))
+                    out.push(.If(self.value(condition), steps.items(), []))
+                }
+            }
+            case (.Slice(_, _), .Slice(_, _)) => {
+                let value = self.slot(from.type_)
+                let length = self.slot(USIZE)
+                let condition = self.slot(BOOL)
+                out.push(.Set(value, .Read(from), self.offset))
+                out.push(.Set(length, .Length(self.value(value)), self.offset))
+                out.push(.Set(condition, .Compare(.Equal, self.value(length), .Integer(BigInt.from_u64(0), USIZE)), self.offset))
+                out.push(.If(self.value(condition), self.only(.Set(to, .EmptySlice, self.offset)), self.only(self.message())))
+            }
+            case (.Join(types), wanted) => {
+                let others: []const Type = match wanted {
+                    case .Join(others) => others
+                    default => self.a.create_slice<Type>(1, to.type_)
+                }
+                var steps = self.only(self.message())
+                var i = types.len()
+                while i > 0 {
+                    i -= 1
+                    let type_ = types[i]
+                    if !others.iter().any(other => other == type_) { continue }
+                    var inside = List<Action>.init(self.a)
+                    let value = self.slot(type_)
+                    inside.push(.Set(value, .Read(self.part(from, .Joined(type_), type_)), self.offset))
+                    inside.push(.Set(to, if type_ == to.type_ { .Use(self.value(value)) } else { .IntoJoin(self.value(value)) }, self.offset))
+                    let condition = self.slot(BOOL)
+                    let test = self.a.create_slice_uninit<Action>(2)
+                    test[0] = .Set(condition, .HoldsType(from, type_), self.offset)
+                    test[1] = .If(self.value(condition), inside.items(), steps)
+                    steps = test
+                }
+                for step in steps { out.push(step) }
+            }
+            case (_, .Join(others)) if others.iter().any(other => other == from.type_) => {
+                let value = self.slot(from.type_)
+                out.push(.Set(value, .Read(from), self.offset))
+                out.push(.Set(to, .IntoJoin(self.value(value)), self.offset))
+            }
+            default => out.push(self.message())
+        }
+        return .Some(())
+    }
+    private fn only(self: *const Self, step: Action) -> []const Action { self.a.create_slice<Action>(1, step) }
+    private fn value(self: *const Self, place: PlaceOf) -> Operand {
+        match place.base {
+            case .Local(slot) => .Local(slot)
+            default => panic("only a slot is a value")
+        }
+    }
+    private fn fit_value(self: *const Self, value: Operand, wanted: Type, out: *List<Action>) -> ?Operand {
+        let type_ = self.type_of(value) ?? return .Some(value)
+        if !self.conflict(type_, wanted) { return .Some(value) }
+        let from = match value {
+            case .Local(slot) => PlaceOf { base: .Local(slot), path: [], type_: self.shared.without_const(type_) }
+            default => return .Some(.Uninit(wanted))
+        }
+        let to = self.slot(wanted)
+        self.fit(from, to, out)?
+        self.value(to)
+    }
+    private fn fit_parts(self: *const Self, parts: []const (u32, Operand), types: []const Type, out: *List<Action>) -> ?[]const (u32, Operand) {
+        let copy = self.a.create_slice_uninit<(u32, Operand)>(parts.len())
+        for (i, (index, value)) in parts.iter().enumerate() {
+            copy[i] = (index, if index < types.len() { self.fit_value(value, types[index], out)? } else { value })
+        }
+        copy
+    }
+
+    /// Adds a step with types that fit.
+    fn add(self: *const Self, place: ?PlaceOf, compute: Compute, out: *List<Action>) -> ?() {
+        let to = place ?? {
+            let (new, _) = self.compute(compute, UNIT, out)? ?? return .Some(())
+            out.push(.Run(new, self.offset))
+            return .Some(())
+        }
+        let real = self.real_type(to)?
+        let (new, type_) = self.compute(compute, to.type_, out)? ?? {
+            out.push(self.message())
+            return .Some(())
+        }
+        if let type_of_place = real {
+            let target = PlaceOf { base: to.base, path: to.path, type_: type_of_place }
+            if !self.conflict(type_, type_of_place) {
+                out.push(.Set(target, new, self.offset))
+                return .Some(())
+            }
+            match new {
+                case .Read(from) => return self.fit(PlaceOf { base: from.base, path: from.path, type_ }, target, out)
+                default => {}
+            }
+            let value = self.slot(type_)
+            out.push(.Set(value, new, self.offset))
+            return self.fit(value, target, out)
+        }
+        out.push(.Set(self.slot(type_), new, self.offset))
+        out.push(self.message())
+        return .Some(())
+    }
+    /// A computation with types that fit, and the type of its result. `.Some(.None)` means that it has no result.
+    private fn compute(self: *const Self, compute: Compute, wanted: Type, out: *List<Action>) -> ??(Compute, Type) {
+        match compute {
+            case .Read(place) => {
+                let real = self.real_type(place)? ?? return .Some(.None)
+                if real == NEVER && place.type_ == NEVER { return self.same(wanted, .Use(.Uninit(wanted))) }
+                return .Some(.Some((compute, if self.conflict(real, place.type_) { real } else { wanted })))
+            }
+            case .AddressOf(place) => {
+                let real = self.real_type(place)? ?? return .Some(.None)
+                if self.conflict(real, place.type_) { .Some(.None) } else { self.same(wanted, compute) }
+            }
+            // A type argument can be `Never`, which is not part of any join.
+            case .Use(value) | .Convert(value) | .IntoJoin(value) if self.type_of(value) == .Some(NEVER) => self.same(wanted, .Use(.Uninit(wanted)))
+            case .HoldsType(_, type_) if type_ == NEVER => self.same(wanted, .Use(.Bool(false)))
+            case .HoldsType(place, type_) => self.same(wanted, .HoldsType(self.tested(place)? ?? return .Some(.None), type_))
+            case .HoldsVariant(place, variant) => self.same(wanted, .HoldsVariant(self.tested(place)? ?? return .Some(.None), variant))
+            case .VariantNumber(place) => self.same(wanted, .VariantNumber(self.tested(place)? ?? return .Some(.None)))
+            case .Build(parts) => self.same(wanted, .Build(self.fit_parts(parts, self.fields(wanted, 0)?, out)?))
+            case .BuildVariant(variant, parts) => self.same(wanted, .BuildVariant(variant, self.fit_parts(parts, self.fields(wanted, variant)?, out)?))
+            case .Call(use_, values) => {
+                let (parameters, result) = self.types_of(use_)?
+                let copy = self.a.create_slice_uninit<Operand>(values.len())
+                // A variadic function has more arguments than parameters.
+                for (i, value) in values.iter().enumerate() {
+                    copy[i] = if i < parameters.len() { self.fit_value(value, parameters[i], out)? } else { value }
+                }
+                return .Some(.Some((.Call(use_, copy), if self.conflict(result, wanted) { result } else { wanted })))
+            }
+            case .FunctionPointer(use_) => {
+                let (parameters, result) = self.types_of(use_)?
+                let type_ = self.shared.add(.CFunction(parameters, result))
+                if self.conflict(type_, wanted) { .Some(.None) } else { self.same(wanted, compute) }
+            }
+            default => self.same(wanted, compute)
+        }
+    }
+    private fn same(self: *const Self, type_: Type, compute: Compute) -> ??(Compute, Type) { .Some(.Some((compute, type_))) }
+    /// A place that is only looked at, with its real type.
+    private fn tested(self: *const Self, place: PlaceOf) -> ??PlaceOf {
+        let real = self.real_type(place)? ?? return .Some(.None)
+        if real == NEVER && place.type_ != NEVER { return .Some(.None) }
+        return .Some(.Some(PlaceOf { base: place.base, path: place.path, type_: real }))
+    }
+    /// The types of the parameters and of the result of a function.
+    private fn types_of(self: *const Self, use_: FunctionUse) -> ?([]const Type, Type) {
+        let lowered = self.context.ask<LoweredOf>(use_.function)?
+        var replacer = Replacer.init(self.context, use_)?
+        let types = self.a.create_slice_uninit<Type>(lowered.parameter_count)
+        for i in 0..types.len() { types[i] = replacer.type_(lowered.slots[i].type_)? }
+        (types, replacer.type_(lowered.result)?)
+    }
+}

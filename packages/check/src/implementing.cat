@@ -389,7 +389,7 @@ implement Checker {
             if member.id.name != name { continue }
             // A different number is reported at the block.
             if member.parameters.len() != own.len() { return .Some(.None) }
-            let meaning = *self.ask<MemberMeaning>(member.id)?
+            let meaning = self.ask<MemberMeaning>(member.id)?.type_
             // Both kinds of type parameters are replaced in one step, because the arguments can contain the ones of the block.
             return .Some(.Some(self.replace(meaning, self.join(args, self.meanings(member.parameters, own)))?))
         }
@@ -857,6 +857,7 @@ implement Checker {
         self.replacing -= 1
         let result = meaning ?? if type_ == NEVER { NEVER } else { unknown }
         if !self.has_no_end && !self.is_huge(result) { return .Some(result) }
+        if is_first { self.endless.add(unknown) }
         self.has_no_end = !is_first
         unknown
     }

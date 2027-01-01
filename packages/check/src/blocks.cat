@@ -2,6 +2,7 @@
 
 import base.{Name}
 import contents
+import endless
 import implementing.{Match}
 import bodies
 import model.{
@@ -186,6 +187,23 @@ implement Checker {
     }
 
     /// The functions in the table of a `dyn` type.
+    /// Why a type has no implementation for a function of an interface. The text is empty if it has one, or if the function belongs to
+    /// no interface.
+    fn why_missing(self: *Self, use_: FunctionUse) -> ?string {
+        let id = match use_.function {
+            case .Declared(id) => id
+            default => return .Some("")
+        }
+        let block = id.around(self.shared) ?? return .Some("")
+        if !self.ask<SignatureOf>(id)?.is_in_interface { return .Some("") }
+        let interface_ = self.ask<InterfaceOf>(GlobalId { owner: block.owner, name: block.name })?
+        let args = self.shared.types_in(use_.args)
+        let found = self.most_specific(self.find(Named { id: interface_.id, args: args[1..1 + interface_.parameters.len()] }, args[0])?)?
+        let (shown, name) = (self.shared.show(args[0]), self.text(interface_.id.name))
+        if found.len() == 0 { return .Some(f"{shown} does not implement `{name}`".to_string(self.a)) }
+        if found.len() == 1 { return .Some("") }
+        return .Some(f"several implementations of `{name}` apply to {shown}, and none is more specific than the others".to_string(self.a))
+    }
     fn slots_of(self: *Self, type_: Type) -> ?[]const FunctionUse {
         let bound = match *self.shape(self.shared.without_const(type_)) {
             case .Dyn(bound, _) if bound.interface_.id != self.shared.function_interface() => bound
@@ -219,6 +237,14 @@ fn find_implementation(context: *Context<Shared>, use_: FunctionUse) -> ??Functi
 fn find_slots(context: *Context<Shared>, type_: Type) -> ?[]const FunctionUse {
     var c = start_checker(context, contents.declaration_of(context.shared, UNKNOWN))?
     c.slots_of(type_)
+}
+fn find_why_endless(context: *Context<Shared>, type_: Type) -> ?string {
+    var c = start_checker(context, contents.declaration_of(context.shared, UNKNOWN))?
+    c.why_endless(type_)
+}
+fn find_why_missing(context: *Context<Shared>, use_: FunctionUse) -> ?string {
+    var c = start_checker(context, contents.declaration_of(context.shared, UNKNOWN))?
+    c.why_missing(use_)
 }
 fn find_known_type(context: *Context<Shared>, type_: Type) -> ?Type {
     var c = start_checker(context, contents.declaration_of(context.shared, UNKNOWN))?

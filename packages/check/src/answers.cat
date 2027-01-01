@@ -1,6 +1,6 @@
 // Connects the queries about types to the functions that find their answers.
 
-import blocks.{find_fitting, find_implementation, find_known_type, find_slots}
+import blocks.{find_fitting, find_implementation, find_known_type, find_slots, find_why_endless, find_why_missing}
 import bodies.{find_body, find_circle, find_circle_body, find_inferred, find_result}
 import checking.{find_mistakes}
 import contents.{find_contents, find_type_info}
@@ -10,7 +10,8 @@ import declarations.{
 }
 import globals.{find_global}
 import model.{
-    BodyOf, ContentsOf, ImplementationOf, KnownType, MainBody, ProgramCheck, ResultOf, Shared, SignatureOf, SlotsOf
+    BodyOf, ContentsOf, ImplementationOf, KnownType, MainBody, ProgramCheck, ResultOf, Shared, SignatureOf, SlotsOf, WhyEndless
+    WhyMissing
 }
 import programs.{find_main_body, find_program_check}
 import queries.{
@@ -52,6 +53,8 @@ fn add_queries(engine: *Engine<Shared>) {
     engine.add_query<ImplementationOf>(find_implementation)
     engine.add_query<SlotsOf>(find_slots)
     engine.add_query<KnownType>(find_known_type)
+    engine.add_query<WhyEndless>(find_why_endless)
+    engine.add_query<WhyMissing>(find_why_missing)
     engine.add_query<MainBody>(find_main_body)
     engine.add_query<ProgramCheck>(find_program_check)
 }

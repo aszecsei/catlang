@@ -5,35 +5,57 @@ import base.{Name}
 import contents
 import implementing
 import model.{Bound, GlobalId, NEVER, Shape, Type, UNIT}
-import queries.{InterfacesWith}
+import queries.{InterfacesWith, TypeUse}
 import replacing
 import std.iterators
 import std.text
 import work.{Checker, Meanings, Typed}
 
 implement Checker {
-    /// Checks that the type arguments of a type implement what its declaration requires. `outer` is the meaning of other type parameters.
-    fn check_use(self: *Self, offset: u32, name: string, declared: []const Type, args: []const Type, outer: Meanings = []) -> ?() {
-        let meanings = self.join(outer, self.meanings(declared, args))
-        for (i, parameter) in declared.iter().enumerate() {
+    /// Checks that the type arguments of a type implement what its declaration requires. If it is in the meaning of an alias, the
+    /// program uses only that one here.
+    fn check_use(self: *Self, offset: u32, use_: *const TypeUse, alias: ?string = .None) -> ?() {
+        if let uses = self.alias_uses { uses.push(*use_) }
+        if !self.is_thorough { return .Some(()) }
+        let name = alias ?? self.text(use_.name)
+        let reason = if alias == .None { "" } else { f" (because of `{self.text(use_.name)}`)".to_string(self.a) }
+        let meanings = self.join(use_.outer, self.meanings(use_.declared, use_.args))
+        for (i, parameter) in use_.declared.iter().enumerate() {
             if let (element, _) = self.shared.pack_parts(parameter) {
-                for (j, type_) in self.shared.types_in(args[i]).iter().enumerate() {
-                    self.check_argument(offset, name, element, self.shared.element_of(type_), self.shared.meanings_at(meanings, j, self.a))?
+                for (j, type_) in self.shared.types_in(use_.args[i]).iter().enumerate() {
+                    let own = self.shared.meanings_at(meanings, j, self.a)
+                    self.check_argument(offset, name, reason, element, self.shared.element_of(type_), own)?
                 }
-            } else { self.check_argument(offset, name, parameter, args[i], meanings)? }
+            } else { self.check_argument(offset, name, reason, parameter, use_.args[i], meanings)? }
         }
         return .Some(())
     }
-    private fn check_argument(self: *Self, offset: u32, name: string, parameter: Type, type_: Type, meanings: Meanings) -> ?() {
+    private fn check_argument(
+        self: *Self, offset: u32, name: string, because: string, parameter: Type, type_: Type, meanings: Meanings
+    ) -> ?() {
+        // Whether an alias accepts a type is known only where the program uses the alias.
+        if self.mentions(type_, self.unknown_parameters) { return .Some(()) }
         for stated in self.stated_for(parameter)? {
             let bound = self.replace(stated, meanings)?
-            if self.meets(bound, type_)? { continue }
+            if self.bound_mentions(&bound, self.unknown_parameters) || self.meets(bound, type_)? { continue }
             let (shown, needed) = (self.shared.show(type_), self.shared.show(bound))
             if bound.interface_.id == self.core("core_AtomicValue") {
                 return self.fail_at(offset, f"an `Atomic` can hold an integer, a bool, a `bits` type, or a pointer, but not {shown}")
             }
             let reason = self.unmet_reason(bound, type_)?
-            return self.fail_at(offset, f"`{name}` needs a type that implements `{needed}`, but {shown} does not{reason}")
+            return self.fail_at(offset, f"`{name}` needs a type that implements `{needed}`{because}, but {shown} does not{reason}")
+        }
+        return .Some(())
+    }
+    /// Checks the types in the meaning of an alias.
+    fn check_alias_uses(self: *Self, offset: u32, name: string, uses: []const TypeUse, meanings: Meanings) -> ?() {
+        for use_ in uses {
+            let outer = self.a.create_slice_uninit<(Type, Type)>(use_.outer.len())
+            for i in 0..outer.len() { outer[i] = (use_.outer[i].0, self.replace(use_.outer[i].1, meanings)?) }
+            var copy = use_
+            copy.args = self.replace(use_.args, meanings)?
+            copy.outer = outer
+            self.check_use(offset, &copy, name)?
         }
         return .Some(())
     }

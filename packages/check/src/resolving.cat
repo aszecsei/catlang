@@ -13,6 +13,7 @@ import model.{
 import numbers
 import queries.{
     Alias, AliasOf, BoundsOf, DeclaredAs, DeclaredInterface, DeclaredMember, Header, HeaderOf, InterfaceOf, OwnParameters, Requirements
+    TypeUse
     RequirementsOf
 }
 import query.{Context}
@@ -23,6 +24,7 @@ import std.iterators
 import std.sorting
 import std.text
 import syntax.{Kind}
+import endless
 import using
 import work.{Captures, Checker, Expanding, Meanings, start_checker}
 
@@ -369,8 +371,12 @@ implement Checker {
                 let parameters = *self.ask<OwnParameters>(declared.ids[0])?
                 let types = self.group_arguments(node, name, parameters, given)?
                 let named = Named { id, args: types }
-                if self.is_thorough { self.check_use(self.start_of(node), name, parameters, types)? }
-                self.add(if declared.kind == .Enum { .Enum(named) } else { .Struct(named) })
+                let type_ = self.add(if declared.kind == .Enum { .Enum(named) } else { .Struct(named) })
+                if types.len() > 0 {
+                    self.check_use(self.start_of(node), &TypeUse { name: id.name, declared: parameters, args: types })?
+                    if self.is_thorough { self.require_end(self.start_of(node), type_)? }
+                }
+                type_
             }
             case .Alias => {
                 let alias = self.ask<AliasOf>(id)?
@@ -379,8 +385,12 @@ implement Checker {
                     return .Some(UNKNOWN)
                 }
                 let types = self.group_arguments(node, name, alias.parameters, given)?
-                if self.is_thorough { self.check_use(self.start_of(node), name, alias.parameters, types)? }
-                self.replace(alias.meaning, self.meanings(alias.parameters, types))
+                let meanings = self.meanings(alias.parameters, types)
+                self.check_use(self.start_of(node), &TypeUse { name: id.name, declared: alias.parameters, args: types })?
+                self.check_alias_uses(self.start_of(node), name, alias.uses, meanings)?
+                let meaning = self.replace(alias.meaning, meanings)?
+                if self.is_thorough { self.require_end(self.start_of(node), meaning)? }
+                meaning
             }
             case .Interface => {
                 self.fail(node, f"`{name}` is an interface, not the type of a value. Write `dyn {name}`, or use a type parameter that requires it")
@@ -467,12 +477,14 @@ implement Checker {
         }
         let declared = self.declared_member(interface_.id, name)?
         self.require_count(part, self.text(name), declared.parameters.len(), args.len())?
-        if self.is_thorough && args.len() > 0 && !self.states(type_, interface_, name, args)? {
+        if args.len() > 0 && !self.states(type_, interface_, name, args)? {
             let owner = self.ask<InterfaceOf>(interface_.id)?
-            let meanings = self.join([(owner.self_type, type_)], self.meanings(owner.parameters, interface_.args))
-            self.check_use(self.start_of(part), self.text(name), declared.parameters, args, meanings)?
+            let outer = self.join(self.copy([(owner.self_type, type_)]), self.meanings(owner.parameters, interface_.args))
+            self.check_use(self.start_of(part), &TypeUse { name, declared: declared.parameters, args, outer, is_member: true })?
         }
-        self.member_type(type_, interface_, name, args)
+        let meaning = self.member_type(type_, interface_, name, args)?
+        if self.is_thorough { self.require_end(self.start_of(part), meaning)? }
+        meaning
     }
     /// The declaration of a member type in an interface that has it.
     fn declared_member(self: *Self, id: GlobalId, name: Name) -> ?DeclaredMember {
@@ -532,11 +544,25 @@ implement Checker {
                 }
                 let declared = self.declared_member(id, member)?
                 self.require_count(named, self.text(member), declared.parameters.len(), own.len())?
+                if self.is_thorough && own.len() > 0 {
+                    // `Self` is missing, because the type is not known here.
+                    let outer = self.meanings(interface_.parameters, args.items())
+                    let before = self.unknown_parameters
+                    self.unknown_parameters = self.join(before, self.copy([interface_.self_type]))
+                    let result = self.check_use(self.start_of(named), &TypeUse {
+                        name: member, declared: declared.parameters, args: own, outer, is_member: true
+                    })
+                    self.unknown_parameters = before
+                    result?
+                }
                 let value = MemberValue { name: member, own, type_: self.type_argument(self.after(named))? }
                 for other in members {
-                    if other.name == member && other.own == own {
-                        return self.fail(named, f"the member type `{self.text(member)}` is stated twice")
+                    if other.name != member || other.own != own { continue }
+                    var shown = self.text(member)
+                    for (i, arg) in own.iter().enumerate() {
+                        shown = f"{shown}{if i == 0 { "<" } else { ", " }}{self.shared.show(arg)}".to_string(self.a)
                     }
+                    return self.fail(named, f"the member type `{shown}{if own.len() > 0 { ">" } else { "" }}` is stated twice")
                 }
                 members.push(value)
             }
@@ -609,7 +635,9 @@ fn find_alias(context: *Context<Shared>, id: GlobalId) -> ?Alias {
     let declaration = context.ask<DeclaredAs>(id)?.ids[0]
     var c = enter(context, declaration)?
     let node = c.parts(0).find(part => c.kind(part).is_type())!
+    var uses = List<TypeUse>.init(c.a)
+    c.alias_uses = .Some(&uses)
     let meaning = c.resolve(node)
     if c.is_stopped { return .None }
-    Alias { parameters: c.parameters, meaning: meaning ?? UNKNOWN, is_circle: false }
+    Alias { parameters: c.parameters, meaning: meaning ?? UNKNOWN, is_circle: false, uses: uses.items() }
 }
