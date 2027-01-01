@@ -225,8 +225,11 @@ implement Moving {
 }
 
 implement Checker {
-    /// The result of checking a declaration. After a mistake, it has no code.
-    fn finish_body(self: *Self, code: ?Code, fills: []const (u32, Code) = [], globals: []const (GlobalVariable, Code) = []) -> ?Body {
+    /// The result of checking a declaration. After a mistake, it has no code. `unnamed` is the value of `let _ = ...` outside of
+    /// functions, which becomes the last constant.
+    fn finish_body(
+        self: *Self, code: ?Code, fills: []const (u32, Code) = [], globals: []const (GlobalVariable, Code) = [], unnamed: ?Code = .None
+    ) -> ?Body {
         if self.is_stopped { return .None }
         var mistakes = List<Mistake>.init(self.a)
         for list in [self.inferring.mistakes.items(), self.mistakes.items()] {
@@ -259,6 +262,10 @@ implement Checker {
         for i in 0..fills.len() { new_fills[i] = (fills[i].0, moving.code(fills[i].1)) }
         let new_globals = a.create_slice_uninit<(GlobalVariable, Code)>(globals.len())
         for i in 0..globals.len() { new_globals[i] = (globals[i].0, moving.code(globals[i].1)) }
+        if let given = unnamed {
+            let moved = moving.code(given)
+            moving.constants.push(.Some(moved))
+        }
         while let number = moving.waiting.pop() {
             let old = self.inner[usize(number)]
             inner[usize(number)] = InnerFunction { name: old.name, offset: old.offset, captures: old.captures, code: moving.code(old.code) }

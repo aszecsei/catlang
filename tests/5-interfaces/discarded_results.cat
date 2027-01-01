@@ -1,0 +1,22 @@
+import std.{print}
+
+// A result that nobody needs, from functions that a table leads to. C returns a large one in memory of the caller.
+interface Source { fn get(self: *const Self) -> [6]i32 }
+struct Numbers { start: i32 }
+implement Source for Numbers {
+    fn get(self: *const Self) -> [6]i32 {
+        print("get")
+        [self.start, 2, 3, 4, 5, 6]
+    }
+}
+
+fn use_source(source: dyn const Source) { _ = source.get() }
+fn use_function(f: dyn fn() -> [6]i32) { _ = f() }
+
+fn main() {
+    let numbers = Numbers { start: 1 }
+    use_source(&numbers)            //> get
+    let f = () => numbers.get()
+    use_function(&f)                //> get
+    print(numbers.start)            //> 1
+}

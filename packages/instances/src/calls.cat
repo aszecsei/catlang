@@ -1,20 +1,25 @@
 // The code of a function with its type arguments, in which every call says which function runs.
 
 import model.{
-    Action, Compute, ContentsOf, FunctionUse, GlobalVariable, ImplementationOf, LocalSlot, Lowered, LoweredOf, NO_TYPES, Operand, Shared
-    SignatureOf, SlotsOf, Type
+    Action, Compute, ContentsOf, FunctionUse, GlobalVariable, ImplementationOf, LocalSlot, Lowered, LoweredOf, NEVER, NO_TYPES, Operand
+    PlaceOf, Shared, SignatureOf, SlotsOf, StopReason, Type
 }
 import query.{Context}
 import replacing.{Replacer}
 import std.iterators
+import std.text
 
 fn find_code(context: *Context<Shared>, use_: FunctionUse) -> ?Lowered {
     let lowered = context.ask<LoweredOf>(use_.function)?
-    var writer = Writing { replacer: Replacer.init(context, use_)?, slots: [] }
+    var writer = Writing { replacer: Replacer.init(context, use_)?, slots: [], missing: .None }
     writer.slots = writer.replacer.slots(lowered.slots)?
-    let steps: ?[]const Action = match lowered.steps {
-        case .Some(steps) => .Some(writer.actions(steps)?)
-        case .None => .None
+    let steps: ?[]const Action = match missing_function(context, use_)? {
+        // Only its address is used. A call stops before.
+        case .Some(reason) => .Some(context.allocator.create_slice<Action>(1, .Stop(reason, 0)))
+        case .None => match lowered.steps {
+            case .Some(steps) => .Some(writer.actions(steps)?)
+            case .None => .None
+        }
     }
     let variable: ?GlobalVariable = match lowered.variable {
         case .Some(v) => .Some(GlobalVariable {
@@ -68,15 +73,35 @@ private fn implementation(context: *Context<Shared>, use_: FunctionUse) -> ?Func
     }
 }
 
-private struct Writing { replacer: Replacer, slots: []const LocalSlot }
+/// Why a function of an interface cannot run for `Never`, which fits every type parameter but implements almost nothing.
+private fn missing_function(context: *Context<Shared>, use_: FunctionUse) -> ??StopReason {
+    let shared = context.shared
+    let args = shared.types_in(use_.args)
+    if args.len() == 0 || args[0] != NEVER { return .Some(.None) }
+    match use_.function {
+        case .Declared(id) => {
+            if !context.ask<SignatureOf>(id)?.is_in_interface || *context.ask<ImplementationOf>(use_)? != .None { return .Some(.None) }
+            let text = f"`Never` has no function `{shared.text(id.name)}`".to_string(context.allocator)
+            return .Some(.Some(.Message(shared.name(text))))
+        }
+        default => return .Some(.None)
+    }
+}
+
+private struct Writing {
+    replacer: Replacer
+    slots: []const LocalSlot
+    /// Why the call that was just written cannot run.
+    missing: ?StopReason
+}
 
 implement Writing {
     fn actions(self: *Self, actions: []const Action) -> ?[]const Action {
         let copy = self.replacer.a.create_slice_uninit<Action>(actions.len())
         for i in 0..copy.len() {
             copy[i] = match actions[i] {
-                case .Set(place, compute, offset) => .Set(self.replacer.place(place)?, self.compute(compute)?, offset)
-                case .Run(compute, offset) => .Run(self.compute(compute)?, offset)
+                case .Set(place, compute, offset) => self.action(.Some(place), compute, offset)?
+                case .Run(compute, offset) => self.action(.None, compute, offset)?
                 case .If(condition, first, second) => {
                     .If(self.replacer.operand(condition)?, self.actions(first)?, self.actions(second)?)
                 }
@@ -91,6 +116,16 @@ implement Writing {
             }
         }
         copy
+    }
+
+    private fn action(self: *Self, old_place: ?PlaceOf, old: Compute, offset: u32) -> ?Action {
+        self.missing = .None
+        let compute = self.compute(old)?
+        if let reason = self.missing { return Action.Stop(reason, offset) }
+        match old_place {
+            case .Some(place) => .Set(self.replacer.place(place)?, compute, offset)
+            case .None => .Run(compute, offset)
+        }
     }
 
     private fn compute(self: *Self, old: Compute) -> ?Compute {
@@ -137,6 +172,7 @@ implement Writing {
                 default => {}
             }
         }
+        self.missing = missing_function(context, use_)?
         let found = implementation(context, use_)?
         return .Some(.Call(found, operands))
     }

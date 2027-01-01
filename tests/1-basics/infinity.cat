@@ -1,0 +1,17 @@
+import std.{print}
+
+let LARGE = f64.INFINITY
+let SMALL = -f32.INFINITY
+
+fn show(x: f32) { print(x) }
+
+fn main() {
+    print(LARGE)                    //> inf
+    print(SMALL)                    //> -inf
+    let x = f64.INFINITY
+    print(x == LARGE)               //> true
+    print(x > f64.MAX)              //> true
+    show(f32.INFINITY)              //> inf
+    show(-f32.INFINITY)             //> -inf
+    print(const (f32.INFINITY - 1.0))  //> inf
+}

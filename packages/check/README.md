@@ -51,4 +51,6 @@ The message is "… is not supported by this compiler yet" for packs, `params`, 
 - Warnings.
 - The sizes of types that contain themselves only through their type arguments, and member types without an end.
 
+Other packages cannot compile two things yet, and the C compiler or the interpreter stops with a message about them: a `dyn` value made from another `dyn` value, and some conversions of values whose type contains `Never`.
+
 The tests check programs that are only in memory, with the real `core.cat` and `std`.

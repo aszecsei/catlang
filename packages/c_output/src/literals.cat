@@ -1,6 +1,6 @@
 // Numbers and texts as C writes them.
 
-import base.{BigInt, Name}
+import base.{BigInt, INFINITY_DIGITS, Name}
 import model.{IntKind}
 import std.{StringBuilder}
 import std.iterators
@@ -41,6 +41,7 @@ fn limits(bits: u32, is_signed: bool, a: dyn Allocator) -> (BigInt, BigInt) {
 
 /// A number as the program writes it. C rounds it in the same way.
 fn float_text(digits: string, is_f32: bool, a: dyn Allocator) -> string {
+    if digits == INFINITY_DIGITS { return if is_f32 { "__builtin_inff()" } else { "__builtin_inf()" } }
     var out = StringBuilder.init(a)
     var has_fraction = false
     for c in digits.chars() {
@@ -48,7 +49,9 @@ fn float_text(digits: string, is_f32: bool, a: dyn Allocator) -> string {
         if c == '.' || c == 'e' || c == 'E' { has_fraction = true }
         f"{c}".display(&out)
     }
-    f"{out.text()}{if has_fraction { "" } else { ".0" }}{if is_f32 { "f" } else { "" }}".to_string(a)
+    let number = f"{out.text()}{if has_fraction { "" } else { ".0" }}{if is_f32 { "f" } else { "" }}"
+    // A `-` before the one of `f64.MIN` would be another operator.
+    if digits.bytes()[0] == 45 { f"({number})".to_string(a) } else { number.to_string(a) }
 }
 
 /// The value of an `f64` from its bits, as a number in base 16. An `f32` is exact as well.

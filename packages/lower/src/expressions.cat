@@ -237,7 +237,11 @@ implement Lowering {
             default => if self.literal(e) == .None {
                 let value = self.compute(e)
                 match value {
-                    case .Call(_, _) | .CallValue(_, _) | .CallPointer(_, _) => self.steps.add(.Run(value, x.offset))
+                    // A result always has a place, because its type decides how the function is called.
+                    case .Call(_, _) | .CallValue(_, _) | .CallPointer(_, _) => {
+                        if self.has_no_value(e) { self.steps.add(.Run(value, x.offset)) }
+                        else { _ = self.steps.keep(x.type_, value, x.offset) }
+                    }
                     // An evaluation at compile time may not read every global variable.
                     case .Read(place) if is_global(&place) => self.steps.add(.Run(value, x.offset))
                     default => {}
@@ -450,7 +454,7 @@ implement Lowering {
     // --- Places ---
 
     /// The place that an expression names, or a new one with its value. `is_now` says whether the
-    /// step that uses it follows directly.
+    /// step that uses it follows directly. Otherwise nothing that runs before that step can change which place it is.
     private fn place(self: *Self, e: Id<Expression>, is_now: bool) -> PlaceOf {
         let x = self.body.at(e)
         let type_ = self.type_of(e)
@@ -478,7 +482,7 @@ implement Lowering {
             }
             case .Constant(inner) => self.place(inner, is_now)
             case .Follow(pointer) => self.steps.target(if is_now { self.now(pointer) } else { self.value(pointer) }, type_)
-            case .Element(whole, index, is_checked) => self.element(whole, index, is_checked, x.offset, type_)
+            case .Element(whole, index, is_checked) => self.element(whole, index, is_checked, is_now, x.offset, type_)
             case .Temporary(inner) => self.fresh(inner)
             default => self.fresh(e)
         }
@@ -490,10 +494,10 @@ implement Lowering {
     }
 
     private fn element(
-        self: *Self, whole: Id<Expression>, index: Id<Expression>, is_checked: bool, offset: u32, type_: Type
+        self: *Self, whole: Id<Expression>, index: Id<Expression>, is_checked: bool, is_now: bool, offset: u32, type_: Type
     ) -> PlaceOf {
         if let .Array(_, length) = *self.shared.shape(self.type_of(whole)) {
-            let place = self.place(whole, self.is_simple(index))
+            let place = self.place(whole, is_now && self.is_simple(index))
             let at = self.index(index)
             if is_checked { self.check_index(at, whole_number(length), offset) }
             return self.steps.part(place, .Element(at), type_)

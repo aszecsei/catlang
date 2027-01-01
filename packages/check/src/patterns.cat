@@ -5,7 +5,7 @@ import signatures
 import statements
 import numbers
 import model
-import base.{BigInt, Name, bits_of, float_of, parse_f64}
+import base.{BigInt, Name, bits_of, float_of, known_f64}
 import building
 import contents
 import converting
@@ -332,7 +332,7 @@ implement Checker {
             case .Bool(truth) => .Bool(truth)
             case .Char(code) => .Char(code)
             case .Text(text) => .Text(text)
-            case .Float(digits) => .Float(bits_of(if self.text(digits) == "Infinity" { f64.INFINITY } else { parse_f64(self.text(digits)) ?? 0.0 }))
+            case .Float(digits) => .Float(bits_of(known_f64(self.text(digits))))
             case .Negate(inner, _) => match self.constant_of(inner, at)? {
                 case .Float(bits) => .Float(bits_of(-float_of(bits)))
                 default => panic("only a number has a sign")
@@ -342,7 +342,7 @@ implement Checker {
                 let target = self.type_of(value)
                 match found {
                     case .Integer(number) if target == F32 || target == F64 => {
-                        .Float(bits_of(parse_f64(f"{number}.0".to_string(self.a)) ?? 0.0))
+                        .Float(bits_of(known_f64(f"{number}.0".to_string(self.a))))
                     }
                     default => found
                 }

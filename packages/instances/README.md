@@ -18,6 +18,7 @@ They ask for `LoweredOf`, `SignatureOf`, `ContentsOf`, `ImplementationOf`, `Slot
 - **The search begins with `main` and with what C can find**: functions for C, and functions and variables in a section. What nothing uses is not in the program.
 - **The order depends only on the code.** A function comes directly before the ones that it needs first, so the same program always becomes the same C code.
 - **A join is made again after type arguments have replaced its members.** `T | i32` with `i32` for `T` is `i32`, and two joins with the same members are one type.
+- **A call of a function that `Never` does not have becomes a step that stops the program.** `Never` fits every type parameter, also one that requires an interface. The functions that an interface provides do not count either.
 - **A function whose type arguments grow with each call is a mistake**, because it would need copies without end. `measures` has the sizes of types for this.
 - **The mistakes in a function of a library count only if the program uses it.** `PartsOfProgram` has them, from `BodyOf`.
 - A type that is still unknown here is a mistake in the compiler, and `PartsOfProgram` says so. No C code is written then.

@@ -44,12 +44,20 @@ NAME_PROGRAMS = """
     6-programs/error_thread_variable_condition.cat 6-programs/error_unlisted_library 9-owned/error_maybe_owned.cat
     9-owned/error_reserved.cat
 """.split()
+# More programs in the other folders, which the interpreter runs as well: joins, calls through tables, and functions of `Never`.
+OTHER_PROGRAMS = """
+    4-generics/join_parts.cat 4-generics/joins.cat 5-interfaces/discarded_results.cat 5-interfaces/stop_never.cat
+    5-interfaces/stop_never_provided.cat
+""".split()
+# These need functions of C, which the interpreter cannot call.
+C_PROGRAMS = ["7-library/numbers.cat"]
 # What the compiler in CatLang has to pass, in the form of `suites`. A part of the test programs can be a suite of its own, as in
 # ("basics", ["run_tests.py", "--no-build", "1-basics"]). This list only grows, until it has everything that `suites` gives.
 # "syntax" and "names" compare the two compilers, and the interpreter is only in this one, so they are only here.
 CATLANG_SUITES = [("grammar", ["check_grammar.py"]), ("documents", ["check_docs.py", "--syntax"]), ("syntax", ["test_syntax.py"]),
-                  ("names", ["test_names.py"]), ("test programs", ["run_tests.py", "--no-build", *FOLDERS, *NAME_PROGRAMS]),
-                  ("interpreter", ["run_tests.py", "--no-build", "--interpret", *FOLDERS])]
+                  ("names", ["test_names.py"]),
+                  ("test programs", ["run_tests.py", "--no-build", *FOLDERS, *NAME_PROGRAMS, *OTHER_PROGRAMS, *C_PROGRAMS]),
+                  ("interpreter", ["run_tests.py", "--no-build", "--interpret", *FOLDERS, *OTHER_PROGRAMS])]
 
 
 def suites(is_all):

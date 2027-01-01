@@ -5,7 +5,7 @@
 import implementing
 import methods
 import model
-import base.{BigInt, Name}
+import base.{BigInt, INFINITY_DIGITS, Name}
 import building
 import calling
 import closures
@@ -516,7 +516,7 @@ implement Checker {
         let digits = match name {
             case "PI" => "3.14159265358979323846"
             case "TAU" => "6.28318530717958647693"
-            case "INFINITY" => "Infinity"
+            case "INFINITY" => INFINITY_DIGITS
             case "MAX" => if type_ == F32 { "3.40282346638528859812e38" } else { "1.79769313486231570815e308" }
             case "MIN" => if type_ == F32 { "-3.40282346638528859812e38" } else { "-1.79769313486231570815e308" }
             default => return .None

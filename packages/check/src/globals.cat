@@ -105,16 +105,18 @@ implement Checker {
             match self.value(binding) {
                 case .Target(.Global(id)) => globals.push((self.variable_named(id, type_), Code { parameters: [], result: type_, value }))
                 // `let _ = ...`
-                default => {}
+                default => return self.finish_body(.None, [], [], .Some(Code { parameters: [], result: type_, value }))
             }
             return self.finish_body(.None, [], globals.items())
         }
         let whole = self.add_variable(self.name("_"), type_, false, self.offset_of(value))
         let parts = self.divide_global(binding, whole) ?? return self.finish_body(.None)
         for (variable, part) in self.name_parts(binding, parts) {
-            let all = self.sequence([Statement.Declare(whole, value)], part)
+            let all = self.moved(self.sequence([Statement.Declare(whole, value)], part), self.offset_of(value))
             globals.push((variable, Code { parameters: [], result: self.type_of(part), value: all }))
         }
+        // Nothing has a name, but the value still has to be one that the compiler can compute.
+        if globals.len() == 0 { return self.finish_body(.None, [], [], .Some(Code { parameters: [], result: type_, value })) }
         self.finish_body(.None, [], globals.items())
     }
     private fn divide_global(self: *Self, binding: u32, whole: u32) -> ?[]const (u32, Typed) {

@@ -1,7 +1,7 @@
 // Turns the steps of a function into instructions.
 
 import base
-import base.{BigInt, Name, parse_f32, parse_f64}
+import base.{BigInt, Name, known_f32, known_f64}
 import code.{Code, Instruction, Marks, Op, Reason}
 import layout.{Layout, Number, Part}
 import machine.{FUNCTIONS, Machine}
@@ -211,8 +211,8 @@ implement Translation {
             case .Integer(value, _) => self.constant(bits_of(value))
             case .Float(digits, type_) => {
                 let text = self.shared().text(digits)
-                if let .F32 = self.layout(type_).form { self.constant(bits_of_f32(parse_f32(text) ?? 0.0)) }
-                else { self.constant(bits_of_f64(parse_f64(text) ?? 0.0)) }
+                if let .F32 = self.layout(type_).form { self.constant(bits_of_f32(known_f32(text))) }
+                else { self.constant(bits_of_f64(known_f64(text))) }
             }
             case .Bool(value) => self.constant(if value { 1 } else { 0 })
             case .Char(value) => self.constant(value)
@@ -270,8 +270,11 @@ implement Translation {
                     }
                 }
                 case .Joined(type_) => match placed.layout.form {
-                    case .Join(_, parts) => part_of(placed, parts[join_index(parts, type_)])
-                    default => panic("only a join holds values of several types")
+                    case .Join(_, parts) if parts.iter().any(part => part.layout.type_ == type_) => {
+                        part_of(placed, parts[join_index(parts, type_)])
+                    }
+                    // A type argument has made the join a single type, or taken this type out of it. Then this code never runs.
+                    default => Placed { where: placed.where, layout: self.layout(type_), bits: .None }
                 }
                 case .Element(index) => self.element(placed, index)
             }
@@ -389,6 +392,7 @@ implement Translation {
                     self.offset = offset
                     match value {
                         case .Read(place) => self.only_read(place)
+                        // The function gives nothing, so it does not use the place.
                         default => self.call(0, value)
                     }
                 }
@@ -723,9 +727,18 @@ implement Translation {
             }
             case .HoldsType(from, type_) => {
                 let placed = self.place(from)
-                match placed.layout.form {
-                    case .Join(number, parts) => self.is_number(to, placed.where, number, join_index(parts, type_))
-                    default => self.emit(.SetNumber, to, 0, 0, 1)
+                let (number, parts) = match placed.layout.form {
+                    case .Join(number, parts) => (number, parts)
+                    // A type argument has made the join a single type.
+                    default => return self.emit(.SetNumber, to, 0, 0, if self.is_member(placed.layout.type_, type_) { 1 } else { 0 })
+                }
+                let tag = self.read(placed.where, self.number_layout(number))
+                self.emit(.SetNumber, to, 0, 0, 0)
+                for (i, part) in parts.iter().enumerate() {
+                    if !self.is_member(part.layout.type_, type_) { continue }
+                    let is_this = self.scratch(1)
+                    _ = self.emit(.Is, u8(number), is_this, tag, 0, i)
+                    _ = self.emit(.Or, u8(Number.U8), to, to, is_this, 0)
                 }
             }
             case .RefersTo(operand, type_) => {
@@ -749,6 +762,13 @@ implement Translation {
                 self.copy(.Here(place), where, layout)
                 place
             }
+        }
+    }
+    /// Whether a value of the type belongs to the other one, which can be a join.
+    private fn is_member(self: *const Self, type_: Type, wanted: Type) -> bool {
+        match *self.shared().shape(self.shared().without_const(wanted)) {
+            case .Join(members) => members.iter().any(member => member == type_)
+            default => self.shared().without_const(wanted) == type_
         }
     }
     private fn is_number(self: *Self, to: i32, where: Where, number: Number, wanted: u64) {
@@ -818,7 +838,11 @@ implement Translation {
         if let .Join(old, members) = from.form {
             let place = self.operand(operand)
             let table = self.numbers.len()
-            for member in members { self.numbers.push(i32.wrap(join_index(parts, member.layout.type_))) }
+            for member in members {
+                // The value never has a type that the other join does not have.
+                let has_type = parts.iter().any(part => part.layout.type_ == member.layout.type_)
+                self.numbers.push(if has_type { i32.wrap(join_index(parts, member.layout.type_)) } else { 0 })
+            }
             let tag = self.scratch(8)
             _ = self.emit(.ChangeJoin, u8(old), tag, place, i32.wrap(u32.wrap(table)), u8(number))
             if members.len() > 0 && from.size > members[0].start {

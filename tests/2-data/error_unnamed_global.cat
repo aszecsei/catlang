@@ -1,0 +1,18 @@
+import std.{print}
+
+// The value has no name, but it still has to be known during compilation.
+let _ = print("oops")                   // error: this value cannot be computed during compilation: it prints (line 4)
+
+module parts {
+    fn check(x: i32) -> i32 {
+        if x > 2 { panic("no") }
+        x
+    }
+    let (_, _) = (check(1), check(3))   // error: it stops with "no" (line 8)
+}
+module fine {
+    fn check(x: i32) -> i32 { x }
+    let _: i32 = const check(4)
+}
+
+fn main() {}

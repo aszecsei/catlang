@@ -1,0 +1,13 @@
+import std.{print}
+
+interface Named { fn twice(x: i32) -> i32 { x * 2 } }
+
+fn number() -> i32 {
+    print("number")                 //> number
+    4
+}
+// `Never` does not have the functions that an interface provides either. The arguments are computed before.
+fn show<T: Named>() {
+    _ = T.twice(number())           // stops: `Never` has no function `twice`
+}
+fn main() { show<Never>() }
