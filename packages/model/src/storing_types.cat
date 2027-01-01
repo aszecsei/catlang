@@ -221,6 +221,11 @@ implement Stored<Shared> for FunctionId {
                 id.write(shared, out)
                 out.write_u32(number)
             }
+            case .ConditionOf(id, number) => {
+                out.write_u8(11)
+                id.write(shared, out)
+                out.write_u32(number)
+            }
             case .Through(type_) => {
                 out.write_u8(6)
                 type_.write(shared, out)
@@ -256,6 +261,7 @@ implement Stored<Shared> for FunctionId {
             case 8 => .Passed(id()?, Type.read(from, shared, a)?, from.read_u32()?)
             case 9 => .Entry(id()?)
             case 10 => .Test(id()?)
+            case 11 => .ConditionOf(id()?, from.read_u32()?)
             default => return .None
         }
         function

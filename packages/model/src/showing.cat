@@ -257,6 +257,10 @@ implement Display for ShownFunction {
                 id.show(shared, out)
                 f" const {number}".display(out)
             }
+            case .ConditionOf(id, number) => {
+                id.show(shared, out)
+                f" condition {number}".display(out)
+            }
             case .Through(type_) => f"call of {shared.show(type_)}".display(out)
             case .Main => out.write("start of the program")
             case .Test(id) => {

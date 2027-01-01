@@ -11,6 +11,7 @@ import query.{Context, Query}
 import std.{HashMap, HashSet, List}
 import std.iterators
 import std.text
+import systems.{SYSTEM, UsedAt, find_system_uses}
 
 /// How often the types of a function can grow on the way to a copy of it.
 private let MOST_GROWTH: u32 = 64
@@ -39,6 +40,11 @@ private struct Search {
     new: List<usize>
     now: ?usize
     place: Place
+    /// Where the code is that needs something, also in a copy of a function with type parameters.
+    use_place: Place
+    /// Whether nothing needs a check for uses of an operating system.
+    has_system: bool
+    noted: List<UsedAt>
 
     functions: List<FunctionUse>
     globals: List<GlobalId>
@@ -51,13 +57,14 @@ private struct Search {
 
 fn find_parts(context: *Context<Shared>, key: ()) -> ?ProgramParts {
     let a = context.allocator
+    let session = context.ask<CurrentSession>(())?
     var search = Search {
         context, shared: context.shared, a, measures: Measures.init(context.shared, a), found: List.init(a), numbers: HashMap.init(a)
-        waiting: List.init(a), new: List.init(a), now: .None, place: .Program, functions: List.init(a), globals: List.init(a)
+        waiting: List.init(a), new: List.init(a), now: .None, place: .Program, use_place: .Program
+        has_system: session.has_system || session.is_test, noted: List.init(a), functions: List.init(a), globals: List.init(a)
         constants: List.init(a), tables: List.init(a), values: HashSet.init(a), known_tables: HashSet.init(a), mistakes: List.init(a)
     }
-    let is_test = context.ask<CurrentSession>(())?.is_test
-    if is_test {
+    if session.is_test {
         for test in *context.ask<TestsOfProgram>(())? {
             for frame in test.frames {
                 for function in [frame.setup, frame.teardown] { if let known = function { search.need_test(known) } }
@@ -69,6 +76,9 @@ fn find_parts(context: *Context<Shared>, key: ()) -> ?ProgramParts {
     search.follow()?
     search.add_mistakes_of_libraries()?
     if search.mistakes.len() == 0 { search.check_inline()? }
+    if search.mistakes.len() == 0 && !search.has_system {
+        find_system_uses(context, &search.measures, search.noted.items(), &search.mistakes)?
+    }
     let libraries = search.libraries()?
     ProgramParts {
         functions: search.functions.items(), globals: search.globals.items(), constants: search.constants.items()
@@ -94,6 +104,13 @@ implement Search {
             number
         }
         if let user = self.now { self.found[user].uses.push(number) }
+        self.note(use_)
+    }
+    /// Remembers every use of a function if some of them could be a mistake.
+    private fn note(self: *Self, used: FunctionUse) {
+        if self.has_system { return }
+        let user: ?FunctionUse = if let number = self.now { self.found[number].use_ } else { .None }
+        self.noted.push(UsedAt { user, place: self.use_place, used })
     }
     private fn need_test(self: *Self, test: TestFunction) { self.need(FunctionUse { function: .Test(test.id), args: NO_TYPES }) }
     /// The first function that was needed is the next one. The functions that a function needs come before the others that wait.
@@ -174,13 +191,12 @@ implement Search {
     /// `source` is the declaration of the code if a mistake can be in its steps.
     private fn add_steps(self: *Self, steps: []const Action, code: *const Lowered, source: ?DeclarationId) -> ?() {
         for step in steps {
-            if let id = source {
-                match step {
-                    case .Set(_, _, offset) | .Run(_, offset) | .Check(_, _, _, offset) | .Stop(_, offset) => {
-                        self.place = .Declaration(id, offset)
-                    }
-                    default => {}
+            match step {
+                case .Set(_, _, offset) | .Run(_, offset) | .Check(_, _, _, offset) | .Stop(_, offset) => {
+                    if let id = source { self.place = .Declaration(id, offset) }
+                    self.use_place = if let id = code.source { .Declaration(id, offset) } else { .Program }
                 }
+                default => {}
             }
             match step {
                 case .Set(place, compute, _) => {
@@ -194,7 +210,7 @@ implement Search {
                 }
                 case .Block(_, inner) | .Loop(_, inner) => self.add_steps(inner, code, source)?
                 case .Check(_, reason, _, _) | .Stop(reason, _) => self.add_reason(reason, code)
-                case .Leave(_) | .Return(_) | .Unreachable | .Repeat(_) => {}
+                case .Leave(_) | .Return(_, _) | .Unreachable | .Repeat(_) => {}
             }
         }
         return .Some(())
@@ -235,7 +251,10 @@ implement Search {
 
     private fn add_table(self: *Self, content: Type, dyn_type: Type) -> ?() {
         let table = self.shared.table_key(content, dyn_type)
-        if self.known_tables.contains(table) { return .Some(()) }
+        if self.known_tables.contains(table) {
+            if !self.has_system { for use_ in *self.ask<TableFor>(table)? { self.note(use_) } }
+            return .Some(())
+        }
         self.known_tables.add(table)
         self.tables.push(table)
         for use_ in *self.ask<TableFor>(table)? { self.need(use_) }
@@ -253,6 +272,7 @@ implement Search {
             default => self.constants.push(use_)
         }
         let code = self.ask<CodeOf>(use_)?
+        self.use_place = if let id = code.source { .Declaration(id, 0) } else { .Program }
         let result = self.ask<ValueOf>(use_)?
         if let failure = result.failure {
             // An empty reason means that something else has the mistake.
@@ -453,7 +473,7 @@ implement Search {
     private fn libraries(self: *Self) -> ?[]const Name {
         var names = List<Name>.init(self.a)
         // A program of tests reads the name of a test with a function of system.c.
-        if self.ask<CurrentSession>(())?.is_test { names.push(self.shared.name("cat_system")) }
+        if self.ask<CurrentSession>(())?.is_test { names.push(self.shared.name(SYSTEM)) }
         for file in self.ask<WholeProgram>(())?.files {
             for module_ in self.ask<TableOf>(file)?.modules {
                 for item in module_.items {

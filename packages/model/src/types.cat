@@ -139,6 +139,8 @@ enum FunctionId {
     StartOf(GlobalId)
     /// Gives the value of a `const` expression. The number is the index in `Body.constants`.
     ConstantOf(DeclarationId, u32)
+    /// Gives the value of a condition that depends on nothing around it. The number is the index in `Body.expressions`.
+    ConditionOf(DeclarationId, u32)
     /// Calls a closure or a function as a value of the type. It takes a pointer to the value, and then what the value takes. The
     /// tables of `dyn fn(...)` need this.
     Through(Type)

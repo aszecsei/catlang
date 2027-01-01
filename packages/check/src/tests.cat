@@ -87,9 +87,5 @@ private fn find_frames(context: *Context<Shared>, modules: []const ModuleTable, 
 /// Its name has the path of its module, such as `enemies.tests.grows`.
 private fn named(context: *Context<Shared>, id: DeclarationId) -> TestFunction {
     let shared = context.shared
-    var name = shared.text(id.name)
-    for part in [id.owner.path, id.owner.library] {
-        if shared.text(part) != "" { name = f"{shared.text(part)}.{name}".to_string(context.allocator) }
-    }
-    TestFunction { id, name }
+    TestFunction { id, name: f"{shared.text(id.owner.path)}.{shared.text(id.name)}".to_string(context.allocator) }
 }

@@ -21,7 +21,7 @@ from pathlib import Path
 
 import install
 import make_program
-from compilers import ROOT, command
+from compilers import CATC, CATLANG, ROOT, command
 from lsp_client import Client
 from test_packages import hidden_imports
 
@@ -39,6 +39,11 @@ def check(what, found, wanted):
 
 def contains(what, text, part):
     check(what, part if part in text else text, part)
+
+
+def in_c(module, name):
+    """What matches the name that a function or a global variable gets in C. Both compilers give it a number that differs between programs."""
+    return rf"{module}_?{name}(?:_[0-9a-f]{{10}})?\b"
 
 
 def catc(*args, folder, program=command(), **more):
@@ -108,8 +113,11 @@ def test_lines(folder):
                 found.setdefault(number, []).append(line.strip())
             number += 1
     check("only lines with code", set(found) - {3, 4, 5, 6, 9, 10, 11, 13, 14, 16, 17}, set())
-    for number, part in ((3, "_linesadd(int32_t"), (4, "_sum = "), (5, "return "), (14, "_linesadd("), (16, "_linesadd("), (17, "_stdoutputprint(")):
-        contains(f"line {number}", "\n".join(found.get(number, [])), part)
+    add = in_c("lines", "add")
+    for number, part in ((3, rf"{add}\(int32_t"), (4, r"sum\w* = "), (5, "return "), (14, rf"{add}\("), (16, rf"{add}\("),
+                         (17, in_c("std_?output", "print") + r"\(")):
+        text = "\n".join(found.get(number, []))
+        check(f"line {number}", part if re.search(part, text) else text, part)
     check("the C function main has no line", any(" main(int" in line for lines in found.values() for line in lines), False)
 
     check("run -g", catc("run", "lines.cat", "-g", folder=place)[::2],
@@ -128,8 +136,8 @@ def test_lines(folder):
         for name in ("debug", "linked"):
             _, out, err = catc("-b", *(part for n in (4, 5, 17) for part in ("-o", f"breakpoint set --file lines.cat --line {n}")),
                                name + SUFFIX, folder=place, program=("lldb",))
-            places = re.findall(r"where = .*?`\w*?_([a-z]+)\b.* at lines\.cat:(\d+)", out)
-            check(f"breakpoints in {name}\n{out}{err}", places, [("linesadd", "4"), ("linesadd", "5"), ("linesmain", "17")])
+            places = re.findall(r"where = .*?`\w*?lines_?(add|main)(?:_\w+)?\b.* at lines\.cat:(\d+)", out)
+            check(f"breakpoints in {name}\n{out}{err}", places, [("add", "4"), ("add", "5"), ("main", "17")])
 
 
 def last_window(program, title):
@@ -301,7 +309,7 @@ fn main() { panic(if SIZES[0] == LAST || SIGNED[0] == 0 { "x" } else if ANSWER =
 
     def values(*options):
         code, out, err = catc("emit-c", "sizes.cat", *options, folder=folder)
-        numbers = lambda name: [int(n) for n in re.findall(r"\)(\d+)U?LL", re.search(rf"^.*_sizes{name} = (.*);$", out, re.M)[1])]
+        numbers = lambda name: [int(n) for n in re.findall(r"\)(\d+)U?LL", re.search(rf"^.*\b\w*{in_c('sizes', name)} = (.*);$", out, re.M)[1])]
         last = numbers("LAST")[0]
         check(f"isize {options}", numbers("SIGNED"), [last // 2, last // 2 + 1, numbers("SIZES")[0]])
         return numbers("SIZES"), last, numbers("ANSWER")[0]
@@ -477,7 +485,7 @@ fn main() {
 }
 """, encoding="utf-8")
     check("a `global thread var` without a system", run(folder / "copies.cat"), (0, "3\n", ""))
-    check("its C code", [line.split()[:2] for line in (folder / "copies.c").read_text(encoding="utf-8").splitlines() if re.search(r"copiescounts = ", line)],
+    check("its C code", [line.split()[:2] for line in (folder / "copies.c").read_text(encoding="utf-8").splitlines() if re.search(in_c("copies", "counts") + " = ", line)],
           [["static", "CAT_EACH_THREAD"]])
     (folder / "shared.cat").write_text("global thread var shared: []i32 = [0]\nfn main() {}\n", encoding="utf-8")
     code, _, err = catc("check", "shared.cat", "--platform", "toy", "--no-system", folder=folder)
@@ -533,7 +541,7 @@ fn main() {
     for number in re.findall(r"^loops\.c:(\d+):\d+: remark: vectorized loop", done.stderr, re.M):
         # The function that contains this line.
         start = next(line for line in reversed(lines[:int(number)]) if line.endswith(") {") and not line.startswith(" "))
-        found.update(re.findall(r" f\d+_loops(\w+)\(", start))
+        found.update(re.findall(r"\bf?\d*_?loops_?(\w+?)(?:_[0-9a-f]{10})?\(", start))
     check("vectorized loops", sorted(found), ["add_scaled", "copy_text", "scale", "scale_large"])
 
 
@@ -619,6 +627,9 @@ def test_libraries(folder):
     check("--libraries and --lib", (code, "cannot be used twice or with --lib" in err), (1, True))
     check("--tests-of", catc("check", "main.cat", "--tests-of", "a", folder=folder), (1, "", "there is no library a for --tests-of\n"))
 
+    # Only the compiler in F# has the language server.
+    if CATC == CATLANG:
+        return
     # The editor offers the name that the program uses, and not the one of the library.
     (folder / "noise" / "index.cat").write_text("fn hiss() {}\n", encoding="utf-8")
     text = "fn main() { his }\n"

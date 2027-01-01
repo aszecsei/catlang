@@ -1,11 +1,11 @@
 // Finds the code for each kind of function.
 
 import automatic.{write_automatic}
-import base.{Name}
+import base.{Id, Name}
 import expressions.{Lowering}
 import model.{
-    Body, BodyOf, Code, CodeOf, Compute, DeclarationId, FunctionId, FunctionUse, GlobalId, LocalSlot, Lowered, MainBody, NEVER
-    Operand, PlaceOfModule, ResultOf, Shared, SignatureOf, TableOf, TestBody, Type, UNIT, UNKNOWN, code_with_mistake
+    BOOL, Body, BodyOf, Code, CodeOf, Compute, DeclarationId, FunctionId, FunctionUse, GlobalId, LocalSlot, Lowered, MainBody, NEVER
+    Operand, PlaceOfModule, ResultOf, Shared, SignatureOf, SourceOf, TableOf, TestBody, Type, UNIT, UNKNOWN, code_with_mistake
 }
 import places
 import query.{Context}
@@ -31,14 +31,21 @@ fn find_lowered(context: *Context<Shared>, function: FunctionId) -> ?Lowered {
         }
         case .Inner(id, number) => {
             let body = context.ask<BodyOf>(id)?
-            if number < body.inner.len() { writer.from_code(body, .Some(id), body.inner[number].name, &body.inner[number].code)? }
-            else { code_with_mistake(id.name, .Some(id), UNKNOWN) }
+            if number < body.inner.len() {
+                var inner = writer.from_code(body, .Some(id), body.inner[number].name, &body.inner[number].code)?
+                inner.start = body.inner[number].offset
+                inner
+            } else { code_with_mistake(id.name, .Some(id), UNKNOWN) }
         }
         case .ConstantOf(id, number) => {
             let body = context.ask<BodyOf>(id)?
             let name = context.shared.name("constant")
             if number < body.constants.len() { writer.from_code(body, .Some(id), name, &body.constants[number])? }
             else { code_with_mistake(name, .Some(id), UNKNOWN) }
+        }
+        case .ConditionOf(id, number) => {
+            let code = Code { parameters: [], result: BOOL, value: Id.from_number(number) }
+            writer.from_code(context.ask<BodyOf>(id)?, .Some(id), context.shared.name("condition"), &code)?
         }
         case .StartOf(id) => writer.start_of(id)?
         case .Main => {
@@ -97,6 +104,9 @@ implement Writing {
             }
             lowered.slots = slots
             lowered.parameter_count = u32.wrap(slots.len())
+        }
+        if signature.has_body {
+            if let name = self.context.ask<SourceOf>(id)?.tree.root().name() { lowered.start = u32.wrap(name.start) }
         }
         lowered.linkage = signature.linkage
         lowered.is_inline = signature.is_inline
@@ -198,10 +208,10 @@ implement Steps {
     fn finish_call(self: *Self, call: Compute, result: Type) {
         if result == UNIT || result == NEVER {
             self.add(.Run(call, 0))
-            self.add(if result == UNIT { .Return(.Unit) } else { .Unreachable })
+            self.add(if result == UNIT { .Return(.Unit, 0) } else { .Unreachable })
         } else {
             let value = self.keep(result, call, 0)
-            self.add(.Return(value))
+            self.add(.Return(value, 0))
         }
     }
 }

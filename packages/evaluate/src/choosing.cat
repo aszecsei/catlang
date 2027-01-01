@@ -97,7 +97,7 @@ implement Choosing {
             slots[slot].type_ = type_
             steps.push(.Set(PlaceOf { base: .Local(slot), path: [], type_ }, value!, 0))
         }
-        steps.push(.Return(condition))
+        steps.push(.Return(condition, 0))
         var lowered = *self.code
         lowered.slots = slots
         lowered.parameter_count = 0

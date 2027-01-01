@@ -13,6 +13,10 @@ on:
         description: The version of the programs, if it is not the one in Directory.Build.props
         type: string
         default: ""
+      is-release:
+        description: Whether the archives leave out `catc-next`, the compiler in CatLang, which only the nightly release has
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -83,6 +87,7 @@ jobs:
     uses: ./.github/workflows/package.yml
     with:
       version: ${{ inputs.version }}
+      is-release: ${{ inputs.is-release || false }}
 
   ci:
     name: CI

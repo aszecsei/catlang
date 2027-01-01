@@ -3,10 +3,12 @@ import building.{build, emit, interpret, link_code, run_program}
 import check.{check}
 import parse.{Representation, parse_files}
 import platforms.{this_computer}
-import std.{Args, GrowingArena, List, Thread, args, exit, file_exists, folder_exists, print, print_error}
+import std.{
+    Args, GrowingArena, List, Thread, args, exit, file_exists, folder_exists, join_paths, parent_folder, print, print_error, program_path, read_file
+}
 import std.text
 
-private let USAGE = "usage: catc <command> <file or folder> [options]\n       catc --help | --version\n\nA folder is a program of all the modules in it. A file is a program of that file and the modules that it imports.\n\ncommands:\n  run        compile a program and run it. What follows `--` are arguments for the program\n  build      compile a program\n  interpret  run a program without compiling it\n  check      report the mistakes in a program\n  emit-c     print the C code that a program becomes. It begins with the libraries that it needs\n  link       make a program from the C code of `emit-c`. Files after it are compiled parts to add\n  parse      check only the syntax of .cat files, and of the code blocks in .md files\n\noptions:\n  --dump <what>      also print what the compiler has found out. For `parse`, `syntax` is the tree, `outline` the part of\n                     it that other declarations see, and `text` the text of the tree. For `check`, `names` is a line for each\n                     use of a name in the program, with the declaration that it means, `all-names` has the ones in std and\n                     math too, and `resolved` is the tree of each declaration with these meanings. `lowered` has the steps of\n                     each function, and `instances` the ones of everything that the program uses, with its type arguments\n\nAll commands but `parse` take the options of the compiler in F# as well, which its `--help` describes.\nThis is the new compiler, which is not finished. It cannot make programs of tests yet."
+private let USAGE = "usage: catc <command> <file or folder> [options]\n       catc --help | --version\n\nA folder is a program of all the modules in it. A file is a program of that file and the modules that it imports.\n\ncommands:\n  run        compile a program and run it. What follows `--` are arguments for the program\n  build      compile a program\n  interpret  run a program without compiling it. It cannot call functions of C\n  check      report the mistakes in a program\n  emit-c     print the C code that a program becomes. It begins with the libraries that it needs\n  link       make a program from the C code of `emit-c`. Files after it are compiled parts to add\n  parse      check only the syntax of .cat files, and of the code blocks in .md files\n\noptions:\n  -o <file>          where `build` puts the program, or `emit-c` the C code\n  --lib <name>=<folder>\n                     provide a library to the program and to all other libraries\n  --libraries <file> provide all libraries, and say what each of them can import. compiler/README.md describes the file\n  --tests            make a program of the functions with `@test`, without `main`. Its argument is the name of the test to run.\n                     Without one, it lists them\n  --tests-of <library>\n                     the same, also with the tests of a library\n  -L <folder>        look for the C libraries of `@link` in a folder\n  --platform <name>  the platform that `is_platform` compares with (default: this computer)\n  --base-platform <name>\n                     another platform whose code is used too, unless there is code for this one\n  --target <target>  what Clang calls the processor and the system of the platform, as in aarch64-linux-musl\n  --cpu <name>       what Clang calls the exact processor\n  --sysroot <folder> the headers and the libraries of the platform\n  --script <file>    tells the linker where each part of the program belongs in memory\n  --no-system        the platform has no operating system. compiler/README.md lists the C functions that it has to provide\n  --no-console       make a program for Windows that opens no console window. `emit-c` does not need it, but `link` does\n  -g                 tell debuggers and profilers which line of the program each instruction belongs to. `build` does this without\n                     --release too. With `emit-c`, the C code contains the full paths of the files. `link` needs that code\n  --release          optimize the program, and leave out debug_assert\n  --check-overflow   stop the program if an integer operation overflows\n  --evaluation-steps <n>\n                     how long the computation of a global variable can run (default 10000000)\n  --dump <what>      also print what the compiler has found out. For `parse`, `syntax` is the tree, `outline` the part of\n                     it that other declarations see, and `text` the text of the tree. For `check`, `names` is a line for each\n                     use of a name in the program, with the declaration that it means, `all-names` has the ones in std and\n                     math too, and `resolved` is the tree of each declaration with these meanings. `lowered` has the steps of\n                     each function, and `instances` the ones of everything that the program uses, with its type arguments"
 
 /// `parse_file` needs up to 12 MB.
 private let STACK_SIZE: usize = 64 * 1024 * 1024
@@ -50,7 +52,9 @@ private fn run() -> i32 {
                 return 0
             }
             case "--version" => {
-                print("catc in CatLang, which has no release yet")
+                var arena = GrowingArena.init()
+                defer arena.free_all()
+                print(f"catc {version(&arena)}")
                 return 0
             }
             default => return fail(USAGE)
@@ -60,6 +64,14 @@ private fn run() -> i32 {
     match command {
         case "parse" => parse_files(files.items(), dump)
         default => fail(USAGE)
+    }
+}
+
+/// What builds the compiler writes its version next to it, with the start of the commit.
+private fn version(a: dyn Allocator) -> string {
+    match read_file(join_paths(parent_folder(program_path()), "version.txt", a), a) {
+        case .Ok(bytes) => (string.from_utf8(bytes) ?? "").trim()
+        case .Err(_) => "without a version"
     }
 }
 

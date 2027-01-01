@@ -58,7 +58,7 @@ implement Steps {
                 self.labels[label] += 1
                 open.is_over = true
             }
-            case .Return(_) | .Stop(_, _) | .Unreachable => { open.is_over = true }
+            case .Return(_, _) | .Stop(_, _) | .Unreachable => { open.is_over = true }
             default => {}
         }
         open.actions.push(action)

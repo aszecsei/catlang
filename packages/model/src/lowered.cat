@@ -85,7 +85,7 @@ enum Action {
     /// Runs the steps again and again, until `Leave` ends them.
     Loop(u32, []const Action)
     Leave(u32)
-    Return(Operand)
+    Return(Operand, u32)
     /// Stops the program if the operand is false. `is_kept` says whether a release build has the check too.
     Check(Operand, StopReason, bool, u32)
     /// Stops the program.
@@ -180,6 +180,8 @@ struct Lowered {
     section: ?Name
     /// What it gives the value of, if it is a `FunctionId.StartOf`.
     variable: ?GlobalVariable
+    /// Where the source names it.
+    start: ?u32 = .None
 }
 
 /// What stands for a function with a mistake.

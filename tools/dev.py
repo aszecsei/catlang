@@ -86,13 +86,7 @@ def build():
         done = subprocess.run(["dotnet", str(PURR), "build", "--release"], cwd=ROOT / "packages/catc")
         if done.returncode:
             sys.exit(done.returncode)
-        # The compiler looks for these next to itself.
-        folder = compilers.CATLANG.parent
-        for name, source in [("std", ROOT / "std"), ("math", ROOT / "math"), ("core", ROOT / "compiler/runtime")]:
-            shutil.rmtree(folder / name, ignore_errors=True)
-            # A program needs the C files of the runtime as well.
-            shutil.copytree(source, folder / name,
-                            ignore=lambda _, names: [n for n in names if "." in n and not n.endswith((".cat", ".c", ".h"))])
+        compilers.add_files(compilers.CATLANG.parent, compilers.own_version())
 
 
 def is_catlang():

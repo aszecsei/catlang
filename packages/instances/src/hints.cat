@@ -1,0 +1,145 @@
+// Finds out whether `const` before the condition of an `if` would leave out a part of the program.
+
+import base.{Id}
+import measures.{Measures}
+import model.{BodyOf, Body, DeclarationId, Expression, ExpressionKind, FunctionUse, NO_TYPES, Shared, SourceOf, ValueOf}
+import query.{Context}
+import std.{HashSet, List}
+import std.iterators
+import std.text
+import syntax.{Kind, Node}
+
+/// The end of a message about a call, which is empty if there is no such `if` around it.
+fn find_hint(context: *Context<Shared>, measures: *Measures, id: DeclarationId, offset: u32) -> ?string {
+    let a = context.allocator
+    let body = context.ask<BodyOf>(id)?
+    // The parts of an expression come before it, so the outermost `if` is the first one here.
+    var next = body.expressions.len()
+    while next > 0 {
+        next -= 1
+        let x = &body.expressions[next]
+        let (condition, first, second) = match x.kind {
+            case .Choose(condition, first, second) => (condition, first, second)
+            default => continue
+        }
+        let (in_first, in_second) = (contains(body, first, offset, a), contains(body, second, offset, a))
+        if !in_first && !in_second || !is_independent(body, condition, measures, a) { continue }
+        let use_ = FunctionUse { function: .ConditionOf(id, u32.wrap(condition.number())), args: NO_TYPES }
+        let is_left_out = match context.ask<ValueOf>(use_)?.value {
+            case .Some(.Bool(is_true)) => if is_true { !in_first } else { !in_second }
+            default => false
+        }
+        if !is_left_out { continue }
+        let node = node_at(context.ask<SourceOf>(id.whole())?.tree.root(), x.offset) ?? return ""
+        let written = with_const(node, a) ?? return ""
+        return f". Write `if {written}` to leave out this call".to_string(a)
+    }
+    ""
+}
+
+/// The `if` that starts at a place.
+private fn node_at(root: Node, offset: u32) -> ?Node {
+    var node = root
+    while node.kind() != Kind.If || node.start != usize(offset) {
+        node = node.children().find(part => part.start <= usize(offset) && usize(offset) < part.end())?
+    }
+    node
+}
+private fn with_const(node: Node, a: dyn Allocator) -> ?string {
+    let condition = node.children().find(part => part.kind() == Kind.LetCondition || part.kind().is_expression())?
+    let text = condition.text()
+    // The message has only one line.
+    if condition.kind() == Kind.LetCondition || text.bytes().iter().any(byte => byte == 10) { return .None }
+    match condition.kind() {
+        case .Binary | .Cast | .Range => f"const ({text})".to_string(a)
+        default => f"const {text}".to_string(a)
+    }
+}
+
+/// An expression with everything in it.
+private fn all_parts(body: *const Body, e: Id<Expression>, a: dyn Allocator) -> []const *const Expression {
+    var (found, waiting) = (List<*const Expression>.init(a), List<Id<Expression>>.init(a))
+    waiting.push(e)
+    while let next = waiting.pop() {
+        let x = body.at(next)
+        found.push(x)
+        add_parts(x, &waiting)
+    }
+    found.items()
+}
+private fn contains(body: *const Body, e: Id<Expression>, offset: u32, a: dyn Allocator) -> bool {
+    all_parts(body, e, a).iter().any(x => x.offset == offset)
+}
+
+/// Whether `const` accepts a condition.
+private fn is_independent(body: *const Body, condition: Id<Expression>, measures: *Measures, a: dyn Allocator) -> bool {
+    let parts = all_parts(body, condition, a)
+    var (variables, loops) = (HashSet<u32>.init(a), HashSet<u32>.init(a))
+    for x in parts {
+        match x.kind {
+            case .Sequence(statements, _) => {
+                for statement in statements { if let .Declare(variable, _) = statement { variables.add(variable) } }
+            }
+            case .ForRange(loop) => {
+                variables.add(loop.variable)
+                loops.add(loop.number)
+            }
+            case .While(number, _, _) => loops.add(number)
+            case .Select(arms) => for arm in arms { for (variable, _) in arm.bindings { variables.add(variable) } }
+            default => {}
+        }
+    }
+    parts.iter().all(x => match x.kind {
+        case .Return(_) => false
+        case .Local(variable) => variables.contains(variable)
+        case .Break(number) | .Continue(number) => loops.contains(number)
+        case .SizeOf(type_) | .AlignmentOf(type_) => !measures.of(type_).is_unknown
+        case .Call(use_, _) | .FunctionPointer(use_) => !measures.of(use_.args).is_unknown
+        // The value of another `const` expression can depend on a type parameter.
+        case .Fixed(_) => false
+        default => !measures.of(x.type_).is_unknown
+    })
+}
+
+private fn add_parts(x: *const Expression, out: *List<Id<Expression>>) {
+    match x.kind {
+        case .Part(a, _) | .Spread(a, _) | .PackElement(a, _) | .VariantPart(a, _, _) | .HoldsVariant(a, _) | .VariantNumber(a) | .IntoJoin(a)
+            | .HoldsType(a, _) | .FromJoin(a) | .Follow(a) | .Constant(a) | .AddressOf(a) | .Temporary(a) | .Length(a) | .FirstElement(a) | .BytesOf(a)
+            | .Negate(a, _) | .Not(a) | .BitNot(a) | .Convert(a) | .Fits(a, _) | .CastAddress(a) | .PointsTo(a, _) | .SameBits(a) | .IntoField(a, _, _)
+            | .Wrap(a) | .CheckedCast(a, _) | .IntoDyn(a) | .RefersTo(a, _) | .FromDyn(a) | .Panic(a) | .DisplayPanic(a) | .Return(a) => out.push(a)
+        case .Element(a, b, _) | .Compare(_, a, b) | .ShortCircuit(_, a, b) | .Offset(a, b) | .SliceFrom(a, b) | .While(_, a, b) => add(out, [a, b])
+        case .Choose(a, b, c) => add(out, [a, b, c])
+        case .TakeSlice(parts) => {
+            out.push(parts.whole)
+            for part in [parts.start, parts.end] { if let given = part { out.push(given) } }
+        }
+        case .Arithmetic(operation) => add(out, [operation.left, operation.right])
+        case .CallPointer(callee, args) | .CallValue(callee, args) => {
+            out.push(callee)
+            add(out, args)
+        }
+        case .BuildArray(all) | .Call(_, all) => add(out, all)
+        case .Build(fields) | .BuildVariant(_, fields) => for (_, value) in fields { out.push(value) }
+        case .Sequence(statements, value) => {
+            for statement in statements {
+                match statement {
+                    case .Declare(_, start) => out.push(start)
+                    case .Store(place, new) => add(out, [place, new])
+                    case .Evaluate(inner) | .Deferred(inner, _) => out.push(inner)
+                }
+            }
+            out.push(value)
+        }
+        case .ForRange(loop) => add(out, [loop.start, loop.end, loop.body])
+        case .Select(arms) => {
+            for arm in arms {
+                for part in [arm.test, arm.guard] { if let given = part { out.push(given) } }
+                for (_, value) in arm.bindings { out.push(value) }
+                out.push(arm.body)
+            }
+        }
+        case .Integer(_) | .Float(_) | .Bool(_) | .Text(_) | .CText(_) | .WideText(_) | .Char(_) | .Unit | .Uninit | .Local(_) | .Global(_)
+            | .Fixed(_) | .FunctionPointer(_) | .SizeOf(_) | .AlignmentOf(_) | .Break(_) | .Continue(_) => {}
+    }
+}
+private fn add(out: *List<Id<Expression>>, parts: []const Id<Expression>) { for part in parts { out.push(part) } }

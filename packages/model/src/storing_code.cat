@@ -782,9 +782,10 @@ implement Stored<Shared> for Action {
                 out.write_u8(5)
                 a.write(shared, out)
             }
-            case .Return(a) => {
+            case .Return(a, b) => {
                 out.write_u8(6)
                 a.write(shared, out)
+                b.write(shared, out)
             }
             case .Check(a, b, c, d) => {
                 out.write_u8(7)
@@ -991,6 +992,7 @@ implement Stored<Shared> for Lowered {
         self.is_inline.write(shared, out)
         self.section.write(shared, out)
         self.variable.write(shared, out)
+        self.start.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Lowered { return .None }
 }

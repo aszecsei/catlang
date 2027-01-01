@@ -57,7 +57,7 @@ implement Check {
                     if !is_open { self.fail(f"nothing around a `Leave` has the label {label}") }
                     is_over = true
                 }
-                case .Return(value) => {
+                case .Return(value, _) => {
                     self.operand(value)
                     if let .Unit = value {
                         let result = self.lowered.result

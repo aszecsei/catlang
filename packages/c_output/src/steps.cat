@@ -53,7 +53,7 @@ implement Emitter {
         self.extra.clear()
         self.labels.clear()
         self.marked = ""
-        self.offset = first_offset(code.steps ?? []) ?? 0
+        self.offset = code.start ?? first_offset(code.steps ?? []) ?? 0
     }
 
     private fn signature(self: *Self, use_: FunctionUse, code: *const Lowered) -> string {
@@ -92,18 +92,25 @@ implement Emitter {
         // Without this, a function of the standard library that calls one of the program would then stop with a line inside of it.
         if !self.session.is_release && has_place { self.write_line(&self.code, "    CAT_KEEP_WHERE;") }
 
+        let (offset, expected) = (self.offset, self.expected)
         self.body.clear()
         self.expected = ("", 0)
         self.steps(steps)
+        let end = (self.offset, self.expected)
+        // The variables belong to the line with the name of the function.
+        self.offset = offset
+        self.expected = expected
         for (i, slot) in code.slots.iter().enumerate() {
             if !self.has_value(slot.type_) { continue }
             let name = self.names[i]
-            if i >= code.parameter_count { f"    {self.c_type(slot.type_)} {name};\n".display(&self.code) }
-            else if self.is_copied(slot) { f"    {self.c_type(slot.type_)} {name} = a_{name};\n".display(&self.code) }
+            if i >= code.parameter_count { self.write_line(&self.code, f"    {self.c_type(slot.type_)} {name};") }
+            else if self.is_copied(slot) { self.write_line(&self.code, f"    {self.c_type(slot.type_)} {name} = a_{name};") }
         }
-        for text in self.extra { f"    {text}\n".display(&self.code) }
+        for text in self.extra { self.write_line(&self.code, f"    {text}") }
         self.code.write(self.body.text())
-        self.code.write("}\n")
+        self.offset = end.0
+        self.expected = end.1
+        self.write_line(&self.code, "}")
     }
 
     // --- Steps ---
@@ -163,7 +170,8 @@ implement Emitter {
                 }
                 panic("a step leaves a block that is not around it")
             }
-            case .Return(value) => {
+            case .Return(value, offset) => {
+                self.offset = offset
                 if self.has_value(self.result) {
                     self.line(f"return {self.change_join(self.operand(value), self.operand_type(value), self.result)};")
                 } else { self.line("return;") }
@@ -340,7 +348,7 @@ private fn reads_pointer(compute: Compute) -> bool {
 private fn first_offset(steps: []const Action) -> ?u32 {
     for step in steps {
         match step {
-            case .Set(_, _, offset) | .Run(_, offset) | .Check(_, _, _, offset) | .Stop(_, offset) => return offset
+            case .Set(_, _, offset) | .Run(_, offset) | .Check(_, _, _, offset) | .Stop(_, offset) | .Return(_, offset) => return offset
             case .Block(_, inner) | .Loop(_, inner) | .If(_, inner, _) => { if let offset = first_offset(inner) { return offset } }
             default => {}
         }

@@ -431,7 +431,7 @@ implement Translation {
                         break
                     }
                 }
-                case .Return(value) => {
+                case .Return(value, _) => {
                     let layout = self.layout(self.lowered.result)
                     let place = self.operand(value)
                     self.emit(.Return, 0, place, 0, if layout.alignment == 0 { 0 } else { layout.size })

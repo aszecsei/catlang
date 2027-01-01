@@ -72,7 +72,7 @@ implement StepWriter {
                 return self.steps(repeated.steps, depth + 1)
             }
             case .Leave(label) => f"leave {label}".display(out)
-            case .Return(value) => {
+            case .Return(value, _) => {
                 out.write("return ")
                 self.operand(value)
             }

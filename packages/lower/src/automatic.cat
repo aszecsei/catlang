@@ -216,7 +216,7 @@ implement Automatic {
     private fn helper(self: *const Self, name: string, args: []const Type) -> FunctionUse {
         FunctionUse { function: .Declared(core_id(self.shared, "", name)), args: self.shared.pack(args) }
     }
-    private fn give(self: *Self, value: Operand) { self.steps.add(.Return(value)) }
+    private fn give(self: *Self, value: Operand) { self.steps.add(.Return(value, 0)) }
 
     /// Does something for the variant that a value holds, if the variant carries something.
     private fn by_variant<F: fn(usize) -> ()>(self: *Self, place: PlaceOf, variants: []const Variant, body: F) {

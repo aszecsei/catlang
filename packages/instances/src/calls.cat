@@ -35,7 +35,7 @@ fn find_code(context: *Context<Shared>, use_: FunctionUse) -> ?Lowered {
     Lowered {
         name: lowered.name, source: lowered.source, slots: writer.slots.items(), parameter_count: lowered.parameter_count
         result: writer.replacer.type_(lowered.result)?, steps, linkage: lowered.linkage, is_inline: lowered.is_inline
-        section: lowered.section, variable
+        section: lowered.section, variable, start: lowered.start
     }
 }
 
@@ -215,7 +215,7 @@ implement Writing {
                 }
                 case .Block(label, steps) => .Block(label, self.actions(steps)?)
                 case .Loop(label, steps) => .Loop(label, self.actions(steps)?)
-                case .Return(value) => .Return(self.replacer.operand(value)?)
+                case .Return(value, offset) => .Return(self.replacer.operand(value)?, offset)
                 case .Check(condition, reason, is_kept, offset) => {
                     .Check(self.replacer.operand(condition)?, self.replacer.reason(reason)?, is_kept, offset)
                 }
@@ -294,7 +294,7 @@ implement Writing {
                 self.slots.push(LocalSlot { name: self.replacer.shared.name(""), type_: result })
                 let steps = self.replacer.a.create_slice_uninit<Action>(2)
                 steps[0] = .Set(PlaceOf { base: .Local(slot), path: [], type_: result }, .CallTable(number, values), 0)
-                steps[1] = .Return(.Local(slot))
+                steps[1] = .Return(.Local(slot), 0)
                 return .Some(.Some(steps))
             }
             default => return .Some(.None)

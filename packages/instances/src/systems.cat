@@ -1,0 +1,84 @@
+// What uses an operating system in a program for a platform that has none.
+
+import base.{Id}
+import hints.{find_hint}
+import measures.{Measures}
+import model.{CurrentRoots, CurrentSession, DeclarationId, FunctionUse, Mistake, NO_TYPES, Place, PlaceOfModule, Shared, SignatureOf, TableOf}
+import query.{Context}
+import std.{HashMap, HashSet, List}
+import std.iterators
+import std.text
+
+/// A function that code in another one uses.
+struct UsedAt { user: ?FunctionUse, place: Place, used: FunctionUse }
+
+/// The library in `@link` that stands for system.c.
+let SYSTEM = "cat_system"
+
+/// The mistakes are where the user's code calls something that leads to a function of system.c, directly or through the libraries of the
+/// compiler. `.None` means that the query has to stop.
+fn find_system_uses(context: *Context<Shared>, measures: *Measures, uses: []const UsedAt, mistakes: *List<Mistake>) -> ?() {
+    let (shared, a) = (context.shared, context.allocator)
+    let name = shared.name(SYSTEM)
+    var users = HashMap<FunctionUse, List<FunctionUse>>.init(a)
+    var outside = List<UsedAt>.init(a)
+    var (waiting, need) = (List<FunctionUse>.init(a), HashSet<FunctionUse>.init(a))
+    for use_ in uses {
+        if let .Declared(id) = use_.used.function {
+            if !need.contains(use_.used) && context.ask<SignatureOf>(id)?.libraries.iter().any(((library, _)) => library == name) {
+                need.add(use_.used)
+                waiting.push(use_.used)
+            }
+        }
+        if let .Declaration(id, _) = use_.place { if !is_provided(context, id)? {
+            outside.push(use_)
+            continue
+        } }
+        let user = use_.user ?? continue
+        var known = users[use_.used] ?? List.init(a)
+        known.push(user)
+        users.set(use_.used, known)
+    }
+    while let next = waiting.pop() {
+        for user in (users[next] ?? continue).items() {
+            if need.contains(user) { continue }
+            need.add(user)
+            waiting.push(user)
+        }
+    }
+
+    let platform = shared.text(context.ask<CurrentSession>(())?.platforms[0])
+    var found = HashMap<(DeclarationId, u32), string>.init(a)
+    for use_ in outside {
+        if !need.contains(use_.used) { continue }
+        let (id, offset) = match use_.place {
+            case .Declaration(id, offset) => (id, offset)
+            default => continue
+        }
+        let called = match use_.used.function {
+            case .Declared(other) | .Entry(other) | .FillsIn(other, _) | .Inner(other, _) | .Automatic(other, _) | .Passed(other, _, _) => shared.text(other.name)
+            default => continue
+        }
+        // Several functions can have the same place. The first one in the alphabet is the one in the message.
+        if let other = found[(id, offset)] { if called.compare(&other) != Ordering.Less { continue } }
+        found.set((id, offset), called)
+    }
+    for use_ in outside {
+        if let .Declaration(id, offset) = use_.place {
+            let called = found[(id, offset)] ?? continue
+            _ = found.remove((id, offset))
+            let hint = find_hint(context, measures, id, offset)?
+            let message = f"`{called}` needs an operating system, and the platform `{platform}` has none{hint}".to_string(a)
+            mistakes.push(Mistake { step: .Program, place: use_.place, message })
+        }
+    }
+    return .Some(())
+}
+
+/// Whether a declaration comes with the compiler. What happens there is more helpful at the place that uses it.
+private fn is_provided(context: *Context<Shared>, id: DeclarationId) -> ?bool {
+    let library = context.shared.text(id.owner.library)
+    if library == "core.cat" || library == "std" { return true }
+    if library != "math" { return false }
+    context.ask<CurrentRoots>(())?.find(id.owner.library)?.can_be_replaced
+}
