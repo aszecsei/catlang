@@ -1,5 +1,6 @@
 // The code of functions, and the types of their results.
 
+import owning
 import declarations.{place_in_program}
 import joining
 import model
@@ -174,6 +175,7 @@ implement Checker {
             }
         }
         if can_be_missing && self.shared.optional(success) == .None { success = self.shared.option(success) }
+        if failures.len() > 1 { for failure in failures { self.refuse_owned(self.offset_of(body), "a type join", failure)? } }
         if failures.len() == 0 { success } else { self.shared.result(success, self.shared.join(failures.items())) }
     }
 

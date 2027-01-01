@@ -236,6 +236,8 @@ struct Body {
     /// What the declaration declares if it is one of global variables. Each value is code without parameters.
     globals: []const (GlobalVariable, Code)
     mistakes: []const Mistake
+    /// What might not be what the programmer means.
+    warnings: []const Mistake = []
     /// The values that need this body and that it needs itself. It then has nothing else, and the package `check` finds the mistake.
     circle: []const FunctionUse = []
 }

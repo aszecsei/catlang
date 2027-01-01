@@ -5,6 +5,7 @@ import base.{Name}
 import contents
 import implementing
 import model.{Bound, GlobalId, NEVER, Shape, Type, UNIT}
+import owning
 import queries.{InterfacesWith, TypeUse}
 import replacing
 import std.iterators
@@ -21,6 +22,7 @@ implement Checker {
         let reason = if alias == .None { "" } else { f" (because of `{self.text(use_.name)}`)".to_string(self.a) }
         let meanings = self.join(use_.outer, self.meanings(use_.declared, use_.args))
         for (i, parameter) in use_.declared.iter().enumerate() {
+            if !use_.can_be_owned { self.refuse_owned_argument(offset, self.text(use_.name), use_.args[i])? }
             if let (element, _) = self.shared.pack_parts(parameter) {
                 for (j, type_) in self.shared.types_in(use_.args[i]).iter().enumerate() {
                     let own = self.shared.meanings_at(meanings, j, self.a)

@@ -3,6 +3,7 @@
 //
 // `.None` always means that the query has to stop, and never that something does not fit.
 
+import owning
 import functions
 import converting
 import implementing
@@ -499,6 +500,14 @@ implement Solver {
             }
         }
         return .Some(.None)
+    }
+
+    /// Whether the types that are found so far are what the type parameters require.
+    fn is_met(self: *Self) -> ?bool {
+        for (parameter, type_) in self.found.items() {
+            if self.c.is_owned(type_)? && !self.c.is_maybe_owned(parameter)? { return .Some(false) }
+        }
+        return .Some(self.unmet()? == .None)
     }
 
     fn save(self: *const Self) -> SolverState {

@@ -590,6 +590,7 @@ implement Stored<Shared> for Body {
         self.constants.write(shared, out)
         self.globals.write(shared, out)
         self.mistakes.write(shared, out)
+        self.warnings.write(shared, out)
         self.circle.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Body { return .None }
@@ -1162,6 +1163,7 @@ implement Stored<Shared> for Size {
 implement Stored<Shared> for CheckedProgram {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.mistakes.write(shared, out)
+        self.warnings.write(shared, out)
         self.main.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?CheckedProgram { return .None }

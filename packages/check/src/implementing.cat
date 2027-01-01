@@ -8,6 +8,7 @@ import base.{Name}
 import model
 import bodies
 import model.{Bound, GlobalId, MadeKind, MemberType, MemberValue, NEVER, Named, Signature, SignatureOf, Type, UNKNOWN}
+import owning
 import queries.{BoundsOf, DeclaredInterface, DeclaredMember, Header, HeaderOf, ImplementationsOf, InterfaceOf, MemberMeaning, RequirementsOf}
 import replacing
 import solver.{Condition, Solver}
@@ -291,7 +292,7 @@ implement Checker {
         let open = self.unwritten_parameters(type_)?
         if open.len() == 0 {
             solver.solve()?
-            if solver.unmet()? != .None { return .Some(.None) }
+            if !solver.is_met()? { return .Some(.None) }
         } else if solver.known()?.iter().any(pair => !self.is_open_argument(pair.1, open)) { return .Some(.None) }
         var solved = List<(Type, Type)>.init(self.a)
         let known = solver.known()?
@@ -375,8 +376,8 @@ implement Checker {
             types.push(now)
         }
         if !self.start_search(Search { block: header.id, wanted, types: types.items() }) { return .Some(.None) }
-        let unmet = solver.unmet()?
-        self.end_search(if unmet == .None { .Some(all.items()) } else { .None })
+        let is_met = solver.is_met()?
+        self.end_search(if is_met { .Some(all.items()) } else { .None })
     }
 
     /// A member type of a block, with its own type arguments.
@@ -476,7 +477,7 @@ implement Checker {
             case .Bool => self.is_core(id, ["Equal", "Hash", "Display", "Default"])
             case .Char => self.is_core(id, ["Equal", "Comparable", "Hash", "Display"])
             case .Pointer(_, _) | .CFunction(_, _) => self.is_core(id, ["Equal", "Hash"])
-            case .Tuple(types) => if self.is_core(id, ["Free"]) { self.is_any_freed(types)? } else {
+            case .Tuple(types) => if self.is_core(id, ["Free"]) { self.freeing_of_parts(types)? == .Freed } else {
                 self.is_core(id, for_parts[..]) && self.all_implement(id, types)?
             }
             case .Array(element, _) => {
@@ -534,12 +535,6 @@ implement Checker {
             if !self.is_whole_dynamic(self.ask<InterfaceOf>(required.interface_.id)?, is_const)? { return .Some(false) }
         }
         return .Some(true)
-    }
-    private fn is_any_freed(self: *Self, types: []const Type) -> ?bool {
-        for given in types {
-            if self.implements("Free", self.shared.without_const(self.shared.element_of(given)))? { return .Some(true) }
-        }
-        return .Some(false)
     }
 
     private fn add_join(self: *Self, id: GlobalId, type_: Type, types: []const Type, known: *List<Match>) -> ?() {

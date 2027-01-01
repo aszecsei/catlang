@@ -1,5 +1,6 @@
 // Values of enums, and the contents that structs and enums take.
 
+import owning
 import structs
 import base.{Name}
 import building
@@ -100,6 +101,9 @@ implement Checker {
         if parameters.len() > 0 {
             let found = self.solve(scope, at, [], parameters, [], self.variant_pairs(&variant, given), .Some(type_), expected, full)?
             type_ = self.replace(type_, found)?
+            if self.shared.optional(type_) == .None && self.shared.outcome(type_) == .None {
+                self.refuse_owned_arguments(at, self.name_of_struct(given_type), type_)?
+            }
             variant = self.contents(type_)?.variants[i]
         }
 

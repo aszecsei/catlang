@@ -146,6 +146,7 @@ implement Checker {
             case .Enum(named) => .Enum(self.replace(named, meanings)?)
             case .Join(types) => return .Some(self.shared.join(self.replace(types, meanings)?))
             case .Member(m) => {
+                if let other = find_meaning(type_, meanings) { return .Some(other) }
                 let of = self.replace(m.of, meanings)?
                 let interface_ = self.replace(m.interface_, meanings)?
                 return self.member_type(of, interface_, m.name, self.replace(m.own, meanings)?)

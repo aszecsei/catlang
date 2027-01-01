@@ -1,5 +1,6 @@
 // What the types mean that a program writes.
 
+import owning
 import expressions
 import model
 import queries
@@ -115,6 +116,7 @@ implement Checker {
             }
             case .ArrayType => {
                 let element = self.resolve(self.part(node, 1))?
+                self.refuse_owned(self.start_of(self.part(node, 1)), "an array", element)?
                 let length = self.known_number("length", .USize, node + 1)?
                 match length.to_u64() {
                     case .Some(n) if n <= 2147483647 => self.add(.Array(element, n))
@@ -145,6 +147,7 @@ implement Checker {
             case .JoinType => {
                 var types = List<Type>.init(self.a)
                 for part in self.parts(node) { types.push(self.resolve(part)?) }
+                for (i, part) in self.parts(node).enumerate() { self.refuse_owned(self.start_of(part), "a type join", types[i])? }
                 self.shared.join(types.items())
             }
             default => self.fail(node, "this is not a type")
@@ -159,6 +162,8 @@ implement Checker {
     fn expansion_type(self: *Self, node: u32, is_last: bool) -> ?Type {
         if !is_last { return self.fail(node, "an expansion must be the last element of its list") }
         let (type_, decider) = self.repeat(node, .None, () => self.resolve(node + 1))?
+        // Generic code could neither move the elements one by one nor end them.
+        self.refuse_owned(self.start_of(node), "an expansion", type_)?
         self.add(.Expansion(type_, decider))
     }
     /// Checks what an expansion repeats. One check stands for all of the elements. Also gives the pack that decides their number.
@@ -373,7 +378,9 @@ implement Checker {
                 let named = Named { id, args: types }
                 let type_ = self.add(if declared.kind == .Enum { .Enum(named) } else { .Struct(named) })
                 if types.len() > 0 {
-                    self.check_use(self.start_of(node), &TypeUse { name: id.name, declared: parameters, args: types })?
+                    self.check_use(self.start_of(node), &TypeUse {
+                        name: id.name, declared: parameters, args: types, can_be_owned: id == self.core("Option") || id == self.core("Result")
+                    })?
                     if self.is_thorough { self.require_end(self.start_of(node), type_)? }
                 }
                 type_
@@ -386,9 +393,10 @@ implement Checker {
                 }
                 let types = self.group_arguments(node, name, alias.parameters, given)?
                 let meanings = self.meanings(alias.parameters, types)
-                self.check_use(self.start_of(node), &TypeUse { name: id.name, declared: alias.parameters, args: types })?
+                self.check_use(self.start_of(node), &TypeUse { name: id.name, declared: alias.parameters, args: types, can_be_owned: true })?
                 self.check_alias_uses(self.start_of(node), name, alias.uses, meanings)?
                 let meaning = self.replace(alias.meaning, meanings)?
+                self.refuse_owned_inside(self.start_of(node), meaning)?
                 if self.is_thorough { self.require_end(self.start_of(node), meaning)? }
                 meaning
             }
@@ -526,7 +534,12 @@ implement Checker {
         var args = List<Type>.init(self.a)
         var members = List<MemberValue>.init(self.a)
         if let list = self.part_of(node, .TypeArguments) {
-            for part in self.parts(list) { if self.kind(part) != Kind.MemberArgument { args.push(self.type_argument(part)?) } }
+            for part in self.parts(list) {
+                if self.kind(part) == Kind.MemberArgument { continue }
+                let arg = self.type_argument(part)?
+                self.refuse_owned_argument(self.start_of(part), name, arg)?
+                args.push(arg)
+            }
             if self.shared.has_expansion(args.items()) {
                 return self.fail(node, f"`{name}` has no pack, so an expansion cannot give its type arguments")
             }
@@ -598,6 +611,9 @@ implement Checker {
         if let node = list {
             for part in self.parts(node) {
                 if self.kind(part) == Kind.PathType && self.text(self.text_of(part)) == "maybe_owned" {
+                    if self.text(self.at.owner.path) != "core.cat" {
+                        return self.fail(part, "only the functions of the language can use `maybe_owned` for now")
+                    }
                     is_maybe_owned = true
                 } else { bounds.push(self.resolve_bound(part)?) }
             }

@@ -1,5 +1,6 @@
 // Calls, and `[]` for the types that implement it.
 
+import owning
 import implementing
 import base
 import building
@@ -321,6 +322,9 @@ implement Checker {
                 if interface_.functions.iter().any(function => function.name == name) {
                     return f"`{text}` cannot be called through a `dyn` value, because it has another `Self`, no `self`, or type parameters".to_string(self.a)
                 }
+            }
+            case .Enum(_) if self.is_owned(type_)? => {
+                return f"{self.shared.show(type_)} has no method `{text}`, because it is owned. The methods of `Option` and `Result` need a value that can be copied".to_string(self.a)
             }
             default => {}
         }

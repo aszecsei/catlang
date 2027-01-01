@@ -70,9 +70,8 @@ fn find_resolution(context: *Context<Shared>, id: DeclarationId) -> ?Resolution 
     let root = source.tree.root()
     match root.kind() {
         // Everything else needs the types, so the mistakes in them come first.
-        case .StructItem | .EnumItem | .BitsItem | .ExternUnionItem | .InterfaceItem | .MemberTypeItem => {
-            resolver.late_step = .Declarations
-        }
+        case .StructItem | .EnumItem | .BitsItem | .ExternUnionItem => { resolver.late_step = .Declarations }
+        case .InterfaceItem | .MemberTypeItem => { resolver.late_step = .Interfaces }
         case .GlobalItem => { resolver.late_step = .Bodies }
         case .FunctionItem if source.is_in_interface => { resolver.late_step = .Interfaces }
         default => {}

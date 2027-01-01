@@ -12,10 +12,14 @@ import expressions
 import functions
 import implementing
 import model
-import model.{F32, FunctionUse, I32, NEVER, Shape, Type, UNIT}
+import model.{
+    F32, FunctionUse, GlobalId, GlobalKind, I32, MeaningOf, NEVER, Named, Shape, TableOf, Type, UNIT, WholeProgram
+}
+import owning
+import queries.{DeclaredAs, OwnParameters}
 import replacing
 import resolving
-import resolving.{quantity}
+import resolving.{built_in_type, quantity}
 import solver.{Condition, Solver}
 import std.{List}
 import std.iterators
@@ -25,6 +29,10 @@ import std.text
 import syntax
 import using
 import work.{Callee, Checker, Meanings, Scope, Typed, find_meaning}
+
+private let BUILT_IN_TYPES: [15]string = [
+    "bool", "char", "string", "f32", "f64", "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"
+]
 
 /// A function that a call can mean.
 struct Candidate {
@@ -245,7 +253,12 @@ implement Checker {
             for pair in pairs { patterns.push(pair.0) }
             if self.shared.pack_parts(parameter) == .None {
                 if let inner = self.hidden_in(patterns.items(), parameter) {
-                    return self.fail_at(place, f"{mistake}, because `{self.shared.show(inner)}` does not decide it. Write the type arguments")
+                    let reason = f"{mistake}, because `{self.shared.show(inner)}` does not decide it. Write the type arguments".to_string(self.a)
+                    let other = self.owner_for(scope, &solver, parameter, inner, pairs)? ?? return self.fail_at(place, reason)
+                    var types = List<Type>.init(self.a)
+                    if wanted.iter().any(own => own != parameter && solver.meaning(own) == .None) { return self.fail_at(place, reason) }
+                    for own in wanted { types.push(if own == parameter { other } else { solver.meaning(own) ?? I32 }) }
+                    return self.fail_at(place, f"{reason}, as in `{what}<{self.list_of(types.items())}>`")
                 }
             }
             // An element of a pack belongs to one argument.
@@ -267,6 +280,57 @@ implement Checker {
             return self.fail_at(place, f"`{what}` needs a type that implements `{self.shared.show(bound)}`, but {self.shared.show(type_)} does not{reason}")
         }
         solver.state()
+    }
+    /// The only type that the code could write for a type parameter that appears only in a member type, such as `S.Of<i32>`.
+    private fn owner_for(self: *Self, scope: Scope, solver: *Solver, parameter: Type, inner: Type, pairs: []const Pair) -> ??Type {
+        let member = match *self.shape(inner) {
+            case .Member(member) if member.of == parameter => member
+            default => return .Some(.None)
+        }
+        // The type that an argument has in the place of the member type.
+        let place = self.copies_of([parameter], []).types[0]
+        var found: ?Type = .None
+        for (pattern, arg) in pairs {
+            let marked = self.replace(pattern, [(inner, place)])?
+            if marked == pattern { continue }
+            let value = self.attempt(() => self.infer_argument(scope, arg))? ?? continue
+            var own = Solver.init(self, [], [place])
+            own.add([.Expected(marked, self.type_of(value))])?
+            found = own.meaning(place)
+            if found != .None { break }
+        }
+        let wanted = found ?? return .Some(.None)
+        let known = solver.known()?
+        let (interface_, own) = (self.replace(member.interface_, known)?, self.replace(member.own, known)?)
+        var fitting: ?Type = .None
+        for type_ in self.simple_types()? {
+            if self.find(interface_, type_)?.len() == 0 || self.member_type(type_, interface_, member.name, own)? != wanted { continue }
+            if fitting != .None { return .Some(.None) }
+            fitting = .Some(type_)
+        }
+        return .Some(fitting)
+    }
+    /// The types without type parameters that the code around this can name.
+    private fn simple_types(self: *Self) -> ?[]const Type {
+        var types = List<Type>.init(self.a)
+        for name in BUILT_IN_TYPES { types.push(built_in_type(name)!) }
+        for file in self.ask<WholeProgram>(())?.files {
+            for module_ in self.ask<TableOf>(file)?.modules {
+                for entry in module_.entries {
+                    if entry.kind != GlobalKind.Struct && entry.kind != GlobalKind.Bits && entry.kind != GlobalKind.Enum { continue }
+                    let id = GlobalId { owner: module_.id, name: entry.name }
+                    match self.ask<MeaningOf>((self.at.owner, entry.name))?.found {
+                        case .Some(found) if found.target == .Global(id) => {}
+                        default => continue
+                    }
+                    if self.ask<OwnParameters>(self.ask<DeclaredAs>(id)?.ids[0])?.len() > 0 { continue }
+                    let named = Named { id, args: [] }
+                    let type_ = self.add(if entry.kind == GlobalKind.Enum { .Enum(named) } else { .Struct(named) })
+                    if !self.is_owned(type_)? { types.push(type_) }
+                }
+            }
+        }
+        types.items()
     }
     /// Where a mistake with a type parameter is. An element of a pack belongs to one argument.
     private fn place_of(self: *Self, scope: Scope, at: u32, parameter: Type, pairs: []const Pair) -> ?u32 {
@@ -515,7 +579,7 @@ implement Checker {
             for one in applicable { if !one.form.candidate.callee.is_params { fixed_ones.push(one) } }
             applicable = fixed_ones
         }
-        if let best = self.best_of(name, applicable.items())? {
+        if let best = self.best_of(at, name, applicable.items())? {
             let values = self.a.create_slice_uninit<Typed>(args.len())
             for i in 0..args.len() {
                 let type_ = self.replace(best.form.wanted[i], best.meanings)?
@@ -658,6 +722,14 @@ implement Checker {
         let pairs = self.a.create_slice_uninit<Pair>(args.len())
         for i in 0..args.len() { pairs[i] = (form.wanted[i], args[i]) }
         let found = self.solve(scope, at, c.bound, c.open, written, pairs, result, expected, name, c)?
+        for parameter in c.open {
+            let type_ = find_meaning(parameter, found) ?? continue
+            if self.is_maybe_owned(parameter)? { continue }
+            if name == "free" && self.text(callee.id.owner.path) == "core.cat" && self.is_owned(type_)? {
+                return self.fail_at(at, f"`free` would free the memory and lose the value, but {self.shared.show(type_)} is owned. `take` moves the value out, and frees the memory too")
+            }
+            self.refuse_owned_argument(self.place_of(scope, at, parameter, pairs)?, name, type_)?
+        }
         var all = List<(Type, Type)>.init(self.a)
         for pair in found { all.push(pair) }
         for (parameter, type_) in c.bound { all.push((parameter, self.replace(type_, found)?)) }
@@ -687,6 +759,7 @@ implement Checker {
             case .Slice(element, _) => element
             default => panic("`params` needs a slice")
         }
+        self.refuse_owned(at, "a slice of arguments", element)?
         let array = self.temporary(self.make(.BuildArray(self.copy(values[first..])), self.add(.Array(element, u64(count))), at))
         let parts = model.SliceParts { whole: array, start: .None, end: .None, includes_end: false, is_checked: false }
         self.join(values[..first], self.copy([self.make(.TakeSlice(parts), slice, at)]))
@@ -829,7 +902,7 @@ implement Checker {
         solver.add([.Expected(target, type_)])?
         return .Some(solver.now(target)? == type_)
     }
-    private fn best_of(self: *Self, name: string, applicable: []const Accepted) -> ??Accepted {
+    private fn best_of(self: *Self, at: u32, name: string, applicable: []const Accepted) -> ??Accepted {
         let count = applicable.len()
         if count == 0 { return .Some(.None) }
         if count == 1 { return .Some(.Some(applicable[0])) }
@@ -856,7 +929,7 @@ implement Checker {
         if tied.len() == 1 { return .Some(if beats_all(tied[0]) { .Some(applicable[tied[0]]) } else { .None }) }
         var owners = List<model.ModuleId>.init(self.a)
         for i in tied { owners.push(applicable[i].form.candidate.callee.id.owner) }
-        let i = self.nearest(owners.items()) ?? return .Some(.None)
+        let i = self.nearest(at, name, owners.items()) ?? return .Some(.None)
         return .Some(.Some(applicable[tied[i]]))
     }
 }

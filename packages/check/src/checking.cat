@@ -1,5 +1,6 @@
 // The thorough checks: everything that can be wrong in a declaration besides its body.
 
+import owning
 import calls
 import blocks
 import numbers
@@ -238,6 +239,7 @@ implement Checker {
         let id = GlobalId { owner: self.at.owner, name: self.at.name }
         let is_union = self.kind(0) == Kind.ExternUnionItem
         let list = self.part_of(0, .Fields)
+        self.check_owned_fields(id, is_union)?
         if is_union && (list == .None || self.count(list!) == 0) { return self.fail_at(self.name_start()?, "a union needs at least one field") }
         if self.kind(0) == Kind.EnumItem || self.kind(0) == Kind.BitsItem || !self.is_c_struct(id)? { return .Some(()) }
         let type_ = self.add(.Struct(Named { id, args: self.parameters }))
@@ -263,6 +265,33 @@ implement Checker {
             if fields[i].is_embedded && self.alignment_of(element)? > self.contents(type_)?.pack! {
                 let shown = self.shared.show(element)
                 return self.fail(name, f"{shown} cannot be embedded here, because its address may not be aligned in a packed struct")
+            }
+        }
+        return .Some(())
+    }
+    /// Only owned structs can have fields that are owned.
+    private fn check_owned_fields(self: *Self, id: GlobalId, is_union: bool) -> ?() {
+        let type_ = self.add(if self.kind(0) == Kind.EnumItem { .Enum(Named { id, args: self.parameters }) } else { .Struct(Named { id, args: self.parameters }) })
+        let variants = self.contents(type_)?.variants
+        if self.kind(0) == Kind.EnumItem {
+            let list = self.part_of(0, .Variants) ?? return .Some(())
+            for (i, node) in self.parts(list).enumerate() {
+                if i >= variants.len() { break }
+                let at = self.start_of(self.part_of(node, .Name)!)
+                for field in variants[i].fields { self.refuse_owned(at, "a variant", field.type_)? }
+            }
+            return .Some(())
+        }
+        let list = self.part_of(0, .Fields) ?? return .Some(())
+        if variants.len() == 0 { return .Some(()) }
+        for (i, node) in self.parts(list).enumerate() {
+            if i >= variants[0].fields.len() { break }
+            let found = variants[0].fields[i].type_
+            let at = self.start_of(self.parts(node).find(part => self.kind(part).is_type())!)
+            if is_union { self.refuse_owned(at, "a union", found)? }
+            else if self.is_owned(found)? && !self.is_declared_owned(id)? {
+                let shown = self.shared.show(self.shared.without_const(found))
+                return self.fail_at(at, f"{shown} is owned, so `{self.text(id.name)}` must be declared with `owned struct` to hold it")
             }
         }
         return .Some(())
@@ -357,6 +386,7 @@ implement Checker {
             return self.fail_at(at, f"`{name}` has {count} in `{shown}`, but {own.len()} here")
         }
         let meaning = self.resolve_variable(written!)?
+        self.refuse_owned_argument(self.start_of(written!), name, meaning)?
         self.check_member_type(header, bound.interface_, &declared, *own, meaning)
     }
     /// Whether a type is the member type that this declaration declares in an interface.
@@ -435,6 +465,17 @@ implement Checker {
         let name = self.text(interface_.id.name)
         let target = header.target
         let (shown, shown_bound) = (self.shared.show(target), self.shared.show(bound))
+        if let node = self.part_of(0, .ViaField) {
+            if self.is_owned(target)? && (name == "Free" || self.takes_value(target, bound)?) {
+                return self.fail(node, f"a function of `{name}` takes `self`, and `via` would pass only a part of the value. {shown} is owned, so the rest would be lost")
+            }
+        }
+        match *self.shape(target) {
+            case .Dyn(_, _) if name == "Free" => {
+                return self.fail_at(at, f"{shown} cannot implement `Free`, because it refers to a value that belongs to something else")
+            }
+            default => {}
+        }
 
         for member in header.members {
             if self.ask<MemberMeaning>(member.id)?.is_circle { return self.fail_at(at, "a member type depends on itself") }
@@ -589,7 +630,7 @@ implement Checker {
             }
             default => {}
         }
-        if name == "Free" { return .Some(()) }
+        if name == "Free" { return self.check_automatic_free(target, at) }
         for (i, variant) in contents.variants.iter().enumerate() {
             if name == "Default" && i > 0 { break }
             for field in variant.fields {

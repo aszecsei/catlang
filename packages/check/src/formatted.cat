@@ -1,5 +1,6 @@
 // `f"..."`: a struct with a copy of each value, and a function that writes them.
 
+import owning
 import base.{BigInt, Name}
 import building
 import closures
@@ -66,6 +67,10 @@ implement Checker {
         for part in self.parts(node) {
             if self.kind(part) == Kind.FormatText || self.kind(part) == Kind.HoleFormat { continue }
             let value = self.infer(scope, .None, part)?
+            if self.is_owned(self.type_of(value))? {
+                let shown = self.shared.show(self.type_of(value))
+                return self.fail_at(self.offset_of(value), f"a formatted literal copies its values, but {shown} is owned. Write `&` before it to show it without a copy")
+            }
             values.push(value)
             types.push(self.type_of(value))
         }

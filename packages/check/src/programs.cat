@@ -79,8 +79,10 @@ fn find_program_check(context: *Context<Shared>, _: ()) -> ?CheckedProgram {
         }
     }
 
+    var warnings = List<Mistake>.init(a)
     for id in ids {
         let body = context.ask<BodyOf>(id)?
+        for warning in body.warnings { warnings.push(warning) }
         let found = if body.circle.len() > 0 { context.ask<CircleBody>(id)?.mistakes } else { body.mistakes }
         for mistake in found { mistakes.push(mistake) }
     }
@@ -90,7 +92,7 @@ fn find_program_check(context: *Context<Shared>, _: ()) -> ?CheckedProgram {
     var can_compute = mistakes.len() == 0
     for id in ids { if can_compute && context.ask<ResolutionOf>(id)?.mistakes.len() > 0 { can_compute = false } }
     if can_compute { for id in ids { check_values(context, id, &mistakes)? } }
-    CheckedProgram { mistakes: mistakes.items(), main }
+    CheckedProgram { mistakes: mistakes.items(), warnings: warnings.items(), main }
 }
 
 /// Computes every value of a declaration that has to be known during compilation.

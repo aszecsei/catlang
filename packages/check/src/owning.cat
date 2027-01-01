@@ -1,0 +1,203 @@
+// Which types are owned, so that their values are moved and never copied, and where such a value cannot be.
+
+import contents
+import implementing
+import declarations.{can_use_private}
+import model.{Bound, GlobalId, NEVER, Named, ResolvedTreeOf, SELF, Shape, SignatureOf, Type, UNKNOWN}
+import queries.{BoundsOf, DeclaredAs, HeaderOf, ImplementationsOf, InterfaceOf, TypeInfoOf}
+import replacing
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+import work.{Checker}
+
+/// What an automatic implementation of `Free` does with a part of a type.
+enum Freeing { Ignored, Freed, NotFreed }
+implement Equal for Freeing
+
+implement Checker {
+    /// Only owned structs, `Option`, `Result`, and tuples can hold an owned value.
+    fn is_owned(self: *Self, type_: Type) -> ?bool {
+        match *self.shape(type_) {
+            case .Const(inner) | .Expansion(inner, _) => self.is_owned(inner)
+            case .Tuple(types) => self.is_any_owned(types)
+            case .Struct(named) => self.is_declared_owned(named.id)
+            case .Enum(named) => {
+                if self.shared.optional(type_) == .None && self.shared.outcome(type_) == .None { return .Some(false) }
+                self.is_any_owned(named.args)
+            }
+            default => .Some(false)
+        }
+    }
+    private fn is_any_owned(self: *Self, types: []const Type) -> ?bool {
+        for type_ in types { if self.is_owned(type_)? { return .Some(true) } }
+        return .Some(false)
+    }
+    /// Whether a struct is declared with `owned`. The types of its fields do not matter, so a struct can ask this about itself.
+    fn is_declared_owned(self: *Self, id: GlobalId) -> ?bool {
+        let declared = self.ask<DeclaredAs>(id)?
+        if declared.kind != .Struct { return .Some(false) }
+        let nodes = self.ask<ResolvedTreeOf>(declared.ids[0])?.nodes
+        var node: usize = 1
+        while node < nodes.len() {
+            if nodes[node].kind == Kind.Owned { return .Some(true) }
+            node += nodes[node].size
+        }
+        return .Some(false)
+    }
+    /// Whether a type parameter can stand for an owned type. Generic code can copy its values, except for some of the language.
+    fn is_maybe_owned(self: *Self, parameter: Type) -> ?bool {
+        match *self.shape(self.element_parameter(parameter)) {
+            case .Parameter(id) if id.number != SELF => .Some(self.ask<BoundsOf>((id.owner, id.number))?.is_maybe_owned)
+            case .Open(number, _) if usize(number) < self.opens.len() => self.is_maybe_owned(self.opens[usize(number)].like)
+            default => .Some(false)
+        }
+    }
+
+    // --- Where an owned value cannot be ---
+
+    fn refuse_owned(self: *Self, at: u32, holder: string, type_: Type) -> ?() {
+        if !self.is_owned(type_)? { return .Some(()) }
+        self.fail_at(at, f"{holder} cannot hold an owned value, but {self.shared.show(type_)} is owned")
+    }
+    /// The same for everything in the meaning of an alias. The mistake is where the program uses the alias.
+    fn refuse_owned_inside(self: *Self, at: u32, type_: Type) -> ?() {
+        match *self.shape(type_) {
+            case .Array(element, _) => self.refuse_owned(at, "an array", element)?
+            case .Join(types) => for part in types { self.refuse_owned(at, "a type join", part)? }
+            case .Expansion(inner, _) => self.refuse_owned(at, "an expansion", inner)?
+            default => {}
+        }
+        var inner = List<Type>.init(self.a)
+        replacing.types_in(self.shared, type_, &inner)
+        for part in inner { self.refuse_owned_inside(at, part)? }
+        return .Some(())
+    }
+    /// Generic code can copy its values.
+    fn refuse_owned_argument(self: *Self, at: u32, what: string, type_: Type) -> ?() {
+        for part in self.parts_of_pack(type_) {
+            if !self.is_owned(part)? { continue }
+            return self.fail_at(at, f"`{what}` needs a type that can be copied, but {self.shared.show(part)} is owned")
+        }
+        return .Some(())
+    }
+    private fn parts_of_pack(self: *const Self, type_: Type) -> []const Type {
+        match *self.shape(type_) {
+            case .Pack(types) => types
+            default => self.copy([type_])
+        }
+    }
+    /// The same for all type arguments of a struct or an enum.
+    fn refuse_owned_arguments(self: *Self, at: u32, what: string, type_: Type) -> ?() {
+        match *self.shape(type_) {
+            case .Struct(named) | .Enum(named) => for arg in named.args { self.refuse_owned_argument(at, what, arg)? }
+            default => {}
+        }
+        return .Some(())
+    }
+    /// Whether an interface, or one that it requires, has a function for a `dyn` value that takes `self`, and not a pointer to it.
+    fn takes_value(self: *Self, type_: Type, bound: Bound) -> ?bool {
+        if bound.interface_.id == self.shared.function_interface() { return .Some(false) }
+        for required in self.with_required(type_, bound)? {
+            let interface_ = self.ask<InterfaceOf>(required.interface_.id)?
+            for function in interface_.functions {
+                let signature = self.ask<SignatureOf>(function)?
+                if !self.is_dynamic(interface_, signature, false)? { continue }
+                match *self.shape(signature.parameters[0].type_) {
+                    case .Pointer(_, _) => {}
+                    default => return .Some(true)
+                }
+            }
+        }
+        return .Some(false)
+    }
+
+    // --- Automatic implementations of `Free` ---
+
+    fn freeing_of(self: *Self, given: Type) -> ?Freeing {
+        let type_ = self.shared.without_const(given)
+        if type_ == NEVER || type_ == UNKNOWN { return .Some(.Ignored) }
+        if self.implements("Free", type_)? { return .Some(.Freed) }
+        match *self.shape(type_) {
+            case .Parameter(_) | .Open(_, _) | .Member(_) => return .Some(.NotFreed)
+            case .Array(element, _) => return self.freeing_of_contents([element])
+            case .Tuple(types) | .Join(types) => return self.freeing_of_contents(types)
+            // The number of elements is not known, and one element would be freed itself, and not as a part of a tuple.
+            case .Expansion(inner, _) => return .Some(if self.freeing_of(inner)? == .Ignored { .Ignored } else { .NotFreed })
+            case .Enum(named) => {
+                if self.shared.optional(type_) != .None || self.shared.outcome(type_) != .None { return self.freeing_of_contents(named.args) }
+            }
+            default => {}
+        }
+        return .Some(if self.is_owned(type_)? || self.is_freed_for_others(type_)? { .NotFreed } else { .Ignored })
+    }
+    /// The same for a type that does not implement `Free` itself, but contains others.
+    private fn freeing_of_contents(self: *Self, types: []const Type) -> ?Freeing {
+        for type_ in types { if self.freeing_of(type_)? != .Ignored { return .Some(.NotFreed) } }
+        return .Some(.Ignored)
+    }
+    /// What happens with all parts of a tuple together.
+    fn freeing_of_parts(self: *Self, types: []const Type) -> ?Freeing {
+        var all: Freeing = .Ignored
+        for type_ in types {
+            match self.freeing_of(type_)? {
+                case .NotFreed => return .Some(.NotFreed)
+                case .Freed => { all = .Freed }
+                case .Ignored => {}
+            }
+        }
+        return .Some(all)
+    }
+    /// Whether a struct or an enum implements `Free` for some other type arguments.
+    private fn is_freed_for_others(self: *Self, type_: Type) -> ?bool {
+        let named = match *self.shape(type_) {
+            case .Struct(named) | .Enum(named) if named.args.len() > 0 => named
+            default => return .Some(false)
+        }
+        for block in *self.ask<ImplementationsOf>(self.core("Free"))? {
+            match *self.shape(self.ask<HeaderOf>(block)?.target) {
+                case .Struct(other) | .Enum(other) if other.id == named.id => return .Some(true)
+                default => {}
+            }
+        }
+        return .Some(false)
+    }
+
+    fn check_automatic_free(self: *Self, target: Type, at: u32) -> ?() {
+        var has_freed = false
+        let variants = self.contents(target)?.variants
+        match *self.shape(target) {
+            case .Struct(named) => {
+                // Otherwise, another module could end a value in a way that its own module does not intend.
+                for field in variants[0].fields {
+                    if !field.is_private || can_use_private(self.shared, self.at.owner, named.id.owner) { continue }
+                    let owner = self.text(named.id.owner.path)
+                    return self.fail_at(at, f"`Free` cannot be automatic here, because `{self.text(field.name)}` is private to the module `{owner}`")
+                }
+            }
+            default => {}
+        }
+        for variant in variants {
+            for field in variant.fields {
+                let freeing = self.freeing_of(field.type_)?
+                if freeing == .Freed { has_freed = true }
+                if freeing != .NotFreed { continue }
+                let type_ = self.shared.without_const(field.type_)
+                let (name, shown) = (self.text(field.name), self.shared.show(type_))
+                let is_option = self.shared.optional(type_) != .None || self.shared.outcome(type_) != .None
+                if !is_option && self.is_freed_for_others(type_)? {
+                    let declared: Type = match *self.shape(type_) {
+                        case .Struct(named) => self.add(.Struct(Named { id: named.id, args: self.ask<TypeInfoOf>(named.id)?.parameters }))
+                        case .Enum(named) => self.add(.Enum(Named { id: named.id, args: self.ask<TypeInfoOf>(named.id)?.parameters }))
+                        default => type_
+                    }
+                    return self.fail_at(at, f"`{name}` ({shown}) may have to be freed. `Free` is implemented for some types `{self.shared.show(declared)}`, but not for this one")
+                }
+                return self.fail_at(at, f"`{name}` ({shown}) may have to be freed, but does not implement `Free`")
+            }
+        }
+        if has_freed { return .Some(()) }
+        self.fail_at(at, f"{self.shared.show(target)} has no field that implements `Free`. Write the body of `free`")
+    }
+}

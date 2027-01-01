@@ -283,7 +283,7 @@ implement Checker {
         for i in 0..constants.len() { constants[i] = moving.constants[i]! }
         Body {
             expressions: moving.expressions.items(), variables: moving.variables.items(), code: whole, fills: new_fills, inner, constants
-            globals: new_globals, mistakes: []
+            globals: new_globals, mistakes: [], warnings: self.warnings.items()
         }
     }
 }

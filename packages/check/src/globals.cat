@@ -58,7 +58,8 @@ implement Checker {
         })!
     }
     private fn start_of_global(self: *Self, written: ?Type) -> ?Typed {
-        let node = self.last_part(0)
+        // The annotations come after the value here.
+        let node = self.parts(0).find(part => self.kind(part).is_expression())!
         self.outside(c => match written {
             case .Some(type_) => c.expect_start(c.new_scope(), type_, node)
             case .None => c.infer_start(c.new_scope(), .None, node)

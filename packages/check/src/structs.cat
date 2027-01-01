@@ -1,5 +1,6 @@
 // Values of structs, and their fields.
 
+import owning
 import base.{Name}
 import building
 import calls
@@ -62,6 +63,7 @@ implement Checker {
         if parameters.len() > 0 {
             let pairs = self.field_pairs(self.fields_of(type_)?, fields)
             type_ = self.replace(type_, self.solve(scope, at, [], parameters, [], pairs, .Some(type_), expected, name)?)?
+            self.refuse_owned_arguments(at, name, type_)?
         }
         let layout = self.fields_of(type_)?
         match self.contents(type_)?.form {

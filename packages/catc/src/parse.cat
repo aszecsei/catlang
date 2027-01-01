@@ -52,7 +52,7 @@ private fn parse_one(path: string, dump: ?Representation) -> Result<usize, IoErr
     if file_extension(path) != ".md" {
         let file = parse_file(text, a)
         defer file.free()
-        report(path, text, file.mistakes)
+        report("error", path, text, file.mistakes)
         write(&file, dump)
         return file.mistakes.len()
     }
@@ -66,7 +66,7 @@ private fn parse_one(path: string, dump: ?Representation) -> Result<usize, IoErr
         if file.mistakes.len() == 0 { continue }
         // The other mistakes in a block are often only consequences.
         let Mistake { position, message } = file.mistakes[0]
-        report(path, text, [Mistake { position: block.start + position, message }])
+        report("error", path, text, [Mistake { position: block.start + position, message }])
         count += 1
     }
     count

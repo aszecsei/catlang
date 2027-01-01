@@ -1,5 +1,6 @@
 // Which values convert to another type without being asked to, and the code that does it.
 
+import owning
 import contents
 import functions
 import base.{BigInt, parse_f32, parse_f64}
@@ -88,7 +89,10 @@ implement Checker {
                 default => return .Some(false)
             }
             case .Dyn(bound, is_const) => match source {
-                case .Pointer(inner, is_fixed) => return .Some((is_const || !is_fixed) && self.meets(bound, inner)?)
+                case .Pointer(inner, is_fixed) => {
+                    if is_fixed && !is_const || !self.meets(bound, inner)? { return .Some(false) }
+                    return .Some(!self.is_owned(inner)? || !self.takes_value(inner, bound)?)
+                }
                 case .Dyn(a, _) => return .Some(is_const && a == bound)
                 default => return .Some(false)
             }
@@ -254,6 +258,10 @@ implement Checker {
                 case .Dyn(_, _) => return .Some("")
                 case .Pointer(inner, _) => {
                     if !self.meets(bound, inner)? { return .Some(f", which does not implement `{shared.show(bound)}`".to_string(self.a)) }
+                    if self.is_owned(inner)? && self.takes_value(inner, bound)? {
+                        let text = f". {shared.show(inner)} is owned, and a function of `{shared.show(bound)}` takes `self`, which would move the value from behind the pointer"
+                        return .Some(text.to_string(self.a))
+                    }
                     return .Some(". The pointer cannot change the value, so this needs a `dyn const`")
                 }
                 default => {

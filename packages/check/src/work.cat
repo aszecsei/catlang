@@ -70,6 +70,8 @@ struct Checker {
 
     step: Step
     mistakes: List<Mistake>
+    /// What is not a mistake, but might not be what the programmer means.
+    warnings: List<Mistake>
     is_stopped: bool
 
     opens: List<OpenParameter>
@@ -267,6 +269,7 @@ fn start_checker(context: *Context<Shared>, at: DeclarationId) -> ?Checker {
     Checker {
         context, shared: context.shared, a, session: context.ask<CurrentSession>(())?, at, names: context.ask<ResolutionOf>(at.whole())?
         parameters: [], self_type: .None, block: .None, around: .None, is_thorough: false, step: .Signatures, mistakes: List.init(a)
+        warnings: List.init(a)
         is_stopped: false, opens: List.init(a), stand_ins: HashMap.init(a), any_arguments: HashMap.init(a), required: HashMap.init(a)
         callees: HashMap.init(a), inferring: a.create(start_inferring(false, a))
         local_functions: HashMap.init(a), unfinished: List.init(a), searches: List.init(a), joins: List.init(a), is_endless: false, replacing: 0
@@ -347,6 +350,11 @@ implement Checker {
         for other in self.mistakes { if other.place == .Declaration(self.at.whole(), offset) && other.message == text { return } }
         self.mistakes.push(Mistake { step: self.step, place: .Declaration(self.at.whole(), offset), message: text })
     }
+    fn warn_at(self: *Self, offset: u32, message: dyn const Display) {
+        let text = message.to_string(self.a)
+        for other in self.warnings { if other.place == .Declaration(self.at.whole(), offset) && other.message == text { return } }
+        self.warnings.push(Mistake { step: self.step, place: .Declaration(self.at.whole(), offset), message: text })
+    }
     fn fail<T>(self: *Self, node: u32, message: dyn const Display) -> ?T {
         self.report(node, message)
         return .None
@@ -360,11 +368,13 @@ implement Checker {
     fn attempt<T, F: fn() -> ?T>(self: *Self, action: F) -> ??T {
         // A mistake that is known already would not be added.
         let before = self.mistakes
+        let warnings = self.warnings.len()
         self.mistakes = List.init(self.a)
         let result = action()
         let has_mistakes = self.mistakes.len() > 0
         self.mistakes = before
         if self.is_stopped { return .None }
+        if has_mistakes || result == .None { while self.warnings.len() > warnings { _ = self.warnings.pop() } }
         return .Some(if has_mistakes { .None } else { result })
     }
     /// Whether something has no mistake.

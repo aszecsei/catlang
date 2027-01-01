@@ -2,6 +2,7 @@
 //
 // `expected` is the type that the context asks for. It decides the type of a literal, but the result can still have another type.
 
+import owning
 import implementing
 import methods
 import model
@@ -332,6 +333,7 @@ implement Checker {
             case .Char => self.make(.Char(self.character(token)), CHAR, at)
             case .Uninit => {
                 let type_ = expected ?? return self.fail(node, "`uninit` needs a type, as in `var x: i32 = uninit`")
+                if self.is_owned(type_)? { return self.fail(node, f"{self.shared.show(type_)} is owned, so it cannot be `uninit`") }
                 self.make(.Uninit, type_, at)
             }
             default => .None
@@ -365,7 +367,11 @@ implement Checker {
                 default => value
             }
         })?
-        self.make(.Spread(value, decider), self.type_of(value), self.start_of(node))
+        let type_ = self.type_of(value)
+        if self.is_owned(type_)? {
+            return self.fail(node, f"a copy in an expansion cannot give an owned value, but {self.shared.show(type_)} is owned. The values before it would be lost if a later copy fails")
+        }
+        self.make(.Spread(value, decider), type_, self.start_of(node))
     }
     private fn refuse_tuple(self: *Self, node: u32) -> ?Typed {
         let mistake = "this expansion mentions no pack"
@@ -480,6 +486,7 @@ implement Checker {
             match *self.shape(type_) {
                 case .Array(element, length) => {
                     if length != count { return self.fail(node, f"expected {quantity(length as! usize, "element", self.a)}, but this array has {count}") }
+                    self.refuse_owned(at, "an array", element)?
                     let values = self.a.create_slice_uninit<Typed>(count)
                     for (i, part) in self.parts(node).enumerate() {
                         values[i] = if becomes_slice { self.expect_start(scope, element, part)? } else { self.expect(scope, element, part)? }
@@ -490,6 +497,7 @@ implement Checker {
                     if count > 0 {
                         return self.fail(node, "an array literal becomes a slice only as an argument or as the starting value of a variable. Write `const` before it to keep the array until the program ends")
                     }
+                    self.refuse_owned(at, "an array", element)?
                     // Nothing refers to the array, because it has no elements. So the slice can outlive the block.
                     let array = self.temporary(self.make(.BuildArray([]), self.add(.Array(element, 0)), at))
                     let parts = model.SliceParts { whole: array, start: .None, end: .None, includes_end: false, is_checked: false }
@@ -502,6 +510,7 @@ implement Checker {
         let parts = self.a.create_slice_uninit<joining.Part>(count)
         for (i, part) in self.parts(node).enumerate() { parts[i] = self.branch(scope, .None, part)? }
         let (values, element) = self.combined("element", .None, parts)?
+        self.refuse_owned(at, "an array", element)?
         self.make(.BuildArray(values), self.add(.Array(element, u64(count))), at)
     }
 
@@ -574,6 +583,10 @@ implement Checker {
         outside.closure = closure.outside
         let value = self.variable(outside, local, at)?
         let is_reference = closure.by_reference.iter().any(other => other == local)
+        if !is_reference && self.is_owned(self.type_of(value))? {
+            let (name, shown) = (self.text(self.names.locals[local].name), self.shared.show(self.type_of(value)))
+            return self.fail_at(at, f"the closure would copy `{name}`, but {shown} is owned. Write `[&{name}]` before the parameters to refer to it")
+        }
         let has_value = self.type_of(value) != NEVER && self.type_of(value) != UNKNOWN
         let start = if is_reference && has_value { self.address_of(value)? } else { value }
         let copy = self.add_variable(self.names.locals[local].name, self.type_of(start), false, at)
