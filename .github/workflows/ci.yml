@@ -62,7 +62,7 @@ jobs:
         # A debug build of the second one, which finds its own overflow, wrong uses of memory, and leaks. It takes about twice as long.
         include: ${{ fromJSON(needs.changes.outputs.is-docs == 'true' && '[]' || '[{"os":"ubuntu-latest","compiler":"catlang-debug"}]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.compiler == 'catlang-debug' && 45 || 30 }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
