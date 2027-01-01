@@ -21,7 +21,7 @@ from pathlib import Path
 
 import install
 import make_program
-from compilers import CATC, CATLANG, ROOT, command
+from compilers import IS_CATLANG, ROOT, command
 from lsp_client import Client
 from test_packages import hidden_imports
 
@@ -649,7 +649,7 @@ def test_libraries(folder):
     check("--tests-of", catc("check", "main.cat", "--tests-of", "a", folder=folder), (1, "", "there is no library a for --tests-of\n"))
 
     # Only the compiler in F# has the language server.
-    if CATC == CATLANG:
+    if IS_CATLANG:
         return
     # The editor offers the name that the program uses, and not the one of the library.
     (folder / "noise" / "index.cat").write_text("fn hiss() {}\n", encoding="utf-8")

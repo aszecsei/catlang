@@ -52,7 +52,7 @@ def check(compiler, options):
 
 def differences(options, expected=([], [])):
     """What is different in the two compilers, apart from the expected messages."""
-    (code, own), (other_code, other) = (check(compiler, options) for compiler in (compilers.CATLANG, compilers.FSHARP))
+    (code, own), (other_code, other) = (check(compiler, options) for compiler in (compilers.TESTED, compilers.FSHARP))
     found = []
     for compiler, messages, others, known in [("CatLang", own, other, expected[0]), ("F#", other, own, expected[1])]:
         for message in known:

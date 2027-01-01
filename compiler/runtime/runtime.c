@@ -417,7 +417,12 @@ static void cat_decommit(void *ptr, size_t size) { VirtualFree(ptr, size, 0x4000
 
 static void *cat_reserve(size_t size) {
     void *ptr = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    return ptr == MAP_FAILED ? NULL : ptr;
+    if (ptr == MAP_FAILED) return NULL;
+#ifdef MADV_NOHUGEPAGE
+    /* Most allocations use only the start of their pages, and a huge page would take memory for all of them. */
+    madvise(ptr, size, MADV_NOHUGEPAGE);
+#endif
+    return ptr;
 }
 static void cat_release(void *ptr, size_t size) { munmap(ptr, size); }
 static bool cat_commit(void *ptr, size_t size) {
@@ -467,7 +472,13 @@ static uint8_t *cat_core_heap_alloc(size_t size, size_t align) {
     if (page >= cat_page_count || count > cat_page_count - page) return cat_plain_alloc(size, align);
 
     uint8_t *ptr = (uint8_t *)(((uintptr_t)cat_heap + page * CAT_PAGE + align - 1) & ~(uintptr_t)(align - 1));
-    if (!cat_commit(ptr, size) || !cat_commit(&cat_records[page], count * sizeof(cat_record))) {
+#ifdef _WIN32
+    size_t committed = size;
+#else
+    /* Linux limits how many areas with different rights a program can have. Without a gap after each allocation, neighbors share one. */
+    size_t committed = cat_pages(size) * CAT_PAGE;
+#endif
+    if (!cat_commit(ptr, committed) || !cat_commit(&cat_records[page], count * sizeof(cat_record))) {
         if (cat_commit(&cat_records[page], sizeof(cat_record))) cat_records[page].pages = count;
         return NULL;
     }

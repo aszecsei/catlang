@@ -9,8 +9,9 @@ Usage: python tools/dev.py test [--all]        runs every suite. --all also runs
        python tools/dev.py code [folder]       opens VS Code with the extension and the compiler of this repository
        python tools/dev.py measure             measures how fast the compiler is, in a minute and a half
 
-`--compiler cat` before the command uses the compiler in CatLang, from packages/catc, instead of the one in F#. `test` then runs
-only the suites that this compiler has to pass.
+`--compiler cat` before the command uses the compiler in CatLang, from packages/catc, instead of the one in F#. It is built by itself,
+as tools/bootstrap.py describes. `test` then runs only the suites that this compiler has to pass. `--compiler cat-debug` is the same with
+a debug build, which takes about twice as long, and reports overflow, wrong uses of memory, and leaks in the compiler.
 """
 import os
 import shutil
@@ -20,10 +21,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+import bootstrap
 import compilers
+from bootstrap import PURR
 from compilers import ROOT
 
-PURR = ROOT / "purr/bin/Release/net10.0/purr.dll"
 EXTENSION = ROOT / "editors/vscode"
 
 # The suites that a change in docs/ can break. For a pull request that changes nothing else, CI runs only these.
@@ -31,11 +33,15 @@ DOCUMENT_SUITES = {"grammar", "documents"}
 
 # What the compiler in CatLang has to pass, in the form of `suites`. This list only grows, until it has everything that `suites` gives.
 # The server for editors, and `purr` with its packages, still have the compiler in F#. "syntax", "names", and "messages"
-# compare the two compilers, and the interpreter is only in this one, so they are only here. `test_purr.py` checks the examples with the other one.
-CATLANG_SUITES = [("grammar", ["check_grammar.py"]), ("documents", ["check_docs.py"]), ("syntax", ["test_syntax.py"]),
+# compare the two compilers, and only this one compiles itself and has an interpreter, so they are only here. `test_purr.py` checks the examples with the other one.
+CATLANG_SUITES = [("self-hosting", ["test_bootstrap.py"]), ("grammar", ["check_grammar.py"]), ("documents", ["check_docs.py"]), ("syntax", ["test_syntax.py"]),
                   ("names", ["test_names.py"]), ("messages", ["test_messages.py"]), ("test programs", ["run_tests.py", "--no-build"]),
                   ("interpreter", ["run_tests.py", "--no-build", "--interpret"]), ("tools", ["test_tools.py"]),
                   ("examples", ["test_examples.py"]), *([("terminal", ["test_terminal.py"])] if sys.platform != "darwin" else [])]
+
+# These run after the others, one at a time. The first one needs several GB of memory, and the second one sends keys that have to
+# arrive in time, and neither works well beside other suites.
+ALONE = {"self-hosting", "terminal"}
 
 
 def suites(is_all):
@@ -61,14 +67,11 @@ def build():
     if done.returncode:
         sys.exit(done.stdout + done.stderr)
     if is_catlang():
-        done = subprocess.run(["dotnet", str(PURR), "build", "--release"], cwd=ROOT / "packages/catc")
-        if done.returncode:
-            sys.exit(done.returncode)
-        compilers.add_files(compilers.CATLANG.parent, compilers.own_version())
+        bootstrap.build(compilers.own_version(), is_debug=os.environ[compilers.VARIABLE] == str(compilers.CATLANG_DEBUG))
 
 
 def is_catlang():
-    return os.environ.get(compilers.VARIABLE) == str(compilers.CATLANG)
+    return os.environ.get(compilers.VARIABLE) in (str(compilers.CATLANG), str(compilers.CATLANG_DEBUG))
 
 
 def test(args):
@@ -90,13 +93,14 @@ def test(args):
         all, left_out = [suite for suite in all if suite[0] in DOCUMENT_SUITES], set()
     # Most suites use several processors themselves. On a small computer, all of them at once would exceed their time limits.
     at_once = max(1, min(len(all), max(2, (os.cpu_count() or 2) // 2)))
-    with ThreadPoolExecutor(at_once) as pool:
-        for job in as_completed([pool.submit(start, name, *command) for name, command in all]):
-            name, code, text, seconds = job.result()
-            print(f"{'FAILED' if code else 'ok    '} {name} ({seconds:.0f} s)", flush=True)
-            if code:
-                failed.append(name)
-                print("    " + text.replace("\n", "\n    "), flush=True)
+    for workers, is_alone in [(at_once, False), (1, True)]:
+        with ThreadPoolExecutor(workers) as pool:
+            for job in as_completed([pool.submit(start, name, *command) for name, command in all if (name in ALONE) == is_alone]):
+                name, code, text, seconds = job.result()
+                print(f"{'FAILED' if code else 'ok    '} {name} ({seconds:.0f} s)", flush=True)
+                if code:
+                    failed.append(name)
+                    print("    " + text.replace("\n", "\n    "), flush=True)
     for name in sorted(left_out):
         print(f"not run: {name}, which this computer has no program for")
     print(f"{len(failed)} of {len(all)} suites failed: {', '.join(failed)}" if failed else f"all {len(all)} suites passed")
@@ -141,7 +145,7 @@ def main():
     commands = {"test": test, "run": lambda args: catc(["run", *args]), "catc": catc, "purr": purr, "code": code,
                 "measure": measure}
     args = sys.argv[1:]
-    programs = {"fsharp": compilers.FSHARP, "cat": compilers.CATLANG}
+    programs = {"fsharp": compilers.FSHARP, "cat": compilers.CATLANG, "cat-debug": compilers.CATLANG_DEBUG}
     choice = "fsharp"
     if args[:1] == ["--compiler"] and len(args) > 1:
         choice, args = args[1], args[2:]

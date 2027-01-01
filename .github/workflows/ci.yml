@@ -59,8 +59,10 @@ jobs:
         os: ${{ fromJSON(needs.changes.outputs.is-docs == 'true' && '["ubuntu-latest"]' || '["windows-latest", "ubuntu-latest", "macos-latest"]') }}
         # The compiler in F#, and the one in CatLang. Together, they need more than half an hour on Windows.
         compiler: [fsharp, catlang]
+        # A debug build of the second one, which finds its own overflow, wrong uses of memory, and leaks. It takes about twice as long.
+        include: ${{ fromJSON(needs.changes.outputs.is-docs == 'true' && '[]' || '[{"os":"ubuntu-latest","compiler":"catlang-debug"}]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.compiler == 'catlang-debug' && 45 || 30 }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -78,7 +80,31 @@ jobs:
           dotnet --version
           clang --version
       - name: Run the tests
-        run: python tools/dev.py ${{ matrix.compiler == 'catlang' && '--compiler cat' || '' }} test ${{ needs.changes.outputs.is-docs == 'true' && '--docs' || '' }}
+        run: python tools/dev.py ${{ fromJSON('{"fsharp":"","catlang":"--compiler cat","catlang-debug":"--compiler cat-debug"}')[matrix.compiler] }} test ${{ needs.changes.outputs.is-docs == 'true' && '--docs' || '' }}
+      - name: Keep the checksums of the compiler's own C code
+        if: matrix.compiler == 'catlang' && needs.changes.outputs.is-docs != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: self-hosting-${{ matrix.os }}
+          path: build/self-hosting.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  # Each runner has compiled the compiler in CatLang with itself, for all three platforms.
+  same-code:
+    name: Same C code everywhere
+    needs: [changes, test]
+    if: needs.changes.outputs.is-docs != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: self-hosting-*
+      - name: Compare the checksums
+        run: |
+          tail -n +1 self-hosting-*/self-hosting.txt
+          cmp self-hosting-ubuntu-latest/self-hosting.txt self-hosting-windows-latest/self-hosting.txt
+          cmp self-hosting-ubuntu-latest/self-hosting.txt self-hosting-macos-latest/self-hosting.txt
 
   package:
     name: Package
@@ -93,8 +119,11 @@ jobs:
     name: CI
     # Without this, a failed test would skip the job, and GitHub counts a skipped check as passed.
     if: always()
-    needs: [changes, test, package]
+    needs: [changes, test, same-code, package]
     runs-on: ubuntu-latest
     steps:
       - name: Check the results
-        run: test "${{ needs.changes.result }} ${{ needs.test.result }} ${{ needs.package.result }}" = "success success ${{ needs.changes.outputs.is-docs == 'true' && 'skipped' || 'success' }}"
+        env:
+          RESULTS: ${{ needs.changes.result }} ${{ needs.test.result }} ${{ needs.same-code.result }} ${{ needs.package.result }}
+          EXPECTED: success success ${{ needs.changes.outputs.is-docs == 'true' && 'skipped skipped' || 'success success' }}
+        run: test "$RESULTS" = "$EXPECTED"

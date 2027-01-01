@@ -21,10 +21,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import bootstrap
 import compilers
 from compilers import ROOT
 
-PURR = ROOT / "purr/bin/Release/net10.0/purr.dll"
 FAILURES = ROOT / "build/syntax-failures"
 SECONDS = 60
 # Starting the compiler in F# takes longer than reading a file, so it reads many at once.
@@ -241,10 +241,7 @@ def main():
     parser.add_argument("--debug", action="store_true", help="build and test a debug build of the compiler in CatLang")
     args = parser.parse_args()
 
-    program = compilers.CATLANG
-    if args.debug:
-        program = program.parent.parent / "debug" / program.name
-        subprocess.run(["dotnet", str(PURR), "build", "--check-overflow"], cwd=ROOT / "packages/catc", check=True)
+    program = bootstrap.build(compilers.own_version(), is_debug=True) if args.debug else compilers.TESTED
 
     listed = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "*.cat", "docs/*.md"], cwd=ROOT,
                             capture_output=True, text=True, encoding="utf-8", check=True).stdout.splitlines()

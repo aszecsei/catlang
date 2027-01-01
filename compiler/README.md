@@ -15,6 +15,7 @@ python tools/dev.py purr test                runs `purr` for the package around 
 python tools/dev.py code my-game             opens VS Code with the extension from this repository
 python tools/dev.py measure                  measures how fast the compiler is
 python tools/dev.py --compiler cat test      the same for the compiler in CatLang, which the option also chooses for the other commands
+python tools/dev.py --compiler cat-debug test    the same with a debug build of that compiler, which also finds mistakes in how it uses memory
 ```
 
 The installed `catc` is a separate copy, so a change that is not finished does not break your games. `python tools/install.py` replaces it.
@@ -299,13 +300,14 @@ python tools/check_highlighting.py   the colors of the VS Code extension; needs 
 python tools/test_purr.py            `purr`, with packages in a temporary folder
 python tools/test_packages.py        the tests of the packages in `packages/`, in debug and release builds, and their imports
 python tools/test_tools.py           the command line, and install.py in a temporary folder; --all also installs the extension
+python tools/test_bootstrap.py       whether the compiler in CatLang compiles itself to the same C code again; also only with `--compiler cat`
 python tools/test_syntax.py          the parser in CatLang, against the one in F#; runs only with `--compiler cat`
 python tools/test_names.py           what names mean for the compiler in CatLang, against the one in F#; also only with `--compiler cat`
 python tools/test_messages.py        every whole message of the compiler in CatLang, against the one in F#; also only with `--compiler cat`
 python tools/test_examples.py        the programs in `examples/`, with the compiler in CatLang; some are played in a terminal
 ```
 
-GitHub runs the quick versions for every pull request, on Windows, Linux, and macOS, with a job for each of the two compilers. It leaves out the colors, which need VS Code, and on macOS also `std.terminal`. The [nightly release](#every-night) runs the rest. If a pull request changes only `docs/`, `website/`, and `compiler/README.md`, GitHub runs only `test --docs`, on Linux.
+GitHub runs the quick versions for every pull request, on Windows, Linux, and macOS, with a job for each of the two compilers, and on Linux one for the debug build of the one in CatLang. It leaves out the colors, which need VS Code, and on macOS also `std.terminal`. The [nightly release](#every-night) runs the rest. If a pull request changes only `docs/`, `website/`, and `compiler/README.md`, GitHub runs only `test --docs`, on Linux.
 
 A test is a CatLang program in `tests/`, in the folder of the stage that it belongs to. Its comments say what must happen:
 
@@ -345,6 +347,24 @@ A program with mistakes or warnings must have exactly the ones in its comments. 
 | [`driver`](../packages/driver) | connects all of them, and starts Clang |
 
 [`model`](../packages/model) has the data that they give each other, and [`query`](../packages/query) the engine that computes each answer once.
+
+#### The compiler compiles itself
+
+`--compiler cat` builds this compiler in two steps, with `tools/bootstrap.py`:
+
+| Stage | Built by | Purpose |
+| --- | --- | --- |
+| 1 | the compiler in F# | it only builds stage 2 |
+| 2 | stage 1, from the same source | the suites test this one, and it becomes `catc-next` |
+| 3 | stage 2, from the same source | only its C code is made, and compared with the one of stage 2 |
+
+`test_bootstrap.py` makes stage 3. The C code has to be the same, byte for byte, in release and debug builds, and the same that stage 2 was built from. The script also writes checksums of the C code for Windows, Linux, and macOS to `build/self-hosting.txt`. In CI, the three runners must get the same ones.
+
+`--compiler cat-debug` uses a debug build of stage 2 with `--check-overflow`. It stops at an overflow or a wrong use of memory in the compiler, and reports the memory that the compiler never freed, also after a mistake in a program. After a leak, its exit code is 99, so the test fails, whatever it expects. The suites take about twice as long with it, so CI runs them only on Linux.
+
+A run of the compiler on its own source needs over 2 GB of memory, and a debug build needs over 4 GB. The scripts therefore never start two of them at once, and `test` runs this suite after the others.
+
+#### Suites for both compilers
 
 Each suite that starts `catc` can also test this one. `CATLANG_SUITES` in `tools/dev.py` has the ones that it must pass, and `python tools/dev.py --compiler cat test` runs them.
 

@@ -7,11 +7,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FSHARP = ROOT / "compiler/bin/Release/net10.0/catc.dll"
-CATLANG = ROOT / "packages/catc/build/release" / ("catc.exe" if os.name == "nt" else "catc")
+NAME = "catc.exe" if os.name == "nt" else "catc"
+# The compiler in CatLang, built by the one in F#. It only builds the next two, which bootstrap.py describes.
+STAGE_1 = ROOT / "packages/catc/build/release" / NAME
+CATLANG = ROOT / "packages/catc/build/stage2/release" / NAME
+CATLANG_DEBUG = ROOT / "packages/catc/build/stage2/debug" / NAME
 # `tools/dev.py --compiler` sets this. Without it, a suite tests the compiler in F#.
 VARIABLE = "CATLANG_CATC"
 
 CATC = Path(os.environ.get(VARIABLE) or FSHARP)
+IS_CATLANG = CATC.suffix != ".dll"
+# The compiler that the suites compare with the one in F#.
+TESTED = CATC if IS_CATLANG else CATLANG
 # The compiler in F# also exists next to `purr`. Its language server then knows packages.
 CATC_WITH_PURR = ROOT / "purr/bin/Release/net10.0/catc.dll" if CATC == FSHARP else CATC
 

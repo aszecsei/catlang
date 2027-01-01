@@ -21,7 +21,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from compilers import CATLANG, add_files, own_version
+from bootstrap import build_stage_1, build_stage_2
+from compilers import add_files, own_version
 from install import PROGRAMS, ROOT, Problem, package_extension, run
 
 SYSTEMS = {"win32": ("windows", "win"), "linux": ("linux", "linux"), "darwin": ("macos", "osx")}
@@ -41,11 +42,13 @@ def add_licenses(folder, runtime):
 
 
 def add_next(folder, version):
-    """Builds the compiler in CatLang with the programs in the folder, and adds it to them. It shares `std` and `math` with them."""
+    """Builds the compiler in CatLang with itself, starting with the programs in the folder, and adds it to them. It shares `std` and
+    `math` with them."""
     suffix = ".exe" if os.name == "nt" else ""
     made = folder / f"catc-next{suffix}"
-    run("building the compiler in CatLang", folder / f"purr{suffix}", "build", "--release", "--locked", folder=ROOT / "packages/catc")
-    shutil.copy(CATLANG, made)
+    purr = folder / f"purr{suffix}"
+    build_stage_1(version, purr, "--locked")
+    shutil.copy(build_stage_2(version, purr=purr), made)
     add_files(folder, version, ["core"])
 
 

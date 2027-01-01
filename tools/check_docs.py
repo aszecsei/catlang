@@ -30,7 +30,7 @@ def parse_errors(files):
                           stderr=subprocess.PIPE, timeout=SECONDS)
     errors = done.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
     found = re.findall(r"^(.*?:\d+):\d+: error: (.*)\n    (.*)$", errors, re.M)
-    if done.returncode and not found:
+    if done.returncode not in (0, 1) or done.returncode and not found:
         return [("catc parse", f"exit code {done.returncode}\n{errors}")]
     return [(place, message) for place, message, line in found if not line.startswith(MISTAKES)]
 

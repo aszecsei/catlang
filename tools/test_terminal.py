@@ -530,6 +530,7 @@ TESTS = BOTH + ([test_windows_releases, test_releases_with_pastes, test_draw_win
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8")
     args = sys.argv[1:]
     with tempfile.TemporaryDirectory() as folder:
         if args[:1] == ["--program"]:
