@@ -2,7 +2,7 @@
 
 import base.{Id}
 import measures.{Measures}
-import model.{BodyOf, Body, DeclarationId, Expression, ExpressionKind, FunctionUse, NO_TYPES, Shared, SourceOf, ValueOf}
+import model.{Body, BodyOf, CodeOf, DeclarationId, Expression, ExpressionKind, FunctionUse, NO_TYPES, Shared, SourceOf, ValueOf}
 import query.{Context}
 import std.{HashSet, List}
 import std.iterators
@@ -23,7 +23,7 @@ fn find_hint(context: *Context<Shared>, measures: *Measures, id: DeclarationId, 
             default => continue
         }
         let (in_first, in_second) = (contains(body, first, offset, a), contains(body, second, offset, a))
-        if !in_first && !in_second || !is_independent(body, condition, measures, a) { continue }
+        if !in_first && !in_second || !is_independent(context, body, condition, measures) { continue }
         let use_ = FunctionUse { function: .ConditionOf(id, u32.wrap(condition.number())), args: NO_TYPES }
         let is_left_out = match context.ask<ValueOf>(use_)?.value {
             case .Some(.Bool(is_true)) => if is_true { !in_first } else { !in_second }
@@ -40,7 +40,7 @@ fn find_hint(context: *Context<Shared>, measures: *Measures, id: DeclarationId, 
 /// The `if` that starts at a place.
 private fn node_at(root: Node, offset: u32) -> ?Node {
     var node = root
-    while node.kind() != Kind.If || node.start != usize(offset) {
+    while node.kind() != Kind.IfValue || node.start != usize(offset) {
         node = node.children().find(part => part.start <= usize(offset) && usize(offset) < part.end())?
     }
     node
@@ -72,7 +72,8 @@ private fn contains(body: *const Body, e: Id<Expression>, offset: u32, a: dyn Al
 }
 
 /// Whether `const` accepts a condition.
-private fn is_independent(body: *const Body, condition: Id<Expression>, measures: *Measures, a: dyn Allocator) -> bool {
+private fn is_independent(context: *Context<Shared>, body: *const Body, condition: Id<Expression>, measures: *Measures) -> bool {
+    let a = context.allocator
     let parts = all_parts(body, condition, a)
     var (variables, loops) = (HashSet<u32>.init(a), HashSet<u32>.init(a))
     for x in parts {
@@ -95,6 +96,11 @@ private fn is_independent(body: *const Body, condition: Id<Expression>, measures
         case .Break(number) | .Continue(number) => loops.contains(number)
         case .SizeOf(type_) | .AlignmentOf(type_) => !measures.of(type_).is_unknown
         case .Call(use_, _) | .FunctionPointer(use_) => !measures.of(use_.args).is_unknown
+        // `const` refuses it only if it reads the variable, which `&&` can prevent.
+        case .Global(variable) => {
+            let code = context.ask<CodeOf>(FunctionUse { function: .StartOf(variable), args: NO_TYPES }) ?? return false
+            if let known = code.variable { !known.can_change } else { false }
+        }
         // The value of another `const` expression can depend on a type parameter.
         case .Fixed(_) => false
         default => !measures.of(x.type_).is_unknown

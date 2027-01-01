@@ -605,6 +605,7 @@ implement Stored<Shared> for LocalSlot {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.name.write(shared, out)
         self.type_.write(shared, out)
+        out.write_bool(self.is_known)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?LocalSlot { return .None }
 }

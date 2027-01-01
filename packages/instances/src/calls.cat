@@ -139,7 +139,8 @@ implement Writing {
         find_repeated(steps, is_repeated)
         for i in range.0..range.1 {
             let slot = self.old_slots[i]
-            self.slots.push(LocalSlot { name: slot.name, type_: if is_repeated[i] { UNIT } else { self.replacer.type_(slot.type_)? } })
+            let type_ = if is_repeated[i] { UNIT } else { self.replacer.type_(slot.type_)? }
+            self.slots.push(LocalSlot { name: slot.name, type_, is_known: slot.is_known })
         }
         return .Some(())
     }

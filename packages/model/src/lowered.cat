@@ -11,6 +11,9 @@ struct LocalSlot {
     /// An empty text if the program gives it no name.
     name: Name
     type_: Type
+    /// Whether it has a condition of literals, global variables, `const` expressions, and operators. If none of the variables can change,
+    /// only one side of the `If` is a part of the program.
+    is_known: bool = false
 }
 
 /// A value that is already there, or that is known.

@@ -230,11 +230,15 @@ implement Lowering {
             case .Choose(condition, first, second) => self.choose(condition, first, second, .Some(slot))
             case .Select(arms) => self.select(arms, .Some(slot))
             case .ShortCircuit(is_and, left, right) => {
-                self.into(left, slot)
+                var holds = Operand.Local(slot)
+                if self.is_constant(left) {
+                    holds = self.condition(left)
+                    self.steps.set(slot, .Use(holds), x.offset)
+                } else { self.into(left, slot) }
                 self.steps.begin()
                 self.into(right, slot)
                 let rest = self.steps.end()
-                self.steps.add_if(.Local(slot), if is_and { rest } else { NOTHING }, if is_and { NOTHING } else { rest })
+                self.steps.add_if(holds, if is_and { rest } else { NOTHING }, if is_and { NOTHING } else { rest })
             }
             default => {
                 let value = self.compute(e)
@@ -732,8 +736,27 @@ implement Lowering {
         self.steps.add(.Return(value, offset))
     }
 
+    /// The value of a condition. One that is known gets a slot that says so.
+    private fn condition(self: *Self, e: Id<Expression>) -> Operand {
+        if !self.is_constant(e) { return self.now(e) }
+        let slot = self.steps.add_slot(BOOL)
+        self.steps.slots[slot].is_known = true
+        self.into(e, slot)
+        return .Local(slot)
+    }
+    /// Whether an expression consists only of literals, global variables, `const` expressions, and operators.
+    private fn is_constant(self: *const Self, e: Id<Expression>) -> bool {
+        match self.body.at(e).kind {
+            case .Integer(_) | .Float(_) | .Bool(_) | .Text(_) | .Char(_) | .Global(_) | .Fixed(_) => true
+            case .Not(a) | .Negate(a, _) | .BitNot(a) | .Convert(a) | .SameBits(a) => self.is_constant(a)
+            case .Arithmetic(operation) => self.is_constant(operation.left) && self.is_constant(operation.right)
+            case .Compare(_, a, b) | .ShortCircuit(_, a, b) => self.is_constant(a) && self.is_constant(b)
+            default => false
+        }
+    }
+
     private fn choose(self: *Self, condition: Id<Expression>, first: Id<Expression>, second: Id<Expression>, slot: ?u32) {
-        let holds = self.now(condition)
+        let holds = self.condition(condition)
         self.steps.begin()
         self.finish(first, slot)
         let then = self.steps.end()

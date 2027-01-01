@@ -1,7 +1,7 @@
 // Leaves out the code that a known condition excludes, so that a program does not need what only this code uses.
 //
-// A condition is known if it consists only of literals, global variables that cannot change, `const` expressions, and operators. The
-// steps that compute it then run here.
+// The package `lower` marks the conditions that can be known. If all of their global variables are ones that cannot change, the steps
+// that compute them run here.
 
 import constants.{constant_of}
 import machine.{Machine}
@@ -80,8 +80,7 @@ implement Choosing {
     /// The inner `.None` means that the condition is not known, or that computing it is a mistake, which is reported somewhere else.
     private fn value_of(self: *Self, condition: Operand) -> ??bool {
         let first = match condition {
-            case .Bool(is_true) => return .Some(.Some(is_true))
-            case .Local(slot) => slot
+            case .Local(slot) if self.code.slots[slot].is_known => slot
             default => return .Some(.None)
         }
         let needed = self.scratch.create_slice<bool>(self.assigned.len(), false)

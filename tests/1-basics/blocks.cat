@@ -25,4 +25,11 @@ fn main() {
 
     let kind = if area > 10 { "large" } else { "small" }
     print(kind)                     //> large
+
+    // The condition can be a block.
+    if { let half = area / 2; half > 5 } { print("half") } else { print("no") }   //> half
+    var n = 0
+    while { n += 1; n < 3 } { print(n) }
+    //> 1
+    //> 2
 }

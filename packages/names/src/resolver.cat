@@ -734,7 +734,13 @@ implement Resolver {
             case .IfValue => self.node(kind, .None, e, r => {
                 r.scope(r => {
                     r.condition(e)?
-                    r.block(e.child(.Block)!)
+                    // The condition can be a block too.
+                    var body = e
+                    for child in e.children() {
+                        if child.kind() == Kind.Else { break }
+                        body = child
+                    }
+                    r.block(body)
                 })?
                 var is_after = false
                 for child in e.children() {
@@ -754,7 +760,7 @@ implement Resolver {
             })
             case .WhileLoop => self.node(kind, .None, e, r => r.scope(r => {
                 r.condition(e)?
-                r.in_loop(e, r => r.block(e.child(.Block)!))
+                r.in_loop(e, r => r.block(last_child(e)))
             }))
             case .ForLoop => self.for_loop(e)
             case .BreakValue | .ContinueValue => {
