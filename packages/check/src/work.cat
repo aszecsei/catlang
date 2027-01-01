@@ -24,7 +24,29 @@ type Meanings = []const (Type, Type)
 type Typed = Id<Expression>
 
 /// A type parameter that has to be found. It requires the same as another one, with other types in it.
-struct OpenParameter { like: Type, meanings: Meanings }
+struct OpenParameter {
+    like: Type
+    meanings: Meanings
+    /// The index of the element, if it stands for an element of a pack whose number of elements is known.
+    element: ?usize = .None
+}
+/// Copies of type parameters.
+struct Copies {
+    /// What each of them stands for, after everything that was known before.
+    meanings: Meanings
+    /// The same without what was known, in the order of the type parameters.
+    types: []const Type
+    /// All new type parameters. A pack whose number of elements is known has one for each.
+    opened: []const Type
+}
+/// An expansion that is being checked, or what a pack requires, where its name stands for one element.
+struct Expanding {
+    /// The closure around it.
+    within: ?*Captures
+    /// The names of the packs that it uses, each with what decides the number of elements.
+    mentioned: List<(Name, Type)>
+    is_requirement: bool
+}
 
 struct Checker {
     context: *Context<Shared>
@@ -101,6 +123,11 @@ struct Checker {
     hidden_parameters: u32
     /// The type parameters that the code can use. First comes the `Self` of an interface.
     enclosing: []const Type
+    expansion: ?*Expanding
+    /// The variables that are value packs.
+    value_packs: List<u32>
+    /// The expansions that are arguments for a value pack.
+    pack_arguments: List<u32>
     /// The global variables that can change, as far as the code has used them, and the variables that are copies in a closure.
     changing: List<GlobalId>
     copies: List<u32>
@@ -170,6 +197,10 @@ struct Callee {
     /// What the block around it is for.
     target: ?Type
     takes_more: bool
+    /// Whether the last parameter is a value pack.
+    takes_pack: bool
+    /// Whether the last parameter has `params`.
+    is_params: bool
     /// Set for a function in a block.
     local: ?*LocalFunction
 }
@@ -233,7 +264,7 @@ fn start_checker(context: *Context<Shared>, at: DeclarationId) -> ?Checker {
         replaced: 0, has_no_end: false, finds_members: false
         contents_of: HashMap.init(a), expressions: List.init(a), variables: List.init(a), locals: [], inner: List.init(a)
         constants: List.init(a), constant_keys: List.init(a), kept_constants: 0, expected_result: .None, returned: List.init(a), known: HashMap.init(a)
-        made: List.init(a), ignored: [], hides_self: false, hidden_parameters: 0, enclosing: []
+        made: List.init(a), ignored: [], hides_self: false, hidden_parameters: 0, enclosing: [], expansion: .None, value_packs: List.init(a), pack_arguments: List.init(a)
         changing: List.init(a), copies: List.init(a), next_scope: 1, next_loop: 0
     }
 }
@@ -282,11 +313,15 @@ implement Checker {
             case .None => self.name("")
         }
     }
-    private fn parameter_name(self: *const Self, number: u32) -> Name {
-        match *self.shape(self.parameters[number]) {
+    fn parameter_name(self: *const Self, number: u32) -> Name {
+        match *self.shape(self.element_parameter(self.parameters[number])) {
             case .Parameter(id) => id.name
             default => self.name("")
         }
+    }
+    /// The type parameter itself, or the one for an element of a pack.
+    fn element_parameter(self: *const Self, parameter: Type) -> Type {
+        if let (element, _) = self.shared.pack_parts(parameter) { element } else { parameter }
     }
     /// A message about an annotation points to its name, after the `@`.
     fn start_of(self: *const Self, node: u32) -> u32 {

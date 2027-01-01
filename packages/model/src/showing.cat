@@ -98,13 +98,17 @@ fn write_type(shared: *Shared, type_: Type, out: dyn Writer) -> () {
             case .Function => {
                 out.write("the function `")
                 match made.function {
-                    case .Declared(id) | .FillsIn(id, _) | .Automatic(id, _) | .Inner(id, _) => out.write(shared.text(id.name))
+                    case .Declared(id) | .FillsIn(id, _) | .Inner(id, _) => out.write(shared.text(id.name))
                     default => {}
                 }
                 out.write("`")
             }
         }
         case .Pack(types) => write_list(shared, types, ", ", out)
+        case .Expansion(inner, _) => {
+            out.write("...")
+            write_type(shared, inner, out)
+        }
     }
 }
 
@@ -149,9 +153,16 @@ private fn write_result(shared: *Shared, result: Type, out: dyn Writer) {
     out.write(" -> ")
     write_type(shared, result, out)
 }
+/// The types in a pack are written in the same list.
 private fn write_list(shared: *Shared, types: []const Type, separator: string, out: dyn Writer) {
-    for (i, type_) in types.iter().enumerate() {
-        if i > 0 { out.write(separator) }
+    var is_first = true
+    for type_ in types {
+        match *shared.shape(type_) {
+            case .Pack(inner) if inner.len() == 0 => continue
+            default => {}
+        }
+        if !is_first { out.write(separator) }
+        is_first = false
         write_type(shared, type_, out)
     }
 }
@@ -189,6 +200,10 @@ implement Display for ShownFunction {
                 id.show(shared, out)
                 f" for {shared.show(type_)}".display(out)
             }
+            case .Passed(id, type_, field) => {
+                id.show(shared, out)
+                f" for {shared.show(type_)} via {field}".display(out)
+            }
             case .StartOf(id) => {
                 id.owner.show(shared, out)
                 f".{shared.text(id.name)}".display(out)
@@ -199,6 +214,10 @@ implement Display for ShownFunction {
             }
             case .Through(type_) => f"call of {shared.show(type_)}".display(out)
             case .Main => out.write("start of the program")
+            case .Entry(id) => {
+                out.write("table entry for ")
+                id.show(shared, out)
+            }
         }
     }
 }

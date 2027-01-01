@@ -47,6 +47,7 @@ implement Stored<Shared> for Header {
         self.bound.write(shared, out)
         self.target.write(shared, out)
         self.is_automatic.write(shared, out)
+        self.field.write(shared, out)
         self.members.write(shared, out)
         self.functions.write(shared, out)
     }

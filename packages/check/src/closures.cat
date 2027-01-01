@@ -46,8 +46,7 @@ implement Checker {
     }
     /// The type of a value that an expression here makes.
     fn made_type(self: *Self, kind: MadeKind, number: u32) -> ?Type {
-        let args = self.in_places(self.enclosing, [])?
-        self.add(.Made(MadeType { kind, function: .Inner(self.at, number), args }))
+        self.add(.Made(MadeType { kind, function: .Inner(self.at, number), args: self.enclosing }))
     }
 
     /// A closure. The types of its parameters and of its result are the ones that the context needs, as far as they are known.

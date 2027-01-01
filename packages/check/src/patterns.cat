@@ -73,6 +73,13 @@ implement Checker {
             case .EitherPattern => return self.either_pattern(subject, node)
             case .RangePattern => return self.range_pattern(subject, node)
             case .TuplePattern | .TupleBinding => {
+                if let part = self.part_of(node, .PackBinding) { return self.pattern(subject, part) }
+                match self.shape_of(subject) {
+                    case .Tuple(types) if self.shared.has_expansion(types) => {
+                        return self.fail(node, f"a pattern cannot match {self.shared.show(self.type_of(subject))}, because its number of elements is not known here. Take it apart with a declaration, as in `let (...values) = row`")
+                    }
+                    default => {}
+                }
                 let count = self.count(node)
                 match *self.shape(type_) {
                     case .Tuple(types) if types.len() == count => {

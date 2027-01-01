@@ -48,6 +48,7 @@ implement Stored<Shared> for TypeParameter {
         self.id.write(shared, out)
         self.bounds.write(shared, out)
         self.is_maybe_owned.write(shared, out)
+        self.decider.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TypeParameter { return .None }
 }
@@ -56,6 +57,8 @@ implement Stored<Shared> for Parameter {
         self.name.write(shared, out)
         self.type_.write(shared, out)
         self.has_default.write(shared, out)
+        self.is_pack.write(shared, out)
+        self.is_params.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Parameter { return .None }
 }
@@ -97,6 +100,7 @@ implement Stored<Shared> for FieldContents {
         self.type_.write(shared, out)
         self.is_private.write(shared, out)
         self.default_.write(shared, out)
+        self.is_embedded.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FieldContents { return .None }
 }
@@ -231,6 +235,16 @@ implement Stored<Shared> for ExpressionKind {
             }
             case .Part(a, b) => {
                 out.write_u8(12)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Spread(a, b) => {
+                out.write_u8(70)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .PackElement(a, b) => {
+                out.write_u8(71)
                 a.write(shared, out)
                 b.write(shared, out)
             }
@@ -562,6 +576,7 @@ implement Stored<Shared> for InnerFunction {
         self.offset.write(shared, out)
         self.captures.write(shared, out)
         self.code.write(shared, out)
+        self.parameters.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?InnerFunction { return .None }
 }
@@ -691,6 +706,12 @@ implement Stored<Shared> for PlacePart {
                 out.write_u8(3)
                 a.write(shared, out)
             }
+            case .Listed(a, b, c) => {
+                out.write_u8(4)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
         }
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?PlacePart { return .None }
@@ -774,6 +795,12 @@ implement Stored<Shared> for Action {
                 b.write(shared, out)
             }
             case .Unreachable => out.write_u8(9)
+            case .Repeat(repeated) => {
+                out.write_u8(10)
+                repeated.decider.write(shared, out)
+                repeated.slots.write(shared, out)
+                repeated.steps.write(shared, out)
+            }
         }
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Action { return .None }

@@ -4,6 +4,7 @@
 // the place in the block in the lower ones. So nothing leads from one block into another, and every access can be checked. The
 // number of a block is never used again.
 
+import code.{Code}
 import model.{FunctionUse, GlobalId, Type, UNIT}
 import std.{List}
 
@@ -19,6 +20,8 @@ let IS_FIXED: u8 = 8
 enum Owner {
     /// The calls of functions.
     Calls
+    /// One call during compilation, and where its frame starts. It stays after the call, because a value can refer to its variables.
+    Call(*const Code, u64)
     Variable(GlobalId)
     /// A `FunctionId.ConstantOf`.
     Constant(FunctionUse)
@@ -45,12 +48,19 @@ struct Block {
     freed: Site
 }
 
-struct Memory { blocks: List<Block>, a: dyn Allocator }
+struct Memory {
+    blocks: List<Block>
+    a: dyn Allocator
+    /// The size of the blocks for calls that have ended, and the size at which it is time to look for the ones that nothing needs.
+    old_calls: u64
+    limit: u64
+}
+private let FIRST_LIMIT: u64 = 8000000
 
 implement Memory {
     /// The block with the number 0 stands for addresses without memory.
     fn init(a: dyn Allocator) -> Memory {
-        var memory = Memory { blocks: List.init(a), a }
+        var memory = Memory { blocks: List.init(a), a, old_calls: 0, limit: FIRST_LIMIT }
         _ = memory.add(0, .Calls, UNIT)
         memory
     }
@@ -72,6 +82,50 @@ implement Memory {
         let block = self.block(number)
         self.free_data(block)
         block.flags = IS_DEAD
+    }
+    /// Says that a call has ended. Gives `true` if it is time for `free_old_calls`.
+    fn end_call(self: *Self, number: u32) -> bool {
+        self.old_calls += self.block(number).size
+        self.old_calls >= self.limit
+    }
+    /// Frees the calls to which no address leads from the blocks that are in use. Any 8 bytes can be an address, which at most keeps
+    /// too much.
+    fn free_old_calls(self: *Self, roots: []const u32) {
+        let is_needed = self.a.create_slice<bool>(self.blocks.len(), false)
+        defer self.a.free_slice(is_needed)
+        var waiting = List<u32>.init(self.a)
+        defer waiting.free()
+        for root in roots {
+            if is_needed[root] { continue }
+            is_needed[root] = true
+            waiting.push(root)
+        }
+        while let number = waiting.pop() {
+            let block = self.block(number)
+            var word: u64 = 0
+            for i in 0..block.size {
+                word = word >> 8 | u64(*block.data.offset(i)) << 56
+                let target = block_of(word)
+                if target >= is_needed.len() || is_needed[target] { continue }
+                match self.block(target).owner {
+                    case .Call(_, _) if self.block(target).flags & IS_DEAD == 0 => {
+                        is_needed[target] = true
+                        waiting.push(target)
+                    }
+                    default => {}
+                }
+            }
+        }
+        self.old_calls = 0
+        for number in 0..u32.wrap(is_needed.len()) {
+            match self.block(number).owner {
+                case .Call(_, _) if self.block(number).flags & IS_DEAD == 0 => {
+                    if is_needed[number] { self.old_calls += self.block(number).size } else { self.end(number) }
+                }
+                default => {}
+            }
+        }
+        self.limit = if self.old_calls * 2 > FIRST_LIMIT { self.old_calls * 2 } else { FIRST_LIMIT }
     }
     private fn free_data(self: *Self, block: *Block) {
         if block.flags & IS_DEAD != 0 { return }

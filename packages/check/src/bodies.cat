@@ -84,6 +84,7 @@ implement Checker {
         for (i, part) in self.parts(self.part_of(node, .Parameters)!).enumerate() {
             if i >= parameters.len() { break }
             variables[i] = self.add_variable(parameters[i].name, parameters[i].type_, false, self.start_of(part))
+            if parameters[i].is_pack { self.value_packs.push(variables[i]) }
             if let number = self.local_of(part) { self.bind(scope, number, variables[i]) }
         }
         variables
@@ -383,7 +384,11 @@ implement Checker {
             self.constant_keys.push((node, .None, false))
         }
         for (i, (node, type_)) in nodes.iter().enumerate() {
-            if let value = self.outside(c => c.expect(c.new_scope(), type_, node)) {
+            let check = (c: *Checker) => {
+                c.enclosing = c.parameters
+                c.expect(c.new_scope(), type_, node)
+            }
+            if let value = self.outside(check) {
                 self.constants[i] = Code { parameters: [], result: type_, value }
             }
             if self.is_stopped { return .None }

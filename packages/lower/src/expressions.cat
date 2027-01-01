@@ -7,8 +7,8 @@
 import base.{BigInt, Id}
 import model.{
     Arm, BOOL, Body, Code, Compute, ContentsOf, DeclarationId, DeferKind, Expression, FunctionUse, IntKind, NEVER, NO_TYPES
-    Operand, Operation, Operator, Overflow, ParameterId, PlaceOf, RangeLoop, SELF, Shared, SignatureOf, SliceParts, Statement
-    StopReason, Type, UNIT, USIZE, integer_type
+    Operand, Operation, Operator, Overflow, ParameterId, PlaceOf, RangeLoop, Repeated, SELF, Shared, SignatureOf, SliceParts
+    Statement, StopReason, Type, UNIT, USIZE, integer_type
 }
 import places.{whole_number}
 import query.{Context}
@@ -166,6 +166,38 @@ implement Lowering {
         for i in 0..all.len() { parts[i] = (all[i].0, values[i]) }
         parts
     }
+    /// The same for the parts of a tuple. The last one can stand for the elements of a pack.
+    private fn elements(self: *Self, all: []const (u32, Id<Expression>)) -> []const (u32, Operand) {
+        let last = all.len() - 1
+        let (inner, decider) = match self.body.at(all[last].1).kind {
+            case .Spread(inner, decider) => (inner, decider)
+            default => return self.parts(all)
+        }
+        let parts = self.steps.a.create_slice_uninit<(u32, Operand)>(all.len())
+        for i in 0..last { parts[i] = (all[i].0, self.value(all[i].1)) }
+        var value: Operand = .Unit
+        self.repeat(decider, [&value]() => {
+            if self.has_no_value(inner) { self.effect(inner) } else { value = self.fresh_value(inner) }
+        })
+        parts[last] = (all[last].0, value)
+        parts
+    }
+    /// Runs the same steps for each element of a pack.
+    private fn repeat<F: fn() -> ()>(self: *Self, decider: Type, run: F) {
+        let slot = self.steps.slots.len()
+        self.steps.begin()
+        run()
+        let piece = self.steps.end()
+        if piece.actions.len() == 0 { return }
+        let slots = (u32.wrap(slot), u32.wrap(self.steps.slots.len()))
+        self.steps.add(.Repeat(Repeated { decider, slots, steps: piece.actions }))
+    }
+    /// The value in a slot of its own.
+    private fn fresh_value(self: *Self, e: Id<Expression>) -> Operand {
+        let slot = self.steps.add_slot(self.type_of(e))
+        self.into(e, slot)
+        Operand.Local(slot)
+    }
     /// An index or a length, which can be written as any integer type.
     private fn index(self: *Self, e: Id<Expression>) -> Operand {
         if self.type_of(e) == USIZE { return self.value(e) }
@@ -261,7 +293,8 @@ implement Lowering {
                 if self.type_of(inner) == type_ { .Read(self.place(inner, true)) } else { .IntoJoin(self.now(inner)) }
             }
             case .Local(_) | .Global(_) | .Fixed(_) | .Part(_, _) | .VariantPart(_, _, _) | .FromJoin(_) | .Follow(_)
-                | .Constant(_) | .Element(_, _, _) => .Read(self.place(e, true))
+                | .Constant(_) | .Element(_, _, _) | .PackElement(_, _) => .Read(self.place(e, true))
+            case .Spread(_, _) => panic("an expansion is the last part of a tuple")
             case .Temporary(inner) => self.compute(inner)
             case .AddressOf(place) => .AddressOf(self.place(place, true))
             case .HoldsVariant(value, variant) => .HoldsVariant(self.place(value, true), variant)
@@ -290,7 +323,8 @@ implement Lowering {
             }
             case .Call(use_, args) => .Call(use_, self.values(args))
             case .BuildArray(all) => .BuildArray(self.values(all))
-            case .Build(all) => .Build(self.parts(all))
+            case .Build(all) if all.len() > 0 => .Build(self.elements(all))
+            case .Build(_) => .Build([])
             case .BuildVariant(variant, all) => .BuildVariant(variant, self.parts(all))
             case .Negate(value, overflow) => {
                 let operand = self.now(value)
@@ -472,7 +506,13 @@ implement Lowering {
                 let use_ = FunctionUse { function: .ConstantOf(id, number), args: self.own_arguments(id) }
                 PlaceOf { base: .Fixed(use_), path: [], type_ }
             }
-            case .Part(inner, field) => self.steps.part(self.place(inner, is_now), .Field(field), type_)
+            case .Part(inner, field) => {
+                let whole = self.type_of(inner)
+                self.steps.part(self.place(inner, is_now), if self.ends_open(whole) { .Listed(field, whole, false) } else { .Field(field) }, type_)
+            }
+            case .PackElement(inner, first) => {
+                self.steps.part(self.place(inner, is_now), .Listed(first, self.type_of(inner), true), type_)
+            }
             case .VariantPart(inner, variant, field) => {
                 self.steps.part(self.place(inner, is_now), .VariantField(variant, field), type_)
             }
@@ -485,6 +525,13 @@ implement Lowering {
             case .Element(whole, index, is_checked) => self.element(whole, index, is_checked, is_now, x.offset, type_)
             case .Temporary(inner) => self.fresh(inner)
             default => self.fresh(e)
+        }
+    }
+    /// Whether it is a tuple that ends with an expansion.
+    private fn ends_open(self: *const Self, type_: Type) -> bool {
+        match *self.shared.shape(type_) {
+            case .Tuple(types) => self.shared.has_expansion(types)
+            default => false
         }
     }
     private fn fresh(self: *Self, e: Id<Expression>) -> PlaceOf {
@@ -569,7 +616,7 @@ implement Lowering {
             let owner = id.around(self.shared) ?? panic("a function in an interface has a block around it")
             types.push(self.shared.add(.Parameter(ParameterId { owner, number: SELF, name: self.shared.name("Self") })))
         }
-        for parameter in signature.type_parameters { types.push(self.shared.add(.Parameter(parameter.id))) }
+        for &parameter in signature.type_parameters { types.push(self.shared.parameter(parameter)) }
         self.shared.pack(types.items())
     }
 

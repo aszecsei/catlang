@@ -316,7 +316,7 @@ implement Resolver {
                 self.late_step = step
                 is_first = false
             } else if child.kind() == Kind.ViaField {
-                self.leaf(.ViaField, .Text(self.name(child.name()!)), child)
+                self.leaf(.ViaField, .Text(self.name(child.name()!)), child.name()!)
             } else if child.kind() == Kind.Members {
                 // Without braces, the compiler writes the functions.
                 self.leaf(.Members, .None, child)

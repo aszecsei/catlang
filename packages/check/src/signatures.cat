@@ -51,10 +51,11 @@ implement Checker {
     fn type_parameters(self: *Self, types: []const Type) -> ?[]const TypeParameter {
         let all = self.a.create_slice_uninit<TypeParameter>(types.len())
         for i in 0..types.len() {
-            match *self.shape(types[i]) {
+            match *self.shape(self.element_parameter(types[i])) {
                 case .Parameter(id) => {
                     let requirements = self.ask<BoundsOf>((id.owner, id.number))?
-                    all[i] = TypeParameter { id, bounds: requirements.bounds, is_maybe_owned: requirements.is_maybe_owned }
+                    let decider: ?Type = if let (_, other) = self.shared.pack_parts(types[i]) { other } else { .None }
+                    all[i] = TypeParameter { id, bounds: requirements.bounds, is_maybe_owned: requirements.is_maybe_owned, decider }
                 }
                 default => panic("this is not a type parameter")
             }
@@ -74,6 +75,7 @@ implement Checker {
             if kind == Kind.Block { has_body = true }
             if kind.is_type() { result = .Some(self.known_or_nothing(r => r.resolve_variable(part))?) }
             if kind != Kind.Parameters { continue }
+            let count = self.parts(part).filter(parameter => self.kind(parameter) != Kind.OpenParameter).count()
             for (i, parameter) in self.parts(part).enumerate() {
                 match self.kind(parameter) {
                     case .SelfParameter => {
@@ -83,15 +85,37 @@ implement Checker {
                     }
                     case .Parameter => {
                         let name = self.text_of(parameter)
-                        if self.part_of(parameter, .Params) != .None { return self.not_yet(parameter, "`params`") }
+                        let is_params = self.part_of(parameter, .Params) != .None
                         let written = self.parts(parameter).find(inner => self.kind(inner).is_type())!
-                        let type_ = self.known_or_nothing(r => r.resolve_variable(written))?
+                        let is_pack = self.kind(written) == Kind.ExpansionType
                         let has_default = self.parts(parameter).any(inner => self.kind(inner).is_expression())
+                        let type_ = self.known_or_nothing(r => {
+                            if is_pack {
+                                if is_params { return r.fail(parameter, "a value pack takes any number of arguments already, so it cannot have `params`") }
+                                if i + 1 != count { return r.fail(parameter, "a value pack must be the last parameter") }
+                                if has_default { return r.fail(parameter, "a value pack cannot have a default value") }
+                                return r.shared.tuple(r.copy([r.expansion_type(written, true)?]))
+                            }
+                            let type_ = r.resolve_variable(written)?
+                            if !is_params { return type_ }
+                            if i + 1 != count { return r.fail(parameter, "only the last parameter can have `params`") }
+                            if has_default { return r.fail(parameter, "a parameter with `params` cannot have a default value") }
+                            match *r.shape(type_) {
+                                case .Slice(_, _) => type_
+                                default => r.fail(parameter, f"`params` needs a slice type, but this is {r.shared.show(type_)}")
+                            }
+                        })?
                         if needs_default && !has_default {
-                            self.report(parameter, f"`{self.text(name)}` needs a default value, because the parameter before it has one")
+                            if is_pack {
+                                self.report(parameter, "a value pack cannot follow a parameter with a default value, because a call could mean either one")
+                            } else if is_params {
+                                self.report(parameter, "`params` cannot follow a parameter with a default value, because a call could mean either one")
+                            } else {
+                                self.report(parameter, f"`{self.text(name)}` needs a default value, because the parameter before it has one")
+                            }
                         }
                         needs_default = needs_default || has_default
-                        parameters.push(Parameter { name, type_, has_default })
+                        parameters.push(Parameter { name, type_, has_default, is_pack: is_pack && type_ != UNKNOWN, is_params })
                     }
                     default => {}
                 }
@@ -171,7 +195,11 @@ implement Checker {
     /// Checks everything of a function besides its body.
     fn check_signature(self: *Self) -> ?() {
         let signature = self.read_signature()?
+        // Only the bodies need what a function requires of its type parameters.
+        let step = self.step
+        if self.around == .None { self.step = .Bodies }
         for parameter in self.parameters { self.check_requirements(parameter)? }
+        self.step = step
         if signature.linkage != .OnlyHere {
             let at = self.name_start()?
             if signature.type_parameters.len() > 0 { return self.fail_at(at, "a C function has no type parameters") }
@@ -190,10 +218,10 @@ implement Checker {
     }
     /// Resolves what a type parameter of this declaration requires once more, to report the mistakes.
     fn check_requirements(self: *Self, parameter: Type) -> ?() {
-        match *self.shape(parameter) {
+        match *self.shape(self.element_parameter(parameter)) {
             case .Parameter(id) if id.owner == self.at => {
                 let node = resolving.parameter_node(self, id.number) ?? return .Some(())
-                _ = self.resolve_requirements(self.part_of(node, .Requirements))?
+                _ = self.requirements_of(node)?
                 if self.ask<BoundsOf>((id.owner, id.number))?.is_circle {
                     return self.fail(node, f"the requirements of `{self.text(id.name)}` depend on themselves")
                 }
@@ -204,7 +232,7 @@ implement Checker {
     }
 }
 
-/// A signature of something that is no function.
+/// A signature of something that is no function, without its type parameters.
 private fn no_signature(shared: *Shared, id: DeclarationId) -> Signature {
     Signature {
         id, type_parameters: [], outer_count: 0, parameters: [], result: UNIT, has_self: false, is_in_interface: false, has_body: false
@@ -212,8 +240,14 @@ private fn no_signature(shared: *Shared, id: DeclarationId) -> Signature {
     }
 }
 fn find_signature(context: *Context<Shared>, id: DeclarationId) -> ?Signature {
-    if id.part > 0 || context.ask<ResolvedTreeOf>(id)?.nodes[0].kind != Kind.FunctionItem { return no_signature(context.shared, id) }
+    if id.part > 0 { return no_signature(context.shared, id) }
     var c = enter(context, id)?
+    if c.kind(0) != Kind.FunctionItem {
+        // Constants in the declaration can use its type parameters.
+        var signature = no_signature(context.shared, id)
+        signature.type_parameters = c.type_parameters(c.parameters)?
+        return signature
+    }
     let signature = c.read_signature()
     if c.is_stopped { return .None }
     signature ?? no_signature(context.shared, id)
@@ -240,9 +274,13 @@ implement Checker {
             self.self_type = self.resolve_variable(target)?
             bound = .Some(self.resolve_bound(first)?)
         }
+        let field: ?Name = match self.part_of(0, .ViaField) {
+            case .Some(node) => self.text_of(node)
+            case .None => .None
+        }
         Header {
             id: self.at, parameters: self.parameters, bound, target: self.resolve_variable(target)?
-            is_automatic: self.part_of(0, .Members) == .None, members, functions
+            is_automatic: self.part_of(0, .Members) == .None && field == .None, field, members, functions
         }
     }
 }

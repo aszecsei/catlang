@@ -260,6 +260,7 @@ implement Translation {
         }
         for part in place.path {
             placed = match part {
+                case .Listed(_, _, _) => panic("this code is not for one copy of a function")
                 case .Field(field) => self.field(placed, field)
                 case .VariantField(variant, field) => match placed.layout.form {
                     case .Enum(_, variants) => part_of(placed, variants[variant][field])
@@ -412,6 +413,7 @@ implement Translation {
                     self.steps(inner)
                     self.end_label()
                 }
+                case .Repeat(_) => panic("this code is not for one copy of a function")
                 case .Loop(label, inner) => {
                     let start = self.instructions.len()
                     self.labels.push(Label { number: label, jumps: List.init(self.a) })

@@ -100,12 +100,13 @@ implement Checker {
         }
         // A function in a body is not a closure, so it captures nothing.
         if made.kind == .Function { return .Some([]) }
-        if id == self.at { return .Some(self.inner[number].captures) }
+        // After the body is checked, its query has them.
+        if id == self.at && usize(number) < self.inner.len() { return .Some(self.inner[number].captures) }
         let inner = self.ask<BodyOf>(id)?.inner
         // The declaration has a mistake.
         if usize(number) >= inner.len() { return .Some([]) }
         let found = inner[number].captures
-        let meanings = self.meanings(self.all_parameters(id)?, made.args)
+        let meanings = self.meanings(inner[number].parameters, made.args)
         let copy = self.a.create_slice_uninit<(Name, Type)>(found.len())
         for i in 0..found.len() { copy[i] = (found[i].0, self.replace(found[i].1, meanings)?) }
         copy
@@ -115,7 +116,7 @@ implement Checker {
     /// Every type parameter that code in a declaration can use, in the order of the arguments of a `FunctionId.Inner`.
     fn all_parameters(self: *Self, id: DeclarationId) -> ?[]const Type {
         if id.part > 0 { return .Some([]) }
-        let own = parameter_types(self.shared, id, self.ask<ResolutionOf>(id.whole())?, self.a)
+        let own = parameter_types(self.context, id, self.ask<ResolutionOf>(id.whole())?)?
         let block = id.around(self.shared) ?? return .Some(own)
         let outer = self.join(*self.ask<OwnParameters>(block)?, own)
         if self.ask<model.ResolvedTreeOf>(block)?.nodes[0].kind != Kind.InterfaceItem { return .Some(outer) }
@@ -239,13 +240,14 @@ implement Checker {
             var type_: ?Type = .None
             var name = self.name("")
             var is_private = false
+            var is_embedded = false
             var default_: ?FunctionUse = .None
             for inner in self.parts(part) {
                 let kind = self.kind(inner)
                 match kind {
                     case .Name => { name = self.text_of(inner) }
                     case .Private => { is_private = true }
-                    case .Embed => return self.not_yet(part, "`embed`")
+                    case .Embed => { is_embedded = true }
                     default => {
                         if kind.is_type() { type_ = self.resolve(inner)? }
                         if kind.is_expression() {
@@ -255,7 +257,18 @@ implement Checker {
                     }
                 }
             }
-            fields.push(FieldContents { name, type_: type_ ?? UNKNOWN, is_private, default_ })
+            let field = FieldContents { name, type_: type_ ?? UNKNOWN, is_private, default_, is_embedded }
+            if is_embedded && field.type_ != UNKNOWN {
+                let inner = self.shared.without_const(field.type_)
+                let is_struct = match *self.shape(inner) {
+                    case .Struct(named) => !self.is_bits(named.id)?
+                    default => false
+                }
+                if !is_struct {
+                    return self.fail(self.part_of(part, .Name)!, f"only a struct can be embedded, but this is {self.shared.show(inner)}")
+                }
+            }
+            fields.push(field)
         }
         fields.items()
     }
@@ -454,6 +467,23 @@ implement Checker {
         if self.contains_type(type_, id, &path)? {
             let name = self.text(self.at.name)
             return self.fail_at(self.name_start()?, f"`{name}` contains itself, so it would have no fixed size. Store a pointer to it instead")
+        }
+        if self.kind(0) != Kind.StructItem { return .Some(()) }
+        // The fields of embedded structs must not have the same name as another field.
+        var names = List<Name>.init(self.a)
+        self.add_names(type_, &names)?
+        for i in 1..names.len() {
+            if !names.items()[..i].iter().any(other => other == names[i]) { continue }
+            let (name, field) = (self.text(self.at.name), self.text(names[i]))
+            return self.fail_at(self.name_start()?, f"`{name}` has two fields `{field}`, because an embedded struct has one too")
+        }
+        return .Some(())
+    }
+    /// The names of the fields that can be used on a struct, also of the ones in embedded structs.
+    private fn add_names(self: *Self, type_: Type, names: *List<Name>) -> ?() {
+        for field in self.fields_of(type_)? {
+            names.push(field.name)
+            if field.is_embedded { self.add_names(self.shared.without_const(field.type_), names)? }
         }
         return .Some(())
     }

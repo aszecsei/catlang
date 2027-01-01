@@ -18,6 +18,12 @@ import std.iterators
 import std.text
 import work.{Checker, Meanings, find_meaning, start_checker}
 
+/// Whether the last parameter is a value pack.
+fn takes_pack(signature: *const Signature) -> bool {
+    let count = signature.parameters.len()
+    count > 0 && signature.parameters[count - 1].is_pack
+}
+
 implement Checker {
     // --- Functions of interfaces ---
 
@@ -25,7 +31,7 @@ implement Checker {
     fn own_parameters(self: *const Self, signature: *const Signature) -> []const Type {
         let own = signature.type_parameters[usize(signature.outer_count)..]
         let types = self.a.create_slice_uninit<Type>(own.len())
-        for i in 0..own.len() { types[i] = self.add(.Parameter(own[i].id)) }
+        for i in 0..own.len() { types[i] = self.shared.parameter(&own[i]) }
         types
     }
     fn result_of(self: *Self, signature: *const Signature) -> ?Type { signature.result ?? self.inferred_result(signature.id, 0)? }
@@ -57,7 +63,8 @@ implement Checker {
             let other = self.ask<SignatureOf>(id)?
             if first == .None { first = other }
             let others = self.own_parameters(other)
-            if others.len() != own.len() || other.has_self != signature.has_self { continue }
+            if others.len() != own.len() || other.has_self != signature.has_self || takes_pack(other) != takes_pack(signature) { continue }
+            if (0..own.len()).iter().any(i => self.is_pack(own[i]) != self.is_pack(others[i])) { continue }
             let meanings = self.join(outer, self.meanings(others, own))
             if self.replace(self.parameter_types(other), meanings)? != types { continue }
             if other.has_body && own.len() > 0 {
@@ -75,7 +82,7 @@ implement Checker {
                     return self.fail_at(place, f"`{name}` returns {self.shared.show(result)} in `{interface_name}`, but {self.shared.show(written)} here")
                 }
             }
-            if self.is_thorough { self.check_own_requirements(at, interface_name, own, self.copies_of(others, outer))? }
+            if self.is_thorough { self.check_own_requirements(at, interface_name, own, self.copies_of(others, outer).types)? }
             return Fitting { function: id, result }
         }
         let declared = first ?? return self.fail_at(at, f"`{interface_name}` has no function `{name}`")
@@ -85,16 +92,27 @@ implement Checker {
         }
         let wanted = self.replace(self.parameter_types(declared), self.join(outer, self.meanings(others, own)))?
         let hint = if declared.has_self { ", and the first one is `self`" } else { "" }
-        self.fail_at(at, f"the parameters of `{name}` must have the types ({self.list_of(wanted)}), as in `{interface_name}`{hint}")
+        self.fail_at(at, f"the parameters of `{name}` must have the types ({self.parameter_list(wanted, takes_pack(declared))}), as in `{interface_name}`{hint}")
+    }
+    private fn is_pack(self: *const Self, parameter: Type) -> bool { self.shared.pack_parts(parameter) != .None }
+    /// The types of parameters. The one of a value pack is written without parentheses, unlike the one of a tuple.
+    fn parameter_list(self: *const Self, types: []const Type, takes_pack: bool) -> string {
+        if !takes_pack || types.len() == 0 { return self.list_of(types) }
+        let last = types.len() - 1
+        match *self.shape(types[last]) {
+            case .Tuple(elements) if elements.len() == 1 => self.list_of(self.join(types[..last], elements))
+            default => self.list_of(types)
+        }
     }
     /// Types with a comma between them.
     fn list_of(self: *const Self, types: []const Type) -> string { f"{self.shared.show(self.add(.Pack(types)))}".to_string(self.a) }
     /// The implementation cannot require more than the interface says.
     private fn check_own_requirements(self: *Self, at: u32, interface_: string, own: []const Type, copies: []const Type) -> ?() {
-        let meanings = self.meanings(own, copies)
-        for (i, parameter) in own.iter().enumerate() {
+        let meanings = self.shared.meanings_at(self.meanings(own, copies), 0, self.a)
+        for whole in own {
+            let parameter = self.element_parameter(whole)
             for bound in self.required_of(parameter)? {
-                if self.meets(self.replace(bound, meanings)?, copies[i])? { continue }
+                if self.meets(self.replace(bound, meanings)?, find_meaning(parameter, meanings)!)? { continue }
                 return self.fail_at(at, f"`{self.shared.show(parameter)}` requires `{self.shared.show(bound)}` here, but not in `{interface_}`")
             }
         }
@@ -133,6 +151,9 @@ implement Checker {
         if found.len() != 1 { return .Some(.None) }
         match found[0].reason {
             case .Declared(header, meanings) => {
+                if let (field, _) = self.passed_to(header)? {
+                    return .Some(.Some(self.shared.use_(.Passed(id, type_, field), if args.len() > 1 { args } else { [] })))
+                }
                 if header.is_automatic {
                     return .Some(.Some(if signature.has_body { use_ } else { self.automatic(id, args) }))
                 }

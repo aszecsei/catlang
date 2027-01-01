@@ -2,7 +2,7 @@
 
 import base.{Name}
 import ids.{DeclarationId, GlobalId, ModuleId, Shared}
-import std.{GrowingArena, HashMap, Mutex}
+import std.{GrowingArena, HashMap, List, Mutex}
 import std.iterators
 
 /// The number of a type in `Types`. Like a `Name`, it is another one in the next run, so it must never be sorted by or written.
@@ -114,8 +114,12 @@ enum Shape {
     /// `const T`, for a part of a value. Neither an expression nor the target of a pointer or a slice has this type.
     Const(Type)
     Made(MadeType)
-    /// A list of types, such as the type arguments of a call. No value has this type.
+    /// A list of types, such as the type arguments of a call. No value has this type. In its declaration, the type parameter `...Ts` is
+    /// `Pack([Expansion(Ts, Ts)])`, where `Ts` stands for one element.
     Pack([]const Type)
+    /// `...T`, only at the end of a `Tuple` or a `Pack`. The second part is the type parameter of the pack that decides how many elements
+    /// there are. Packs that always have the same number of elements share it, so equal types are equal.
+    Expansion(Type, Type)
 }
 implement Equal for Shape
 implement Hash for Shape
@@ -129,6 +133,8 @@ enum FunctionId {
     Inner(DeclarationId, u32)
     /// A function of an interface that the compiler writes for a type, in which no type parameter is left.
     Automatic(DeclarationId, Type)
+    /// A function of an interface for a type that passes it on to the field with this number.
+    Passed(DeclarationId, Type, u32)
     /// Gives the value of a global variable.
     StartOf(GlobalId)
     /// Gives the value of a `const` expression. The number is the index in `Body.constants`.
@@ -138,6 +144,8 @@ enum FunctionId {
     Through(Type)
     /// Runs the `main` of the program, and gives the exit code.
     Main
+    /// Calls a function of an interface that takes the value itself. It takes a pointer to the value, as the tables of `dyn` types need.
+    Entry(DeclarationId)
 }
 implement Equal for FunctionId
 implement Hash for FunctionId
@@ -280,6 +288,74 @@ implement Shared {
         }
     }
     fn pack(self: *Self, types: []const Type) -> Type { self.add(.Pack(types)) }
+    fn has_expansion(self: *const Self, types: []const Type) -> bool { self.decider_of(types) != .None }
+    /// What decides the number of elements of a list that ends with an expansion.
+    fn decider_of(self: *const Self, types: []const Type) -> ?Type {
+        if types.len() == 0 { return .None }
+        self.decider_of(types[types.len() - 1])
+    }
+    fn decider_of(self: *const Self, type_: Type) -> ?Type {
+        match *self.shape(type_) {
+            case .Expansion(_, decider) => decider
+            default => return .None
+        }
+    }
+    /// The type of an element of a list, which an expansion can repeat.
+    fn element_of(self: *const Self, type_: Type) -> Type {
+        match *self.shape(type_) {
+            case .Expansion(inner, _) => inner
+            default => type_
+        }
+    }
+    /// The type of a tuple whose elements can come from a pack. There is no tuple with one element.
+    fn tuple(self: *Self, types: []const Type) -> Type {
+        if types.len() == 0 { return UNIT }
+        if types.len() == 1 && !self.has_expansion(types) { types[0] } else { self.add(.Tuple(types)) }
+    }
+    /// A type parameter that is a pack. `element` stands for one of its elements.
+    fn whole_pack(self: *Self, element: Type, decider: Type) -> Type {
+        let list = [self.add(.Expansion(element, decider))]
+        self.pack(list[..])
+    }
+    /// The type parameter for one element of a type parameter that is a pack, and what decides the number of elements.
+    fn pack_parts(self: *const Self, type_: Type) -> ?(Type, Type) {
+        match *self.shape(type_) {
+            case .Pack(types) if types.len() == 1 => match *self.shape(types[0]) {
+                case .Expansion(element, decider) => match *self.shape(element) {
+                    case .Parameter(_) | .Open(_, _) => (element, decider)
+                    default => return .None
+                }
+                default => return .None
+            }
+            default => return .None
+        }
+    }
+    /// The elements of a pack, or of another one that has as many.
+    fn elements_for(self: *const Self, meanings: []const (Type, Type), decider: Type) -> ?[]const Type {
+        for (from, to) in meanings {
+            let (_, own) = self.pack_parts(from) ?? continue
+            if own != decider { continue }
+            match *self.shape(to) {
+                case .Pack(types) => return types
+                default => {}
+            }
+        }
+        return .None
+    }
+    /// What type parameters mean in one copy of an expansion: there, the type parameter for one element of each pack is the element with
+    /// this index.
+    fn meanings_at(self: *const Self, meanings: []const (Type, Type), index: usize, a: dyn Allocator) -> []const (Type, Type) {
+        var all = List<(Type, Type)>.init(a)
+        for (from, to) in meanings {
+            let (element, _) = self.pack_parts(from) ?? continue
+            match *self.shape(to) {
+                case .Pack(types) if index < types.len() => all.push((element, self.element_of(types[index])))
+                default => {}
+            }
+        }
+        for meaning in meanings { all.push(meaning) }
+        all.items()
+    }
     fn use_(self: *Self, function: FunctionId, args: []const Type) -> FunctionUse { FunctionUse { function, args: self.pack(args) } }
 
     fn pointer(self: *Self, type_: Type, is_const: bool) -> Type { self.add(.Pointer(type_, is_const)) }

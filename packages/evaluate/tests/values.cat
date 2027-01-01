@@ -303,7 +303,7 @@ fn refers_to_itself() {
 }
 
 @test
-fn refuses_old_frames_and_unions() {
+fn keeps_old_frames_and_refuses_unions() {
     with_draft(draft => {
         let shared = draft.shared
         let pointer = shared.pointer(I32, true)
@@ -313,7 +313,7 @@ fn refuses_old_frames_and_unions() {
             set(0, pointer, .Call(f, draft.args([integer(3)]))), set(1, I32, .Read(at(.Target(.Local(0)), I32)), 5),
             .Return(.Local(1))
         ])
-        equal(draft.value("A"), "it uses a variable of a function that has returned (in A at 5)")
+        equal(draft.value("A"), "3")
         let bits = draft.struct_type("Bits", [U32, I32], .Union)
         draft.define_global("B", false, [bits, I32], I32, [
             set(0, bits, .Build(draft.parts([(0, integer(3, U32))]))), set(1, I32, .Read(slot(0, I32, [.Field(1)])), 5),

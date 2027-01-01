@@ -32,6 +32,7 @@ implement Replacing {
             case .Const(inner) => shared.add(.Const(self.replace(inner)))
             case .Made(MadeType { kind, function, args }) => shared.add(.Made(MadeType { kind, function, args: self.all(args) }))
             case .Pack(types) => shared.pack(self.all(types))
+            case .Expansion(inner, decider) => shared.add(.Expansion(self.replace(inner), decider))
             default => type_
         }
     }

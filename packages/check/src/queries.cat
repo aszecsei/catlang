@@ -93,6 +93,8 @@ struct Header {
     target: Type
     /// Whether the compiler writes the functions.
     is_automatic: bool
+    /// The embedded field after `via`, whose type has the functions.
+    field: ?Name = .None
     members: []const DeclaredMember
     functions: []const DeclarationId
 }

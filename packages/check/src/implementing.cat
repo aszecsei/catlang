@@ -15,7 +15,7 @@ import std.{List}
 import std.iterators
 import std.sorting
 import std.text
-import work.{Checker, Meanings, OpenParameter, Search, find_meaning}
+import work.{Checker, Copies, Meanings, OpenParameter, Search, find_meaning}
 
 /// A way in which a type implements an interface.
 struct Match {
@@ -147,18 +147,70 @@ implement Checker {
     // --- Copies of type parameters ---
 
     /// Another type parameter that requires the same, with other types in it.
-    fn open_like(self: *Self, like: Type, name: Name) -> Type {
+    private fn open_like(self: *Self, like: Type) -> Type {
         self.opens.push(OpenParameter { like, meanings: [] })
-        self.add(.Open((self.opens.len() - 1) as! u32, name))
+        self.add(.Open((self.opens.len() - 1) as! u32, self.name_of_parameter(like)))
     }
-    /// Copies of type parameters whose requirements mention each other. `known` is the meaning of others.
-    fn copies_of(self: *Self, parameters: []const Type, known: Meanings) -> []const Type {
-        let copies = self.a.create_slice_uninit<Type>(parameters.len())
+    /// Copies of type parameters whose requirements mention each other. `known` is the meaning of others. Packs that belong together with
+    /// a known one have as many elements.
+    fn copies_of(self: *Self, parameters: []const Type, known: Meanings) -> Copies {
         let first = self.opens.len()
-        for i in 0..parameters.len() { copies[i] = self.open_like(parameters[i], self.name_of_parameter(parameters[i])) }
+        let copies = self.a.create_slice_uninit<Type>(parameters.len())
+        var opened = List<Type>.init(self.a)
+        var deciders = List<(Type, Type)>.init(self.a)
+        for (i, parameter) in parameters.iter().enumerate() {
+            let (own, decider) = self.shared.pack_parts(parameter) ?? {
+                copies[i] = self.open_like(parameter)
+                opened.push(copies[i])
+                continue
+            }
+            if let like = self.shared.elements_for(known, decider) {
+                copies[i] = self.elements_like(own, like, &opened)
+                continue
+            }
+            let copy = self.open_like(own)
+            let new = find_meaning(decider, deciders.items()) ?? {
+                deciders.push((decider, copy))
+                copy
+            }
+            copies[i] = self.shared.whole_pack(copy, new)
+            opened.push(copies[i])
+        }
         let meanings = self.join(known, self.meanings(parameters, copies))
-        for i in 0..parameters.len() { self.opens[first + i].meanings = meanings }
-        copies
+        self.finish_copies(first, meanings)
+        Copies { meanings, types: copies, opened: opened.items() }
+    }
+    /// New type parameters for the elements of packs that belong together. There are as many as in `like`, which can end with an
+    /// expansion.
+    fn elements_of(self: *Self, packs: []const Type, like: []const Type) -> Copies {
+        let first = self.opens.len()
+        let copies = self.a.create_slice_uninit<Type>(packs.len())
+        var opened = List<Type>.init(self.a)
+        for (i, pack) in packs.iter().enumerate() { copies[i] = self.elements_like(self.element_parameter(pack), like, &opened) }
+        let meanings = self.meanings(packs, copies)
+        self.finish_copies(first, meanings)
+        Copies { meanings, types: copies, opened: opened.items() }
+    }
+    private fn elements_like(self: *Self, own: Type, like: []const Type, opened: *List<Type>) -> Type {
+        let types = self.a.create_slice_uninit<Type>(like.len())
+        for (i, type_) in like.iter().enumerate() {
+            let copy = self.open_like(own)
+            self.opens[self.opens.len() - 1].element = .Some(i)
+            opened.push(copy)
+            types[i] = if let decider = self.shared.decider_of(type_) { self.add(.Expansion(copy, decider)) } else { copy }
+        }
+        self.shared.pack(types)
+    }
+    /// Says what the requirements of the new type parameters can mention.
+    private fn finish_copies(self: *Self, first: usize, meanings: Meanings) {
+        for &open in self.opens.items()[first..] { open.meanings = self.shared.meanings_at(meanings, open.element ?? 0, self.a) }
+    }
+    /// Whether it stands for one element of a pack, which belongs to one argument of a call.
+    fn is_element(self: *const Self, type_: Type) -> bool {
+        match *self.shape(type_) {
+            case .Open(number, _) if usize(number) < self.opens.len() => self.opens[usize(number)].element != .None
+            default => false
+        }
     }
     private fn name_of_parameter(self: *const Self, type_: Type) -> Name {
         match *self.shape(type_) {
@@ -173,12 +225,36 @@ implement Checker {
         let known = self.a.create_slice_uninit<Type>(header.parameters.len())
         for i in 0..known.len() {
             known[i] = self.stand_ins[header.parameters[i]] ?? {
-                let copies = self.copies_of(header.parameters, [])
+                let copies = self.copies_of(header.parameters, []).types
                 for j in 0..copies.len() { self.stand_ins.set(header.parameters[j], copies[j]) }
                 return copies
             }
         }
         known
+    }
+    /// Stand-ins for the type parameters of a block that `args` does not decide. A pack has as many elements as the known packs that
+    /// belong together with it. `meanings` has all type parameters.
+    private fn stand_ins_for(self: *Self, header: *const Header, args: Meanings) -> Copies {
+        let stand_ins = self.stand_ins_of(header)
+        let first = self.opens.len()
+        var opened = List<Type>.init(self.a)
+        var elements = List<Type>.init(self.a)
+        var pairs = List<(Type, Type)>.init(self.a)
+        for (i, parameter) in header.parameters.iter().enumerate() {
+            if find_meaning(parameter, args) != .None { continue }
+            if let (own, decider) = self.shared.pack_parts(parameter) {
+                if let like = self.shared.elements_for(args, decider) {
+                    pairs.push((parameter, self.elements_like(own, like, &elements)))
+                    continue
+                }
+            }
+            pairs.push((parameter, stand_ins[i]))
+            opened.push(stand_ins[i])
+        }
+        let meanings = self.join(args, pairs.items())
+        self.finish_copies(first, meanings)
+        for type_ in elements { opened.push(type_) }
+        Copies { meanings, types: [], opened: opened.items() }
     }
 
     // --- Blocks ---
@@ -216,13 +292,18 @@ implement Checker {
         if open.len() == 0 {
             solver.solve()?
             if solver.unmet()? != .None { return .Some(.None) }
-        } else if solver.found.items().iter().any(pair => !open.iter().any(other => other == pair.1)) { return .Some(.None) }
+        } else if solver.known()?.iter().any(pair => !self.is_open_argument(pair.1, open)) { return .Some(.None) }
         var solved = List<(Type, Type)>.init(self.a)
+        let known = solver.known()?
         for i in 0..unknown.len() {
-            let meaning = solver.meaning(unknown[i]) ?? continue
+            let meaning = find_meaning(unknown[i], known) ?? continue
             if !open.iter().any(other => other == meaning) { solved.push((header.parameters[i], meaning)) }
         }
         return .Some(.Some(solved.items()))
+    }
+
+    private fn is_open_argument(self: *const Self, type_: Type, open: []const Type) -> bool {
+        open.iter().any(other => other == type_ || self.element_parameter(other) == type_)
     }
 
     /// The type parameters of a type whose arguments are not written, as in `Pair { first: 1, second: 2 }`. Such a type has its own
@@ -234,7 +315,7 @@ implement Checker {
         }
         if named.args.len() == 0 { return .Some([]) }
         for (i, arg) in named.args.iter().enumerate() {
-            match *self.shape(arg) {
+            match *self.shape(self.element_parameter(arg)) {
                 case .Parameter(id) => {
                     if id.owner.name != named.id.name || id.owner.owner != named.id.owner || usize(id.number) != i {
                         return .Some([])
@@ -272,24 +353,14 @@ implement Checker {
             return .Some(if own == wanted.args { .Some(args) } else { .None })
         }
         let stand_ins = self.stand_ins_of(header)
-        var in_use = List<(Type, Type)>.init(self.a)
-        var unknown = List<Type>.init(self.a)
+        let in_use = self.stand_ins_for(header, args)
+        // What the stand-ins require mentions the other stand-ins.
         var outer = List<(Type, Type)>.init(self.a)
         for (i, parameter) in header.parameters.iter().enumerate() {
-            match find_meaning(parameter, args) {
-                case .Some(type_) => {
-                    in_use.push((parameter, type_))
-                    // What the stand-ins require mentions the other stand-ins.
-                    outer.push((stand_ins[i], type_))
-                }
-                case .None => {
-                    in_use.push((parameter, stand_ins[i]))
-                    unknown.push(stand_ins[i])
-                }
-            }
+            if let type_ = find_meaning(parameter, args) { outer.push((stand_ins[i], type_)) }
         }
-        var solver = Solver.init(self, outer.items(), unknown.items())
-        let pattern = self.replace(header.bound!.interface_.args, in_use.items())?
+        var solver = Solver.init(self, outer.items(), in_use.opened)
+        let pattern = self.replace(header.bound!.interface_.args, in_use.meanings)?
         var conditions = List<Condition>.init(self.a)
         for i in 0..pattern.len() { conditions.push(.Same(pattern[i], wanted.args[i])) }
         // The requirements can decide what neither the type nor the interface mentions.
@@ -297,7 +368,7 @@ implement Checker {
         for i in 0..pattern.len() { if solver.now(pattern[i])? != wanted.args[i] { return .Some(.None) } }
         var all = List<(Type, Type)>.init(self.a)
         var types = List<Type>.init(self.a)
-        for (parameter, type_) in in_use {
+        for (parameter, type_) in in_use.meanings {
             let now = solver.now(type_)?
             if solver.is_open(now) { continue }
             all.push((parameter, now))
@@ -310,6 +381,10 @@ implement Checker {
 
     /// A member type of a block, with its own type arguments.
     private fn declared_member_of(self: *Self, header: *const Header, args: Meanings, name: Name, own: []const Type) -> ??Type {
+        if header.field != .None {
+            let (_, inner) = self.passed_to(header)? ?? return .Some(.None)
+            return .Some(.Some(self.member_type(self.replace(inner, args)?, self.replace(header.bound!, args)?.interface_, name, own)?))
+        }
         for member in header.members {
             if member.id.name != name { continue }
             // A different number is reported at the block.
@@ -317,6 +392,18 @@ implement Checker {
             let meaning = *self.ask<MemberMeaning>(member.id)?
             // Both kinds of type parameters are replaced in one step, because the arguments can contain the ones of the block.
             return .Some(.Some(self.replace(meaning, self.join(args, self.meanings(member.parameters, own)))?))
+        }
+        return .Some(.None)
+    }
+    /// The field of an implementation with `via`, and its type. The inner `.None` means that there is no such field.
+    fn passed_to(self: *Self, header: *const Header) -> ??(u32, Type) {
+        match *self.shape(header.target) {
+            case .Struct(_) => for (i, field) in self.fields_of(header.target)?.iter().enumerate() {
+                if .Some(field.name) == header.field && field.is_embedded {
+                    return .Some(.Some((u32.wrap(i), self.shared.without_const(field.type_))))
+                }
+            }
+            default => {}
         }
         return .Some(.None)
     }
@@ -356,16 +443,9 @@ implement Checker {
             var all = args
             var open: []const Type = []
             if args.len() < header.parameters.len() {
-                let stand_ins = self.stand_ins_of(header)
-                var missing = List<Type>.init(self.a)
-                var pairs = List<(Type, Type)>.init(self.a)
-                for (i, parameter) in header.parameters.iter().enumerate() {
-                    if find_meaning(parameter, args) != .None { continue }
-                    missing.push(stand_ins[i])
-                    pairs.push((parameter, stand_ins[i]))
-                }
-                all = self.join(args, pairs.items())
-                open = missing.items()
+                let stand_ins = self.stand_ins_for(header, args)
+                all = stand_ins.meanings
+                open = stand_ins.opened
             }
             let reason: Reason = .Declared(header, all)
             let found = Match { type_, args: self.replace(bound.interface_.args, all)?, open, reason: .Declared(header, args), members: reason }
@@ -379,7 +459,10 @@ implement Checker {
         self.meets(Bound { interface_: Named { id: self.core(name), args: [] }, members: [] }, type_)
     }
     private fn all_implement(self: *Self, id: GlobalId, types: []const Type) -> ?bool {
-        for type_ in types { if self.matches(id, self.shared.without_const(type_))?.len() == 0 { return .Some(false) } }
+        for given in types {
+            let type_ = self.shared.without_const(self.shared.element_of(given))
+            if self.matches(id, type_)?.len() == 0 { return .Some(false) }
+        }
         return .Some(true)
     }
 
@@ -453,7 +536,9 @@ implement Checker {
         return .Some(true)
     }
     private fn is_any_freed(self: *Self, types: []const Type) -> ?bool {
-        for type_ in types { if self.implements("Free", self.shared.without_const(type_))? { return .Some(true) } }
+        for given in types {
+            if self.implements("Free", self.shared.without_const(self.shared.element_of(given)))? { return .Some(true) }
+        }
         return .Some(false)
     }
 
@@ -511,7 +596,7 @@ implement Checker {
         let key = (type_, self.add(.Struct(named)), declared.id.name)
         if let known = self.any_arguments[key] { return .Some(known) }
         let interface_ = self.ask<InterfaceOf>(named.id)?
-        let args = self.copies_of(declared.parameters, self.interface_meanings(interface_, type_, named.args))
+        let args = self.copies_of(declared.parameters, self.interface_meanings(interface_, type_, named.args)).types
         self.any_arguments.set(key, args)
         args
     }
@@ -690,6 +775,10 @@ implement Checker {
         if found.len() > 0 {
             match found[0].reason {
                 case .Declared(header, args) => {
+                    if header.field != .None {
+                        let (_, inner) = self.passed_to(header)? ?? return .Some(.None)
+                        return self.unmet_by_implementation(self.replace(inner, args)?, named, name, own)
+                    }
                     for member in header.members {
                         if member.id.name != name || member.parameters.len() != own.len() { continue }
                         return self.unmet_among(member.parameters, own, self.join(args, self.meanings(member.parameters, own)))
@@ -776,7 +865,7 @@ implement Checker {
 
     /// Whether a function of an interface takes or gives another `Self`, or its type parameters require something of `Self`. A member
     /// type of `Self` does not count.
-    private fn has_other_self(self: *Self, signature: *const Signature, self_type: Type) -> ?bool {
+    fn has_other_self(self: *Self, signature: *const Signature, self_type: Type) -> ?bool {
         for (i, parameter) in signature.parameters.iter().enumerate() {
             if (i > 0 || !signature.has_self) && self.mentions_self(parameter.type_, self_type) { return .Some(true) }
         }

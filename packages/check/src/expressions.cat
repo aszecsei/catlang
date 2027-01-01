@@ -91,7 +91,7 @@ implement Checker {
         }
     }
     /// Whether the value of an expression is the value of one of its parts, or the last value of a block.
-    private fn has_branches(self: *const Self, node: u32) -> bool {
+    fn has_branches(self: *const Self, node: u32) -> bool {
         match self.kind(node) {
             case .IfValue => self.count(node) > 2
             case .MatchValue | .Block | .UncheckedBlock | .Fallback => true
@@ -146,6 +146,7 @@ implement Checker {
         let node = self.strip(given)
         let at = self.start_of(node)
         if let value = self.known_value_of(scope, node) { if self.type_of(value) == self.shared.without_const(target) { return .Some(value) } }
+        else if self.is_pack_argument(node) { return self.spread(scope, node, inner => self.expect_start(scope, target, inner)) }
         if self.kind(node) == Kind.Unary && self.kind(node + 1) == Kind.Const {
             return self.convert(self.constant(scope, .Some(target), true, at, node + 2)?, target)
         }
@@ -180,6 +181,7 @@ implement Checker {
     }
     fn infer_start(self: *Self, scope: Scope, expected: ?Type, given: u32) -> ?Typed {
         let node = self.strip(given)
+        if self.is_pack_argument(node) { return self.spread(scope, node, inner => self.infer_start(scope, expected, inner)) }
         if self.kind(node) == Kind.StructValue { return self.struct_value(scope, true, expected, node) }
         if self.kind(node) == Kind.Unary && self.kind(node + 1) == Kind.Ampersand { return self.take_address(scope, true, expected, node) }
         self.infer(scope, expected, node)
@@ -238,7 +240,9 @@ implement Checker {
             case .VariantValue => self.short_variant(scope, expected, node, .Nothing)
             case .MatchValue => self.match_value(scope, expected, node)
             case .Tuple => self.tuple(scope, expected, node)
-            case .Expansion => self.not_yet(node, "a pack")
+            case .Expansion => {
+                self.fail(node, "an expansion is only allowed as the last element of a tuple, or as the last argument of a call in the place of a value pack")
+            }
             case .TupleAccess => self.element_of_tuple(scope, node)
             case .Array => self.array_value(scope, expected, node, false)
             case .Index => self.index(scope, expected, node)
@@ -338,10 +342,92 @@ implement Checker {
         0
     }
 
+    // --- Packs ---
+
+    private fn is_pack_argument(self: *const Self, node: u32) -> bool {
+        self.kind(node) == Kind.Expansion && self.pack_arguments.items().iter().any(other => other == node)
+    }
+    /// `...x` as an argument for a value pack. `check` gets the expression in it.
+    fn spread<F: fn(u32) -> ?Typed>(self: *Self, scope: Scope, node: u32, check: F) -> ?Typed {
+        let (value, decider) = self.repeat(node, scope.closure, () => {
+            let value = check(node + 1)?
+            match self.shape_of(value) {
+                case .Tuple(types) if self.expansion!.mentioned.len() == 0 && self.shared.has_expansion(types) => {
+                    return self.refuse_tuple(node)
+                }
+                default => value
+            }
+        })?
+        self.make(.Spread(value, decider), self.type_of(value), self.start_of(node))
+    }
+    private fn refuse_tuple(self: *Self, node: u32) -> ?Typed {
+        let mistake = "this expansion mentions no pack"
+        let path = self.path_of(node + 1) ?? {
+            return self.fail(node, f"{mistake}. This is a tuple, so declare a pack with `let (...values) = ...` first")
+        }
+        let last = self.strip(node + 1)
+        let name = if self.kind(last) == Kind.TupleAccess { "values" } else if self.kind(last) == Kind.Access { self.text(self.text_of(self.part(last, 1))) } else { path }
+        self.fail(node, f"{mistake}. `{path}` is a tuple, so write `let (...{name}) = {path}` first")
+    }
+    /// The text of an expression that is made only of names.
+    private fn path_of(self: *const Self, given: u32) -> ?string {
+        let node = self.strip(given)
+        match self.kind(node) {
+            case .NameValue => self.text(self.text_of(node))
+            case .SelfValue => "self"
+            case .Access => f"{self.path_of(node + 1)?}.{self.text(self.text_of(self.part(node, 1)))}".to_string(self.a)
+            case .TupleAccess => f"{self.path_of(node + 1)?}.{self.text(self.text_of(self.part(node, 1)))}".to_string(self.a)
+            default => return .None
+        }
+    }
+    private fn is_spread(self: *const Self, value: Typed) -> bool {
+        match self.kind_of(value) {
+            case .Spread(_, _) => true
+            default => false
+        }
+    }
+    /// The tuple with these elements, which can also be `()` or a single value.
+    fn tuple_value(self: *Self, types: []const Type, values: []const Typed, at: u32) -> Typed {
+        if values.len() == 0 { return self.unit(at) }
+        if values.len() == 1 && !self.is_spread(values[0]) {
+            let value = values[0]
+            return if self.type_of(value) == types[0] { value } else { self.make(self.kind_of(value), types[0], self.offset_of(value)) }
+        }
+        self.build(values, self.shared.tuple(types), at)
+    }
+    /// A tuple whose last element is an expansion.
+    private fn tuple_with_expansion(self: *Self, scope: Scope, expected: ?Type, node: u32) -> ?Typed {
+        let count = self.count(node)
+        for (i, part) in self.parts(node).enumerate() {
+            if self.kind(part) == Kind.Expansion && i + 1 != count { return self.fail(part, "an expansion must be the last element of its list") }
+        }
+        var wanted: []const Type = []
+        if let type_ = expected {
+            match *self.shape(type_) {
+                case .Tuple(types) if types.len() == count && self.shared.has_expansion(types) => { wanted = types }
+                default => {}
+            }
+        }
+        let values = self.a.create_slice_uninit<Typed>(count)
+        let types = self.a.create_slice_uninit<Type>(count)
+        for (i, part) in self.parts(node).enumerate() {
+            let check = (inner: u32) => if wanted.len() > 0 { self.expect(scope, self.shared.element_of(wanted[i]), inner) } else { self.infer(scope, .None, inner) }
+            values[i] = if self.kind(part) == Kind.Expansion { self.spread(scope, part, check)? } else { check(part)? }
+            types[i] = match self.kind_of(values[i]) {
+                case .Spread(_, decider) => self.add(.Expansion(self.type_of(values[i]), decider))
+                default => self.type_of(values[i])
+            }
+        }
+        let fits = wanted.len() > 0 && self.shared.decider_of(wanted) == self.shared.decider_of(types)
+            && wanted.iter().enumerate().all(((i, type_)) => self.shared.without_const(self.shared.element_of(type_)) == self.shared.element_of(types[i]))
+        self.tuple_value(if fits { wanted } else { types }, values, self.start_of(node))
+    }
+
     private fn tuple(self: *Self, scope: Scope, expected: ?Type, node: u32) -> ?Typed {
         let at = self.start_of(node)
         let count = self.count(node)
         if count == 0 { return .Some(self.unit(at)) }
+        if self.part_of(node, .Expansion) != .None { return self.tuple_with_expansion(scope, expected, node) }
         var wanted: []const Type = []
         if let type_ = expected {
             match *self.shape(type_) {
@@ -352,7 +438,6 @@ implement Checker {
         let parts = self.a.create_slice_uninit<Typed>(count)
         let types = self.a.create_slice_uninit<Type>(count)
         for (i, part) in self.parts(node).enumerate() {
-            if self.kind(part) == Kind.Expansion { return self.not_yet(part, "a pack") }
             parts[i] = if wanted.len() > 0 { self.expect(scope, wanted[i], part)? } else { self.infer(scope, .None, part)? }
             types[i] = self.type_of(parts[i])
         }
@@ -365,6 +450,9 @@ implement Checker {
         let index = self.integer_text(token).to_u64() ?? 0xFFFFFFFF
         let type_ = self.type_of(value)
         match *self.shape(type_) {
+            case .Tuple(types) if self.shared.has_expansion(types) && index + 1 >= types.len() => {
+                self.fail(node, f"only the elements before the expansion have a position in {self.shared.show(type_)}. Take it apart with a declaration, as in `let (...values) = row`")
+            }
             case .Tuple(types) if index < types.len() => {
                 let i = index as! usize
                 self.place(.Part(value, i as! u32), types[i], self.start_of(node))
@@ -448,11 +536,28 @@ implement Checker {
         self.fail(node, f"a `const` expression cannot use `{name}`, because it depends on a type parameter of the code around it")
     }
 
+    /// The element of a value pack in an expansion.
+    private fn element_of_pack(self: *Self, scope: Scope, number: u32, local: u32, at: u32) -> ?Typed {
+        let name = self.names.locals[local].name
+        let shown = self.text(name)
+        let (type_, decider) = self.pack_of_variable(number)?
+        let current = self.expansion ?? {
+            return self.fail_at(at, f"`{shown}` is a pack, so it is not a value. Use it in an expansion, such as `(...{shown})`")
+        }
+        if current.within != scope.closure {
+            return self.fail_at(at, f"a closure cannot capture the pack `{shown}`. Make a tuple of it before, as in `let all = (...{shown})`, and take that apart inside")
+        }
+        current.mentioned.push((name, decider))
+        self.place(.PackElement(self.read(number, at), 0), type_, at)
+    }
     /// The value of a local variable. A closure that uses a variable from outside gets a copy of it, or a pointer to it.
     fn variable(self: *Self, scope: Scope, local: u32, at: u32) -> ?Typed {
         let meaning = self.locals[local]
         // The declaration has a mistake.
         let number = meaning.variable ?? return .None
+        if self.value_packs.items().iter().any(other => other == number) {
+            if scope.closure == .None || meaning.depth >= scope.closure!.depth { return self.element_of_pack(scope, number, local, at) }
+        }
         let closure = scope.closure ?? return .Some(self.read_variable(number, meaning.is_reference, at))
         if meaning.depth >= closure.depth { return .Some(self.read_variable(number, meaning.is_reference, at)) }
         for captured in closure.captured {

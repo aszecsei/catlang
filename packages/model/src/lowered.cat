@@ -52,6 +52,9 @@ enum PlacePart {
     Element(Operand)
     /// The value in a join, which holds this type.
     Joined(Type)
+    /// Of a tuple that ends with an expansion, which is the second part. The number is the index of the element, or if the last part is
+    /// true, the one of the first element that the expansion gives, and then the copy of the steps decides the element. Not in `CodeOf`.
+    Listed(u32, Type, bool)
 }
 
 /// Why the program stops. The message is different for each, but always the same.
@@ -77,6 +80,8 @@ enum Action {
     If(Operand, []const Action, []const Action)
     /// Runs the steps once. `Leave` with its label ends them.
     Block(u32, []const Action)
+    /// Runs the steps once for each element of a pack. Not in `CodeOf`, which has a copy of the steps for each of them instead.
+    Repeat(Repeated)
     /// Runs the steps again and again, until `Leave` ends them.
     Loop(u32, []const Action)
     Leave(u32)
@@ -87,6 +92,16 @@ enum Action {
     Stop(StopReason, u32)
     /// The steps before this never finish.
     Unreachable
+}
+
+/// The steps of an expansion.
+struct Repeated {
+    /// The type parameter that decides the number of elements.
+    decider: Type
+    /// The slots from the first one to before the second one belong to the steps, so every copy has its own. Only a `Build` of a tuple
+    /// that ends with the expansion uses them afterwards. Its last value stands for the ones of all copies.
+    slots: (u32, u32)
+    steps: []const Action
 }
 
 enum Compute {

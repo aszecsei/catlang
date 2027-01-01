@@ -142,6 +142,7 @@ implement Emitter {
                 self.steps(inner)
                 self.close_label()
             }
+            case .Repeat(_) => panic("this code is not for one copy of a function")
             case .Loop(number, inner) => {
                 self.labels.push(Label { number, name: self.new_name("end"), is_used: false })
                 self.line("for (;;) {")

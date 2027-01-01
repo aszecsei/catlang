@@ -138,7 +138,7 @@ implement Checker {
         if type_ == F32 || type_ == F64 { return .Some(self.make(.Negate(value, .Wraps), type_, at)) }
         let candidates = self.candidates_in("Neg", type_, "neg")?
         if candidates.len() == 0 { return self.fail(node, f"`-` does not apply to {shown}, because it does not implement `Neg`") }
-        self.call_overloaded(scope, expected, at, "-", self.with_first(candidates, value), [], [])
+        self.call_overloaded(scope, expected, at, "-", self.with_first(candidates, value), .None, [])
     }
     /// A type parameter in the error of a result says nothing about the value.
     private fn independent(self: *const Self, type_: Type) -> Type {
@@ -302,7 +302,7 @@ implement Checker {
                 if type_ != NEVER && !self.works(() => self.infer(scope, .Some(type_), right))? {
                     let candidates = self.implementations(name, function, first)?
                     if candidates.len() > 0 {
-                        return self.call_overloaded(scope, expected, at, shown, self.with_first(candidates, first), [], [right])
+                        return self.call_overloaded(scope, expected, at, shown, self.with_first(candidates, first), .None, [right])
                     }
                 }
             }
@@ -321,7 +321,7 @@ implement Checker {
                     return self.fail_at(at, f"`{shown}` does not apply to {x}, because it does not implement `{name}`")
                 }
                 if !self.is_flexible(scope, right)? && !self.needs_context(scope, right)? { self.remember(scope, right, second) }
-                return self.call_overloaded(scope, expected, at, shown, self.with_first(candidates, first), [], [right])
+                return self.call_overloaded(scope, expected, at, shown, self.with_first(candidates, first), .None, [right])
             }
         }
         let (x, y) = self.combine(at, operator, first, second)?

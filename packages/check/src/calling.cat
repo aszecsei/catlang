@@ -61,11 +61,10 @@ implement Checker {
         // `List<i32>.new()` has its type arguments before the dot, and `list.map<f32>(...)` after the name.
         let has_types = self.kind(written) == Kind.TypeArgumentsValue
         let callee = if has_types { written + 1 } else { written }
-        let stated = if has_types { self.path_arguments(self.part(written, 1))? } else { [] }
+        let stated: ?[]const Type = if has_types { .Some(self.path_arguments(self.part(written, 1))?) } else { .None }
         let kind = self.kind(callee)
         let is_function = self.is_function(callee)?
-        if has_types && stated.len() == 0 { return self.not_yet(written, "a pack") }
-        if stated.len() > 0 && !is_function && kind != Kind.Access
+        if has_types && !is_function && kind != Kind.Access
             && !["size_of", "align_of", "replace", "forget"].iter().any(name => self.is_built_in(callee, name)) {
             return self.fail(callee, "only a generic function or type takes type arguments")
         }
@@ -114,15 +113,16 @@ implement Checker {
 
     /// Calls something that belongs to the language.
     private fn call_built_in(
-        self: *Self, scope: Scope, expected: ?Type, at: u32, callee: u32, name: string, stated: []const Type, args: []const u32
+        self: *Self, scope: Scope, expected: ?Type, at: u32, callee: u32, name: string, stated: ?[]const Type, args: []const u32
     ) -> ?Typed {
         match name {
             case "default" => return self.default_value(at, expected, args)
             case "size_of" | "align_of" => {
-                if stated.len() != 1 || args.len() > 0 {
+                let types = stated ?? []
+                if types.len() != 1 || args.len() > 0 {
                     return self.fail_at(at, f"`{name}` takes one type argument and no other arguments, as in `{name}<i32>()`")
                 }
-                return .Some(self.make(if name == "size_of" { .SizeOf(stated[0]) } else { .AlignmentOf(stated[0]) }, USIZE, at))
+                return .Some(self.make(if name == "size_of" { .SizeOf(types[0]) } else { .AlignmentOf(types[0]) }, USIZE, at))
             }
             case "replace" | "forget" => {
                 let candidates = self.core_candidates(f"core_{name}".to_string(self.a))?
@@ -226,7 +226,7 @@ implement Checker {
 
     /// Calls a method on a value, or on what a pointer refers to.
     private fn call_method(
-        self: *Self, scope: Scope, expected: ?Type, at: u32, value: Typed, name_node: u32, stated: []const Type, args: []const u32
+        self: *Self, scope: Scope, expected: ?Type, at: u32, value: Typed, name_node: u32, stated: ?[]const Type, args: []const u32
     ) -> ?Typed {
         let receiver = self.through_pointer(value)
         let type_ = self.type_of(receiver)
@@ -271,32 +271,32 @@ implement Checker {
             default => {}
         }
 
-        let found = self.methods_of(type_, name_node)?
-        match *self.shape(type_) {
-            case .Struct(named) => {
-                for field in self.fields_of(type_)? {
-                    if field.name != name { continue }
-                    if found.len() == 0 { return self.call_found(scope, at, self.field(receiver, name_node, at)?, args) }
-                    // The call could also mean the field.
-                    let is_visible = !field.is_private || declarations.can_use_private(self.shared, self.at.owner, named.id.owner)
-                    if is_visible && self.signature_of_value(self.shared.without_const(field.type_))? != .None {
-                        return self.fail_at(at, f"`{text}` could mean the method or the value in the field. Write `(x.{text})(...)` to call the value, or `{shown}.{text}(...)` to call the method")
-                    }
-                }
+        let found = self.methods_on(receiver, name_node)?
+        if let path = self.find_field(type_, name)? {
+            if found.len() == 0 { return self.call_found(scope, at, self.field(receiver, name_node, at)?, args) }
+            // The call could also mean the field.
+            let is_visible = path.iter().all(step => {
+                !step.field.is_private || declarations.can_use_private(self.shared, self.at.owner, step.owner.owner)
+            })
+            let last = self.shared.without_const(path[path.len() - 1].field.type_)
+            if is_visible && self.signature_of_value(last)? != .None {
+                let owner = self.shared.show(self.type_of(found[0].1))
+                return self.fail_at(at, f"`{text}` could mean the method or the value in the field. Write `(x.{text})(...)` to call the value, or `{owner}.{text}(...)` to call the method")
             }
-            default => {}
         }
         if found.len() == 0 { return self.fail(name_node, self.why_no_method(type_, name)?) }
-        var methods = List<calls.Candidate>.init(self.a)
-        for c in found { if c.callee.has_self { methods.push(c) } }
+        var methods = List<(calls.Candidate, Typed)>.init(self.a)
+        for (c, owner) in found { if c.callee.has_self { methods.push((c, owner)) } }
         if methods.len() == 0 { return self.fail(name_node, f"`{text}` has no parameter `self`. Call it as `{shown}.{text}(...)`") }
-        let adapted = self.adapt(receiver, methods.items())?
+        let adapted = self.adapt(methods.items())?
         if adapted.len() > 0 { return self.call_overloaded(scope, expected, at, text, adapted, stated, args) }
         match *self.shape(type_) {
             case .Dyn(_, true) => return self.fail_at(at, f"`{text}` can change its value, but this is behind a {shown}")
             default => {}
         }
-        if let reason = self.no_address(receiver)? { return self.fail_at(at, f"`{text}` needs a pointer to this field: {reason}") }
+        for (_, owner) in methods {
+            if let reason = self.no_address(owner)? { return self.fail_at(at, f"`{text}` needs a pointer to this field: {reason}") }
+        }
         if !self.is_place(receiver) {
             return self.fail_at(at, f"`{text}` can change its value, but this one has no variable. Store it with `var` first")
         }
@@ -346,7 +346,7 @@ implement Checker {
         }
         let all = self.join(elements, looked_up)
         if all.len() == 0 { return self.fail_at(at, f"{self.shared.show(type_)} has no elements") }
-        let call = self.call_overloaded(scope, expected, at, "[]", self.adapt(value, all)?, [], [index])?
+        let call = self.call_overloaded(scope, expected, at, "[]", self.adapt(value, all)?, .None, [index])?
         match self.shape_of(call) {
             case .Pointer(inner, _) => self.place(.Follow(call), inner, at)
             default => call
@@ -366,13 +366,13 @@ implement Checker {
         let places = self.candidates_in("Index", type_, "index")?
         if places.len() > 0 {
             let index_ = self.adapt(target, places)?
-            let is_stored = self.works(() => self.call_overloaded(scope, .None, at, "[]", set, [], [index, value]))?
-            let is_place = self.works(() => self.call_overloaded(scope, .None, at, "[]", index_, [], [index]))?
+            let is_stored = self.works(() => self.call_overloaded(scope, .None, at, "[]", set, .None, [index, value]))?
+            let is_place = self.works(() => self.call_overloaded(scope, .None, at, "[]", index_, .None, [index]))?
             if is_stored && is_place {
                 return self.fail(node, f"this could mean `set` or `index` of {self.shared.show(type_)}. Call one of them by its name")
             }
             if is_place { return .Some(.None) }
         }
-        return .Some(.Some(self.call_overloaded(scope, .None, at, "[]", set, [], [index, value])?))
+        return .Some(.Some(self.call_overloaded(scope, .None, at, "[]", set, .None, [index, value])?))
     }
 }

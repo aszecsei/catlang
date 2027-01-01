@@ -17,8 +17,7 @@ fn find_value(context: *Context<Shared>, use_: FunctionUse) -> ?Evaluated {
     if let .Finished(place) = machine.outcome {
         let frame = machine.frames[0]
         var collecting = Collecting {
-            machine: &machine, block: frame.block, start: frame.start, slots: frame.code.slots, a: context.allocator
-            storage: List<(Type, Constant)>.init(&arena), kept: HashMap.init(&arena)
+            machine: &machine, a: context.allocator, storage: List<(Type, Constant)>.init(&arena), kept: HashMap.init(&arena)
         }
         // A constant operand is before the start of the frame.
         let start = frame.start +% u64.wrap(i64(place))

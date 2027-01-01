@@ -16,17 +16,24 @@ implement Checker {
     fn check_use(self: *Self, offset: u32, name: string, declared: []const Type, args: []const Type, outer: Meanings = []) -> ?() {
         let meanings = self.join(outer, self.meanings(declared, args))
         for (i, parameter) in declared.iter().enumerate() {
-            for stated in self.stated_for(parameter)? {
-                let bound = self.replace(stated, meanings)?
-                let type_ = args[i]
-                if self.meets(bound, type_)? { continue }
-                let (shown, needed) = (self.shared.show(type_), self.shared.show(bound))
-                if bound.interface_.id == self.core("core_AtomicValue") {
-                    return self.fail_at(offset, f"an `Atomic` can hold an integer, a bool, a `bits` type, or a pointer, but not {shown}")
+            if let (element, _) = self.shared.pack_parts(parameter) {
+                for (j, type_) in self.shared.types_in(args[i]).iter().enumerate() {
+                    self.check_argument(offset, name, element, self.shared.element_of(type_), self.shared.meanings_at(meanings, j, self.a))?
                 }
-                let reason = self.unmet_reason(bound, type_)?
-                return self.fail_at(offset, f"`{name}` needs a type that implements `{needed}`, but {shown} does not{reason}")
+            } else { self.check_argument(offset, name, parameter, args[i], meanings)? }
+        }
+        return .Some(())
+    }
+    private fn check_argument(self: *Self, offset: u32, name: string, parameter: Type, type_: Type, meanings: Meanings) -> ?() {
+        for stated in self.stated_for(parameter)? {
+            let bound = self.replace(stated, meanings)?
+            if self.meets(bound, type_)? { continue }
+            let (shown, needed) = (self.shared.show(type_), self.shared.show(bound))
+            if bound.interface_.id == self.core("core_AtomicValue") {
+                return self.fail_at(offset, f"an `Atomic` can hold an integer, a bool, a `bits` type, or a pointer, but not {shown}")
             }
+            let reason = self.unmet_reason(bound, type_)?
+            return self.fail_at(offset, f"`{name}` needs a type that implements `{needed}`, but {shown} does not{reason}")
         }
         return .Some(())
     }

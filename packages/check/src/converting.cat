@@ -169,6 +169,10 @@ implement Checker {
         let target = self.shared.without_const(to)
         let from = self.type_of(e)
         if from == target { return .Some(e) }
+        match self.kind_of(e) {
+            case .Spread(value, decider) => return .Some(self.make(.Spread(self.convert(value, target)?, decider), target, self.offset_of(e)))
+            default => {}
+        }
         if !self.converts_to(from, target)? { return self.refuse_conversion(e, target) }
         let offset = self.offset_of(e)
         if from == NEVER || from == UNKNOWN || target == UNKNOWN { return .Some(self.make(.Convert(e), target, offset)) }
@@ -258,6 +262,14 @@ implement Checker {
                 }
             }
             default => {}
+        }
+        // They repeat the same type, but for different packs.
+        let has_expansion = self.contains(from, inner => match *self.shape(inner) {
+            case .Expansion(_, _) => true
+            default => false
+        })
+        if has_expansion && f"{shared.show(from)}".to_string(self.a) == f"{shared.show(target)}".to_string(self.a) {
+            return .Some(". Their packs can have different numbers of elements")
         }
         return .Some("")
     }

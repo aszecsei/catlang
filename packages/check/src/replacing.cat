@@ -12,7 +12,7 @@ fn types_in(shared: *const Shared, type_: Type, found: *List<Type>) {
         case .Tuple(types) | .Join(types) | .Pack(types) => add_all(found, types)
         case .Pointer(inner, _) | .Slice(inner, _) => found.push(inner)
         case .Array(inner, _) => found.push(inner)
-        case .Const(inner) => found.push(inner)
+        case .Const(inner) | .Expansion(inner, _) => found.push(inner)
         case .Struct(named) | .Enum(named) => add_all(found, named.args)
         case .Member(member) => {
             found.push(member.of)
@@ -55,9 +55,18 @@ implement Checker {
             default => false
         }
     }
+    /// Whether a type contains one of these type parameters. An expansion contains the packs that decide how often it is repeated.
     fn mentions(self: *const Self, type_: Type, wanted: []const Type) -> bool {
         if wanted.len() == 0 { return false }
-        self.contains(type_, t => self.is_parameter(t) && wanted.iter().any(other => other == t))
+        self.contains(type_, t => match *self.shape(t) {
+            case .Parameter(_) | .Open(_, _) => wanted.iter().any(other => other == t)
+            case .Expansion(_, decider) => wanted.iter().any(other => self.is_pack_of(other, decider))
+            default => false
+        })
+    }
+    /// Whether the type parameter is a pack that has as many elements as another one.
+    fn is_pack_of(self: *const Self, parameter: Type, decider: Type) -> bool {
+        if let (_, own) = self.shared.pack_parts(parameter) { own == decider } else { false }
     }
     fn bound_mentions(self: *const Self, bound: *const Bound, wanted: []const Type) -> bool {
         var types = List<Type>.init()
@@ -67,7 +76,9 @@ implement Checker {
         false
     }
     /// Whether the type depends on a type parameter.
-    fn is_generic(self: *const Self, type_: Type) -> bool { self.contains(type_, t => self.is_parameter(t)) }
+    fn is_generic(self: *const Self, type_: Type) -> bool {
+        self.contains(type_, t => self.is_parameter(t) || self.shared.decider_of(t) != .None)
+    }
     fn has_member_type(self: *const Self, type_: Type) -> bool {
         self.contains(type_, t => match *self.shape(t) {
             case .Member(_) => true
@@ -96,11 +107,14 @@ implement Checker {
         *left == 0
     }
 
-    /// Whether a type parameter can be found from a type, which is not the case if only a member type mentions it.
+    /// Whether a type parameter can be found from a type, which is not the case if only a member type mentions it. A tuple does not
+    /// decide a pack.
     fn is_visible(self: *const Self, parameter: Type, type_: Type) -> bool {
         if type_ == parameter { return true }
         match *self.shape(type_) {
             case .Member(_) | .Made(_) => return false
+            case .Expansion(_, decider) if self.is_pack_of(parameter, decider) => return true
+            case .Tuple(types) => return types.iter().any(part => self.is_visible(parameter, self.shared.element_of(part)))
             default => {}
         }
         var inner = List<Type>.init()
@@ -120,7 +134,8 @@ implement Checker {
             default => if !self.is_generic(type_) && !(self.finds_members && self.has_member_type(type_)) { return .Some(type_) }
         }
         let shape: Shape = match *self.shape(type_) {
-            case .Tuple(types) => .Tuple(self.replace(types, meanings)?)
+            case .Tuple(types) => return .Some(self.shared.tuple(self.replace(types, meanings)?))
+            case .Expansion(inner, decider) => .Expansion(self.replace(inner, meanings)?, decider)
             case .Pointer(inner, is_const) => .Pointer(self.replace(inner, meanings)?, is_const)
             case .Slice(inner, is_const) => .Slice(self.replace(inner, meanings)?, is_const)
             case .Array(inner, length) => .Array(self.replace(inner, meanings)?, length)
@@ -145,8 +160,21 @@ implement Checker {
         }
         self.add(shape)
     }
+    /// An expansion is repeated for each element, if the pack that decides their number has a meaning.
     fn replace(self: *Self, types: []const Type, meanings: Meanings) -> ?[]const Type {
         if meanings.len() == 0 && !self.finds_members || types.len() == 0 { return .Some(types) }
+        match *self.shape(types[types.len() - 1]) {
+            case .Expansion(repeated, decider) => if let elements = self.shared.elements_for(meanings, decider) {
+                var all = List<Type>.init(self.a)
+                for type_ in types[..types.len() - 1] { all.push(self.replace(type_, meanings)?) }
+                for (i, element) in elements.iter().enumerate() {
+                    let copy = self.replace(repeated, self.shared.meanings_at(meanings, i, self.a))?
+                    all.push(if let other = self.shared.decider_of(element) { self.add(.Expansion(copy, other)) } else { copy })
+                }
+                return .Some(all.items())
+            }
+            default => {}
+        }
         let copy = self.a.create_slice_uninit<Type>(types.len())
         for i in 0..types.len() { copy[i] = self.replace(types[i], meanings)? }
         copy

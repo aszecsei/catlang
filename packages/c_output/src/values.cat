@@ -205,7 +205,8 @@ implement Emitter {
             default => UNIT
         }
         match address.base {
-            case .Number(number) => {
+            // Nothing is at the address of a value without contents, and it is the same one everywhere.
+            case .Number(number) if number != 1 || self.has_value(inner) => {
                 let name = match self.type_(type_).kind {
                     case .Slice(_) => self.keep(f"{self.type_(inner).name} *")
                     default => self.type_(type_).name

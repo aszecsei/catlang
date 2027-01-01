@@ -1,8 +1,9 @@
 // The program as a whole: all of its mistakes, and its `main`.
 
 import contents
+import copies
 import model
-import base.{Name}
+import base.{Id, Name}
 import bodies
 import bodies.{body_with, enter_body}
 import building
@@ -11,7 +12,7 @@ import implementing
 import finishing
 import globals
 import model.{
-    Body, BodyOf, CheckedProgram, Code, CurrentSession, DeclarationId, FunctionUse, GlobalKind, I32, Mistake, NEVER, NO_TYPES, Place
+    Body, BodyOf, CheckedProgram, Code, CurrentSession, DeclarationId, Expression, FunctionUse, GlobalKind, I32, Mistake, NEVER, NO_TYPES, Place
     ResolutionOf, ResultOf, Shared, SignatureOf, SourceFile, TableOf, Type, UNIT, ValueOf, WholeProgram
 }
 import numbers
@@ -65,7 +66,7 @@ fn find_program_check(context: *Context<Shared>, _: ()) -> ?CheckedProgram {
     }
     var mistakes = List<Mistake>.init(a)
     for id in ids { for mistake in *context.ask<CheckOf>(id)? { mistakes.push(mistake) } }
-    if mistakes.len() > 0 { return CheckedProgram { mistakes: mistakes.items(), main: .None } }
+    if mistakes.iter().any(mistake => mistake.step != .Bodies) { return CheckedProgram { mistakes: mistakes.items(), main: .None } }
 
     let mains = mains_of(context)?
     if mains.len() > 0 {
@@ -98,8 +99,10 @@ private fn check_values(context: *Context<Shared>, id: DeclarationId, mistakes: 
     if body.constants.len() == 0 && body.globals.len() == 0 { return .Some(()) }
     var c = enter_body(context, id)?
     // No constant depends on a type parameter.
-    let count = c.all_parameters(id)?.len()
-    let args = if count == 0 { NO_TYPES } else { context.shared.pack(context.allocator.create_slice<Type>(count, UNIT)) }
+    let parameters = c.all_parameters(id)?
+    let types = context.allocator.create_slice<Type>(parameters.len(), UNIT)
+    for i in 0..types.len() { if context.shared.pack_parts(parameters[i]) != .None { types[i] = NO_TYPES } }
+    let args = context.shared.pack(types)
     // The default value of a field is only computed where it is used.
     for i in c.default_count()..body.constants.len() {
         let at = body.at(body.constants[i].value).offset
@@ -107,10 +110,28 @@ private fn check_values(context: *Context<Shared>, id: DeclarationId, mistakes: 
     }
     for i in 0..body.globals.len() {
         let (variable, code) = body.globals[i]
-        c.check_value(FunctionUse { function: .StartOf(variable.id), args: NO_TYPES }, body.at(code.value).offset)?
+        let at = body.at(code.value).offset
+        c.check_value(FunctionUse { function: .StartOf(variable.id), args: NO_TYPES }, at)?
+        if !variable.is_thread { continue }
+        if let reason = c.why_not_copied(&variable, is_slice_of_array(body, code.value))? { c.report_at(at, reason) }
     }
     for mistake in c.mistakes { mistakes.push(mistake) }
     return .Some(())
+}
+
+/// Whether an expression is an array that is written where a slice is needed.
+private fn is_slice_of_array(body: *const Body, value: Id<Expression>) -> bool {
+    match body.at(value).kind {
+        case .TakeSlice(parts) if parts.start == .None && parts.end == .None => match body.at(parts.whole).kind {
+            case .BuildArray(_) => true
+            case .Temporary(inner) => match body.at(inner).kind {
+                case .BuildArray(_) => true
+                default => false
+            }
+            default => false
+        }
+        default => false
+    }
 }
 
 implement Checker {

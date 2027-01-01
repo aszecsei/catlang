@@ -318,8 +318,7 @@ implement Machine {
         if self.memory.block(number).flags & IS_EMPTY != 0 { if !self.load_value(number) { return .None } }
         let block = self.memory.block(number)
         if block.flags & IS_DEAD != 0 {
-            if self.is_compiling { self.refuse("it uses a variable of a function that has returned") }
-            else { self.stop_for_memory("this memory was used after it was freed", number) }
+            self.stop_for_memory("this memory was used after it was freed", number)
             return .None
         }
         if block.flags & CAN_CHANGE != 0 {
@@ -409,7 +408,7 @@ implement Machine {
         let before = code.constants.len()
         var (block, start) = (u32(0), u64(before + 15) / 16 * 16)
         if self.is_compiling && code.gives_address {
-            block = self.memory.add(start + code.frame_size, .Calls, UNIT)
+            block = self.memory.add(start + code.frame_size, .Call(code, start), UNIT)
         } else {
             start += (self.top + 15) / 16 * 16
             if self.stacks.len() == 0 || start + code.frame_size > self.memory.block(self.stacks[self.stack]).size {
@@ -474,7 +473,12 @@ implement Machine {
                 self.copy_marks(caller.block, moved(caller.start, frame.result), frame.block, moved(frame.start, from), size)
             }
         }
-        if self.is_compiling && frame.code.gives_address { self.memory.end(frame.block) }
+        if self.is_compiling && frame.code.gives_address && self.memory.end_call(frame.block) {
+            var roots = List<u32>.init(self.a)
+            for other in self.frames { roots.push(other.block) }
+            for block in self.stacks { roots.push(block) }
+            self.memory.free_old_calls(roots.items())
+        }
         self.stack = frame.old_stack
         self.top = frame.old_top
         true

@@ -104,7 +104,7 @@ implement Checker {
     fn is_place(self: *const Self, e: Typed) -> bool {
         match self.kind_of(e) {
             case .Local(_) | .Global(_) | .Fixed(_) | .Follow(_) | .Temporary(_) => true
-            case .Part(inner, _) | .VariantPart(inner, _, _) | .Constant(inner) => self.is_place(inner)
+            case .Part(inner, _) | .VariantPart(inner, _, _) | .Constant(inner) | .PackElement(inner, _) => self.is_place(inner)
             case .FromJoin(inner) => self.is_place(inner) && !self.is_join(self.type_of(e))
             case .Element(whole, _, _) => match self.shape_of(whole) {
                 case .Slice(_, _) => true
@@ -125,7 +125,7 @@ implement Checker {
             case .Local(number) => if self.variables[usize(number)].can_change { .CanBeChanged } else { .FixedVariable(number) }
             case .Global(_) | .Fixed(_) => if self.can_change_global(e) { .CanBeChanged } else { .FixedGlobal(e) }
             case .Constant(inner) => .ConstantPart(self.type_of(inner))
-            case .Part(inner, _) | .VariantPart(inner, _, _) | .FromJoin(inner) => self.permission(inner)
+            case .Part(inner, _) | .VariantPart(inner, _, _) | .FromJoin(inner) | .PackElement(inner, _) => self.permission(inner)
             case .Follow(pointer) => match self.shape_of(pointer) {
                 case .Pointer(_, true) => .BehindConst(self.type_of(pointer))
                 default => .CanBeChanged

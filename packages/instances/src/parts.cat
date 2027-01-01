@@ -169,7 +169,7 @@ implement Search {
                 }
                 case .Block(_, inner) | .Loop(_, inner) => self.add_steps(inner, code, source)?
                 case .Check(_, reason, _, _) | .Stop(reason, _) => self.add_reason(reason, code)
-                case .Leave(_) | .Return(_) | .Unreachable => {}
+                case .Leave(_) | .Return(_) | .Unreachable | .Repeat(_) => {}
             }
         }
         return .Some(())
@@ -357,7 +357,9 @@ implement Search {
     }
     private fn name_of(self: *const Self, function: FunctionId) -> string {
         match function {
-            case .Declared(id) | .FillsIn(id, _) | .Inner(id, _) | .Automatic(id, _) | .ConstantOf(id, _) => self.shared.text(id.name)
+            case .Declared(id) | .Entry(id) | .FillsIn(id, _) | .Inner(id, _) | .Automatic(id, _) | .Passed(id, _, _) | .ConstantOf(id, _) => {
+                self.shared.text(id.name)
+            }
             default => f"{self.shared.show(function)}".to_string(self.a)
         }
     }

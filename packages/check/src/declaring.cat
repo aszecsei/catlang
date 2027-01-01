@@ -78,11 +78,11 @@ implement Checker {
         for (i, callee) in callees.iter().enumerate() {
             let types = self.comparable(callee)?
             for other in callees[..i] {
-                if other.name != callee.name || other.values.len() != callee.values.len() { continue }
+                if other.name != callee.name || other.values.len() != callee.values.len() || other.takes_pack != callee.takes_pack { continue }
                 // Methods that different modules add are not duplicates. If both are in scope, a call is ambiguous.
                 if callee.target != .None && other.id.owner != callee.id.owner { continue }
                 if self.comparable(other)? != types { continue }
-                let message = f"there are two functions `{self.text(callee.name)}({self.parameter_list(callee.values)})`"
+                let message = f"there are two functions `{self.text(callee.name)}({self.parameter_list(callee.values, callee.takes_pack)})`"
                 let at = if let local = callee.local { self.name_of_function(local.node) } else if callee.id == self.at { self.name_start()? } else { continue }
                 self.report_at(at, message)
                 break
@@ -90,13 +90,17 @@ implement Checker {
         }
         return .Some(())
     }
-    /// The types without a comma after the last one, as they are in the parentheses of a function.
-    private fn parameter_list(self: *const Self, types: []const Type) -> string { self.list_of(types) }
     /// The types of the parameters, where the names of type parameters make no difference.
     private fn comparable(self: *Self, callee: *const Callee) -> ?[]const Type {
         let places = self.a.create_slice_uninit<Type>(callee.parameters.len())
-        let nobody = self.name("")
-        for i in 0..places.len() { places[i] = self.add(.Open(0xFFFFFFFF - (i as! u32), nobody)) }
+        let place = (i: usize) => self.add(.Open(0xFFFFFFFF - (i as! u32), self.name("")))
+        for i in 0..places.len() {
+            places[i] = place(i)
+            let (_, decider) = self.shared.pack_parts(callee.parameters[i]) ?? continue
+            // The first pack stands for all that belong together with it.
+            let first = (0..i).iter().find(j => self.is_pack_of(callee.parameters[j], decider)) ?? i
+            places[i] = self.shared.whole_pack(place(i), place(first))
+        }
         let meanings = self.meanings(callee.parameters, places)
         let values = self.replace(callee.values, meanings)?
         let target = callee.target ?? return .Some(values)
@@ -119,7 +123,7 @@ implement Checker {
                     case .Target(.TypeParameter(number)) => own.push(self.parameters[number])
                     default => {}
                 }
-                if let required = self.part_of(part, .Requirements) { _ = self.resolve_requirements(.Some(required))? }
+                _ = self.requirements_of(part)?
             }
         }
         self.check_annotations(node)?
@@ -139,6 +143,8 @@ implement Checker {
         let whole = Callee {
             function: .Inner(self.at, self.add_inner(name, offset, made)), id: self.at, name, is_private: false, parameters: enclosing
             own_count: own.len(), values, result, has_self: false, target: .None, takes_more: false, local: .Some(function)
+            takes_pack: parameters.len() > 0 && parameters[parameters.len() - 1].is_pack
+            is_params: parameters.len() > 0 && parameters[parameters.len() - 1].is_params
         }
         function.callees = self.with_defaults(whole, parameters, count => .Inner(self.at, self.add_inner(name, offset, made)))
         for callee in function.callees {
@@ -193,8 +199,7 @@ implement Checker {
         for (i, callee) in local.callees.iter().enumerate() {
             if i == 0 || self.is_stopped { continue }
             let next = local.callees[i - 1]
-            let args = self.in_places(next.parameters, []) ?? return
-            let use_ = self.shared.use_(next.function, args)
+            let use_ = self.shared.use_(next.function, next.parameters)
             if let code = self.fill(local.node, local.parameters, callee.values.len(), use_, local.enclosing, result) {
                 self.inner[usize(number_of(callee.function))].code = code
             }

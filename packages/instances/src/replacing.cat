@@ -1,44 +1,88 @@
 // Replaces the type parameters of a function with its type arguments, in types and in code.
 
 import model.{
-    Bound, Compute, FunctionUse, KnownType, LocalSlot, MadeType, MemberType, MemberValue, Named, Operand, PlaceBase, PlaceOf, PlacePart
+    BodyOf, Bound, Compute, FunctionUse, KnownType, MadeType, MemberType, MemberValue, Named, Operand, PlaceBase, PlaceOf, PlacePart
     SELF, Shape, Shared, SignatureOf, StopReason, Type
 }
 import query.{Context}
-import std.{HashMap}
+import std.{HashMap, List}
+import std.iterators
+
+/// The slots from `start` to `end`, which begin at `to` in a copy.
+struct Moved { start: u32, end: u32, to: u32 }
 
 // `.None` always means that the query has to stop.
 struct Replacer {
     context: *Context<Shared>
     shared: *Shared
     a: dyn Allocator
-    /// The type parameters of the function, without `Self`.
-    parameters: []const Type
-    args: []const Type
-    /// The index of the type argument for the first type parameter.
-    first: usize
+    /// What the type parameters of the function stand for.
+    meanings: []const (Type, Type)
+    /// What `Self` of an interface stands for.
+    self_type: ?Type
     known: HashMap<Type, Type>
+    /// In a copy of the steps of an expansion: the number of the element, and where the slots that the steps have are instead. The last
+    /// ones come from the innermost expansion.
+    element: u32 = 0
+    moved: []const Moved = []
 }
 
 implement Replacer {
     fn init(context: *Context<Shared>, use_: FunctionUse) -> ?Replacer {
         let shared = context.shared
         var replacer = Replacer {
-            context, shared, a: context.allocator, parameters: [], args: shared.types_in(use_.args), first: 0
-            known: HashMap.init(context.allocator)
+            context, shared, a: context.allocator, meanings: [], self_type: .None, known: HashMap.init(context.allocator)
         }
-        if replacer.args.len() == 0 { return replacer }
+        let args = shared.types_in(use_.args)
+        if args.len() == 0 { return replacer }
+        var meanings = List<(Type, Type)>.init(replacer.a)
         match use_.function {
-            case .Declared(id) | .FillsIn(id, _) | .Inner(id, _) | .ConstantOf(id, _) => {
+            case .Declared(id) | .Entry(id) | .FillsIn(id, _) | .ConstantOf(id, _) | .Automatic(id, _) | .Passed(id, _, _) => {
                 let signature = context.ask<SignatureOf>(id)?
-                let parameters = replacer.a.create_slice_uninit<Type>(signature.type_parameters.len())
-                for i in 0..parameters.len() { parameters[i] = shared.add(.Parameter(signature.type_parameters[i].id)) }
-                replacer.parameters = parameters
-                if signature.is_in_interface { replacer.first = 1 }
+                let first: usize = if signature.is_in_interface { 1 } else { 0 }
+                if signature.is_in_interface { replacer.self_type = .Some(args[0]) }
+                for (i, parameter) in signature.type_parameters.iter().enumerate() {
+                    if first + i < args.len() { meanings.push((shared.parameter(&parameter), args[first + i])) }
+                }
+            }
+            case .Inner(id, number) => {
+                let inner = context.ask<BodyOf>(id)?.inner
+                let parameters = if number < inner.len() { inner[number].parameters } else { [] }
+                for (i, parameter) in parameters.iter().enumerate() {
+                    if i >= args.len() { break }
+                    match *shared.shape(parameter) {
+                        case .Parameter(own) if own.number == SELF => { replacer.self_type = .Some(args[i]) }
+                        default => meanings.push((parameter, args[i]))
+                    }
+                }
             }
             default => {}
         }
+        replacer.meanings = meanings.items()
         replacer
+    }
+    /// The elements that a pack has in this copy.
+    fn elements(self: *const Self, decider: Type) -> []const Type {
+        self.shared.elements_for(self.meanings, decider) ?? panic("a copy knows the elements of each pack")
+    }
+    /// Replaces the steps of an expansion for one of the elements.
+    fn for_element(self: *const Self, element: u32, slots: (u32, u32), first: u32) -> Replacer {
+        var moved = List<Moved>.init(self.a)
+        for other in self.moved { moved.push(other) }
+        if slots.0 < slots.1 { moved.push(Moved { start: slots.0, end: slots.1, to: first }) }
+        Replacer {
+            context: self.context, shared: self.shared, a: self.a, meanings: self.shared.meanings_at(self.meanings, element, self.a)
+            self_type: self.self_type, known: HashMap.init(self.a), element, moved: moved.items()
+        }
+    }
+    private fn slot(self: *const Self, slot: u32) -> u32 {
+        var i = self.moved.len()
+        while i > 0 {
+            i -= 1
+            let Moved { start, end, to } = self.moved[i]
+            if slot >= start && slot < end { return to + (slot - start) }
+        }
+        slot
     }
 
     // --- Types ---
@@ -54,13 +98,9 @@ implement Replacer {
         let shared = self.shared
         match *shared.shape(type_) {
             case .Parameter(id) => {
-                if id.number == SELF { return if self.args.len() > 0 { self.args[0] } else { type_ } }
-                for i in 0..self.parameters.len() {
-                    if self.parameters[i] == type_ && self.first + i < self.args.len() { return self.args[self.first + i] }
-                }
-                // The own type parameter of a function in a body comes after the ones of the declaration.
-                let index = self.first + id.number
-                if index < self.args.len() { self.args[index] } else { type_ }
+                if id.number == SELF { return self.self_type ?? type_ }
+                for (from, to) in self.meanings { if from == type_ { return to } }
+                type_
             }
             case .Member(member) => {
                 let new = shared.add(.Member(MemberType {
@@ -69,7 +109,7 @@ implement Replacer {
                 }))
                 *self.context.ask<KnownType>(new)?
             }
-            case .Tuple(types) => shared.add(.Tuple(self.types(types)?))
+            case .Tuple(types) => shared.tuple(self.types(types)?)
             case .Pointer(inner, is_const) => shared.pointer(self.type_(inner)?, is_const)
             case .Slice(inner, is_const) => shared.slice(self.type_(inner)?, is_const)
             case .Array(inner, length) => shared.add(.Array(self.type_(inner)?, length))
@@ -87,9 +127,22 @@ implement Replacer {
         }
     }
     fn types(self: *Self, types: []const Type) -> ?[]const Type {
-        let copy = self.a.create_slice_uninit<Type>(types.len())
-        for i in 0..types.len() { copy[i] = self.type_(types[i])? }
-        copy
+        let expansion: ?(Type, Type) = if types.len() == 0 { .None } else {
+            match *self.shared.shape(types[types.len() - 1]) {
+                case .Expansion(inner, decider) => (inner, decider)
+                default => .None
+            }
+        }
+        let count = if expansion == .None { types.len() } else { types.len() - 1 }
+        var copy = List<Type>.init(self.a)
+        for i in 0..count { copy.push(self.type_(types[i])?) }
+        if let (repeated, decider) = expansion {
+            for i in 0..self.elements(decider).len() {
+                var inside = self.for_element(u32.wrap(i), (0, 0), 0)
+                copy.push(inside.type_(repeated)?)
+            }
+        }
+        copy.items()
     }
     private fn named(self: *Self, named: Named) -> ?Named { Named { id: named.id, args: self.types(named.args)? } }
     private fn bound(self: *Self, bound: Bound) -> ?Bound {
@@ -107,16 +160,12 @@ implement Replacer {
 
     // --- Code ---
 
-    fn slots(self: *Self, slots: []const LocalSlot) -> ?[]const LocalSlot {
-        let copy = self.a.create_slice_uninit<LocalSlot>(slots.len())
-        for i in 0..slots.len() { copy[i] = LocalSlot { name: slots[i].name, type_: self.type_(slots[i].type_)? } }
-        copy
-    }
     fn operand(self: *Self, operand: Operand) -> ?Operand {
         match operand {
             case .Integer(value, type_) => .Integer(value, self.type_(type_)?)
             case .Float(digits, type_) => .Float(digits, self.type_(type_)?)
             case .Uninit(type_) => .Uninit(self.type_(type_)?)
+            case .Local(slot) => .Local(self.slot(slot))
             default => operand
         }
     }
@@ -131,21 +180,34 @@ implement Replacer {
         copy
     }
     fn place(self: *Self, place: PlaceOf) -> ?PlaceOf {
-        let path = self.a.create_slice_uninit<PlacePart>(place.path.len())
-        for i in 0..path.len() {
-            path[i] = match place.path[i] {
+        var path = List<PlacePart>.init(self.a)
+        for part in place.path {
+            path.push(match part {
                 case .Element(index) => .Element(self.operand(index)?)
                 case .Joined(type_) => .Joined(self.type_(type_)?)
-                default => place.path[i]
-            }
+                case .Listed(index, tuple, is_element) => {
+                    // A tuple with one element is this element.
+                    if self.count_of(tuple) == 1 { continue }
+                    PlacePart.Field(if is_element { index + self.element } else { index })
+                }
+                default => part
+            })
         }
         let base: PlaceBase = match place.base {
             case .Fixed(use_) => .Fixed(self.use_(use_)?)
             case .Target(pointer) => .Target(self.operand(pointer)?)
             case .Element(slice, index) => .Element(self.operand(slice)?, self.operand(index)?)
+            case .Local(slot) => .Local(self.slot(slot))
             default => place.base
         }
-        PlaceOf { base, path, type_: self.type_(place.type_)? }
+        PlaceOf { base, path: path.items(), type_: self.type_(place.type_)? }
+    }
+    /// How many elements a tuple has that ends with an expansion.
+    fn count_of(self: *const Self, tuple: Type) -> usize {
+        match *self.shared.shape(tuple) {
+            case .Tuple(types) => types.len() - 1 + self.elements(self.shared.decider_of(types)!).len()
+            default => panic("only a tuple has elements")
+        }
     }
     fn reason(self: *Self, reason: StopReason) -> ?StopReason {
         match reason {

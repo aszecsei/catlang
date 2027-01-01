@@ -12,12 +12,14 @@ import expressions
 import functions
 import implementing
 import model
-import model.{F32, FunctionUse, I32, NEVER, Shape, Type}
+import model.{F32, FunctionUse, I32, NEVER, Shape, Type, UNIT}
 import replacing
+import resolving
 import resolving.{quantity}
 import solver.{Condition, Solver}
 import std.{List}
 import std.iterators
+import std.math.{min}
 import std.sorting
 import std.text
 import syntax
@@ -33,9 +35,21 @@ struct Candidate {
     bound: Meanings
     /// The type parameters that the call has to find.
     open: []const Type
+    /// The type parameters of packs for which the call has no arguments.
+    empty: []const Type = []
 }
-/// The types that the written arguments need.
-private struct Form { candidate: Candidate, wanted: []const Type }
+/// A way to give the arguments to a function: as they are, or with the last ones as the elements of a pack or a slice.
+private struct Form {
+    candidate: Candidate
+    /// The types that the written arguments need.
+    wanted: []const Type
+    /// How many arguments become a slice, if the last parameter has `params`.
+    packed: ?usize
+    /// How many arguments belong to the value pack.
+    in_pack: ?usize
+    /// The candidate before the arguments decided how many elements its pack has.
+    unshaped: *const Candidate
+}
 /// A form that accepts the arguments, and what its type parameters mean.
 private struct Accepted { form: Form, meanings: Meanings }
 
@@ -50,9 +64,126 @@ implement Checker {
         for parameter in c.callee.parameters { if find_meaning(parameter, c.bound) == .None { own.push(parameter) } }
         if own.len() == 0 { return c }
         let copies = self.copies_of(own.items(), c.bound)
-        Candidate {
-            callee: c.callee, given: c.given, bound: self.join(c.bound, self.meanings(own.items(), copies)), open: self.join(copies, c.open)
+        Candidate { callee: c.callee, given: c.given, bound: copies.meanings, open: self.join(copies.opened, c.open), empty: c.empty }
+    }
+
+    // --- Packs ---
+
+    /// The type parameters that the program can state in a call.
+    private fn own_of(self: *const Self, callee: *const Callee) -> []const Type {
+        callee.parameters[callee.parameters.len() - callee.own_count..]
+    }
+    /// The pack at the end of the type parameters that the program can state.
+    private fn own_pack(self: *const Self, callee: *const Callee) -> ?Type {
+        if callee.own_count == 0 { return .None }
+        let last = callee.parameters[callee.parameters.len() - 1]
+        if self.shared.pack_parts(last) == .None { return .None }
+        last
+    }
+    /// The types of the elements of a value pack.
+    private fn pack_of(self: *const Self, callee: *const Callee) -> Type {
+        match *self.shape(callee.values[callee.values.len() - 1]) {
+            case .Tuple(types) => self.shared.pack(types)
+            default => panic("a value pack is a tuple")
         }
+    }
+    /// The elements that a candidate has for a pack, as far as they are known.
+    private fn elements_in(self: *Self, c: *const Candidate, pack: Type) -> ?[]const Type {
+        self.shared.types_in(self.replace(pack, c.bound)?)
+    }
+    /// What decides the number of elements, if the call still has to find it.
+    private fn open_decider(self: *const Self, c: *const Candidate, elements: []const Type) -> ?Type {
+        if elements.len() != 1 { return .None }
+        let decider = self.shared.decider_of(elements)?
+        if !c.open.iter().any(parameter => self.is_pack_of(parameter, decider)) { return .None }
+        decider
+    }
+    /// Gives a pack of a candidate as many elements as there are in `like`, if their number is not known yet.
+    private fn with_elements(self: *Self, c: Candidate, pack: Type, like: []const Type) -> ?Candidate {
+        let decider = self.open_decider(&c, self.elements_in(&c, pack)?) ?? return .Some(c)
+        var (members, empty) = (List<Type>.init(self.a), List<Type>.init(self.a))
+        for parameter in c.open {
+            if !self.is_pack_of(parameter, decider) { continue }
+            members.push(parameter)
+            if like.len() == 0 { empty.push(self.element_parameter(parameter)) }
+        }
+        let copies = self.elements_of(members.items(), like)
+        var open = List<Type>.init(self.a)
+        for parameter in c.open {
+            if let meaning = find_meaning(parameter, copies.meanings) {
+                for type_ in self.shared.types_in(meaning) { open.push(self.shared.element_of(type_)) }
+            } else { open.push(parameter) }
+        }
+        let bound = self.a.create_slice_uninit<(Type, Type)>(c.bound.len())
+        for (i, (parameter, type_)) in c.bound.iter().enumerate() { bound[i] = (parameter, self.replace(type_, copies.meanings)?) }
+        Candidate { callee: c.callee, given: c.given, bound, open: open.items(), empty: self.join(empty.items(), c.empty) }
+    }
+    /// Why a call cannot state the type arguments of a function, or an empty text.
+    private fn why_not_stated(self: *const Self, callee: *const Callee) -> string {
+        let own = self.own_of(callee)
+        var pack: ?Type = .None
+        for parameter in own {
+            if self.shared.pack_parts(parameter) == .None { continue }
+            if pack != .None { return "because it has several packs" }
+            pack = .Some(parameter)
+        }
+        if pack == .None || pack == self.own_pack(callee) { return "" }
+        f"because its pack `{self.shared.show(self.element_parameter(pack!))}` is not the last type parameter".to_string(self.a)
+    }
+    /// The candidate with as many elements in its own pack as the program states types for it.
+    fn with_stated(self: *Self, c: Candidate, stated: []const Type) -> ?Candidate {
+        let pack = self.own_pack(c.callee) ?? return .Some(c)
+        let count = c.callee.own_count - 1
+        if stated.len() < count || self.why_not_stated(c.callee) != "" { return .Some(c) }
+        self.with_elements(c, pack, self.a.create_slice<Type>(stated.len() - count, UNIT))
+    }
+    /// The type parameters of a candidate with the type arguments that the program states.
+    fn stated_pairs(self: *Self, at: u32, name: string, c: *const Candidate, stated: []const Type) -> ?Meanings {
+        let own = self.own_of(c.callee)
+        let reason = self.why_not_stated(c.callee)
+        if reason != "" {
+            return self.fail_at(at, f"the type arguments of `{name}` cannot be written, {reason}. They follow from the arguments")
+        }
+        let pack = self.own_pack(c.callee) ?? {
+            if stated.len() != own.len() {
+                return self.fail_at(at, f"`{name}` needs {quantity(own.len(), "type argument", self.a)}, but this call has {stated.len()}")
+            }
+            return .Some(self.meanings(self.replace(own, c.bound)?, stated))
+        }
+        let count = own.len() - 1
+        if stated.len() < count {
+            return self.fail_at(at, f"`{name}` needs at least {quantity(count, "type argument", self.a)}, but this call has {stated.len()}")
+        }
+        let elements = self.elements_in(c, pack)?
+        let shown = self.shared.show(self.element_parameter(pack))
+        if self.shared.has_expansion(elements) {
+            return self.fail_at(at, f"this call states the types for the pack `{shown}`, but the number of elements in its expansion is not known")
+        }
+        if elements.len() != stated.len() - count {
+            let (types, arguments) = (quantity(stated.len() - count, "type", self.a), quantity(elements.len(), "argument", self.a))
+            return self.fail_at(at, f"this call states {types} for the pack `{shown}`, but it has {arguments} for it")
+        }
+        self.join(self.meanings(self.replace(own[..count], c.bound)?, stated), self.meanings(elements, stated[count..]))
+    }
+    /// One type for each argument that belongs to a value pack. Only their number has a meaning.
+    private fn like_arguments(self: *Self, scope: Scope, args: []const u32) -> ?[]const Type {
+        let types = self.a.create_slice<Type>(args.len(), UNIT)
+        if args.len() == 0 { return .Some(types) }
+        let last = args[args.len() - 1]
+        if self.kind(last) != syntax.Kind.Expansion { return .Some(types) }
+        for node in last + 1..self.after(last) {
+            if let decider = self.decider_named(node) {
+                types[args.len() - 1] = self.add(.Expansion(UNIT, decider))
+                return .Some(types)
+            }
+        }
+        // The check says what is wrong.
+        _ = self.infer_start(scope, .None, last)?
+        self.fail(last, "this expansion mentions no pack")
+    }
+    /// Whether both lists have the same number of elements.
+    private fn is_as_long(self: *const Self, a: []const Type, b: []const Type) -> bool {
+        a.len() == b.len() && self.shared.decider_of(a) == self.shared.decider_of(b)
     }
 
     // --- Type arguments ---
@@ -61,7 +192,7 @@ implement Checker {
     /// the type that the context expects, and last the arguments that could have several types.
     fn solve(
         self: *Self, scope: Scope, at: u32, outer: Meanings, wanted: []const Type, known: Meanings, pairs: []const Pair, result: ?Type,
-        expected: ?Type, what: string
+        expected: ?Type, what: string, candidate: ?*const Candidate = .None
     ) -> ?Meanings {
         var solver = Solver.init(self, outer, wanted, known)
         var (functions, flexible, fixed_types) = (List<Pair>.init(self.a), List<Pair>.init(self.a), List<Pair>.init(self.a))
@@ -106,27 +237,69 @@ implement Checker {
 
         for parameter in wanted {
             if solver.meaning(parameter) != .None { continue }
-            let mistake = f"the type `{self.shared.show(parameter)}` of `{what}` is not known here".to_string(self.a)
+            let shown = self.shared.show(self.element_parameter(parameter))
+            let place = self.place_of(scope, at, parameter, pairs)?
+            let mistake = f"the type `{shown}` of `{what}` is not known here".to_string(self.a)
             var patterns = List<Type>.init(self.a)
             if let pattern = result { patterns.push(pattern) }
             for pair in pairs { patterns.push(pair.0) }
-            if let inner = self.hidden_in(patterns.items(), parameter) {
-                return self.fail_at(at, f"{mistake}, because `{self.shared.show(inner)}` does not decide it. Write the type arguments")
+            if self.shared.pack_parts(parameter) == .None {
+                if let inner = self.hidden_in(patterns.items(), parameter) {
+                    return self.fail_at(place, f"{mistake}, because `{self.shared.show(inner)}` does not decide it. Write the type arguments")
+                }
             }
-            var example = List<Type>.init(self.a)
-            for other in wanted { example.push(solver.meaning(other) ?? I32) }
-            return self.fail_at(at, f"{mistake}. Write the type arguments, as in `{what}<{self.list_of(example.items())}>`")
+            // An element of a pack belongs to one argument.
+            if self.is_element(parameter) { return self.fail_at(place, mistake) }
+            var types = List<Type>.init(self.a)
+            for other in wanted { types.push(solver.meaning(other) ?? I32) }
+            let example = f"as in `{what}<{self.list_of(types.items())}>`".to_string(self.a)
+            if let c = candidate { return self.refuse_unknown(at, mistake, example, parameter, what, result, c) }
+            return self.fail_at(at, f"{mistake}. Write the type arguments, {example}")
         }
-        if let (_, bound, type_) = solver.unmet()? {
+        if let (parameter, bound, type_) = solver.unmet()? {
             let reason = match *self.shape(type_) {
                 case .Dyn(own, _) if own.interface_.id == bound.interface_.id => {
                     ", because not every function of the interface can be called through a `dyn` value"
                 }
                 default => self.unmet_reason(bound, type_)?
             }
-            return self.fail_at(at, f"`{what}` needs a type that implements `{self.shared.show(bound)}`, but {self.shared.show(type_)} does not{reason}")
+            let place = self.place_of(scope, at, parameter, pairs)?
+            return self.fail_at(place, f"`{what}` needs a type that implements `{self.shared.show(bound)}`, but {self.shared.show(type_)} does not{reason}")
         }
-        self.copy(solver.found.items())
+        solver.state()
+    }
+    /// Where a mistake with a type parameter is. An element of a pack belongs to one argument.
+    private fn place_of(self: *Self, scope: Scope, at: u32, parameter: Type, pairs: []const Pair) -> ?u32 {
+        if !self.is_element(parameter) { return .Some(at) }
+        for (pattern, arg) in pairs { if self.mentions(pattern, [parameter]) { return .Some(self.start_of(self.strip(arg))) } }
+        for (pattern, arg) in pairs {
+            if !self.is_element(pattern) { continue }
+            if self.stated_for(pattern)?.iter().any(bound => self.bound_mentions(&bound, [parameter])) {
+                return .Some(self.start_of(self.strip(arg)))
+            }
+        }
+        return .Some(at)
+    }
+    /// Reports a type parameter of a function that nothing decides.
+    private fn refuse_unknown(
+        self: *Self, at: u32, mistake: string, example: string, parameter: Type, name: string, result: ?Type, c: *const Candidate
+    ) -> ?Meanings {
+        let reason = self.why_not_stated(c.callee)
+        for pack in c.empty {
+            if !self.stated_for(pack)?.iter().any(bound => self.bound_mentions(&bound, [parameter])) { continue }
+            let shown = self.shared.show(pack)
+            let written = if let type_ = c.callee.result { self.mentions(self.replace(type_, c.bound)?, [parameter]) } else { false }
+            let help = match (reason == "", written) {
+                case (true, true) => f". Write the type arguments, {example}, or the type of the result".to_string(self.a)
+                case (true, false) => f". Write the type arguments, {example}".to_string(self.a)
+                case (false, true) => ". Write the type of the result"
+                case (false, false) => f". So `{name}` needs an argument for `{shown}`".to_string(self.a)
+            }
+            let why = f"because the pack `{shown}` is empty, and only its elements would decide `{self.shared.show(parameter)}`".to_string(self.a)
+            return self.fail_at(at, f"{mistake}, {why}{help}")
+        }
+        if reason == "" { return self.fail_at(at, f"{mistake}. Write the type arguments, {example}") }
+        self.fail_at(at, f"{mistake}, and it cannot be written, {reason}")
     }
     /// Replaces the member types in a type whose owner is known by now.
     private fn now(self: *Self, solver: *const Solver, pattern: Type) -> ?Type {
@@ -213,9 +386,13 @@ implement Checker {
         let types = self.a.create_slice_uninit<?Type>(parameters.len())
         for i in 0..types.len() { types[i] = self.if_known(solver, parameters[i])? }
         let arg = self.strip(given)
-        let value = if self.kind(arg) == syntax.Kind.Closure {
-            self.closure(scope, .Some(types), self.if_known(solver, result)?, arg, type_ => self.complete(solver, result, type_))?
-        } else { self.function_value(scope, arg, .Some(types))? }
+        let known_result = self.if_known(solver, result)?
+        let check = (node: u32) => {
+            if self.kind(node) == syntax.Kind.Closure {
+                self.closure(scope, .Some(types), known_result, node, type_ => self.complete(solver, result, type_))
+            } else { self.function_value(scope, node, .Some(types)) }
+        }
+        let value = if self.kind(arg) == syntax.Kind.Expansion { self.spread(scope, arg, node => check(self.strip(node)))? } else { check(arg)? }
         self.remember(scope, arg, value)
         let type_ = self.type_of(value)
         if let (actual, actual_result) = self.signature_of_value(type_)? {
@@ -269,51 +446,74 @@ implement Checker {
     // --- Overloads ---
 
     /// Selects one of several functions with the same name, and calls it. `args` are expressions, which come after the arguments that the
-    /// candidates have already.
+    /// candidates have already. `stated` are the type arguments, if the program writes some.
     fn call_overloaded(
-        self: *Self, scope: Scope, expected: ?Type, at: u32, name: string, candidates: []const Candidate, stated: []const Type,
+        self: *Self, scope: Scope, expected: ?Type, at: u32, name: string, candidates: []const Candidate, stated: ?[]const Type,
         args: []const u32
     ) -> ?Typed {
-        for arg in args { if self.kind(arg) == syntax.Kind.Expansion { return self.not_yet(arg, "a pack") } }
-        var forms = List<Form>.init(self.a)
-        for candidate in candidates {
-            let c = self.opened(candidate)
-            let parameters = self.parameters_after(&c)?
-            if parameters.len() == args.len() { forms.push(Form { candidate: c, wanted: parameters }) }
-            else if c.callee.takes_more && args.len() > parameters.len() {
-                var wanted = List<Type>.init(self.a)
-                for type_ in parameters { wanted.push(type_) }
-                for arg in args[parameters.len()..] {
-                    let type_ = self.type_of(self.infer_argument(scope, arg)?)
-                    self.check_for_c(self.start_of(arg), type_)?
-                    wanted.push(type_)
-                }
-                forms.push(Form { candidate: c, wanted: wanted.items() })
-            }
+        let opened = self.a.create_slice_uninit<Candidate>(candidates.len())
+        for (i, candidate) in candidates.iter().enumerate() {
+            opened[i] = self.opened(candidate)
+            if let types = stated { if !candidate.callee.takes_pack { opened[i] = self.with_stated(opened[i], types)? } }
         }
-        if forms.len() == 0 { return self.refuse_count(at, name, candidates, args.len()) }
-        if forms.len() == 1 {
-            let form = forms[0]
-            let meanings = self.solve_form(scope, expected, at, name, &form, stated, args)?
-            let values = self.a.create_slice_uninit<Typed>(args.len())
-            for i in 0..args.len() { values[i] = self.expect_start(scope, self.replace(form.wanted[i], meanings)?, args[i])? }
-            return self.finish_call(at, &form, meanings, values)
+        var has_expansion = false
+        for (i, arg) in args.iter().enumerate() {
+            if self.kind(arg) != syntax.Kind.Expansion { continue }
+            if i + 1 != args.len() { return self.fail(arg, "an expansion must be the last argument") }
+            self.pack_arguments.push(arg)
+            has_expansion = true
         }
+        // The forms of each function.
+        var groups = List<[]const Form>.init(self.a)
+        for i in 0..opened.len() {
+            let forms = self.forms(scope, &opened[i], stated, args, has_expansion)?
+            if forms.len() > 0 { groups.push(forms) }
+        }
+        if groups.len() == 0 {
+            if has_expansion { return self.refuse_expansion(name, opened, args) }
+            return self.refuse_count(at, name, opened, args.len())
+        }
+        if groups.len() == 1 && groups[0].len() == 1 { return self.finish(scope, expected, at, name, &groups[0][0], stated, args) }
 
         // Literals and short variants depend on the parameter. Everything else has one type for all candidates.
         let known = self.a.create_slice<?Typed>(args.len(), .None)
         for (i, arg) in args.iter().enumerate() {
-            if self.kind(self.strip(arg)) == syntax.Kind.Array || self.needs_context(scope, arg)? { continue }
-            known[i] = .Some(self.infer_argument(scope, arg)?)
+            let node = self.strip(arg)
+            if self.kind(node) == syntax.Kind.Array || self.needs_context(scope, arg)? { continue }
+            // Branches can have different types if each of them converts to the type of the parameter.
+            if self.has_branches(node) && candidates.len() == 1 { known[i] = self.attempt(() => self.infer_argument(scope, arg))? }
+            else { known[i] = .Some(self.infer_argument(scope, arg)?) }
         }
         // A literal has its usual type if some function accepts that.
         var applicable = List<Accepted>.init(self.a)
         for can_adapt in [false, true] {
             if applicable.len() > 0 { break }
-            for &form in forms.items() {
-                let found = self.attempt(() => self.accept(scope, expected, at, name, form, stated, args, known, can_adapt))?
-                if let meanings = found { applicable.push(Accepted { form: *form, meanings }) }
+            for forms in groups {
+                // A function is used with its elements in a slice only if it does not accept the arguments as they are.
+                for i in 0..forms.len() {
+                    let form = &forms[i]
+                    let found = self.attempt(() => self.accept(scope, expected, at, name, form, stated, args, known, can_adapt))?
+                    if let meanings = found {
+                        applicable.push(Accepted { form: *form, meanings })
+                        break
+                    }
+                }
             }
+        }
+        if applicable.len() == 0 && candidates.len() == 1 {
+            // The two ways to call one `params` function. The second one gives the better message.
+            let forms = groups[0]
+            return self.finish(scope, expected, at, name, &forms[forms.len() - 1], stated, args)
+        }
+        // A fixed number of parameters is more specific than any number. A pack can also accept less than the others.
+        var is_fixed = false
+        for &one in applicable.items() {
+            if !one.form.candidate.callee.is_params && !self.takes_any_number(&one.form)? { is_fixed = true }
+        }
+        if is_fixed {
+            var fixed_ones = List<Accepted>.init(self.a)
+            for one in applicable { if !one.form.candidate.callee.is_params { fixed_ones.push(one) } }
+            applicable = fixed_ones
         }
         if let best = self.best_of(name, applicable.items())? {
             let values = self.a.create_slice_uninit<Typed>(args.len())
@@ -338,17 +538,104 @@ implement Checker {
     private fn parameters_after(self: *Self, c: *const Candidate) -> ?[]const Type {
         self.replace(c.callee.values[c.given.len()..], c.bound)
     }
+    /// The ways to give the arguments to a function.
+    private fn forms(
+        self: *Self, scope: Scope, c: *const Candidate, stated: ?[]const Type, args: []const u32, has_expansion: bool
+    ) -> ?[]const Form {
+        let callee = c.callee
+        let parameters = self.parameters_after(c)?
+        var forms = List<Form>.init(self.a)
+        if callee.takes_pack {
+            let first = parameters.len() - 1
+            // All of an expansion belongs to the value pack.
+            if args.len() < first + if has_expansion { 1 } else { 0 } { return .Some([]) }
+            let pack = self.pack_of(callee)
+            let like = self.like_arguments(scope, args[first..])?
+            var shaped = self.with_elements(*c, pack, like)?
+            // The packs of a type have their elements already.
+            if !self.is_as_long(self.elements_in(&shaped, pack)?, like) { return .Some([]) }
+            if let types = stated { shaped = self.with_stated(shaped, types)? }
+            var wanted = List<Type>.init(self.a)
+            for type_ in self.parameters_after(&shaped)?[..first] { wanted.push(type_) }
+            for type_ in self.elements_in(&shaped, pack)? { wanted.push(self.shared.element_of(type_)) }
+            forms.push(Form { candidate: shaped, wanted: wanted.items(), packed: .None, in_pack: .Some(like.len()), unshaped: c })
+            return forms.items()
+        }
+        if has_expansion { return .Some([]) }
+        if parameters.len() == args.len() {
+            forms.push(Form { candidate: *c, wanted: parameters, packed: .None, in_pack: .None, unshaped: c })
+        } else if callee.takes_more && args.len() > parameters.len() {
+            var wanted = List<Type>.init(self.a)
+            for type_ in parameters { wanted.push(type_) }
+            for arg in args[parameters.len()..] {
+                let type_ = self.type_of(self.infer_argument(scope, arg)?)
+                self.check_for_c(self.start_of(arg), type_)?
+                wanted.push(type_)
+            }
+            forms.push(Form { candidate: *c, wanted: wanted.items(), packed: .None, in_pack: .None, unshaped: c })
+        }
+        if callee.is_params && args.len() + 1 >= parameters.len() {
+            let count = args.len() + 1 - parameters.len()
+            forms.push(Form { candidate: *c, wanted: self.with_params(parameters, count), packed: .Some(count), in_pack: .None, unshaped: c })
+        }
+        forms.items()
+    }
+    /// The types of the parameters with this many elements for the slice at the end.
+    private fn with_params(self: *const Self, parameters: []const Type, count: usize) -> []const Type {
+        let first = parameters[..parameters.len() - 1]
+        match *self.shape(parameters[first.len()]) {
+            case .Slice(type_, _) => self.join(first, self.a.create_slice<Type>(count, type_))
+            default => first
+        }
+    }
+
+    private fn refuse_expansion(self: *Self, name: string, candidates: []const Candidate, args: []const u32) -> ?Typed {
+        let arg = args[args.len() - 1]
+        var least = candidates[0].callee.values.len()
+        var pack: ?[]const Type = .None
+        for i in 0..candidates.len() {
+            let c = &candidates[i]
+            if c.callee.is_params {
+                return self.fail(arg, "an expansion cannot be passed to a `params` parameter, because its elements can have different types")
+            }
+            least = min(least, c.callee.values.len() - c.given.len())
+            if c.callee.takes_pack && pack == .None { pack = .Some(self.elements_in(c, self.pack_of(c.callee))?) }
+        }
+        if let elements = pack {
+            if args.len() >= least {
+                return self.fail(arg, f"`{name}` takes ({self.list_of(elements)}) in the place of its value pack, and this expansion can have another number of elements")
+            }
+        }
+        self.fail(arg, f"`{name}` has no value pack for this expansion")
+    }
     private fn refuse_count(self: *Self, at: u32, name: string, candidates: []const Candidate, given: usize) -> ?Typed {
         var counts = List<usize>.init(self.a)
+        var least: ?usize = .None
+        var (has_pack, has_params, takes_more) = (false, false, false)
         for c in candidates {
             let count = c.callee.values.len() - c.given.len()
             if !counts.iter().any(other => other == count) { counts.push(count) }
+            let needed = if c.callee.is_params || c.callee.takes_pack { count - 1 } else { count }
+            least = .Some(min(least ?? needed, needed))
+            if c.callee.takes_pack { has_pack = true }
+            if c.callee.is_params { has_params = true }
+            if c.callee.takes_more { takes_more = true }
         }
         counts.items().sort()
-        var takes = quantity(counts[0], "argument", self.a)
-        if candidates.iter().any(c => c.callee.takes_more) { takes = f"at least {takes}".to_string(self.a) }
-        else if counts.len() > 1 {
-            takes = ""
+        var takes = ""
+        if has_pack && candidates.len() == 1 {
+            let elements = self.elements_in(&candidates[0], self.pack_of(candidates[0].callee))?
+            if !self.shared.has_expansion(elements) { takes = quantity(least! + elements.len(), "argument", self.a) }
+            else if given >= least! {
+                let repeated = self.shared.show(elements[elements.len() - 1])
+                return self.fail_at(at, f"`{name}` takes the elements of `{repeated}` here, whose number is not known, so its last argument must be an expansion")
+            }
+        }
+        if takes != "" {}
+        else if has_pack || !takes_more && has_params { takes = f"at least {quantity(least!, "argument", self.a)}".to_string(self.a) }
+        else if takes_more { takes = f"at least {quantity(counts[0], "argument", self.a)}".to_string(self.a) }
+        else if counts.len() == 1 { takes = quantity(counts[0], "argument", self.a) }
+        else {
             for (i, count) in counts.items().iter().enumerate() {
                 takes = f"{takes}{if i == 0 { "" } else { " or " }}{count}".to_string(self.a)
             }
@@ -359,30 +646,55 @@ implement Checker {
 
     /// The type arguments of a call.
     private fn solve_form(
-        self: *Self, scope: Scope, expected: ?Type, at: u32, name: string, form: *const Form, stated: []const Type, args: []const u32
+        self: *Self, scope: Scope, expected: ?Type, at: u32, name: string, form: *const Form, stated: ?[]const Type, args: []const u32
     ) -> ?Meanings {
-        let c = form.candidate
+        let c = &form.candidate
         let callee = c.callee
-        if stated.len() > 0 && callee.own_count == 0 && c.open.len() == 0 { return self.fail_at(at, f"`{name}` has no type parameters") }
-        if stated.len() > 0 && stated.len() != callee.own_count {
-            return self.fail_at(at, f"`{name}` needs {quantity(callee.own_count, "type argument", self.a)}, but this call has {stated.len()}")
-        }
+        if c.open.len() == 0 && stated != .None && callee.own_count == 0 { return self.fail_at(at, f"`{name}` has no type parameters") }
+        let written: Meanings = if let types = stated { self.stated_pairs(at, name, c, types)? } else { [] }
         if c.open.len() == 0 { return .Some(c.bound) }
-        let own = self.replace(callee.parameters[callee.parameters.len() - callee.own_count..], c.bound)?
         // The type of the result can depend on the body, which is checked only if it helps.
         let result: ?Type = if let (.Some(type_), .Some(_)) = (callee.result, expected) { .Some(self.replace(type_, c.bound)?) } else { .None }
         let pairs = self.a.create_slice_uninit<Pair>(args.len())
         for i in 0..args.len() { pairs[i] = (form.wanted[i], args[i]) }
-        let written: Meanings = if stated.len() > 0 { self.meanings(own, stated) } else { [] }
-        let found = self.solve(scope, at, c.bound, c.open, written, pairs, result, expected, name)?
+        let found = self.solve(scope, at, c.bound, c.open, written, pairs, result, expected, name, c)?
         var all = List<(Type, Type)>.init(self.a)
         for pair in found { all.push(pair) }
         for (parameter, type_) in c.bound { all.push((parameter, self.replace(type_, found)?)) }
         all.items()
     }
-
-    private fn finish_call(self: *Self, at: u32, form: *const Form, meanings: Meanings, values: []const Typed) -> ?Typed {
+    /// Calls a function with the only form that is possible.
+    private fn finish(
+        self: *Self, scope: Scope, expected: ?Type, at: u32, name: string, form: *const Form, stated: ?[]const Type, args: []const u32
+    ) -> ?Typed {
+        let meanings = self.solve_form(scope, expected, at, name, form, stated, args)?
+        let values = self.a.create_slice_uninit<Typed>(args.len())
+        for i in 0..args.len() { values[i] = self.expect_start(scope, self.replace(form.wanted[i], meanings)?, args[i])? }
+        self.finish_call(at, form, meanings, values)
+    }
+    /// The arguments as the function gets them, with the last ones in one value if they belong together.
+    private fn pack_values(self: *Self, at: u32, form: *const Form, meanings: Meanings, values: []const Typed) -> ?[]const Typed {
         let callee = form.candidate.callee
+        if let count = form.in_pack {
+            let first = values.len() - count
+            let types = self.shared.types_in(self.replace(self.pack_of(callee), meanings)?)
+            return self.join(values[..first], self.copy([self.tuple_value(types, values[first..], at)]))
+        }
+        let count = form.packed ?? return .Some(values)
+        let first = values.len() - count
+        let slice = self.replace(callee.values[callee.values.len() - 1], meanings)?
+        let element = match *self.shape(slice) {
+            case .Slice(element, _) => element
+            default => panic("`params` needs a slice")
+        }
+        let array = self.temporary(self.make(.BuildArray(self.copy(values[first..])), self.add(.Array(element, u64(count))), at))
+        let parts = model.SliceParts { whole: array, start: .None, end: .None, includes_end: false, is_checked: false }
+        self.join(values[..first], self.copy([self.make(.TakeSlice(parts), slice, at)]))
+    }
+
+    private fn finish_call(self: *Self, at: u32, form: *const Form, meanings: Meanings, given: []const Typed) -> ?Typed {
+        let callee = form.candidate.callee
+        let values = self.pack_values(at, form, meanings, given)?
         // core.cat itself passes on the order that it was given.
         if self.text(callee.id.owner.path) == "core.cat" && self.at.owner != callee.id.owner {
             for value in values { self.check_memory_order(self.text(callee.name), value)? }
@@ -419,7 +731,7 @@ implement Checker {
 
     /// The meanings with which a function accepts the arguments.
     private fn accept(
-        self: *Self, scope: Scope, expected: ?Type, at: u32, name: string, form: *const Form, stated: []const Type, args: []const u32,
+        self: *Self, scope: Scope, expected: ?Type, at: u32, name: string, form: *const Form, stated: ?[]const Type, args: []const u32,
         known: []const ?Typed, can_adapt: bool
     ) -> ?Meanings {
         let meanings = self.solve_form(scope, expected, at, name, form, stated, args)?
@@ -452,11 +764,44 @@ implement Checker {
         }
         self.join(given, form.wanted)
     }
-    /// Whether the second function accepts everything that the first one does.
+    /// Whether the function has a value pack that is not known before the arguments are. The packs of a type are known.
+    private fn takes_any_number(self: *Self, form: *const Form) -> ?bool {
+        if form.in_pack == .None { return .Some(false) }
+        let elements = self.elements_in(form.unshaped, self.pack_of(form.candidate.callee))?
+        return .Some(self.open_decider(form.unshaped, elements) != .None)
+    }
+    /// The form of a function that takes any number of arguments, with this many for its last parameter.
+    private fn with_count(self: *Self, form: *const Form, count: usize) -> ?Form {
+        let c = form.unshaped
+        if c.callee.takes_pack {
+            let pack = self.pack_of(c.callee)
+            let shaped = self.with_elements(*c, pack, self.a.create_slice<Type>(count, UNIT))?
+            let parameters = self.parameters_after(&shaped)?
+            var wanted = List<Type>.init(self.a)
+            for type_ in parameters[..parameters.len() - 1] { wanted.push(type_) }
+            for type_ in self.elements_in(&shaped, pack)? { wanted.push(self.shared.element_of(type_)) }
+            return Form { candidate: shaped, wanted: wanted.items(), packed: .None, in_pack: .Some(count), unshaped: c }
+        }
+        let wanted = self.with_params(self.parameters_after(c)?, count)
+        Form { candidate: *c, wanted, packed: .Some(count), in_pack: .None, unshaped: c }
+    }
     private fn is_more_specific(self: *Self, name: string, a: *const Accepted, b: *const Accepted) -> ?bool {
-        let (first, second) = (self.all_types(name, &a.form)?, self.all_types(name, &b.form)?)
+        let (first, second) = (&a.form, &b.form)
+        let (any_first, any_second) = (self.takes_any_number(first)?, self.takes_any_number(second)?)
+        let (many_first, many_second) = (any_first || first.candidate.callee.is_params, any_second || second.candidate.callee.is_params)
+        if !(any_first || any_second) || !many_first { return .Some(!any_first && self.covers(name, first, second)?) }
+        // Both take any number of arguments, so the ones of this call do not show everything that they accept: it can have none for the
+        // last parameter. One more argument than the fixed ones stands for all the others.
+        let (own, others) = (first.candidate.callee.values.len(), second.candidate.callee.values.len())
+        if !many_second || any_first && !any_second || own < others { return .Some(false) }
+        let (more, most) = (self.with_count(first, 1)?, self.with_count(second, 1 + own - others)?)
+        return .Some(self.covers(name, &more, &most)? && self.covers(name, first, second)?)
+    }
+    /// Whether the second form accepts everything that the first one does.
+    private fn covers(self: *Self, name: string, a: *const Form, b: *const Form) -> ?bool {
+        let (first, second) = (self.all_types(name, a)?, self.all_types(name, b)?)
         if first.len() != second.len() { return .Some(false) }
-        var solver = Solver.init(self, b.form.candidate.bound, b.form.candidate.open)
+        var solver = Solver.init(self, b.candidate.bound, b.candidate.open)
         var conditions = List<Condition>.init(self.a)
         for i in 0..first.len() { conditions.push(.Expected(second[i], first[i])) }
         solver.learn(conditions.items())?
@@ -469,7 +814,7 @@ implement Checker {
             }
             if !fits { return .Some(false) }
         }
-        return .Some(true)
+        return .Some(!b.candidate.callee.takes_pack || solver.unmet()? == .None)
     }
     /// Whether the block of one method is for fewer types than the block of another one.
     private fn covers_block(self: *Self, wide: *const Callee, narrow: *const Callee) -> ?bool {
@@ -479,8 +824,8 @@ implement Checker {
         }
         // Both can be in the same block.
         let copies = self.copies_of(wide.parameters, [])
-        let target = self.replace(pattern, self.meanings(wide.parameters, copies))?
-        var solver = Solver.init(self, [], copies)
+        let target = self.replace(pattern, copies.meanings)?
+        var solver = Solver.init(self, [], copies.opened)
         solver.add([.Expected(target, type_)])?
         return .Some(solver.now(target)? == type_)
     }

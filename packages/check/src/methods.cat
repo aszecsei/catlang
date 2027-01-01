@@ -3,6 +3,7 @@
 import base.{Name}
 import building
 import calls.{Candidate}
+import contents
 import converting
 import declarations.{can_use_private, is_in_scope}
 import functions
@@ -110,6 +111,27 @@ implement Checker {
         }
         all.items()
     }
+    /// The functions of a value and of the structs that it embeds, with the value that each one is called on.
+    fn methods_on(self: *Self, receiver: Typed, name_node: u32) -> ?[]const (Candidate, Typed) {
+        var all = List<(Candidate, Typed)>.init(self.a)
+        self.add_block_methods(receiver, name_node, &all)?
+        // A struct shares the methods of the structs that it embeds, but not the interfaces that they implement.
+        for candidate in self.interface_candidates(self.type_of(receiver), self.text_of(name_node))? { all.push((candidate, receiver)) }
+        all.items()
+    }
+    private fn add_block_methods(self: *Self, receiver: Typed, name_node: u32, all: *List<(Candidate, Typed)>) -> ?() {
+        let type_ = self.type_of(receiver)
+        for candidate in self.block_methods(type_, name_node)? { all.push((candidate, receiver)) }
+        match *self.shape(type_) {
+            case .Struct(_) => for (i, field) in self.fields_of(type_)?.iter().enumerate() {
+                if !field.is_embedded { continue }
+                let part = self.place(.Part(receiver, u32.wrap(i)), field.type_, self.offset_of(receiver))
+                self.add_block_methods(part, name_node, all)?
+            }
+            default => {}
+        }
+        return .Some(())
+    }
     fn methods_of(self: *Self, type_: Type, name_node: u32) -> ?[]const Candidate {
         let own = self.block_methods(type_, name_node)?
         self.join(own, self.interface_candidates(type_, self.text_of(name_node))?)
@@ -187,6 +209,11 @@ implement Checker {
             default => { c.given = self.copy([receiver]) }
         }
         return .Some(.Some(c))
+    }
+    fn adapt(self: *Self, methods: []const (Candidate, Typed)) -> ?[]const Candidate {
+        var all = List<Candidate>.init(self.a)
+        for (c, receiver) in methods { if let adapted = self.try_adapt(receiver, c)? { all.push(adapted) } }
+        all.items()
     }
     fn adapt(self: *Self, receiver: Typed, candidates: []const Candidate) -> ?[]const Candidate {
         var all = List<Candidate>.init(self.a)

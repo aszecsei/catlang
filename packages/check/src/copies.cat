@@ -1,0 +1,273 @@
+// Whether every thread can start with a copy of the same value, which the starting value of a `global thread var` must allow.
+
+import building
+import contents
+import model.{
+    Address, Constant, FunctionUse, GlobalVariable, MadeKind, NO_TYPES, Type, ValueOf
+}
+import queries.{GlobalOf}
+import std.{HashMap, HashSet, List}
+import std.iterators
+import std.text
+import work.{Checker}
+
+/// A longer way than this does not help anybody.
+private let LONGEST: usize = 100
+
+/// How a program reaches a value from the variable, for a message.
+private struct Path {
+    text: string
+    /// Whether `.name` or `[0]` can follow the text without parentheses.
+    is_closed: bool = true
+    /// The closures that captured the value.
+    around: string = ""
+    /// The same without the `*` at its start.
+    pointer: ?string = .None
+    /// Whether the text is too long and ends with `...`.
+    is_cut: bool = false
+}
+private struct Waiting {
+    type_: Type
+    value: Constant
+    /// The value that has `Storage` addresses in it.
+    of: FunctionUse
+    path: Path
+    /// Not behind a pointer, because a pointer does not own anything.
+    is_own: bool
+}
+private enum Question {
+    /// Whether there is something in the memory of a type that could change. An empty struct has nothing.
+    HasContents
+    /// Whether a value could be a mistake or lead to one. A large array of numbers does not have to be searched.
+    IsInteresting
+}
+private struct Copies {
+    checker: *Checker
+    variable: *const GlobalVariable
+    is_literal: bool
+    /// The values that are still to be searched. The way to a value can be long, and even lead back to it.
+    waiting: List<Waiting>
+    found: HashSet<string>
+    /// What is known about types, for each question.
+    contents: HashMap<Type, bool>
+    interest: HashMap<Type, bool>
+}
+
+implement Checker {
+    /// Says why the threads cannot start with copies of a value: it contains an owned value, or it refers to memory that they would all
+    /// change. Memory that belongs to a `global var` is meant to be shared. The inner `.None` means that they can.
+    fn why_not_copied(self: *Self, variable: *const GlobalVariable, is_literal: bool) -> ??string {
+        let use_ = FunctionUse { function: .StartOf(variable.id), args: NO_TYPES }
+        let value = self.ask<ValueOf>(use_)?.value ?? return .Some(.None)
+        var copies = Copies {
+            checker: self, variable, is_literal, waiting: List.init(self.a), found: HashSet.init(self.a), contents: HashMap.init(self.a)
+            interest: HashMap.init(self.a)
+        }
+        let path = Path { text: self.text(variable.id.name) }
+        copies.search(Waiting { type_: variable.type_, value, of: use_, path, is_own: true })?
+        var next: usize = 0
+        while next < copies.waiting.len() {
+            let item = copies.waiting[next]
+            next += 1
+            if let reason = copies.look_into(&item)? { return .Some(.Some(reason)) }
+        }
+        return .Some(.None)
+    }
+}
+
+implement Copies {
+    private fn keep(self: *const Self, text: dyn const Display) -> string { text.to_string(self.checker.a) }
+
+    private fn after(self: *const Self, path: Path, suffix: string) -> Path {
+        if path.is_cut { return path }
+        if path.text.bytes().len() > LONGEST { return Path { text: self.keep(f"{path.text}..."), around: path.around, is_cut: true } }
+        let text = if path.is_closed { self.keep(f"{path.text}{suffix}") } else { self.keep(f"({path.text}){suffix}") }
+        Path { text, around: path.around }
+    }
+    /// `.` works through a pointer, so it needs no `*`.
+    private fn field(self: *const Self, path: Path, name: string) -> Path {
+        if let pointer = path.pointer { return Path { text: self.keep(f"{pointer}.{name}"), around: path.around } }
+        self.after(path, self.keep(f".{name}"))
+    }
+
+    // --- Types ---
+
+    private fn has(self: *Self, question: Question, given: Type) -> ?bool {
+        let c = self.checker
+        let type_ = c.shared.without_const(given)
+        let known = if let .HasContents = question { &self.contents } else { &self.interest }
+        if let result = (*known)[type_] { return result }
+        let result = match question {
+            case .HasContents => self.find_contents(type_)?
+            case .IsInteresting => self.find_interest(type_)?
+        }
+        known.set(type_, result)
+        result
+    }
+    private fn find_contents(self: *Self, type_: Type) -> ?bool {
+        match *self.checker.shape(type_) {
+            case .Unit | .Never => return .Some(false)
+            case .Array(_, _) | .Tuple(_) | .Made(_) => {}
+            case .Struct(named) => if self.checker.is_bits(named.id)? { return .Some(true) }
+            case .Enum(_) | .Join(_) => if self.checker.contents(type_)?.variants.len() > 1 { return .Some(true) }
+            default => return .Some(true)
+        }
+        self.has_part(.HasContents, type_)
+    }
+    private fn find_interest(self: *Self, type_: Type) -> ?bool {
+        match *self.checker.shape(type_) {
+            case .Pointer(_, _) | .Slice(_, _) | .Dyn(_, _) => return .Some(true)
+            case .Struct(named) => {
+                if self.checker.contents(type_)?.is_owned { return .Some(true) }
+                if self.checker.is_bits(named.id)? { return .Some(false) }
+            }
+            default => {}
+        }
+        self.has_part(.IsInteresting, type_)
+    }
+    private fn has_part(self: *Self, question: Question, type_: Type) -> ?bool {
+        if let .Array(inner, length) = *self.checker.shape(type_) {
+            return if length > 0 { self.has(question, inner) } else { .Some(false) }
+        }
+        for variant in self.checker.contents(type_)?.variants {
+            for field in variant.fields { if self.has(question, field.type_)? { return .Some(true) } }
+        }
+        return .Some(false)
+    }
+
+    // --- Values ---
+
+    private fn search(self: *Self, item: Waiting) -> ?() {
+        if self.has(.IsInteresting, item.type_)? { self.waiting.push(item) }
+        return .Some(())
+    }
+
+    /// Searches one value. Gives the reason if it cannot be copied.
+    private fn look_into(self: *Self, item: *const Waiting) -> ??string {
+        let c = self.checker
+        let type_ = c.shared.without_const(item.type_)
+        let (path, of, is_own) = (item.path, item.of, item.is_own)
+        match (item.value, *c.shape(type_)) {
+            case (.Parts(values), .Array(inner, _)) => {
+                for (i, value) in values.iter().enumerate() {
+                    if !self.has(.IsInteresting, inner)? { break }
+                    self.search(Waiting { type_: inner, value, of, path: self.after(path, self.keep(f"[{i}]")), is_own })?
+                }
+            }
+            case (.Parts(values), shape) => {
+                let contents = c.contents(type_)?
+                if is_own && contents.is_owned {
+                    let shown = c.shared.show(type_)
+                    return .Some(.Some(self.keep(f"every thread would own the same `{shown}`. Start without one, as with `?{shown} = .None`, and assign it later")))
+                }
+                let is_closure = match shape {
+                    case .Made(made) => made.kind == MadeKind.Closure
+                    default => false
+                }
+                for (i, value) in values.iter().enumerate() {
+                    let field = contents.variants[0].fields[i]
+                    let name = c.text(field.name)
+                    let inner = if is_closure {
+                        Path { text: name, around: self.keep(f" in the closure `{path.text}`{path.around}") }
+                    } else { self.field(path, name) }
+                    self.search(Waiting { type_: field.type_, value, of, path: inner, is_own })?
+                }
+            }
+            case (.Variant(variant, values), _) => {
+                let found = c.contents(type_)?.variants[variant]
+                let name = c.text(found.name)
+                let is_short = c.shared.optional(type_) != .None || c.shared.outcome(type_) != .None && name == "Ok"
+                for (i, value) in values.iter().enumerate() {
+                    let field = found.fields[i]
+                    let inner = if is_short { self.after(path, "!") } else { self.field(path, self.keep(f"{name}.{c.text(field.name)}")) }
+                    self.search(Waiting { type_: field.type_, value, of, path: inner, is_own })?
+                }
+            }
+            case (.Joined(inner, values), _) => {
+                let text = self.keep(f"{path.text} as {c.shared.show(inner)}")
+                for value in values {
+                    self.search(Waiting { type_: inner, value, of, path: Path { text, is_closed: false, around: path.around }, is_own })?
+                }
+            }
+            case (.Pointer(address), .Pointer(inner, is_const)) => {
+                if !is_const && self.is_shared(address)? && self.has(.HasContents, inner)? { return .Some(.Some(self.same_memory(item))) }
+                let next = if path.is_cut { path } else {
+                    Path { text: self.keep(f"*{path.text}"), is_closed: false, around: path.around, pointer: .Some(path.text) }
+                }
+                self.follow(inner, address, 0, of, next)?
+            }
+            case (.Slice(address, length), .Slice(inner, is_const)) => {
+                if length == 0 { return .Some(.None) }
+                if !is_const && self.is_shared(address)? && self.has(.HasContents, inner)? { return .Some(.Some(self.same_memory(item))) }
+                if !self.has(.IsInteresting, inner)? { return .Some(.None) }
+                for i in 0..length { self.follow(inner, address, i, of, self.after(path, self.keep(f"[{i}]")))? }
+            }
+            case (.Dyn(address, content), .Dyn(_, is_const)) => {
+                if !is_const && self.is_shared(address)? && self.has(.HasContents, content)? { return .Some(.Some(self.same_memory(item))) }
+                self.follow(content, address, 0, of, path)?
+            }
+            // Numbers, text, functions, and what is still `uninit`.
+            default => {}
+        }
+        return .Some(.None)
+    }
+
+    private fn same_memory(self: *Self, item: *const Waiting) -> string {
+        let c = self.checker
+        if self.is_literal {
+            if let (.Slice(_, length), .Slice(inner, false)) = (self.waiting[0].value, *c.shape(c.shared.without_const(self.variable.type_))) {
+                let array = c.shared.show(c.add(.Array(inner, length)))
+                return self.keep(f"all threads would change the same array through `{item.path.text}`. Write `{array}` to give each thread its own")
+            }
+        }
+        self.keep(f"all threads would change the same memory through `{item.path.text}`{item.path.around}. Refer to a `global var` if this is intended")
+    }
+
+    /// Whether an address leads to memory that no variable owns.
+    private fn is_shared(self: *Self, address: Address) -> ?bool {
+        match address.base {
+            case .Number(_) => false
+            case .Global(id) => {
+                !self.checker.ask<GlobalOf>(id)?.can_change
+            }
+            default => true
+        }
+    }
+    /// Searches what an address refers to, or an element after it.
+    private fn follow(self: *Self, type_: Type, address: Address, index: u64, of: FunctionUse, path: Path) -> ?() {
+        if !self.is_shared(address)? || !self.has(.IsInteresting, type_)? { return .Some(()) }
+        let (owner, storage) = match address.base {
+            case .Global(id) => (FunctionUse { function: .StartOf(id), args: NO_TYPES }, Option<u32>.None)
+            case .Fixed(use_) => (use_, .None)
+            case .Storage(number) => (of, .Some(number))
+            case .StorageOf(use_, number) => (use_, .Some(number))
+            case .Number(_) | .Text(_) | .WideText(_) => return .Some(())
+        }
+        let c = self.checker
+        let evaluated = c.ask<ValueOf>(owner)?
+        var value = match storage {
+            case .Some(number) => evaluated.storage[number].1
+            case .None => evaluated.value ?? return .Some(())
+        }
+        var key = self.keep(f"{c.shared.show(owner)}")
+        if let number = storage { key = self.keep(f"{key} {number}") }
+        for (i, part) in address.path.iter().enumerate() {
+            let is_last = i + 1 == address.path.len()
+            let number: u64 = match part {
+                case .Field(field) | .VariantField(_, field) => field
+                case .Element(element) => if is_last { element + index } else { element }
+                case .Joined(_) => 0
+            }
+            key = self.keep(f"{key}.{number}")
+            value = match value {
+                case .Parts(values) | .Variant(_, values) | .Joined(_, values) if number < values.len() => values[number as! usize]
+                default => return .Some(())
+            }
+        }
+        // The same address can be the one of a value and of its first part.
+        key = self.keep(f"{key} {c.shared.show(type_)}")
+        if self.found.contains(key) { return .Some(()) }
+        self.found.add(key)
+        self.search(Waiting { type_, value, of: owner, path, is_own: false })
+    }
+}

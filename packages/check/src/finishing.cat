@@ -109,6 +109,8 @@ implement Moving {
             case .Local(number) => .Local(self.variable(number))
             case .Fixed(number) => .Fixed(self.constant(number))
             case .Part(inner, i) => .Part(self.expression(inner), i)
+            case .Spread(inner, decider) => .Spread(self.expression(inner), decider)
+            case .PackElement(inner, i) => .PackElement(self.expression(inner), i)
             case .VariantPart(inner, v, i) => .VariantPart(self.expression(inner), v, i)
             case .HoldsVariant(inner, v) => .HoldsVariant(self.expression(inner), v)
             case .VariantNumber(inner) => .VariantNumber(self.expression(inner))
@@ -268,7 +270,10 @@ implement Checker {
         }
         while let number = moving.waiting.pop() {
             let old = self.inner[usize(number)]
-            inner[usize(number)] = InnerFunction { name: old.name, offset: old.offset, captures: old.captures, code: moving.code(old.code) }
+            inner[usize(number)] = InnerFunction {
+                name: old.name, offset: old.offset, captures: old.captures, code: moving.code(old.code)
+                parameters: self.made[usize(number)].parameters
+            }
         }
         let unused = Code { parameters: [], result: UNIT, value: moving.expression(nothing) }
         for i in 0..inner.len() {

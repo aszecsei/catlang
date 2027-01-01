@@ -144,7 +144,7 @@ implement Emitter {
                 }
                 return (kind, .Some(contents))
             }
-            case .Parameter(_) | .Open(_, _) | .Member(_) | .Const(_) | .Pack(_) | .Unknown => {
+            case .Parameter(_) | .Open(_, _) | .Member(_) | .Const(_) | .Expansion(_, _) | .Pack(_) | .Unknown => {
                 panic(f"the type `{shared.show(type_)}` has no form in C")
             }
         }

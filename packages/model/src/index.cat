@@ -9,7 +9,9 @@ export import declared.{
 }
 export import files.{FileContents, FileSyntax, FolderContents, FolderEntry, ModulePlace, SourceFile, SyntaxMistake}
 export import ids.{DeclarationId, GlobalId, ModuleId, Shared}
-export import lowered.{Action, Compute, LocalSlot, Lowered, Operand, PlaceBase, PlaceOf, PlacePart, StopReason, code_with_mistake}
+export import lowered.{
+    Action, Compute, LocalSlot, Lowered, Operand, PlaceBase, PlaceOf, PlacePart, Repeated, StopReason, code_with_mistake
+}
 export import mistakes.{Mistake, Place, Step}
 export import queries.{
     CurrentRoots, CurrentSession, FileText, FolderEntries, LinesOf, MeaningOf, MemberOf, OutlineOf, ParsedFile, PlaceOfModule
