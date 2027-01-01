@@ -1,0 +1,24 @@
+// What decides how a program is compiled, besides its files.
+
+import libraries.{Libraries}
+import platforms.{Platform, Tools}
+
+struct Options {
+    platform: Platform
+    libraries: Libraries
+    is_release: bool = false
+    /// Whether an operation with integers stops the program if the result does not fit.
+    checks_overflow: bool = false
+    evaluation_steps: u64 = 10000000
+    /// Whether it is a program of the functions with `@test`.
+    has_tests: bool = false
+    /// The library whose tests are a part of the program as well.
+    tested: ?string = .None
+    /// Whether the program knows the lines of its code, for a debugger.
+    has_lines: bool = false
+    tools: Tools = Tools {}
+    /// Whether Windows opens a console window for the program.
+    has_console: bool = true
+    /// Where to look for C libraries.
+    folders: []const string = []
+}

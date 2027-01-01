@@ -1,0 +1,1021 @@
+// Turns the steps of a function into instructions.
+
+import base
+import base.{BigInt, Name, known_f32, known_f64}
+import code.{Code, Instruction, Marks, Op, Reason}
+import layout.{Layout, Number, Part}
+import machine.{FUNCTIONS, Machine}
+import memory.{address_in}
+import model.{
+    Action, CHAR, Compute, FunctionUse, Lowered, Operand, Operator, PlaceOf, SizeOfType, STRING, Shared, StopReason, Type, U16
+    U8, UNIT, BOOL
+}
+import std.{HashMap, List, max}
+import std.iterators
+
+/// Where a value is.
+enum Where {
+    /// In the frame.
+    Here(i32)
+    /// The place in the frame with an address, and the bytes after it.
+    There(i32, u32)
+}
+/// The bits of a field of a `bits` type, and how its integer and the field are stored.
+struct Bits { start: u32, count: u32, whole: Number }
+struct Placed { where: Where, layout: *const Layout, bits: ?Bits }
+
+/// A label, the jumps that leave it, and how many bytes of the frame are in use there.
+struct Label { number: u32, jumps: List<usize> }
+
+struct Translation {
+    machine: *Machine
+    lowered: *const Lowered
+    a: dyn Allocator
+    /// Whether this is an evaluation during compilation.
+    is_compiling: bool
+    slots: []const (i32, *const Layout)
+    /// The simple values that can have no defined one.
+    undefined: []bool
+    instructions: List<Instruction>
+    places: List<u32>
+    numbers: List<i32>
+    reasons: List<Reason>
+    labels: List<Label>
+    /// The constants, from the last one to the first one.
+    constants: List<u64>
+    known_constants: HashMap<u64, i32>
+    /// Where the next step can store what it needs for itself, and how much all of them need.
+    free: u64
+    frame_size: u64
+    gives_address: bool
+    /// Whether the current step writes a simple value to a slot that always has a defined one.
+    is_simple: bool
+    offset: u32
+    is_cancelled: bool
+}
+
+/// More does not fit in an address.
+private let MOST_MEMORY: u64 = 0x7FFF0000
+
+/// `.None` if the evaluation has to end.
+fn translate(machine: *Machine, use_: FunctionUse, lowered: *const Lowered, is_hidden: bool) -> ?Code {
+    let a = machine.a
+    let slots = a.create_slice_uninit<(i32, *const Layout)>(lowered.slots.len())
+    var end: u64 = 0
+    var is_large = false
+    for i in 0..slots.len() {
+        let layout = machine.layouts.of(lowered.slots[i].type_)?
+        end = align(end, layout.alignment)
+        if layout.size > MOST_MEMORY || end > MOST_MEMORY - layout.size {
+            is_large = true
+            end = 0
+        }
+        slots[i] = (i32.wrap(u32.wrap(end)), layout)
+        end += layout.size
+    }
+    var t = Translation {
+        machine, lowered, a, is_compiling: machine.is_compiling, slots, undefined: a.create_slice<bool>(slots.len(), false)
+        instructions: List.init(a), places: List.init(a), numbers: List.init(a), reasons: List.init(a), labels: List.init(a)
+        constants: List.init(a), known_constants: HashMap.init(a), free: align(end, 16), frame_size: align(end, 16)
+        gives_address: false, is_simple: false, offset: 0, is_cancelled: false
+    }
+    if is_large { t.refuse("it needs more memory than there is") }
+    if let steps = lowered.steps {
+        if t.is_compiling { t.find_undefined(steps) }
+        t.steps(steps)
+    }
+    if t.is_cancelled { return .None }
+    let result = machine.layouts.of(lowered.result)?
+    let constants = a.create_slice_uninit<u64>(t.constants.len())
+    for i in 0..constants.len() { constants[i] = t.constants[constants.len() - 1 - i] }
+    Code {
+        use_, name: machine.shared.text(lowered.name), source: lowered.source, is_hidden, instructions: t.instructions.items()
+        places: t.places.items(), numbers: t.numbers.items(), reasons: t.reasons.items()
+        constants: slice_from(constants.ptr() as! *u8, constants.len() * 8), frame_size: t.frame_size, slots
+        parameter_count: lowered.parameter_count, result, gives_address: t.gives_address, native: .None, refusal: .None
+    }
+}
+
+private fn align(size: u64, alignment: u32) -> u64 {
+    let least = max(alignment, 1)
+    (size + least - 1) / least * least
+}
+
+implement Translation {
+    /// Finds the slots that are declared without a value.
+    private fn find_undefined(self: *Self, steps: []const Action) -> () {
+        for step in steps {
+            match step {
+                case .Set(place, .Use(.Uninit(_)), _) => { if let .Local(slot) = place.base { self.undefined[slot] = true } }
+                case .If(_, then, otherwise) => {
+                    self.find_undefined(then)
+                    self.find_undefined(otherwise)
+                }
+                case .Block(_, inner) | .Loop(_, inner) => self.find_undefined(inner)
+                default => {}
+            }
+        }
+    }
+
+    // --- Writing instructions ---
+
+    private fn emit(self: *Self, op: Op, kind: u8, a: i32, b: i32, c: i32, more: u64) -> usize {
+        self.instructions.push(Instruction { op, kind, a, b, c, more })
+        self.places.push(self.offset)
+        self.instructions.len() - 1
+    }
+    private fn emit(self: *Self, op: Op, a: i32, b: i32, c: i32 = 0, more: u64 = 0) { _ = self.emit(op, 0, a, b, c, more) }
+    private fn marks(self: *Self, what: Marks, a: i32, b: i32, c: u32, size: u64) {
+        if self.is_compiling && size > 0 { _ = self.emit(.Marks, u8(what), a, b, i32.wrap(c), size) }
+    }
+    private fn reason(self: *Self, reason: Reason) -> u64 {
+        self.reasons.push(reason)
+        self.reasons.len() - 1
+    }
+    /// The evaluation ends if control comes here.
+    private fn refuse(self: *Self, reason: string) {
+        let number = self.reason(.Impossible(reason))
+        self.emit(.Refuse, 0, 0, 0, number)
+    }
+    private fn refuse_in_compilation(self: *Self, reason: string) { if self.is_compiling { self.refuse(reason) } }
+
+    /// Memory in the frame that only the current step uses.
+    private fn scratch(self: *Self, size: u64) -> i32 {
+        let start = self.free
+        self.free = align(start + size, 8)
+        self.frame_size = max(self.frame_size, self.free)
+        i32.wrap(u32.wrap(start))
+    }
+
+    private fn constant(self: *Self, bits: u64) -> i32 {
+        if let known = self.known_constants[bits] { return known }
+        self.constants.push(bits)
+        let place = -8 * (i32.wrap(u32.wrap(self.constants.len())))
+        self.known_constants.set(bits, place)
+        place
+    }
+    /// Two numbers after each other.
+    private fn constant(self: *Self, first: u64, second: u64) -> i32 {
+        self.constants.push(second)
+        self.constants.push(first)
+        -8 * (i32.wrap(u32.wrap(self.constants.len())))
+    }
+
+    // --- Types ---
+
+    private fn layout(self: *Self, type_: Type) -> *const Layout {
+        self.machine.layouts.of(type_) ?? {
+            self.is_cancelled = true
+            self.machine.nothing
+        }
+    }
+    private fn shared(self: *const Self) -> *Shared { self.machine.shared }
+
+    private fn type_of(self: *const Self, operand: Operand) -> Type {
+        match operand {
+            case .Local(slot) => self.lowered.slots[slot].type_
+            case .Integer(_, type_) | .Float(_, type_) | .Uninit(type_) => type_
+            case .Bool(_) => BOOL
+            case .Char(_) => CHAR
+            case .Text(_) => STRING
+            case .CText(_) => self.shared().pointer(U8, true)
+            case .WideText(_) => self.shared().pointer(U16, true)
+            case .Unit => UNIT
+        }
+    }
+    private fn layout_of(self: *Self, operand: Operand) -> *const Layout {
+        if let .Local(slot) = operand { self.slots[slot].1 } else { self.layout(self.type_of(operand)) }
+    }
+    /// The type that a pointer or a slice leads to.
+    private fn inner(self: *const Self, type_: Type) -> ?Type {
+        match *self.shared().shape(type_) {
+            case .Pointer(inner, _) | .Slice(inner, _) => self.shared().without_const(inner)
+            case .String => U8
+            default => match self.shared().optional(type_) {
+                case .Some(inner) => self.inner(inner)
+                case .None => .None
+            }
+        }
+    }
+
+    // --- Operands and places ---
+
+    /// The place of an operand in the frame.
+    private fn operand(self: *Self, operand: Operand) -> i32 {
+        match operand {
+            case .Local(slot) => {
+                let (place, layout) = self.slots[slot]
+                if self.undefined[slot] { self.marks(.CheckHere, 0, place, 0, defining_size(layout)) }
+                place
+            }
+            case .Integer(value, _) => self.constant(bits_of(value))
+            case .Float(digits, type_) => {
+                let text = self.shared().text(digits)
+                if let .F32 = self.layout(type_).form { self.constant(bits_of_f32(known_f32(text))) }
+                else { self.constant(bits_of_f64(known_f64(text))) }
+            }
+            case .Bool(value) => self.constant(if value { 1 } else { 0 })
+            case .Char(value) => self.constant(value)
+            case .Text(text) => {
+                let content = self.shared().text(text)
+                self.constant(address_in(self.machine.text_block(text, false), 0), content.bytes().len())
+            }
+            case .CText(text) => self.constant(address_in(self.machine.text_block(text, false), 0))
+            case .WideText(text) => self.constant(address_in(self.machine.text_block(text, true), 0))
+            case .Unit => 0
+            case .Uninit(type_) => {
+                let size = self.layout(type_).size
+                let place = self.scratch(size)
+                self.forget(.Here(place), size)
+                place
+            }
+        }
+    }
+    /// An integer as a `u64`.
+    private fn wide(self: *Self, operand: Operand) -> i32 {
+        let place = self.operand(operand)
+        let number = integer_of(self.layout_of(operand))
+        if number == .U64 || place < 0 { return place }
+        let wide = self.scratch(8)
+        _ = self.emit(.Convert, u8(number), wide, place, 0, u8(Number.U64))
+        wide
+    }
+
+    private fn place(self: *Self, place: PlaceOf) -> Placed {
+        var placed = match place.base {
+            case .Local(slot) => Placed { where: .Here(self.slots[slot].0), layout: self.slots[slot].1, bits: .None }
+            case .Global(id) => self.value(self.machine.variable_block(id))
+            case .Fixed(use_) => self.value(self.machine.constant_block(use_))
+            case .Target(pointer) => {
+                let type_ = self.inner(self.type_of(pointer)) ?? place.type_
+                Placed { where: .There(self.operand(pointer), 0), layout: self.layout(type_), bits: .None }
+            }
+            case .Element(slice, index) => {
+                let layout = self.layout(self.inner(self.type_of(slice)) ?? place.type_)
+                let address = self.scratch(8)
+                let (start, number) = (self.operand(slice), self.wide(index))
+                self.emit(.Index, address, start, number, layout.size)
+                Placed { where: .There(address, 0), layout, bits: .None }
+            }
+        }
+        for part in place.path {
+            placed = match part {
+                case .Field(field) => self.field(placed, field)
+                case .VariantField(variant, field) => match placed.layout.form {
+                    case .Enum(_, variants) => part_of(placed, variants[variant][field])
+                    // An `Option` of a pointer.
+                    default => {
+                        let inner = self.shared().optional(placed.layout.type_) ?? panic("only an enum has variants")
+                        Placed { where: placed.where, layout: self.layout(inner), bits: .None }
+                    }
+                }
+                case .Joined(type_) => match placed.layout.form {
+                    case .Join(_, parts) if parts.iter().any(part => part.layout.type_ == type_) => {
+                        part_of(placed, parts[join_index(parts, type_)])
+                    }
+                    // A type argument has made the join a single type, or taken this type out of it. Then this code never runs.
+                    default => Placed { where: placed.where, layout: self.layout(type_), bits: .None }
+                }
+                case .Element(index) => self.element(placed, index)
+            }
+        }
+        placed
+    }
+    private fn value(self: *Self, found: ?(u32, *const Layout)) -> Placed {
+        let (block, layout) = found ?? {
+            self.is_cancelled = true
+            (0, self.machine.nothing)
+        }
+        Placed { where: .There(self.constant(address_in(block, 0)), 0), layout, bits: .None }
+    }
+    private fn field(self: *Self, placed: Placed, field: u32) -> Placed {
+        match placed.layout.form {
+            case .Struct(parts) => part_of(placed, parts[field])
+            case .Union(parts) => {
+                self.refuse_in_compilation("it uses a field of an `extern union`")
+                part_of(placed, parts[field])
+            }
+            case .Bits(whole, positions, parts) => {
+                let position = positions[field]
+                // A `bits` type in another one is a part of the same integer.
+                let bits = match placed.bits {
+                    case .Some(outer) => Bits { start: outer.start + position.start, count: position.count, whole: outer.whole }
+                    case .None => Bits { start: position.start, count: position.count, whole }
+                }
+                Placed { where: placed.where, layout: parts[field].layout, bits: .Some(bits) }
+            }
+            default => panic("this type has no fields")
+        }
+    }
+    private fn element(self: *Self, placed: Placed, index: Operand) -> Placed {
+        let (layout, length) = match placed.layout.form {
+            case .Array(layout, length) => (layout, length)
+            default => panic("only an array has elements")
+        }
+        if let .Integer(value, _) = index {
+            if let number = value.to_u64() {
+                if number <= length { return part_of(placed, Part { start: u32.wrap(number *% layout.size), layout }) }
+            }
+        }
+        let address = self.scratch(8)
+        self.address_of(address, placed.where)
+        self.emit(.Index, address, address, self.wide(index), layout.size)
+        Placed { where: .There(address, 0), layout, bits: .None }
+    }
+    private fn address_of(self: *Self, to: i32, where: Where) {
+        match where {
+            case .Here(place) => self.emit(.Address, to, place)
+            case .There(address, start) => self.emit(.Move, to, address, 0, start)
+        }
+    }
+
+    // --- Copies ---
+
+    /// Copies a value. An evaluation during compilation cannot read one that is not defined, but it can copy a part without one.
+    private fn copy(self: *Self, to: Where, from: Where, layout: *const Layout) {
+        let size = layout.size
+        if size == 0 || layout.alignment == 0 { return }
+        let has_parts = is_aggregate(layout)
+        // `operand` and `compute` check what is in the frame.
+        if let .There(address, start) = from { self.marks(.CheckThere, 0, address, start, defining_size(layout)) }
+        match (to, from) {
+            case (.Here(a), .Here(b)) => {
+                if a == b { return }
+                self.emit(.Copy, a, b, 0, size)
+                if has_parts { self.marks(.CopyHere, a, b, 0, size) } else { self.defined(to, size) }
+            }
+            case (.Here(a), .There(b, start)) => {
+                self.emit(.Load, a, b, i32.wrap(start), size)
+                if has_parts { self.marks(.CopyIn, a, b, start, size) } else { self.defined(to, size) }
+            }
+            case (.There(a, start), .Here(b)) => {
+                self.emit(.Store, a, b, i32.wrap(start), size)
+                if has_parts { self.marks(.CopyOut, a, b, start, size) } else { self.defined(to, size) }
+            }
+            case (.There(_, _), .There(_, _)) => {
+                let between = Where.Here(self.scratch(size))
+                self.copy(between, from, layout)
+                self.copy(to, between, layout)
+            }
+        }
+    }
+    private fn defined(self: *Self, where: Where, size: u64) {
+        match where {
+            case .Here(place) => { if !self.is_simple { self.marks(.DefineHere, place, 0, 0, size) } }
+            case .There(address, start) => self.marks(.DefineThere, address, 0, start, size)
+        }
+    }
+    private fn forget(self: *Self, where: Where, size: u64) {
+        match where {
+            case .Here(place) => self.marks(.ForgetHere, place, 0, 0, size)
+            case .There(address, start) => self.marks(.ForgetThere, address, 0, start, size)
+        }
+    }
+    /// Writes an operand to a place of the same form.
+    private fn write(self: *Self, to: Where, layout: *const Layout, operand: Operand) {
+        if let .Uninit(_) = operand { return self.forget(to, layout.size) }
+        if layout.alignment == 0 { return }
+        self.copy(to, .Here(self.operand(operand)), layout)
+    }
+
+    // --- Steps ---
+
+    private fn steps(self: *Self, steps: []const Action) -> () {
+        for step in steps {
+            let free = self.free
+            match step {
+                case .Set(place, value, offset) => {
+                    self.offset = offset
+                    self.set(place, value)
+                }
+                case .Run(value, offset) => {
+                    self.offset = offset
+                    match value {
+                        case .Read(place) => self.only_read(place)
+                        // The function gives nothing, so it does not use the place.
+                        default => self.call(0, value)
+                    }
+                }
+                case .If(condition, then, otherwise) => {
+                    let jump = self.emit(.JumpIfNot, 0, 0, self.operand(condition), 0, 0)
+                    self.free = free
+                    self.steps(then)
+                    if otherwise.len() > 0 {
+                        let over = self.emit(.Jump, 0, 0, 0, 0, 0)
+                        self.lead_here(jump)
+                        self.steps(otherwise)
+                        self.lead_here(over)
+                    } else { self.lead_here(jump) }
+                }
+                case .Block(label, inner) => {
+                    self.labels.push(Label { number: label, jumps: List.init(self.a) })
+                    self.steps(inner)
+                    self.end_label()
+                }
+                case .Loop(label, inner) => {
+                    let start = self.instructions.len()
+                    self.labels.push(Label { number: label, jumps: List.init(self.a) })
+                    self.steps(inner)
+                    self.emit(.Jump, 0, 0, 0, start)
+                    self.end_label()
+                }
+                case .Leave(label) => {
+                    let jump = self.emit(.Jump, 0, 0, 0, 0, 0)
+                    var i = self.labels.len()
+                    while i > 0 {
+                        i -= 1
+                        if self.labels[i].number != label { continue }
+                        self.labels[i].jumps.push(jump)
+                        break
+                    }
+                }
+                case .Return(value) => {
+                    let layout = self.layout(self.lowered.result)
+                    let place = self.operand(value)
+                    self.emit(.Return, 0, place, 0, if layout.alignment == 0 { 0 } else { layout.size })
+                }
+                case .Check(condition, reason, is_kept, offset) => {
+                    self.offset = offset
+                    if !is_kept && self.machine.is_release && !self.is_compiling { continue }
+                    let place = self.operand(condition)
+                    let number = self.stop_reason(reason)
+                    self.emit(.Check, 0, place, 0, number)
+                }
+                case .Stop(reason, offset) => {
+                    self.offset = offset
+                    let number = self.stop_reason(reason)
+                    self.emit(.Stop, 0, 0, 0, number)
+                }
+                case .Unreachable => self.refuse("it comes to code that nothing leads to")
+            }
+            self.free = free
+        }
+    }
+    private fn lead_here(self: *Self, jump: usize) { self.instructions[jump].more = self.instructions.len() }
+    private fn end_label(self: *Self) {
+        let label = self.labels.pop()!
+        for jump in label.jumps.items() { self.lead_here(jump) }
+    }
+    private fn stop_reason(self: *Self, reason: StopReason) -> u64 {
+        self.reason(match reason {
+            case .Message(text) => .Message(self.shared().text(text))
+            case .Value(value) => {
+                let place = self.operand(value)
+                if self.type_of(value) == STRING { .Text(place) } else { .Display(place) }
+            }
+            case .Index(index, length) => {
+                Reason.Index(self.operand(index), self.operand(length), self.number(index), self.number(length))
+            }
+            case .Range(start, end, length, includes_end) => {
+                let places = (self.wide(start), self.wide(end), self.wide(length))
+                Reason.Range(places.0, places.1, places.2, .U64, .U64, includes_end)
+            }
+            case .Mistake => .Mistake
+        })
+    }
+    private fn number(self: *Self, operand: Operand) -> Number {
+        if self.operand(operand) < 0 { .U64 } else { integer_of(self.layout_of(operand)) }
+    }
+
+    // --- Values ---
+
+    private fn set(self: *Self, place: PlaceOf, value: Compute) {
+        let to = self.place(place)
+        let layout = to.layout
+        self.is_simple = self.is_always_defined(place)
+        if let bits = to.bits {
+            let whole = self.number_layout(bits.whole)
+            let number = match value {
+                case .Use(operand) => self.operand(operand)
+                default => {
+                    let number = self.scratch(layout.size)
+                    self.compute(.Here(number), layout, value)
+                    number
+                }
+            }
+            let integer = match to.where {
+                case .Here(place) => {
+                    self.marks(.CheckHere, 0, place, 0, whole.size)
+                    place
+                }
+                case .There(_, _) => {
+                    let integer = self.scratch(8)
+                    self.marks_before_change(to.where, whole.size)
+                    self.copy(.Here(integer), to.where, whole)
+                    integer
+                }
+            }
+            self.put_bits(integer, number, bits, layout)
+            return self.copy(to.where, .Here(integer), whole)
+        }
+        self.compute(to.where, layout, value)
+    }
+    private fn is_always_defined(self: *const Self, place: PlaceOf) -> bool {
+        match place.base {
+            case .Local(slot) => !self.undefined[slot] && !is_aggregate(self.slots[slot].1)
+            default => false
+        }
+    }
+    private fn marks_before_change(self: *Self, where: Where, size: u64) {
+        if let .There(address, start) = where { self.marks(.CheckThere, 1, address, start, size) }
+    }
+    private fn number_layout(self: *const Self, number: Number) -> *const Layout { &self.machine.number_layouts[u8(number)] }
+    private fn put_bits(self: *Self, integer: i32, number: i32, bits: Bits, layout: *const Layout) {
+        let kind = i32.wrap(u32(u8(integer_of(layout))))
+        _ = self.emit(.PutBits, u8(bits.whole), integer, number, kind, pair(bits.start, bits.count))
+    }
+
+    private fn take_bits(self: *Self, to: i32, from: Where, bits: Bits, layout: *const Layout) {
+        let integer = match from {
+            case .Here(place) => {
+                self.marks(.CheckHere, 0, place, 0, bits.whole.size())
+                place
+            }
+            case .There(_, _) => {
+                let integer = self.scratch(8)
+                self.copy(.Here(integer), from, self.number_layout(bits.whole))
+                integer
+            }
+        }
+        let number = i32.wrap(u32(u8(integer_of(layout))))
+        _ = self.emit(.TakeBits, u8(bits.whole), to, integer, number, pair(bits.start, bits.count))
+    }
+    /// The same place, or a copy of the value if it is only some bits of an integer.
+    private fn whole_place(self: *Self, place: PlaceOf) -> Placed {
+        let placed = self.place(place)
+        let bits = placed.bits ?? return placed
+        let copy = self.scratch(placed.layout.size)
+        self.take_bits(copy, placed.where, bits, placed.layout)
+        Placed { where: .Here(copy), layout: placed.layout, bits: .None }
+    }
+
+    /// The place in the frame for a result, which `finish` then copies to where it belongs.
+    private fn begin(self: *Self, to: Where, size: u64) -> i32 {
+        match to {
+            case .Here(place) => place
+            case .There(_, _) => self.scratch(size)
+        }
+    }
+    private fn finish(self: *Self, to: Where, place: i32, layout: *const Layout) {
+        match to {
+            case .Here(_) => self.defined(to, layout.size)
+            case .There(_, _) => self.copy(to, .Here(place), layout)
+        }
+    }
+
+    private fn compute(self: *Self, to: Where, layout: *const Layout, value: Compute) {
+        match value {
+            case .Use(operand) => return self.write(to, layout, operand)
+            case .Read(from) => {
+                let placed = self.place(from)
+                let bits = placed.bits ?? {
+                    if let .Here(place) = placed.where {
+                        if !self.is_always_defined(from) { self.marks(.CheckHere, 0, place, 0, defining_size(layout)) }
+                    }
+                    return self.copy(to, placed.where, layout)
+                }
+                let result = self.begin(to, layout.size)
+                self.take_bits(result, placed.where, bits, layout)
+                return self.finish(to, result, layout)
+            }
+            case .Build(parts) => return self.build(to, layout, parts)
+            case .BuildArray(values) => {
+                let inner = match layout.form {
+                    case .Array(inner, _) => inner
+                    default => panic("only an array has elements")
+                }
+                for i in 0..values.len() { self.write(after(to, u32.wrap(i *% inner.size)), inner, values[i]) }
+                return
+            }
+            case .BuildVariant(variant, parts) => return self.build_variant(to, layout, variant, parts)
+            case .BuildSlice(address, length) => {
+                let (start, count) = (self.operand(address), self.wide(length))
+                let pointer = self.layout_of(address)
+                self.copy(to, .Here(start), pointer)
+                return self.copy(after(to, 8), .Here(count), self.number_layout(.U64))
+            }
+            case .EmptySlice => {
+                let inner = self.layout(self.inner(layout.type_) ?? U8)
+                return self.copy(to, .Here(self.constant(max(inner.alignment, 1), 0)), layout)
+            }
+            case .IntoDyn(pointer) => {
+                let place = self.operand(pointer)
+                let from = self.layout_of(pointer)
+                if let .Dyn = from.form { return self.copy(to, .Here(place), layout) }
+                let content = self.inner(from.type_) ?? UNIT
+                let table = self.constant(self.machine.table_number(content, layout.type_))
+                self.copy(to, .Here(place), from)
+                return self.copy(after(to, 8), .Here(table), from)
+            }
+            case .IntoJoin(operand) => return self.into_join(to, layout, operand)
+            case .SameBits(operand) | .BytesOf(operand) => return self.copy(to, .Here(self.operand(operand)), layout)
+            case .FirstElement(slice) => {
+                let place = self.operand(slice)
+                if self.is_compiling {
+                    let reason = self.reason(.Impossible("it takes the pointer of an empty slice"))
+                    self.emit(.RefuseEmpty, 0, place + 8, 0, reason)
+                }
+                return self.copy(to, .Here(place), layout)
+            }
+            case .FromDyn(operand) => return self.copy(to, .Here(self.operand(operand)), layout)
+            case .FunctionPointer(use_) => {
+                let number = self.machine.function_number(use_)
+                return self.copy(to, .Here(self.constant(address_in(FUNCTIONS, number))), layout)
+            }
+            case .CastAddress(operand) => {
+                self.refuse_in_compilation("it works with an address")
+                let from = self.layout_of(operand)
+                if integer_of(from) == integer_of(layout) { return self.copy(to, .Here(self.operand(operand)), layout) }
+            }
+            case .Convert(operand) => {
+                if self.layout_of(operand).alignment == 0 { return }
+                if is_plain_copy(self.layout_of(operand), layout) { return self.copy(to, .Here(self.operand(operand)), layout) }
+            }
+            default => {}
+        }
+        let place = self.begin(to, layout.size)
+        self.compute_simple(place, layout, value)
+        match value {
+            // The function decides what is defined.
+            case .Call(_, _) | .CallPointer(_, _) | .CallTable(_, _) => {
+                if let .There(_, _) = to { if layout.alignment > 0 { self.copy(to, .Here(place), layout) } }
+            }
+            default => self.finish(to, place, layout)
+        }
+    }
+
+    private fn compute_simple(self: *Self, to: i32, layout: *const Layout, value: Compute) {
+        match value {
+            case .AddressOf(from) => {
+                if self.is_compiling {
+                    if let .Global(id) = from.base {
+                        if let name = self.machine.thread_variable(id) {
+                            self.refuse(self.machine.keep(f"each thread has its own `{name}`, so its address is not known"))
+                        }
+                    }
+                }
+                if let .Local(_) = from.base { self.gives_address = true }
+                self.address_of(to, self.place(from).where)
+            }
+            case .Negate(operand) => {
+                let place = self.operand(operand)
+                if let size = float_size(layout) { _ = self.emit(.FloatNegate, size, to, place, 0, 0) }
+                else { _ = self.emit(.Negate, u8(integer_of(layout)), to, place, 0, 0) }
+            }
+            case .Not(operand) => { _ = self.emit(.IsZero, u8(Number.U8), to, self.operand(operand), 0, 0) }
+            case .BitNot(operand) => { _ = self.emit(.Complement, u8(integer_of(layout)), to, self.operand(operand), 0, 0) }
+            case .Binary(operator, left, right) => {
+                let (a, b) = (self.operand(left), self.operand(right))
+                if let size = float_size(layout) { _ = self.emit(.FloatOperation, size, to, a, b, u8(operator)) }
+                else {
+                    let op = (u8(Op.Add) + u8(operator)) as! Op
+                    _ = self.emit(op, u8(integer_of(layout)), to, a, b, u8(integer_of(self.layout_of(right))))
+                }
+            }
+            case .Fits(operator, left, right) => {
+                let (a, b) = (self.operand(left), self.operand(right))
+                let (number, other) = (integer_of(self.layout_of(left)), integer_of(self.layout_of(right)))
+                _ = self.emit(.Fits, u8(number), to, a, b, pair(u8(operator), u8(other)))
+            }
+            case .Compare(operator, left, right) => self.compare(to, operator, left, right)
+            case .Convert(operand) => self.convert(to, operand, layout)
+            case .CastAddress(operand) => {
+                let from = integer_of(self.layout_of(operand))
+                _ = self.emit(.Convert, u8(from), to, self.operand(operand), 0, u8(integer_of(layout)))
+            }
+            case .HasValueIn(operand, type_) => self.has_value_in(to, operand, type_)
+            case .PointsTo(pointer, type_) => {
+                self.refuse_in_compilation("it works with an address")
+                self.emit(.IsAligned, to, self.operand(pointer), 0, max(self.layout(type_).alignment, 1))
+            }
+            case .Offset(pointer, count) => {
+                self.refuse_in_compilation("it works with an address")
+                let inner = self.layout(self.inner(self.type_of(pointer)) ?? U8)
+                self.emit(.Index, to, self.operand(pointer), self.wide(count), if inner.alignment == 0 { 0 } else { inner.size })
+            }
+            case .Length(slice) => {
+                _ = self.emit(.Convert, u8(Number.U64), to, self.operand(slice) + 8, 0, u8(integer_of(layout)))
+            }
+            case .SizeOf(type_) => self.set_number(to, layout, self.size(type_).0)
+            case .AlignmentOf(type_) => self.set_number(to, layout, max(self.size(type_).1, 1))
+            case .VariantNumber(from) => {
+                let placed = self.whole_place(from)
+                match placed.layout.form {
+                    case .Pointer => {
+                        let some = placed.layout.some
+                        let address = self.read(placed.where, placed.layout)
+                        self.emit(.Choose, to, address, 0, pair(1 - some, some))
+                    }
+                    default => {
+                        let number = integer_of(placed.layout)
+                        let tag = self.read(placed.where, self.number_layout(number))
+                        _ = self.emit(.Convert, u8(number), to, tag, 0, u8(integer_of(layout)))
+                    }
+                }
+            }
+            case .HoldsVariant(from, variant) => {
+                let placed = self.whole_place(from)
+                match placed.layout.form {
+                    case .Pointer => {
+                        let address = self.read(placed.where, placed.layout)
+                        _ = self.emit(.IsZero, u8(Number.U64), to, address, 0, 0)
+                        if variant == placed.layout.some { _ = self.emit(.IsZero, u8(Number.U8), to, to, 0, 0) }
+                    }
+                    case .Numbered(number, numbers) => self.is_number(to, placed.where, number, numbers[variant])
+                    default => self.is_number(to, placed.where, integer_of(placed.layout), variant)
+                }
+            }
+            case .HoldsType(from, type_) => {
+                let placed = self.place(from)
+                let (number, parts) = match placed.layout.form {
+                    case .Join(number, parts) => (number, parts)
+                    // A type argument has made the join a single type.
+                    default => return self.emit(.SetNumber, to, 0, 0, if self.is_member(placed.layout.type_, type_) { 1 } else { 0 })
+                }
+                let tag = self.read(placed.where, self.number_layout(number))
+                self.emit(.SetNumber, to, 0, 0, 0)
+                for (i, part) in parts.iter().enumerate() {
+                    if !self.is_member(part.layout.type_, type_) { continue }
+                    let is_this = self.scratch(1)
+                    _ = self.emit(.Is, u8(number), is_this, tag, 0, i)
+                    _ = self.emit(.Or, u8(Number.U8), to, to, is_this, 0)
+                }
+            }
+            case .RefersTo(operand, type_) => {
+                let table = self.machine.table_number(type_, self.type_of(operand))
+                self.emit(.IsTableFor, to, self.operand(operand) + 8, 0, table)
+            }
+            case .Call(_, _) | .CallPointer(_, _) | .CallTable(_, _) => self.call(to, value)
+            default => panic("the evaluation does not know this step")
+        }
+    }
+
+    /// The value at a place, in the frame.
+    private fn read(self: *Self, where: Where, layout: *const Layout) -> i32 {
+        match where {
+            case .Here(place) => {
+                self.marks(.CheckHere, 0, place, 0, layout.size)
+                place
+            }
+            case .There(_, _) => {
+                let place = self.scratch(layout.size)
+                self.copy(.Here(place), where, layout)
+                place
+            }
+        }
+    }
+    /// Whether a value of the type belongs to the other one, which can be a join.
+    private fn is_member(self: *const Self, type_: Type, wanted: Type) -> bool {
+        match *self.shared().shape(self.shared().without_const(wanted)) {
+            case .Join(members) => members.iter().any(member => member == type_)
+            default => self.shared().without_const(wanted) == type_
+        }
+    }
+    private fn is_number(self: *Self, to: i32, where: Where, number: Number, wanted: u64) {
+        let tag = self.read(where, self.number_layout(number))
+        _ = self.emit(.Is, u8(number), to, tag, 0, wanted)
+    }
+    private fn set_number(self: *Self, to: i32, layout: *const Layout, value: u64) {
+        _ = self.emit(.SetNumber, u8(integer_of(layout)), to, 0, 0, value)
+    }
+
+    /// The size and the alignment that the program sees.
+    private fn size(self: *Self, type_: Type) -> (u64, u64) {
+        if !self.is_compiling {
+            let layout = self.layout(type_)
+            return (layout.size, layout.alignment)
+        }
+        if let size = self.machine.asker.ask<SizeOfType>(type_) { return (size.size, size.alignment) }
+        self.is_cancelled = true
+        (0, 1)
+    }
+
+    private fn build(self: *Self, to: Where, layout: *const Layout, given: []const (u32, Operand)) {
+        match layout.form {
+            case .Struct(parts) | .Union(parts) => {
+                if self.is_compiling && given.len() < parts.len() { self.forget(to, layout.size) }
+                for (field, value) in given { self.write(after(to, parts[field].start), parts[field].layout, value) }
+            }
+            case .Bits(whole, positions, parts) => {
+                let integer = self.scratch(8)
+                _ = self.emit(.SetNumber, u8(Number.U64), integer, 0, 0, 0)
+                for (field, value) in given {
+                    let bits = Bits { start: positions[field].start, count: positions[field].count, whole }
+                    self.put_bits(integer, self.operand(value), bits, parts[field].layout)
+                }
+                self.copy(to, .Here(integer), layout)
+            }
+            default => { if layout.alignment != 0 { panic("this type has no fields") } }
+        }
+    }
+    private fn build_variant(self: *Self, to: Where, layout: *const Layout, variant: u32, given: []const (u32, Operand)) {
+        match layout.form {
+            case .Numbered(number, numbers) => self.store_number(to, number, numbers[variant])
+            case .Enum(number, variants) => {
+                self.defined(to, layout.size)
+                self.store_number(to, number, variant)
+                for (field, value) in given {
+                    self.write(after(to, variants[variant][field].start), variants[variant][field].layout, value)
+                }
+            }
+            // An `Option` of a pointer.
+            default => {
+                if given.len() > 0 { self.write(to, layout, given[0].1) } else { self.copy(to, .Here(self.constant(0)), layout) }
+            }
+        }
+    }
+    private fn store_number(self: *Self, to: Where, number: Number, value: u64) {
+        let constant = self.constant(value)
+        self.copy(to, .Here(constant), self.number_layout(number))
+    }
+    private fn into_join(self: *Self, to: Where, layout: *const Layout, operand: Operand) {
+        let from = self.layout_of(operand)
+        if from.type_ == layout.type_ { return self.write(to, layout, operand) }
+        let (number, parts) = match layout.form {
+            case .Join(number, parts) => (number, parts)
+            default => panic("this type is not a join")
+        }
+        if let .Join(old, members) = from.form {
+            let place = self.operand(operand)
+            let table = self.numbers.len()
+            for member in members {
+                // The value never has a type that the other join does not have.
+                let has_type = parts.iter().any(part => part.layout.type_ == member.layout.type_)
+                self.numbers.push(if has_type { i32.wrap(join_index(parts, member.layout.type_)) } else { 0 })
+            }
+            let tag = self.scratch(8)
+            _ = self.emit(.ChangeJoin, u8(old), tag, place, i32.wrap(u32.wrap(table)), u8(number))
+            if members.len() > 0 && from.size > members[0].start {
+                // The value of each member starts at the same place.
+                let size = from.size - members[0].start
+                let room = layout.size - parts[0].start
+                let value = Layout {
+                    type_: from.type_, size: if size < room { size } else { room }, alignment: 1, form: .Struct([])
+                    has_address: false, some: 0
+                }
+                self.copy(after(to, parts[0].start), .Here(place + i32.wrap(members[0].start)), &value)
+            }
+            return self.copy(to, .Here(tag), self.number_layout(number))
+        }
+        let index = join_index(parts, from.type_)
+        self.defined(to, layout.size)
+        self.store_number(to, number, index)
+        self.write(after(to, parts[index].start), parts[index].layout, operand)
+    }
+
+    private fn compare(self: *Self, to: i32, operator: Operator, left: Operand, right: Operand) {
+        // `a > b` is `b < a`.
+        let (op, first, second) = match operator {
+            case .Equal => (Op.Equal, left, right)
+            case .NotEqual => (Op.NotEqual, left, right)
+            case .Less => (Op.Less, left, right)
+            case .LessEqual => (Op.LessEqual, left, right)
+            case .Greater => (Op.Less, right, left)
+            default => (Op.LessEqual, right, left)
+        }
+        let (a, b) = (self.operand(first), self.operand(second))
+        let layout = self.layout_of(left)
+        if layout.alignment == 0 { return self.emit(.SetNumber, to, 0, 0, if operator == .Equal { 1 } else { 0 }) }
+        if let size = float_size(layout) {
+            _ = self.emit((u8(Op.FloatEqual) + (u8(op) - u8(Op.Equal))) as! Op, size, to, a, b, 0)
+        } else if let .String = layout.form {
+            self.emit(if op == .Equal { .TextEqual } else { .TextNotEqual }, to, a, b)
+        } else { _ = self.emit(op, u8(integer_of(layout)), to, a, b, 0) }
+    }
+
+    private fn convert(self: *Self, to: i32, operand: Operand, layout: *const Layout) {
+        let (place, from) = (self.operand(operand), self.layout_of(operand))
+        match (float_size(from), float_size(layout)) {
+            case (.Some(size), .Some(_)) => { _ = self.emit(.FloatToFloat, size, to, place, 0, 0) }
+            case (.Some(size), .None) => { _ = self.emit(.FloatToInteger, size, to, place, 0, u8(integer_of(layout))) }
+            case (.None, .Some(size)) => { _ = self.emit(.IntegerToFloat, size, to, place, 0, u8(integer_of(from))) }
+            case (.None, .None) => { _ = self.emit(.Convert, u8(integer_of(from)), to, place, 0, u8(integer_of(layout))) }
+        }
+    }
+    private fn has_value_in(self: *Self, to: i32, operand: Operand, type_: Type) {
+        let (place, from, target) = (self.operand(operand), self.layout_of(operand), self.layout(type_))
+        if let size = float_size(from) {
+            if float_size(target) == .None { _ = self.emit(.FloatFitsIn, size, to, place, 0, u8(integer_of(target))) }
+            else { self.emit(.SetNumber, to, 0, 0, 1) }
+            return
+        }
+        let number = u8(integer_of(from))
+        if float_size(target) != .None { self.emit(.SetNumber, to, 0, 0, 1) }
+        else if type_ == CHAR { _ = self.emit(.FitsInChar, number, to, place, 0, 0) }
+        else if let .Numbered(_, _) = target.form {
+            let layouts = self.machine.keep_layout(target)
+            _ = self.emit(.FitsInEnum, number, to, place, 0, layouts)
+        } else { _ = self.emit(.FitsIn, number, to, place, 0, u8(integer_of(target))) }
+    }
+
+    /// Finds out whether the value is known, also if it has no size.
+    private fn only_read(self: *Self, place: PlaceOf) {
+        let placed = self.place(place)
+        if let .There(address, start) = placed.where {
+            let size = placed.layout.size
+            self.emit(.Load, self.scratch(size), address, i32.wrap(start), size)
+        }
+    }
+    private fn call(self: *Self, to: i32, value: Compute) {
+        let args = match value {
+            case .Call(_, args) | .CallPointer(_, args) | .CallTable(_, args) => args
+            default => panic("only a call can run alone")
+        }
+        // How many arguments there are, and for each where it is, where it goes, and its size.
+        let places = self.a.create_slice_uninit<i32>(args.len() * 3)
+        var end: u64 = 0
+        for i in 0..args.len() {
+            var layout = self.layout_of(args[i])
+            // A function in a table takes only the address in the `dyn` value.
+            if let .CallTable(_, _) = value { if i == 0 { layout = self.number_layout(.U64) } }
+            end = align(end, layout.alignment)
+            places[3 * i] = self.operand(args[i])
+            if let .CallTable(_, _) = value {
+                if i == 0 && self.inner(self.type_of(args[0])) != .None {
+                    // Behind the pointer is the address of the value, and the number of the table.
+                    let behind = self.scratch(16)
+                    self.emit(.Load, behind, places[0], 0, 16)
+                    places[0] = behind
+                }
+            }
+            places[3 * i + 1] = i32.wrap(u32.wrap(end))
+            places[3 * i + 2] = if layout.alignment == 0 { 0 } else { i32.wrap(u32.wrap(layout.size)) }
+            end += layout.size
+        }
+        let start = i32.wrap(u32.wrap(self.numbers.len()))
+        self.numbers.push(i32.wrap(u32.wrap(args.len())))
+        for place in places { self.numbers.push(place) }
+        match value {
+            case .Call(use_, _) => self.emit(.Call, to, 0, start, self.machine.function_number(use_))
+            case .CallPointer(callee, _) => {
+                self.refuse_in_compilation("it calls a function through a C function pointer")
+                self.emit(.CallPointer, to, self.operand(callee), start)
+            }
+            case .CallTable(slot, _) => self.emit(.CallTable, to, places[0], start, slot)
+            default => {}
+        }
+    }
+}
+
+private fn part_of(placed: Placed, part: Part) -> Placed {
+    Placed { where: after(placed.where, part.start), layout: part.layout, bits: .None }
+}
+private fn after(where: Where, count: u32) -> Where {
+    match where {
+        case .Here(place) => .Here(place + i32.wrap(count))
+        case .There(address, start) => .There(address, start + count)
+    }
+}
+fn join_index(parts: []const Part, type_: Type) -> u32 {
+    for (i, part) in parts.iter().enumerate() { if part.layout.type_ == type_ { return u32.wrap(i) } }
+    panic("the join does not have this type")
+}
+
+fn pair(first: u32, second: u32) -> u64 { u64(second) << 32 | first }
+
+/// Whether a part of the value can have no defined value while another one has.
+fn is_aggregate(layout: *const Layout) -> bool {
+    match layout.form {
+        case .Array(_, _) | .Struct(_) | .Union(_) => true
+        case .Enum(_, _) | .Join(_, _) => layout.size > 1
+        default => false
+    }
+}
+/// How many of the first bytes need a defined value, so that the program can read all of them. A part of a struct can be without
+/// one.
+private fn defining_size(layout: *const Layout) -> u64 {
+    match layout.form {
+        case .Array(_, _) | .Struct(_) | .Union(_) => 0
+        case .Enum(number, _) | .Join(number, _) => number.size()
+        default => layout.size
+    }
+}
+
+/// How a value that is an integer, an address, or the number of a variant is stored.
+fn integer_of(layout: *const Layout) -> Number {
+    match layout.form {
+        case .Integer(number) | .Bits(number, _, _) | .Numbered(number, _) | .Enum(number, _) | .Join(number, _) => number
+        case .Pointer => .U64
+        default => .U8
+    }
+}
+private fn float_size(layout: *const Layout) -> ?u8 {
+    match layout.form {
+        case .F32 => 4
+        case .F64 => 8
+        default => .None
+    }
+}
+private fn is_plain_copy(from: *const Layout, to: *const Layout) -> bool {
+    if from.type_ == to.type_ { return true }
+    match (from.form, to.form) {
+        case (.Integer(a), .Integer(b)) => a == b
+        case (.Integer(_), _) | (_, .Integer(_)) | (.F32, _) | (.F64, _) => false
+        default => from.size == to.size
+    }
+}
+
+private extern union SingleBits { value: f32, bits: u32 }
+fn bits_of_f32(value: f32) -> u64 { SingleBits { value }.bits }
+fn bits_of_f64(value: f64) -> u64 { base.bits_of(value) }
+fn bits_of(value: BigInt) -> u64 { value.wrap(64, false).to_u64() ?? 0 }

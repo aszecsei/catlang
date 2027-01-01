@@ -1,0 +1,253 @@
+// Blocks and the statements in them.
+
+import calling
+import resolving
+import methods
+import base.{Name}
+import building
+import converting
+import declaring
+import expressions
+import joining
+import model.{BOOL, DeferKind, NEVER, Shape, Statement, Type, UNIT, UNKNOWN}
+import operators.{Left}
+import patterns
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+import work.{Checker, LocalFunctions, LocalMeaning, Scope, Typed}
+
+/// A block in which everything is checked besides its last expression.
+struct Begun {
+    scope: Scope
+    statements: []const Statement
+    last: ?u32
+    /// Where the block ends.
+    end: u32
+}
+
+implement Checker {
+    /// Checks the statements of a block, except for its last expression.
+    fn statements_before(self: *Self, outer: Scope, block: u32) -> ?Begun {
+        var scope = outer
+        var result = List<Statement>.init(self.a)
+        let last = self.last_value(block)
+        self.declare_functions(&scope, block)?
+        for statement in self.parts(block) {
+            if last == .Some(statement) { break }
+            let is_done = self.add_statement(&scope, statement, &result) != .None
+            if self.is_stopped { return .None }
+            // The rest of the block can still use the names, but nothing is known about them.
+            if !is_done && self.kind(statement) == Kind.LocalStatement {
+                for node in statement..self.after(statement) {
+                    if self.kind(node) != Kind.NameBinding { continue }
+                    if let number = self.local_of(node) { self.bind(&scope, number, self.add_variable(self.text_of(node), NEVER, true, self.start_of(node))) }
+                }
+            }
+        }
+        Begun { scope, statements: result.items(), last, end: self.names.spans[block].end - 1 }
+    }
+    /// `value` is `.None` if it has a mistake.
+    fn finish_block(self: *Self, begun: Begun, found: ?Typed) -> ?Typed {
+        if self.is_stopped { return .None }
+        let value = found ?? self.make(.Unit, NEVER, if let last = begun.last { self.start_of(last) } else { begun.end })
+        self.sequence(begun.statements, value)
+    }
+
+    /// The number of the name that a node declares or means.
+    fn local_of(self: *const Self, node: u32) -> ?u32 {
+        match self.value(node) {
+            case .Target(.Local(number)) => number
+            default => return .None
+        }
+    }
+
+    private fn add_statement(self: *Self, scope: *Scope, node: u32, result: *List<Statement>) -> ?() {
+        match self.kind(node) {
+            case .LocalStatement => self.local_statement(scope, node, result)?
+            case .AssignStatement => result.push(self.assign(*scope, node)?)
+            case .FunctionItem => {}
+            case .DeferStatement => {
+                var inside = *scope
+                inside.loops = []
+                inside.closed = .Some("a deferred statement")
+                let is_failure = self.kind(node + 1) == Kind.Errdefer
+                let statement = if is_failure { node + 2 } else { node + 1 }
+                let at = self.start_of(statement)
+                let action: Statement = if self.kind(statement) == Kind.AssignStatement { self.assign(inside, statement)? }
+                    else { .Evaluate(self.unused(inside, statement)?) }
+                let value = match action {
+                    case .Evaluate(e) if self.type_of(e) == UNIT => e
+                    default => self.sequence([action], self.unit(at))
+                }
+                result.push(.Deferred(value, if is_failure { .OnFailure } else { .Always }))
+            }
+            default => {
+                if !self.kind(node).is_expression() { return .None }
+                result.push(.Evaluate(self.unused(*scope, node)?))
+            }
+        }
+        return .Some(())
+    }
+
+    /// `let` and `var`.
+    private fn local_statement(self: *Self, scope: *Scope, node: u32, result: *List<Statement>) -> ?() {
+        let can_change = self.kind(node + 1) == Kind.Var
+        let binding = self.part(node, 1)
+        var written: ?Type = .None
+        var start: ?u32 = .None
+        for part in self.parts(node).skip(2) {
+            if self.kind(part).is_type() { written = .Some(self.resolve(part)?) } else { start = .Some(part) }
+        }
+        let value = if let type_ = written { self.expect_start(*scope, type_, start!)? } else { self.infer_start(*scope, .None, start!)? }
+        if self.kind(binding) == Kind.NameBinding {
+            let variable = self.add_variable(self.text_of(binding), written ?? self.type_of(value), can_change, self.start_of(binding))
+            result.push(.Declare(variable, value))
+            if let number = self.local_of(binding) { self.bind(scope, number, variable) }
+            return .Some(())
+        }
+        let whole = self.add_variable(self.name("_"), self.type_of(value), false, self.offset_of(value))
+        result.push(.Declare(whole, value))
+        for (variable, part) in self.divide(scope, can_change, binding, whole, self.offset_of(value))? { result.push(.Declare(variable, part)) }
+        return .Some(())
+    }
+
+    // --- Blocks ---
+
+    fn block(self: *Self, scope: Scope, expected: ?Type, block: u32) -> ?Typed {
+        let begun = self.statements_before(scope, block)?
+        self.finish_block(begun, self.end_of_block(begun, expected))
+    }
+    private fn end_of_block(self: *Self, begun: Begun, expected: ?Type) -> ?Typed {
+        let value = self.infer(begun.scope, expected, begun.last ?? return .Some(self.unit(begun.end)))?
+        // The value of the function is converted here, so that `errdefer` can see whether it is a failure.
+        if let type_ = expected {
+            if self.type_of(value) != NEVER && self.converts_to(self.type_of(value), type_)? { return self.convert(value, type_) }
+        }
+        value
+    }
+    /// The body of a loop, or of an `if` without an `else`, ends with an implicit `()`.
+    fn unit_block(self: *Self, scope: Scope, block: u32) -> ?Typed {
+        let begun = self.statements_before(scope, block)?
+        let value = if let last = begun.last { self.unused(begun.scope, last) } else { .Some(self.unit(begun.end)) }
+        self.convert(self.finish_block(begun, value)?, UNIT)
+    }
+    /// Checks an expression whose value is not used, which is a mistake if it has one.
+    fn unused(self: *Self, scope: Scope, node: u32) -> ?Typed {
+        let value = self.infer(scope, .None, node)?
+        let type_ = self.type_of(value)
+        if type_ == UNIT || type_ == NEVER || type_ == UNKNOWN { return .Some(value) }
+        self.fail(node, f"the value of this statement ({self.shared.show(type_)}) is not used. Write `_ = ...` to discard it")
+    }
+
+    // --- Assignments ---
+
+    private fn assign(self: *Self, scope: Scope, node: u32) -> ?Statement {
+        let (target, token, value) = (self.strip(self.part(node, 0)), self.kind(self.part(node, 1)), self.right_of(node))
+        // `_ = value` has no token in the resolved tree.
+        if self.count(node) == 2 { return Statement.Evaluate(self.infer(scope, .None, value)?) }
+        let operator: ?Kind = match token {
+            case .Assign => .None
+            case .AddAssign => .Plus
+            case .SubtractAssign => .Minus
+            case .MultiplyAssign => .Star
+            case .DivideAssign => .Slash
+            case .RemainderAssign => .Percent
+            case .AndAssign => .Ampersand
+            case .OrAssign => .Bar
+            case .XorAssign => .Caret
+            case .ShiftLeftAssign => .ShiftLeft
+            case .WrapAddAssign => .WrapPlus
+            case .WrapSubtractAssign => .WrapMinus
+            case .WrapMultiplyAssign => .WrapStar
+            // `>>=` is two tokens for the parser.
+            default => .ShiftRight
+        }
+        if self.kind(target) == Kind.Index && self.kind(self.part(target, 1)) != Kind.Range {
+            let whole = self.infer(scope, .None, self.part(target, 0))?
+            if self.has_store(whole)? {
+                if operator == .None {
+                    if let call = self.store_at(scope, target, whole, self.part(target, 1), value)? { return Statement.Evaluate(call) }
+                } else if self.candidates_in("Index", self.type_of(whole), "index")?.len() == 0 {
+                    // `a[k] += v` means `a[k] = a[k] + v`, and `a[k]` is usually an option.
+                    _ = self.binary(scope, .None, self.start_of(target), operator!, .Node(target), value)?
+                    return self.fail(target, "a compound assignment needs a place, but this type stores its elements with `set`")
+                }
+            }
+        }
+        self.assign_place(scope, target, operator, value)
+    }
+    /// Whether an assignment to an element can be a call of `Store.set`.
+    private fn has_store(self: *Self, whole: Typed) -> ?bool {
+        match self.shape_of(whole) {
+            case .Array(_, _) | .Slice(_, _) | .Never | .Unknown => return .Some(false)
+            default => return .Some(self.candidates_in("Store", self.type_of(whole), "set")?.len() > 0)
+        }
+    }
+
+    private fn assign_place(self: *Self, scope: Scope, target: u32, operator: ?Kind, value: u32) -> ?Statement {
+        if !self.looks_like_place(target) {
+            if self.kind(target) == Kind.Mistake { return .None }
+            return self.fail(target, "this cannot be assigned to")
+        }
+        let place = self.infer(scope, .None, target)?
+        let type_ = self.type_of(place)
+        // Something is wrong with the declaration, which has been reported.
+        if type_ == NEVER || type_ == UNKNOWN { return Statement.Evaluate(self.infer(scope, .None, value)?) }
+        if !self.is_place(place) {
+            if self.kind(target) == Kind.Index {
+                let whole = self.infer(scope, .None, self.part(target, 0))?
+                if self.candidates_in("Lookup", self.type_of(whole), "lookup")?.len() > 0 {
+                    // `a[k] += v` means `a[k] = a[k] + v`, and `a[k]` is an option.
+                    if let op = operator { _ = self.binary(scope, .None, self.start_of(target), op, .Node(target), value)? }
+                    return self.fail(target, f"{self.shared.show(self.type_of(whole))} does not implement `Store`, so its elements can only be read")
+                }
+            }
+            return self.fail(target, "this value has no variable, so changing it would have no effect")
+        }
+        if let reason = self.obstacle(place) { return self.fail(target, reason) }
+        let at = self.start_of(target)
+        let op = operator ?? return .Some(self.store_in(scope, place, value, self.expect(scope, type_, value)?)?)
+        if self.is_simple_place(place) { return .Some(self.change(scope, place, op, value, at)?) }
+        var declared = List<Statement>.init(self.a)
+        let once = self.find_once(place, &declared)?
+        declared.push(self.change(scope, once, op, value, at)?)
+        return .Some(.Evaluate(self.sequence(declared.items(), self.unit(at))))
+    }
+    private fn change(self: *Self, scope: Scope, place: Typed, operator: Kind, value: u32, at: u32) -> ?Statement {
+        let type_ = self.type_of(place)
+        let changed = self.binary(scope, .Some(self.innermost(type_)), at, operator, .Place(place), value)?
+        self.store_in(scope, place, value, self.convert(changed, type_)?)
+    }
+    /// The assignment of a value to a place, which can be a field of a `bits` type.
+    private fn store_in(self: *Self, scope: Scope, place: Typed, node: u32, changed: Typed) -> ?Statement {
+        if let (whole, field) = self.field_of_bits(place)? {
+            return .Some(.Store(place, self.into_field(scope, self.type_of(whole), field, node, changed)?))
+        }
+        return .Some(.Store(place, changed))
+    }
+
+    /// Computes what a place depends on, for an assignment that both reads and changes it. Gives the same place, written with the
+    /// variables that hold this.
+    private fn find_once(self: *Self, place: Typed, declared: *List<Statement>) -> ?Typed {
+        let at = self.offset_of(place)
+        if self.no_address(place)? == .None {
+            let (declare, pointer) = self.hold("place", self.address_of(place)?)
+            declared.push(declare)
+            return .Some(self.place(.Follow(pointer), self.type_of(place), at))
+        }
+        // No pointer can refer to a field of a packed struct or a `bits` type, but one can refer to the whole value.
+        match self.kind_of(place) {
+            case .Part(whole, i) => return .Some(self.make(.Part(self.find_once(whole, declared)?, i), self.type_of(place), at))
+            case .Constant(inner) => return self.find_once(inner, declared)
+            case .Element(whole, index, is_checked) => {
+                let found = self.find_once(whole, declared)?
+                let (declare, number) = self.hold("index", index)
+                declared.push(declare)
+                return .Some(self.make(.Element(found, number, is_checked), self.type_of(place), at))
+            }
+            default => return self.fail_at(at, "this cannot be assigned to")
+        }
+    }
+}

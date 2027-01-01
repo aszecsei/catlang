@@ -1,0 +1,127 @@
+// Collects the steps of one function.
+
+import base.{Name}
+import model.{Action, Compute, LocalSlot, Operand, PlaceOf, Shared, StopReason, Type}
+import std.{List}
+
+/// Some steps that are complete, and whether control never reaches their end.
+struct Piece { actions: []const Action, is_over: bool }
+
+/// Steps that are not complete.
+private struct Open { actions: List<Action>, is_over: bool }
+
+struct Steps {
+    shared: *Shared
+    /// For the result, and for what is only needed until then.
+    a: dyn Allocator
+    scratch: dyn Allocator
+    slots: List<LocalSlot>
+    private open: List<Open>
+    /// How many `Leave` steps each label has.
+    private labels: List<u32>
+}
+
+implement Steps {
+    fn init(shared: *Shared, a: dyn Allocator, scratch: dyn Allocator) -> Steps {
+        var steps = Steps { shared, a, scratch, slots: List.init(scratch), open: List.init(scratch), labels: List.init(scratch) }
+        steps.open.push(Open { actions: List.init(scratch), is_over: false })
+        steps
+    }
+
+    fn add_slot(self: *Self, name: Name, type_: Type) -> u32 {
+        self.slots.push(LocalSlot { name, type_: self.shared.without_const(type_) })
+        u32.wrap(self.slots.len() - 1)
+    }
+    fn add_slot(self: *Self, type_: Type) -> u32 { self.add_slot(self.shared.name(""), type_) }
+    fn place_of(self: *const Self, slot: u32) -> PlaceOf {
+        PlaceOf { base: .Local(slot), path: [], type_: self.slots[slot].type_ }
+    }
+
+    /// Starts a part with steps of its own, which ends with `end`.
+    fn begin(self: *Self) { self.open.push(Open { actions: List.init(self.scratch), is_over: self.is_over() }) }
+    fn end(self: *Self) -> Piece {
+        let open = self.open.pop()!
+        let actions = self.a.create_slice_uninit<Action>(open.actions.len())
+        for i in 0..actions.len() { actions[i] = open.actions[i] }
+        Piece { actions, is_over: open.is_over }
+    }
+
+    private fn last(self: *Self) -> *Open { &self.open[self.open.len() - 1] }
+    /// Whether control never comes to the next step. The steps that follow are left out.
+    fn is_over(self: *const Self) -> bool { self.open[self.open.len() - 1].is_over }
+
+    fn add(self: *Self, action: Action) {
+        let open = self.last()
+        if open.is_over { return }
+        match action {
+            case .Leave(label) => {
+                self.labels[label] += 1
+                open.is_over = true
+            }
+            case .Return(_) | .Stop(_, _) | .Unreachable => { open.is_over = true }
+            default => {}
+        }
+        open.actions.push(action)
+    }
+
+    fn set(self: *Self, place: PlaceOf, value: Compute, offset: u32) { self.add(.Set(place, value, offset)) }
+    fn set(self: *Self, slot: u32, value: Compute, offset: u32) { self.add(.Set(self.place_of(slot), value, offset)) }
+    /// Computes a value that nothing changes later.
+    fn keep(self: *Self, type_: Type, value: Compute, offset: u32) -> Operand {
+        let slot = self.add_slot(type_)
+        self.set(slot, value, offset)
+        Operand.Local(slot)
+    }
+    fn check(self: *Self, condition: Operand, reason: StopReason, offset: u32) {
+        if let .Bool(holds) = condition { if holds { return } }
+        self.add(.Check(condition, reason, true, offset))
+    }
+
+    fn add_if(self: *Self, condition: Operand, then: Piece, otherwise: Piece) {
+        if then.actions.len() + otherwise.actions.len() == 0 { return }
+        self.add(.If(condition, then.actions, otherwise.actions))
+        if then.is_over && otherwise.is_over { self.last().is_over = true }
+    }
+    fn add_if(self: *Self, condition: Operand, then: Piece) {
+        self.add_if(condition, then, Piece { actions: [], is_over: false })
+    }
+
+    fn new_label(self: *Self) -> u32 {
+        self.labels.push(0)
+        u32.wrap(self.labels.len() - 1)
+    }
+    /// Runs the steps once, so that `Leave` with the label can end them. If nothing does, they are like any other steps.
+    fn add_block(self: *Self, label: u32, piece: Piece) {
+        let open = self.last()
+        if open.is_over { return }
+        var actions = piece.actions
+        var is_over = piece.is_over
+        if actions.len() > 0 {
+            if let .Leave(other) = actions[actions.len() - 1] {
+                if other == label {
+                    actions = actions[..actions.len() - 1]
+                    self.labels[label] -= 1
+                    is_over = false
+                }
+            }
+        }
+        if self.labels[label] == 0 {
+            for action in actions { open.actions.push(action) }
+            open.is_over = is_over
+        } else {
+            open.actions.push(.Block(label, actions))
+        }
+    }
+    fn add_loop(self: *Self, label: u32, piece: Piece) {
+        let open = self.last()
+        if open.is_over { return }
+        open.actions.push(.Loop(label, piece.actions))
+        open.is_over = self.labels[label] == 0
+    }
+
+    fn copy<T>(self: *const Self, items: []const T) -> []const T {
+        let copy = self.a.create_slice_uninit<T>(items.len())
+        for i in 0..items.len() { copy[i] = items[i] }
+        copy
+    }
+}

@@ -1,0 +1,101 @@
+// How the answers of the queries in queries.cat are written. Nothing keeps these values on disk, so nothing reads them.
+
+import base.{Decoder, Encoder}
+import model.{Shared}
+import query.{Stored}
+import queries.{Alias, Blocks, Declared, DeclaredInterface, DeclaredMember, Fitting, Header, Inferred, InferredMember, Requirements, TypeInfo}
+
+implement Stored<Shared> for Declared {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.kind.write(shared, out)
+        self.ids.write(shared, out)
+        self.is_private.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Declared { return .None }
+}
+implement Stored<Shared> for DeclaredInterface {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.id.write(shared, out)
+        self.declaration.write(shared, out)
+        self.self_type.write(shared, out)
+        self.parameters.write(shared, out)
+        self.members.write(shared, out)
+        self.functions.write(shared, out)
+        self.has_requirements.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeclaredInterface { return .None }
+}
+implement Stored<Shared> for DeclaredMember {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.id.write(shared, out)
+        self.parameters.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeclaredMember { return .None }
+}
+implement Stored<Shared> for Requirements {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.bounds.write(shared, out)
+        self.is_maybe_owned.write(shared, out)
+        self.is_circle.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Requirements { return .None }
+}
+implement Stored<Shared> for Header {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.id.write(shared, out)
+        self.parameters.write(shared, out)
+        self.bound.write(shared, out)
+        self.target.write(shared, out)
+        self.is_automatic.write(shared, out)
+        self.members.write(shared, out)
+        self.functions.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Header { return .None }
+}
+implement Stored<Shared> for Blocks {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.implementations.write(shared, out)
+        self.methods.write(shared, out)
+        self.interfaces.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Blocks { return .None }
+}
+implement Stored<Shared> for Fitting {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.function.write(shared, out)
+        self.result.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Fitting { return .None }
+}
+implement Stored<Shared> for Alias {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.parameters.write(shared, out)
+        self.meaning.write(shared, out)
+        self.is_circle.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Alias { return .None }
+}
+implement Stored<Shared> for TypeInfo {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.parameters.write(shared, out)
+        self.contents.write(shared, out)
+        self.circle.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TypeInfo { return .None }
+}
+implement Stored<Shared> for Inferred {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.result.write(shared, out)
+        self.mistakes.write(shared, out)
+        self.circle.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Inferred { return .None }
+}
+implement Stored<Shared> for InferredMember {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.id.write(shared, out)
+        self.result.write(shared, out)
+        self.mistakes.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?InferredMember { return .None }
+}

@@ -1,0 +1,15 @@
+// Connects the queries about functions with type arguments to the functions that find their answers.
+
+import calls.{find_code, find_table}
+import model.{CodeOf, PartsOfProgram, Shared, SizeOfType, TableFor}
+import parts.{find_parts}
+import query.{Engine}
+import sizes.{find_size}
+
+/// Adds everything that this package knows. It needs the packages `names`, `check`, `lower`, and `evaluate`.
+fn add_queries(engine: *Engine<Shared>) {
+    engine.add_query<CodeOf>(find_code)
+    engine.add_query<TableFor>(find_table)
+    engine.add_query<SizeOfType>(find_size)
+    engine.add_query<PartsOfProgram>(find_parts)
+}

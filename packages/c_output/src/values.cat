@@ -1,0 +1,260 @@
+// The values of global variables, which the compiler has computed.
+
+import computing
+import emitter.{Emitter}
+import literals.{float_text, integer_text, string_parts}
+import model.{Address, AddressPart, CodeOf, Constant, ContentsOf, FunctionUse, NO_TYPES, Type, UNIT, ValueOf}
+import places.{Placed, is_f32}
+import std.{StringBuilder}
+import std.iterators
+import std.text
+import types
+
+implement Emitter {
+    // --- Memory that the program can change ---
+
+    /// Notes the memory of values to which a pointer without `const` leads.
+    fn find_changing(self: *Self, use_: FunctionUse) {
+        let code = self.ask<CodeOf>(use_) ?? return
+        let result = self.ask<ValueOf>(use_) ?? return
+        if let value = result.value { self.follow(use_, code.result, value) }
+        for (type_, value) in result.storage { self.follow(use_, type_, value) }
+    }
+    private fn follow(self: *Self, use_: FunctionUse, type_: Type, value: Constant) -> () {
+        match value {
+            case .Parts(parts) => {
+                match self.type_(type_).kind {
+                    case .Array(inner, _) => {
+                        match self.type_(inner).kind {
+                            case .Integer(_) | .F32 | .F64 | .Bool | .Char | .Text => return
+                            default => {}
+                        }
+                        let real = match *self.shared.shape(self.shared.without_const(type_)) {
+                            case .Array(real, _) => real
+                            default => inner
+                        }
+                        for part in parts { self.follow(use_, real, part) }
+                    }
+                    default => self.follow_fields(use_, type_, 0, parts)
+                }
+            }
+            case .Variant(variant, parts) => self.follow_fields(use_, type_, variant, parts)
+            case .Joined(inner, parts) => { for part in parts { self.follow(use_, inner, part) } }
+            case .Pointer(address) | .Slice(address, _) | .Dyn(address, _) => {
+                let is_const = match *self.shared.shape(self.shared.without_const(type_)) {
+                    case .Pointer(_, is_const) | .Slice(_, is_const) | .Dyn(_, is_const) => is_const
+                    default => false
+                }
+                if is_const { return }
+                match address.base {
+                    case .Storage(number) => self.changing.add((use_, number))
+                    case .StorageOf(other, number) => self.changing.add((other, number))
+                    default => {}
+                }
+            }
+            default => {}
+        }
+    }
+    /// The type with its `const` decides, and not the one in C.
+    private fn follow_fields(self: *Self, use_: FunctionUse, type_: Type, variant: u32, parts: []const Constant) -> () {
+        if parts.len() == 0 { return }
+        let fields = self.real_fields(type_, variant)
+        for (i, part) in parts.iter().enumerate() { if i < fields.len() { self.follow(use_, fields[i], part) } }
+    }
+    private fn real_fields(self: *Self, type_: Type, variant: u32) -> []const Type {
+        let contents = self.ask<ContentsOf>(self.shared.without_const(type_)) ?? return []
+        let fields = contents.variants[variant].fields
+        let types = self.a.create_slice_uninit<Type>(fields.len())
+        for i in 0..types.len() { types[i] = fields[i].type_ }
+        types
+    }
+
+    // --- Declarations ---
+
+    /// The variables can refer to each other, so all of them are declared first. Nothing else can contain the address of a variable
+    /// that each thread has for itself.
+    fn write_values(self: *Self, uses: []const FunctionUse) {
+        for use_ in uses { self.each_value(use_, (place, _, _) => { f"{place};\n".display(&self.data) }, false) }
+        for use_ in uses {
+            self.each_value(use_, (place, type_, value) => { f"{place} = {self.start(type_, value)};\n".display(&self.data) }, true)
+        }
+    }
+    private fn each_value<F: fn(string, Type, Constant)>(self: *Self, use_: FunctionUse, action: F, is_last: bool) {
+        let code = self.ask<CodeOf>(use_) ?? return
+        let result = self.ask<ValueOf>(use_) ?? return
+        self.value = use_
+        for (i, (type_, value)) in result.storage.iter().enumerate() {
+            if !self.has_value(type_) { continue }
+            let number = u32.wrap(i)
+            let end = if self.changing.contains((use_, number)) { "" } else { " const" }
+            action(self.keep(f"static {self.c_type(type_)}{end} {self.storage_name(use_, number)}"), type_, value)
+        }
+        if !self.has_value(code.result) { return }
+        let value = result.value ?? return
+        let (name, type_) = (self.value_name(use_), self.c_type(code.result))
+        let variable = code.variable ?? {
+            action(self.keep(f"static {type_} const {name}"), code.result, value)
+            return
+        }
+        if variable.is_thread {
+            if is_last { self.write_thread_variable(name, code.result, self.start(code.result, value)) }
+            return
+        }
+        // Something outside of the program can need what is in a section, so it stays even if the program does not use it.
+        let section = match variable.section {
+            case .Some(section) => self.keep(f" __attribute__((used, section(\"{self.shared.text(section)}\")))")
+            case .None => ""
+        }
+        action(self.keep(f"static {type_}{if variable.can_change { "" } else { " const" }} {name}{section}"), code.result, value)
+    }
+
+    /// macOS gives the variable of a thread an address that is a multiple of 16, also if its type has a larger alignment. There, such a
+    /// variable gets more memory than it needs, and takes the part with the right address.
+    private fn write_thread_variable(self: *Self, name: string, type_: Type, value: string) {
+        let t = self.c_type(type_)
+        let alignment = self.size(type_).1
+        let ordinary = self.keep(f"static CAT_EACH_THREAD {t} {name} = {value};\n")
+        if alignment <= 16 || !self.session.has_system { return self.data.write(ordinary) }
+        f"#ifdef __APPLE__\nstatic {t} const {name}_start = {value};\nstatic {t} *{name}_place(void) {{\n".display(&self.data)
+        f"    static CAT_EACH_THREAD char memory[sizeof({t}) + {alignment - 1}];\n".display(&self.data)
+        self.data.write("    static CAT_EACH_THREAD bool has_started;\n")
+        f"    {t} *place = ({t} *)(((uintptr_t)memory + {alignment - 1}) / {alignment} * {alignment});\n".display(&self.data)
+        f"    if (!has_started) {{ has_started = true; memcpy(place, &{name}_start, sizeof({t})); }}\n".display(&self.data)
+        f"    return place;\n}}\n#define {name} (*{name}_place())\n#else\n{ordinary}#endif\n".display(&self.data)
+    }
+
+    // --- Starting values ---
+
+    /// A value in the form that C accepts for the start of a global variable.
+    fn start(self: *Self, type_: Type, value: Constant) -> string {
+        let found = self.type_(type_)
+        match value {
+            case .Uninit => if found.is_struct() { "{0}" } else { "0" }
+            case .Unit => ""
+            case .Integer(number) | .Bits(number) => match found.kind {
+                case .Integer(kind) | .Bits(kind, _) => integer_text(number, kind, self.a)
+                default => panic("an integer has another type")
+            }
+            case .Float(bits) => float_text(bits, is_f32(found), self.a)
+            case .Bool(value) => if value { "true" } else { "false" }
+            case .Char(value) => self.keep(f"{value}")
+            case .Text(text) => self.keep(f"{{{string_parts(self.shared.text(text), self.a)}}}")
+            case .Parts(parts) => match found.kind {
+                case .Array(inner, _) => {
+                    if !self.has_value(inner) || parts.iter().all(part => is_uninit(part)) { return "{0}" }
+                    var text = StringBuilder.init(self.a)
+                    for (i, part) in parts.iter().enumerate() {
+                        f"{if i > 0 { ", " } else { "" }}{self.start(inner, part)}".display(&text)
+                    }
+                    self.keep(f"{{ {{ {text.text()} }} }}")
+                }
+                // Only one field has a value.
+                case .Union => {
+                    for (i, part) in parts.iter().enumerate() {
+                        if !is_uninit(part) { return self.keep(f"{{ .f{i} = {self.start(found.fields(0)[i].type_, part)} }}") }
+                    }
+                    "{0}"
+                }
+                default => self.keep(f"{{ {self.start_fields(type_, 0, parts)} }}")
+            }
+            case .Variant(variant, parts) => match found.kind {
+                case .Optional(_) => if parts.len() == 0 { "0" } else { self.start(found.fields(variant)[0].type_, parts[0]) }
+                default => {
+                    let contents = self.start_fields(type_, variant, parts)
+                    let all = if contents == "0" { "" } else { self.keep(f", .as.v{variant} = {{ {contents} }}") }
+                    self.keep(f"{{ .tag = {self.tag(found, variant)}{all} }}")
+                }
+            }
+            case .Joined(inner, parts) => match found.kind {
+                case .Join(types) => {
+                    let i = self.member_index(types, inner) ?? panic("the join does not have the type of the value")
+                    let contents = if !self.has_value(inner) { "" } else {
+                        self.keep(f", .as.v{i} = {{ .f0 = {self.start(inner, parts[0])} }}")
+                    }
+                    self.keep(f"{{ .tag = {i}{contents} }}")
+                }
+                // A type argument has made the join a single type.
+                default => self.start(inner, parts[0])
+            }
+            case .Pointer(address) => self.start_address(address, type_)
+            case .Slice(address, length) => {
+                let first = if length == 0 { self.no_elements(type_) } else { self.start_address(address, type_) }
+                self.keep(f"{{ {first}, {length} }}")
+            }
+            case .Function(use_) => self.function_name(use_)
+            case .Dyn(address, content) => {
+                let table = self.table(content, type_) ?? panic("the program has no table for a `dyn` value")
+                self.keep(f"{{ (char *){self.start_address(address, self.shared.pointer(content, false))}, {table} }}")
+            }
+        }
+    }
+    private fn start_fields(self: *Self, type_: Type, variant: u32, parts: []const Constant) -> string {
+        let fields = self.type_(type_).fields(variant)
+        var text = StringBuilder.init(self.a)
+        for (i, part) in parts.iter().enumerate() {
+            if i >= fields.len() || !self.has_value(fields[i].type_) { continue }
+            f"{if text.len() > 0 { ", " } else { "" }}.f{i} = {self.start(fields[i].type_, part)}".display(&text)
+        }
+        if text.len() == 0 { "0" } else { text.text() }
+    }
+
+    /// `type_` is the one of the pointer or the slice.
+    private fn start_address(self: *Self, address: Address, type_: Type) -> string {
+        let inner = match self.type_(type_).kind {
+            case .Pointer(inner) | .Optional(inner) | .Slice(inner) => inner
+            default => UNIT
+        }
+        match address.base {
+            case .Number(number) => {
+                let name = match self.type_(type_).kind {
+                    case .Slice(_) => self.keep(f"{self.type_(inner).name} *")
+                    default => self.type_(type_).name
+                }
+                return self.keep(f"({name})(uintptr_t){number}ULL")
+            }
+            case .Text(text) => return self.keep(f"{self.c_text(self.shared.text(text))} + {first_element(address.path)}")
+            case .WideText(text) => return self.keep(f"{self.wide_text(self.shared.text(text))} + {first_element(address.path)}")
+            default => {}
+        }
+        if !self.has_value(inner) { return "(char *)&cat_nothing" }
+        var at = match address.base {
+            case .Global(id) => self.value_place(FunctionUse { function: .StartOf(id), args: NO_TYPES })
+            case .Fixed(use_) => self.value_place(use_)
+            case .Storage(number) => self.storage_place(self.value, number)
+            case .StorageOf(use_, number) => self.storage_place(use_, number)
+            default => panic("the memory of a value is not known")
+        }
+        for part in address.path {
+            at = match part {
+                case .Field(index) => self.field(at, index)
+                case .VariantField(variant, index) => self.variant_field(at, variant, index)
+                case .Element(index) => self.element(at, self.keep(f"{index}"))
+                case .Joined(type_) => self.joined(at, type_)
+            }
+        }
+        // The address of an array is also the one of its first element.
+        if self.plain(at.type_) != self.plain(inner) { at = self.element(at, "0") }
+        self.keep(f"&{at.text}")
+    }
+    private fn storage_place(self: *Self, use_: FunctionUse, number: u32) -> Placed {
+        let none = Placed { text: "", type_: UNIT, bits: .None }
+        let result = self.ask<ValueOf>(use_) ?? return none
+        let type_ = result.storage[number].0
+        _ = self.c_type(type_)
+        Placed { text: self.storage_name(use_, number), type_, bits: .None }
+    }
+}
+
+private fn is_uninit(value: Constant) -> bool {
+    match value {
+        case .Uninit => true
+        default => false
+    }
+}
+private fn first_element(path: []const AddressPart) -> u64 {
+    if path.len() == 0 { return 0 }
+    match path[0] {
+        case .Element(index) => index
+        default => 0
+    }
+}

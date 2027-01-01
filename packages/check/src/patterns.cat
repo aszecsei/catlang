@@ -1,0 +1,603 @@
+// What patterns match, and the variables that they declare.
+
+import structs
+import signatures
+import statements
+import numbers
+import model
+import base.{BigInt, Name, bits_of, float_of, known_f64}
+import building
+import contents
+import converting
+import coverage.{Constructor, Cover}
+import declarations
+import expressions
+import globals
+import model.{
+    BOOL, CHAR, Constant, F32, F64, GlobalKind, NEVER, Operator, STRING, Shape, Type, UNKNOWN, VariantContents
+}
+import operators
+import queries.{DeclaredAs}
+import resolving.{built_in_type, quantity}
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+import variants
+import work.{Checker, Scope, Typed}
+
+/// A variable that a pattern declares, with the numbers that its name has in each alternative.
+struct Binding { variable: u32, value: Typed, locals: []const u32 }
+
+/// What is known about a pattern. `test` is `.None` if it always matches.
+struct Matched { test: ?Typed, bindings: []const Binding, cover: Cover }
+
+/// What comes after the name of a variant.
+private enum Payload { Nothing, Values([]const u32), Fields([]const u32) }
+
+implement Checker {
+    /// A pattern without the parentheses around it.
+    fn strip_pattern(self: *const Self, given: u32) -> u32 {
+        var node = given
+        while self.kind(node) == Kind.GroupPattern || self.kind(node) == Kind.GroupBinding { node += 1 }
+        node
+    }
+    private fn both(self: *Self, a: ?Typed, b: ?Typed, at: u32) -> ?Typed {
+        let first = a ?? return b
+        let second = b ?? return a
+        self.make(.ShortCircuit(true, first, second), BOOL, at)
+    }
+    private fn compare(self: *Self, operator: Operator, subject: Typed, value: Typed, at: u32) -> Typed {
+        self.make(.Compare(operator, subject, value), BOOL, at)
+    }
+
+    /// Checks a pattern against a value.
+    fn pattern(self: *Self, subject: Typed, given: u32) -> ?Matched {
+        let node = self.strip_pattern(given)
+        let at = self.start_of(node)
+        let type_ = self.type_of(subject)
+        if self.ignored.iter().any(other => other == node) { return Matched { test: .None, bindings: [], cover: .Anything } }
+        if type_ == NEVER || type_ == UNKNOWN { return self.pattern_for_never(subject, node) }
+        if let value = self.single(type_, node)? {
+            let constructor = self.constructor_of(value, self.offset_of(value))?
+            match constructor {
+                case .Numbers(n, _) if type_ != CHAR => self.check_holds(subject, self.offset_of(value), &n)?
+                default => {}
+            }
+            return Matched { test: self.compare(.Equal, subject, value, at), bindings: [], cover: .Built(constructor, []) }
+        }
+        let shown = self.shared.show(type_)
+        let kind = self.kind(node)
+        match kind {
+            case .NamePattern | .NameBinding => return self.name_pattern(subject, node)
+            case .EitherPattern => return self.either_pattern(subject, node)
+            case .RangePattern => return self.range_pattern(subject, node)
+            case .TuplePattern | .TupleBinding => {
+                let count = self.count(node)
+                match *self.shape(type_) {
+                    case .Tuple(types) if types.len() == count => {
+                        let found = self.a.create_slice_uninit<?Matched>(count)
+                        for (i, part) in self.parts(node).enumerate() {
+                            found[i] = self.pattern(self.place(.Part(subject, i as! u32), types[i], self.start_of(part)), part)?
+                        }
+                        return self.built(.Whole, found, .None, at)
+                    }
+                    default => {
+                        // In a declaration, the place of the value says more.
+                        let place = if kind == Kind.TupleBinding { self.offset_of(subject) } else { at }
+                        return self.fail_at(place, f"a pattern for a tuple of {count} elements cannot match {shown}")
+                    }
+                }
+            }
+            case .PackBinding => return self.fail(node, "`...` is only allowed in a `let` or `var` declaration, as the last part of its outermost tuple")
+            case .VariantPattern | .PathPattern | .StructBinding => {}
+            default => return .None
+        }
+        match *self.shape(type_) {
+            case .Pointer(_, _) => return self.fail(node, "this is a pointer. Add `*` before the value to look behind it")
+            case .Join(types) => return self.pattern_in_join(subject, types, node)
+            default => {}
+        }
+        if kind == Kind.VariantPattern {
+            let name = self.text_of(node)
+            match *self.shape(type_) {
+                case .Enum(_) => return self.variant_pattern(subject, name, self.start_of(node), at, self.payload_of(node))
+                default => return self.fail(node, f"{shown} has no variant `{self.text(name)}`")
+            }
+        }
+        let path = self.path_text(node)
+        let target = match self.value(node) {
+            case .Target(target) => target
+            default => return .None
+        }
+        match (*self.shape(type_), target) {
+            case (_, .Unknown(_)) => return .None
+            case (.Enum(named), .Global(id)) if named.id == id => {
+                let name = self.part_of(node, .Name) ?? return self.fail(node, f"`{path}` cannot match {shown}")
+                return self.variant_pattern(subject, self.text_of(name), self.start_of(name), at, self.payload_of(node))
+            }
+            case (.Struct(named), .Global(id)) if named.id == id && self.part_of(node, .Name) == .None => {
+                let fields = match self.payload_of(node) {
+                    case .Fields(fields) => fields
+                    default => return self.fail(node, f"`{path}` cannot match {shown}")
+                }
+                let layout = self.fields_of(type_)?
+                for field in fields {
+                    for (i, other) in layout.iter().enumerate() {
+                        if other.name == self.text_of(field) { self.check_field(named.id, &layout[i], self.start_of(field))? }
+                    }
+                }
+                let found = self.field_patterns(self.text(id.name), layout, fields, i => self.place(.Part(subject, i), layout[i].type_, at))?
+                return self.built(.Whole, found, .None, at)
+            }
+            default => return self.fail(node, f"`{path}` cannot match {shown}")
+        }
+    }
+
+    /// The pattern can be for any type, so its names are `Never` too, and only a name surely matches everything.
+    private fn pattern_for_never(self: *Self, subject: Typed, node: u32) -> ?Matched {
+        var bindings = List<Binding>.init(self.a)
+        for part in node..self.after(node) {
+            if self.kind(part) != Kind.NamePattern && self.kind(part) != Kind.NameBinding { continue }
+            if self.value(part) == .None { continue }
+            let locals: []const u32 = if let number = self.local_of(part) { self.copy([number]) } else { [] }
+            let variable = self.add_variable(self.text_of(part), NEVER, false, self.start_of(part))
+            bindings.push(Binding { variable, value: subject, locals })
+        }
+        Matched { test: .None, bindings: bindings.items(), cover: if self.is_only_names(node) { .Anything } else { .Built(.Unnamed, []) } }
+    }
+    private fn is_only_names(self: *const Self, given: u32) -> bool {
+        let node = self.strip_pattern(given)
+        match self.kind(node) {
+            case .NamePattern => self.parts(node).all(part => self.kind(part) == Kind.Ampersand)
+            case .NameBinding => true
+            case .TuplePattern | .TupleBinding => self.parts(node).all(part => self.is_only_names(part))
+            default => false
+        }
+    }
+
+    /// Puts the patterns of several parts together. A part without a pattern matches anything. `holds` is a test that comes before them.
+    private fn built(self: *Self, constructor: Constructor, parts: []const ?Matched, holds: ?Typed, at: u32) -> ?Matched {
+        var test: ?Typed = .None
+        var bindings = List<Binding>.init(self.a)
+        let covers = self.a.create_slice<Cover>(parts.len(), .Anything)
+        // The tests run in the order in which the parts are written, which is the order of their expressions.
+        let order = self.a.create_slice_uninit<usize>(parts.len())
+        for i in 0..order.len() { order[i] = i }
+        for i in order {
+            let part = parts[i] ?? continue
+            test = self.both(test, part.test, at)
+            for binding in part.bindings { bindings.push(binding) }
+            covers[i] = part.cover
+        }
+        Matched { test: self.both(holds, test, at), bindings: bindings.items(), cover: .Built(constructor, covers) }
+    }
+
+    private fn name_pattern(self: *Self, subject: Typed, node: u32) -> ?Matched {
+        let at = self.start_of(node)
+        let by_reference = self.part_of(node, .Ampersand) != .None
+        let type_ = self.type_of(subject)
+        let shown = self.shared.show(type_)
+        if let written = self.parts(node).find(part => self.kind(part).is_type()) {
+            let types = match *self.shape(type_) {
+                case .Join(types) => types
+                default => return self.fail(written, f"a pattern with a type is for a join of types, but this is {shown}")
+            }
+            let wanted = self.resolve_variable(written)?
+            let covers = List<Cover>.init(self.a)
+            var all = covers
+            for member in self.members_of(wanted) {
+                let index = index_of(types, member) ?? return self.fail(written, f"{shown} does not include {self.shared.show(member)}")
+                all.push(.Built(.Variant(index), self.copy([Cover.Anything])))
+            }
+            if by_reference && self.is_place(subject) {
+                match *self.shape(wanted) {
+                    // A smaller join has a layout of its own, so a pointer to it would point to a copy.
+                    case .Parameter(_) | .Member(_) => {
+                        return self.fail(node, f"{self.shared.show(wanted)} can be a join, and the value is then a copy, so `&` in the pattern has nothing to point to")
+                    }
+                    default => {}
+                }
+            }
+            let holds = self.make(.HoldsType(subject, wanted), BOOL, at)
+            let bindings = self.bind_name(self.make(.FromJoin(subject), wanted, at), node, by_reference)?
+            return Matched { test: holds, bindings, cover: if all.len() == 1 { all[0] } else { .OneOf(all.items()) } }
+        }
+        Matched { test: .None, bindings: self.bind_name(subject, node, by_reference)?, cover: .Anything }
+    }
+    private fn bind_name(self: *Self, subject: Typed, node: u32, by_reference: bool) -> ?[]const Binding {
+        if by_reference && !self.is_place(subject) {
+            return self.fail(node, "this value is a copy, so `&` in the pattern has nothing to point to")
+        }
+        let value = if by_reference { self.address_of(subject)? } else { subject }
+        let name = self.text(self.text_of(node))
+        if name == "" || name == "_" { return .Some([]) }
+        // A global variable has no number in the declaration.
+        let locals: []const u32 = if let number = self.local_of(node) { self.copy([number]) } else { [] }
+        let variable = self.add_variable(self.text_of(node), self.type_of(value), false, self.start_of(node))
+        self.copy([Binding { variable, value, locals }])
+    }
+
+    // --- Literals and constants ---
+
+    /// The value of a pattern that is a literal or a constant, or of an end of a range. The inner `.None` means that it is another one.
+    private fn single(self: *Self, type_: Type, given: u32) -> ??Typed {
+        let node = self.strip_pattern(given)
+        let at = self.start_of(node)
+        if self.kind(node) == Kind.LiteralPattern { return .Some(.Some(self.literal_pattern(type_, node)?)) }
+        if self.kind(node) != Kind.PathPattern { return .Some(.None) }
+        let target = match self.value(node) {
+            case .Target(target) => target
+            default => return .Some(.None)
+        }
+        let count = self.count(node)
+        match target {
+            case .Global(id) if count == 0 => {
+                if !self.ask<DeclaredAs>(id)?.kind.is_variable() { return .Some(.None) }
+                let is_bare = self.is_bare(node)
+                let hint = if is_bare { ". Use another name to declare a variable" } else { "" }
+                if self.ask<DeclaredAs>(id)?.kind != GlobalKind.Fixed {
+                    return self.fail(node, f"`{self.text(id.name)}` is a global variable that can change, so it cannot be a pattern{hint}")
+                }
+                return .Some(.Some(self.constant_pattern(type_, self.read_global(id, node)?, self.text(id.name), hint, at)?))
+            }
+            case .BuiltIn(owner) if count == 1 && self.kind(node + 1) == Kind.Name => {
+                let name = self.text(self.text_of(node + 1))
+                let value = self.number_constant(self.text(owner), name, at) ?? return .Some(.None)
+                return .Some(.Some(self.constant_pattern(type_, value, f"{self.text(owner)}.{name}".to_string(self.a), "", at)?))
+            }
+            default => return .Some(.None)
+        }
+    }
+    /// Whether a name in a pattern is written without a path.
+    private fn is_bare(self: *const Self, node: u32) -> bool {
+        let span = self.names.spans[node]
+        usize(span.end - span.start) == self.text(self.text_of(node)).bytes().len()
+    }
+    private fn constant_pattern(self: *Self, type_: Type, value: Typed, text: string, hint: string, at: u32) -> ?Typed {
+        let own = self.type_of(value)
+        // The mistake is in the starting value.
+        if own == NEVER || own == UNKNOWN { return .None }
+        let (shown, wanted) = (self.shared.show(own), self.shared.show(type_))
+        if !self.is_simple(own) {
+            return self.fail_at(at, f"`{text}` is a constant of the type {shown}, and only a number, a string, a character, or a bool can be a pattern{hint}")
+        }
+        if !self.is_simple(type_) || !self.converts_to(own, type_)? {
+            let advice = match *self.shape(type_) {
+                case .Pointer(_, _) if hint == "" => ". Add `*` before the value to look behind it"
+                default => hint
+            }
+            return self.fail_at(at, f"`{text}` is a constant of the type {shown}, so it cannot be a pattern for {wanted}{advice}")
+        }
+        self.moved(self.convert(value, type_)?, at)
+    }
+    private fn is_simple(self: *const Self, type_: Type) -> bool { self.is_number(type_) || type_ == STRING || type_ == CHAR || type_ == BOOL }
+
+    private fn literal_pattern(self: *Self, type_: Type, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        let is_negative = self.kind(node + 1) == Kind.Minus
+        let token = if is_negative { node + 2 } else { node + 1 }
+        let wanted = self.innermost(type_)
+        let value = match self.kind(token) {
+            case .Int => {
+                let number = self.integer_text(token)
+                let target = if self.is_number(wanted) { wanted } else { model.I32 }
+                self.integer_literal(at, if is_negative { number.negate(self.a) } else { number }, target)?
+            }
+            case .Float => {
+                let text = self.text(self.text_of(token))
+                let number = self.float_literal(at, text, if wanted == F64 { F64 } else { F32 })?
+                if is_negative { self.make(.Negate(number, .Wraps), self.type_of(number), at) } else { number }
+            }
+            case .True => self.bool_value(true, at)
+            case .False => self.bool_value(false, at)
+            case .String => self.make(.Text(self.name(self.string_text(token))), STRING, at)
+            case .Char => self.make(.Char(self.character(token)), CHAR, at)
+            default => return self.fail(node, "this pattern needs a literal")
+        }
+        if self.type_of(value) == type_ { return .Some(value) }
+        // A literal never matches the value in an option.
+        let converted = self.convert(value, type_)?
+        match self.kind_of(converted) {
+            case .Convert(_) => converted
+            default => self.fail(node, "this pattern needs a literal")
+        }
+    }
+
+    /// What a literal or a constant in a pattern matches.
+    private fn constructor_of(self: *Self, value: Typed, at: u32) -> ?Constructor {
+        match self.constant_of(value, at)? {
+            case .Bool(truth) => .Truth(truth)
+            case .Integer(number) => .Numbers(number, number)
+            case .Char(code) => .Numbers(BigInt.from_u64(code), BigInt.from_u64(code))
+            case .Text(text) => .One(f"\"{self.text(text)}\"".to_string(self.a))
+            case .Float(bits) => {
+                let number = float_of(bits)
+                if number != number {
+                    return self.fail_at(at, "this constant is not a number (NaN), which is not equal to any value, so this never matches")
+                }
+                // `0.0` and `-0.0` are equal.
+                if number == 0.0 { return Constructor.One("0") }
+                let text = if self.type_of(value) == F32 { f"{number as! f32}".to_string(self.a) } else { f"{number}".to_string(self.a) }
+                Constructor.One(if text.bytes().len() > 2 && text.bytes()[text.bytes().len() - 2] == 46 && text.bytes()[text.bytes().len() - 1] == 48 {
+                    string.from_utf8(text.bytes()[..text.bytes().len() - 2])!
+                } else { text })
+            }
+            default => panic("a pattern compares only simple values")
+        }
+    }
+    private fn constant_of(self: *Self, value: Typed, at: u32) -> ?Constant {
+        match self.kind_of(value) {
+            case .Integer(number) => .Integer(number)
+            case .Bool(truth) => .Bool(truth)
+            case .Char(code) => .Char(code)
+            case .Text(text) => .Text(text)
+            case .Float(digits) => .Float(bits_of(known_f64(self.text(digits))))
+            case .Negate(inner, _) => match self.constant_of(inner, at)? {
+                case .Float(bits) => .Float(bits_of(-float_of(bits)))
+                default => panic("only a number has a sign")
+            }
+            case .Convert(inner) => {
+                let found = self.constant_of(inner, at)?
+                let target = self.type_of(value)
+                match found {
+                    case .Integer(number) if target == F32 || target == F64 => {
+                        .Float(bits_of(known_f64(f"{number}.0".to_string(self.a))))
+                    }
+                    default => found
+                }
+            }
+            case .Global(id) => {
+                let use_ = model.FunctionUse { function: .StartOf(id), args: model.NO_TYPES }
+                let found = self.ask<model.ValueOf>(use_)?
+                if let known = found.value { return .Some(known) }
+                let reason = self.reason_of(use_, &found.failure!, at)? ?? return .None
+                self.fail_at(at, f"this constant cannot be computed during compilation: {reason}")
+            }
+            default => panic("this is not the value of a pattern")
+        }
+    }
+    /// Reports a number in a pattern that the field of a `bits` type never holds.
+    private fn check_holds(self: *Self, subject: Typed, at: u32, number: *const BigInt) -> ?() {
+        let (whole, field) = self.field_of_bits(subject)? ?? return .Some(())
+        let count = self.bits_positions(self.type_of(whole))?[field].count
+        let (low, high) = self.numbers_in_field(self.type_of(subject), count)?
+        if *number >= low && *number <= high { return .Some(()) }
+        self.fail_at(at, f"{*number} does not fit in {quantity(usize(count), "bit", self.a)}, so this never matches")
+    }
+
+    private fn range_pattern(self: *Self, subject: Typed, node: u32) -> ?Matched {
+        let at = self.start_of(node)
+        let includes_end = self.part_of(node, .DotDotEquals) != .None
+        let (first, last) = (self.part(node, 0), self.part(node, 2))
+        let type_ = self.type_of(subject)
+        let low = self.end_of_range(type_, first)?
+        let high = self.end_of_range(type_, last)?
+        let (a, b) = match (self.constructor_of(low, self.start_of(first))?, self.constructor_of(high, self.start_of(last))?) {
+            case (.Numbers(a, _), .Numbers(b, _)) => (a, b)
+            default => return self.fail(node, f"a range pattern needs integers or characters, but this is {self.shared.show(type_)}")
+        }
+        let end = if includes_end { b } else { b.subtract(&BigInt.from_u64(1), self.a) }
+        if end < a { return self.fail(node, "this range is empty, so it never matches") }
+        self.check_holds(subject, self.start_of(first), &a)?
+        self.check_holds(subject, self.start_of(last), &end)?
+        let is_above = self.compare(.GreaterEqual, subject, low, at)
+        let is_below = self.compare(if includes_end { .LessEqual } else { .Less }, subject, high, at)
+        Matched { test: self.make(.ShortCircuit(true, is_above, is_below), BOOL, at), bindings: [], cover: .Built(.Numbers(a, end), []) }
+    }
+    private fn end_of_range(self: *Self, type_: Type, node: u32) -> ?Typed {
+        if let value = self.single(type_, node)? { return .Some(value) }
+        if self.kind(node) != Kind.PathPattern { return self.fail(node, "an end of a range must be a literal or a constant") }
+        match self.value(node) {
+            case .Target(.Unknown(_)) => return .None
+            default => {}
+        }
+        self.fail(node, f"an end of a range must be a literal or a constant, and `{self.path_text(node)}` is not a constant")
+    }
+
+    // --- Variants and fields ---
+
+    private fn path_text(self: *const Self, node: u32) -> string {
+        var text = self.text(self.text_of(node))
+        for part in self.parts(node) { if self.kind(part) == Kind.Name { text = f"{text}.{self.text(self.text_of(part))}".to_string(self.a) } }
+        text
+    }
+    private fn payload_of(self: *const Self, node: u32) -> Payload {
+        var parts = List<u32>.init(self.a)
+        if self.kind(node) == Kind.StructBinding {
+            for part in self.parts(node) { if self.kind(part) == Kind.BindingField { parts.push(part) } }
+            return .Fields(parts.items())
+        }
+        if let list = self.part_of(node, .PatternValues) {
+            for part in self.parts(list) { parts.push(part) }
+            return .Values(parts.items())
+        }
+        let list = self.part_of(node, .PatternFields) ?? return .Nothing
+        for part in self.parts(list) { parts.push(part) }
+        Payload.Fields(parts.items())
+    }
+
+    /// Checks the pattern against the one type of a join that it can match.
+    private fn pattern_in_join(self: *Self, subject: Typed, types: []const Type, node: u32) -> ?Matched {
+        let at = self.start_of(node)
+        let name = self.text(self.text_of(node))
+        let is_variant = self.kind(node) == Kind.VariantPattern
+        var found: ?u32 = .None
+        let shown = self.shared.show(self.type_of(subject))
+        let what = if is_variant { f"a variant `{name}`".to_string(self.a) } else { f"the name `{name}`".to_string(self.a) }
+        for (i, type_) in types.iter().enumerate() {
+            let fits = match *self.shape(type_) {
+                case .Enum(named) => if is_variant { self.contents(type_)?.variants.iter().any(variant => variant.name == self.text_of(node)) }
+                    else { self.value(node) == .Target(.Global(named.id)) }
+                case .Struct(named) => !is_variant && self.value(node) == .Target(.Global(named.id))
+                default => false
+            }
+            if !fits { continue }
+            if found != .None { return self.fail(node, f"several types in {shown} have {what}. Write the name of the enum before it") }
+            found = .Some(i as! u32)
+        }
+        let i = found ?? return self.fail(node, f"no type in {shown} has {what}")
+        let holds = self.make(.HoldsType(subject, types[i]), BOOL, at)
+        let inner = self.pattern(self.make(.FromJoin(subject), types[i], at), node)?
+        Matched { test: self.both(holds, inner.test, at), bindings: inner.bindings, cover: .Built(.Variant(i), self.copy([inner.cover])) }
+    }
+
+    /// `name_at` is where the name of the variant is, and `at` the start of the pattern.
+    private fn variant_pattern(self: *Self, subject: Typed, name: Name, name_at: u32, at: u32, payload: Payload) -> ?Matched {
+        let text = self.text(name)
+        let (i, variant) = self.find_variant(self.type_of(subject), name, name_at)?
+        let holds = self.make(.HoldsVariant(subject, i), BOOL, at)
+        let count = variant.fields.len()
+        let found = match payload {
+            case .Nothing => {
+                if count > 0 {
+                    return self.fail_at(at, f"`.{text}` carries data. Match it as `.{text}{if variant.has_names { " { ... }" } else { "(_)" }}`")
+                }
+                let nothing: []const ?Matched = []
+                nothing
+            }
+            case .Values(patterns) => {
+                if variant.has_names || count == 0 { return self.fail_at(at, f"`.{text}` has no unnamed values") }
+                if patterns.len() != count {
+                    return self.fail_at(at, f"`.{text}` carries {quantity(count, "value", self.a)}, but this pattern has {patterns.len()}")
+                }
+                let parts = self.a.create_slice_uninit<?Matched>(count)
+                for j in 0..count {
+                    parts[j] = self.pattern(self.place(.VariantPart(subject, i, j as! u32), variant.fields[j].type_, at), patterns[j])?
+                }
+                let all: []const ?Matched = parts
+                all
+            }
+            case .Fields(fields) => {
+                if !variant.has_names { return self.fail_at(at, f"`.{text}` has no named fields") }
+                self.field_patterns(text, variant.fields, fields, j => self.place(.VariantPart(subject, i, j), variant.fields[j].type_, at))?
+            }
+        }
+        self.built(.Variant(i), found, holds, at)
+    }
+    /// `if let x = value` looks at the value in an option or a result.
+    fn inner_pattern(self: *Self, subject: Typed, given: u32) -> ?Matched {
+        let node = self.strip_pattern(given)
+        let type_ = self.type_of(subject)
+        let is_short = self.kind(node) == Kind.NamePattern || self.kind(node) == Kind.TuplePattern
+        if !is_short || self.shared.optional(type_) == .None && self.shared.outcome(type_) == .None { return self.pattern(subject, node) }
+        let name = self.name(if self.shared.optional(type_) == .None { "Ok" } else { "Some" })
+        let at = self.start_of(node)
+        self.variant_pattern(subject, name, at, at, .Values(self.copy([node])))
+    }
+
+    /// The pattern of each named field. `{ health }` is short for `{ health: health }`.
+    private fn field_patterns<F: fn(u32) -> Typed>(
+        self: *Self, owner: string, layout: []const model.FieldContents, fields: []const u32, part: F
+    ) -> ?[]const ?Matched {
+        let found = self.a.create_slice<?Matched>(layout.len(), .None)
+        for (n, field) in fields.iter().enumerate() {
+            let name = self.text_of(field)
+            if fields[..n].iter().any(other => self.text_of(other) == name) {
+                return self.fail(field, f"the field `{self.text(name)}` is listed twice")
+            }
+        }
+        for field in fields {
+            let name = self.text_of(field)
+            var index: ?usize = .None
+            for (i, other) in layout.iter().enumerate() { if other.name == name { index = .Some(i) } }
+            let i = index ?? return self.fail(field, f"`{owner}` has no field `{self.text(name)}`")
+            found[i] = self.pattern(part(i as! u32), field + 1)?
+        }
+        found
+    }
+
+    private fn either_pattern(self: *Self, subject: Typed, node: u32) -> ?Matched {
+        let at = self.start_of(node)
+        var results = List<Matched>.init(self.a)
+        for part in self.parts(node) { results.push(self.pattern(subject, part)?) }
+        let first = results[0].bindings
+        let name_of = (binding: Binding) => self.variables[usize(binding.variable)].name
+        for (i, part) in self.parts(node).enumerate() {
+            let own = results[i].bindings
+            if own.len() != first.len() || !own.iter().all(a => first.iter().any(b => name_of(a) == name_of(b))) {
+                return self.fail(part, "every alternative must declare the same names")
+            }
+        }
+        // The value of a variable comes from the first alternative that matches.
+        let bindings = self.a.create_slice_uninit<Binding>(first.len())
+        for (n, binding) in first.iter().enumerate() {
+            let type_ = self.variables[usize(binding.variable)].type_
+            let text = self.text(name_of(binding))
+            var locals = List<u32>.init(self.a)
+            var values = List<(?Typed, Typed)>.init(self.a)
+            for (i, part) in self.parts(node).enumerate() {
+                let other = results[i].bindings.iter().find(b => name_of(b) == name_of(binding))!
+                let own = self.variables[usize(other.variable)].type_
+                if own != type_ {
+                    return self.fail(part, f"`{text}` is {self.shared.show(own)} here, but {self.shared.show(type_)} in another alternative")
+                }
+                for local in other.locals { locals.push(local) }
+                values.push((results[i].test, other.value))
+            }
+            var i = values.len() - 1
+            var value = values[i].1
+            while i > 0 {
+                i -= 1
+                value = match values[i].0 {
+                    case .Some(test) => self.make(.Choose(test, values[i].1, value), type_, at)
+                    case .None => values[i].1
+                }
+            }
+            bindings[n] = Binding { variable: binding.variable, value, locals: locals.items() }
+        }
+        let covers = self.a.create_slice_uninit<Cover>(results.len())
+        var test: ?Typed = results[0].test
+        for (i, result) in results.iter().enumerate() {
+            covers[i] = result.cover
+            if i == 0 { continue }
+            test = if let (.Some(a), .Some(b)) = (test, result.test) { self.make(.ShortCircuit(false, a, b), BOOL, at) } else { .None }
+        }
+        Matched { test, bindings, cover: .OneOf(covers) }
+    }
+
+    // --- Constants that look like variables ---
+
+    /// The constants in a pattern that are written without a path. `start` is what the pattern around each one looks like, if it
+    /// matches only one value because of the constant.
+    fn bare_constants(self: *Self, given: u32, start: ?string, depth: usize, found: *List<(u32, ?string)>) -> ?() {
+        let node = self.strip_pattern(given)
+        match self.kind(node) {
+            case .TuplePattern => for part in self.parts(node) { self.bare_constants(part, .None, 0, found)? }
+            case .EitherPattern => for part in self.parts(node) { self.bare_constants(part, start, depth, found)? }
+            case .VariantPattern | .PathPattern => {
+                let is_variant = self.kind(node) == Kind.VariantPattern
+                match self.payload_of(node) {
+                    case .Nothing => match self.value(node) {
+                        case .Target(.Global(id)) if self.count(node) == 0 && self.is_bare(node) => {
+                            if !self.ask<DeclaredAs>(id)?.kind.is_variable() { return .Some(()) }
+                            var text: ?string = .None
+                            if let before = start {
+                                let end = self.a.create_slice<u8>(depth, 41)
+                                text = .Some(f"{before}{self.text(id.name)}{string.from_utf8(end)!}".to_string(self.a))
+                            }
+                            found.push((node, text))
+                        }
+                        default => {}
+                    }
+                    case .Values(parts) => {
+                        let path = if is_variant { f".{self.text(self.text_of(node))}".to_string(self.a) } else { self.path_text(node) }
+                        for part in parts {
+                            let is_single = parts.len() == 1 && self.kind(self.strip_pattern(part)) != Kind.EitherPattern
+                            let inside: ?string = if is_single { if let before = start { f"{before}{path}(".to_string(self.a) } else { .None } } else { .None }
+                            self.bare_constants(part, inside, depth + 1, found)?
+                        }
+                    }
+                    case .Fields(fields) => for field in fields { if self.count(field) > 0 { self.bare_constants(field + 1, .None, 0, found)? } }
+                }
+            }
+            default => {}
+        }
+        return .Some(())
+    }
+}
+
+private fn index_of(types: []const Type, type_: Type) -> ?u32 {
+    for (i, other) in types.iter().enumerate() { if other == type_ { return i as! u32 } }
+    return .None
+}

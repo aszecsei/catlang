@@ -1,0 +1,64 @@
+import std.{print}
+
+// A case can name a part of a join, which is a join itself.
+type Small = i32 | bool
+type Word = i32 | string
+type Other = f64 | bool
+
+fn kind<T, U>(x: T | U | string) -> i32 {
+    match x {
+        case _: T => 1
+        case _: string => 2
+        case _: U => 3
+    }
+}
+// `T` can be one of the other types, or `Never`.
+fn first<T>(x: T | string) -> string {
+    match x {
+        case _: T => "first"
+        case text: string => text
+    }
+}
+fn last<T>(x: T | string) -> string {
+    match x {
+        case text: string => text
+        case _: T => "last"
+    }
+}
+fn name(x: f64 | i32 | bool | string) -> string {
+    match x {
+        case word: Word => match word {
+            case _: i32 => "int"
+            case text: string => text
+        }
+        case other: Other => match other {
+            case _: f64 => "float"
+            case is_true: bool => if is_true { "yes" } else { "no" }
+        }
+    }
+}
+let HALF: f64 = 0.5
+let NAMES = [name(1), name(HALF), name("text"), name(true)]
+
+fn main() {
+    print(kind<i32, bool>(1))       //> 1
+    print(kind<i32, bool>(true))    //> 3
+    print(kind<Small, f64>(true))   //> 1
+    print(kind<Small, f64>(HALF))   //> 3
+    print(kind<Small, f64>("text")) //> 2
+    print(first<i32>(1))            //> first
+    print(first<string>("text"))    //> first
+    print(first<Never>("text"))     //> text
+    print(last<i32>(1))             //> last
+    print(last<string>("text"))     //> text
+    print(last<Never>("text"))      //> text
+    print(name(1))                  //> int
+    print(name(HALF))               //> float
+    print(name("text"))             //> text
+    print(name(false))              //> no
+    for name in NAMES { print(name) }
+    //> int
+    //> float
+    //> text
+    //> yes
+}

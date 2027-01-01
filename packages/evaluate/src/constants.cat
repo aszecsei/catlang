@@ -1,0 +1,440 @@
+// The way of a value from the memory of an evaluation to a `Constant`, and back.
+
+import layout.{Layout, Number, Part}
+import machine.{FUNCTIONS, Machine, load, store, write_u64}
+import memory.{CAN_CHANGE, IS_DEAD, IS_EMPTY, Owner, address_in, block_of, copy, start_of, text_of}
+import model.{
+    Address, AddressBase, AddressPart, Constant, Evaluated, FunctionUse, NO_TYPES, Operand, Type, U8, UNIT, ValueOf
+}
+import base
+import base.{BigInt, float_of}
+import std.{HashMap, List}
+import std.iterators
+import translation.{bits_of, bits_of_f32, integer_of, join_index}
+
+implement Machine {
+    // --- From a constant ---
+
+    /// Fills a block with the value that it stands for. Gives `false` if the evaluation ends.
+    fn load_value(self: *Self, number: u32) -> bool {
+        let (use_, storage) = match self.memory.block(number).owner {
+            case .Variable(id) => (FunctionUse { function: .StartOf(id), args: NO_TYPES }, Option<u32>.None)
+            case .Constant(use_) => (use_, .None)
+            case .Storage(use_, index) => (use_, .Some(index))
+            default => return true
+        }
+        let found = self.asker.ask<ValueOf>(use_) ?? {
+            self.cancel()
+            return false
+        }
+        let value = found.value ?? {
+            self.fail("", "the program needs a value that has a mistake")
+            return false
+        }
+        let layout = self.layouts.of(self.memory.block(number).type_) ?? {
+            self.cancel()
+            return false
+        }
+        // The value can contain the address of this block.
+        let flags = self.memory.block(number).flags & ~IS_EMPTY
+        self.memory.block(number).flags = flags
+        let constant = if let index = storage { found.storage[index].1 } else { value }
+        self.write_constant(constant, layout, number, 0, use_)
+    }
+
+    private fn write_constant(
+        self: *Self, value: Constant, layout: *const Layout, block: u32, start: u64, of: FunctionUse
+    ) -> bool {
+        let to = self.memory.block(block).data.offset(start)
+        match value {
+            case .Uninit => { if self.is_compiling { self.memory.mark(block, start, layout.size, true) } }
+            case .Unit => {}
+            case .Integer(number) | .Bits(number) => store(to, u8(integer_of(layout)), bits_of(number))
+            case .Float(bits) => if let .F32 = layout.form { store(to, u8(Number.U32), bits_of_f32(f32(float_of(bits)))) }
+                                 else { write_u64(to, bits) }
+            case .Bool(value) => { *to = if value { 1 } else { 0 } }
+            case .Char(code) => store(to, u8(Number.U32), code)
+            case .Text(text) => {
+                write_u64(to, address_in(self.text_block(text, false), 0))
+                let length = self.shared.text(text).bytes().len()
+                write_u64(self.memory.block(block).data.offset(start + 8), length)
+            }
+            case .Parts(values) => match layout.form {
+                case .Struct(parts) | .Union(parts) => return self.write_parts(values, parts, block, start, of)
+                case .Array(inner, _) => {
+                    for (i, one) in values.iter().enumerate() {
+                        if !self.write_constant(one, inner, block, start + i * inner.size, of) { return false }
+                    }
+                }
+                default => {}
+            }
+            case .Variant(variant, values) => match layout.form {
+                case .Numbered(number, numbers) => store(to, u8(number), numbers[variant])
+                case .Enum(number, variants) => {
+                    store(to, u8(number), variant)
+                    return self.write_parts(values, variants[variant], block, start, of)
+                }
+                // An `Option` of a pointer.
+                default => {
+                    if values.len() > 0 { return self.write_constant(values[0], layout, block, start, of) }
+                    write_u64(to, 0)
+                }
+            }
+            case .Joined(type_, values) => if let .Join(number, parts) = layout.form {
+                let index = join_index(parts, type_)
+                store(to, u8(number), index)
+                return self.write_constant(values[0], parts[index].layout, block, start + parts[index].start, of)
+            }
+            case .Pointer(address) => write_u64(to, self.find_address(address, of) ?? return false)
+            case .Slice(address, length) => {
+                write_u64(to, self.find_address(address, of) ?? return false)
+                write_u64(self.memory.block(block).data.offset(start + 8), length)
+            }
+            case .Function(use_) => write_u64(to, address_in(FUNCTIONS, self.function_number(use_)))
+            case .Dyn(address, type_) => {
+                write_u64(to, self.find_address(address, of) ?? return false)
+                let table = self.table_number(type_, layout.type_)
+                write_u64(self.memory.block(block).data.offset(start + 8), table)
+            }
+        }
+        true
+    }
+    private fn write_parts(
+        self: *Self, values: []const Constant, parts: []const Part, block: u32, start: u64, of: FunctionUse
+    ) -> bool {
+        for (i, value) in values.iter().enumerate() {
+            if !self.write_constant(value, parts[i].layout, block, start + parts[i].start, of) { return false }
+        }
+        true
+    }
+
+    private fn find_address(self: *Self, address: Address, of: FunctionUse) -> ?u64 {
+        let (block, type_) = match address.base {
+            case .Number(number) => return number
+            case .Text(text) => return address_in(self.text_block(text, false), first_element(address.path))
+            case .WideText(text) => return address_in(self.text_block(text, true), 2 * first_element(address.path))
+            case .Global(id) => self.known_block(FunctionUse { function: .StartOf(id), args: NO_TYPES })?
+            case .Fixed(use_) => self.known_block(use_)?
+            case .Storage(index) => self.storage_block(of, index)?
+            case .StorageOf(use_, index) => self.storage_block(use_, index)?
+        }
+        var layout = self.layouts.of(type_)?
+        var start: u64 = 0
+        for part in address.path {
+            let next = match part {
+                case .Field(field) => match layout.form {
+                    case .Struct(parts) | .Union(parts) => parts[field]
+                    default => panic("the path of an address does not fit its type")
+                }
+                case .VariantField(variant, field) => match layout.form {
+                    case .Enum(_, variants) => variants[variant][field]
+                    default => Part { start: 0, layout: self.layouts.of(self.shared.optional(layout.type_)!)? }
+                }
+                case .Joined(type_) => match layout.form {
+                    case .Join(_, parts) => parts[join_index(parts, type_)]
+                    default => panic("the path of an address does not fit its type")
+                }
+                case .Element(index) => match layout.form {
+                    case .Array(inner, _) => {
+                        start += index * inner.size
+                        Part { start: 0, layout: inner }
+                    }
+                    default => panic("the path of an address does not fit its type")
+                }
+            }
+            start += next.start
+            layout = next.layout
+        }
+        address_in(block, start)
+    }
+    private fn known_block(self: *Self, use_: FunctionUse) -> ?(u32, Type) {
+        let (block, layout) = self.constant_block(use_) ?? {
+            self.cancel()
+            return .None
+        }
+        (block, layout.type_)
+    }
+    private fn storage_block(self: *Self, use_: FunctionUse, index: u32) -> ?(u32, Type) {
+        if let known = self.storages[(use_, index)] { return .Some((known, self.memory.block(known).type_)) }
+        let found = self.asker.ask<ValueOf>(use_) ?? {
+            self.cancel()
+            return .None
+        }
+        let type_ = found.storage[index].0
+        let layout = self.layouts.of(type_) ?? {
+            self.cancel()
+            return .None
+        }
+        let block = self.memory.add(layout.size, .Storage(use_, index), type_)
+        // What belongs to a variable can change with it.
+        let can_change = self.is_compiling && match use_.function {
+            case .StartOf(_) => self.memory.block(self.constant_block(use_)?.0).flags & CAN_CHANGE != 0
+            default => false
+        }
+        self.memory.block(block).flags = if can_change { CAN_CHANGE } else { IS_EMPTY }
+        self.storages.set((use_, index), block)
+        (block, type_)
+    }
+}
+
+private fn first_element(path: []const AddressPart) -> u64 {
+    if path.len() == 0 { return 0 }
+    match path[0] {
+        case .Element(index) => index
+        default => 0
+    }
+}
+
+/// Collects the value of a finished evaluation.
+struct Collecting {
+    machine: *Machine
+    /// The frame that has the value, and the variables that it can refer to.
+    block: u32
+    start: u64
+    slots: []const (i32, *const Layout)
+    a: dyn Allocator
+    storage: List<(Type, Constant)>
+    /// The slots that are in `storage`.
+    kept: HashMap<usize, u32>
+}
+
+private struct PathStep { part: AddressPart, rest: ?*const PathStep }
+
+implement Collecting {
+    /// `.None` if the value cannot be known, which the outcome of the machine then says.
+    fn take(self: *Self, layout: *const Layout, block: u32, start: u64) -> ?Constant {
+        let machine = self.machine
+        if let .Nothing = layout.form { return .Some(.Unit) }
+        let data = machine.memory.block(block).data.offset(start)
+        let simple = match layout.form {
+            case .Struct(_) | .Union(_) | .Array(_, _) => false
+            default => true
+        }
+        if simple {
+            let size = match layout.form {
+                case .Enum(number, _) | .Join(number, _) => number.size()
+                default => layout.size
+            }
+            if machine.memory.is_undefined(block, start, size) { return .Some(.Uninit) }
+        } else if machine.memory.is_all_undefined(block, start, layout.size) { return .Some(.Uninit) }
+
+        match layout.form {
+            case .Nothing => .Unit
+            case .Integer(number) => {
+                let bits = load(data, u8(number))
+                match *machine.shared.shape(layout.type_) {
+                    case .Bool => .Bool(bits != 0)
+                    case .Char => .Char(u32.wrap(bits))
+                    default => .Integer(integer(bits, number))
+                }
+            }
+            case .F32 => .Float(base.bits_of(f64(*(data as! *const f32))))
+            case .F64 => .Float(load(data, u8(Number.U64)))
+            case .Bits(number, _, _) => .Bits(integer(load(data, u8(number)), number))
+            case .Numbered(number, numbers) => {
+                let bits = load(data, u8(number))
+                for (i, other) in numbers.iter().enumerate() {
+                    if (other ^ bits) << (64 - number.bits()) == 0 { return .Some(.Variant(u32.wrap(i), [])) }
+                }
+                machine.refuse("it has a value of an enum without a variant")
+                return .None
+            }
+            case .Enum(number, variants) => {
+                let variant = u32.wrap(load(data, u8(number)))
+                Constant.Variant(variant, self.take_parts(variants[variant], block, start)?)
+            }
+            case .Join(number, parts) => {
+                let index = load(data, u8(number)) as! usize
+                Constant.Joined(parts[index].layout.type_, self.take_parts(parts[index..index + 1], block, start)?)
+            }
+            case .Struct(parts) | .Union(parts) => .Parts(self.take_parts(parts, block, start)?)
+            case .Array(inner, length) => {
+                let values = self.a.create_slice_uninit<Constant>(length as! usize)
+                for i in 0..values.len() { values[i] = self.take(inner, block, start + i * inner.size)? }
+                Constant.Parts(values)
+            }
+            case .String => {
+                let length = load(data.offset(8), u8(Number.U64))
+                Constant.Text(machine.shared.name(machine.text_at(load(data, u8(Number.U64)), length)?))
+            }
+            case .Pointer => self.take_pointer(layout, load(data, u8(Number.U64)))?
+            case .Slice(inner) => {
+                let length = load(data.offset(8), u8(Number.U64))
+                let element = machine.layouts.of(inner)?
+                // The elements could be anywhere, because nobody reads them.
+                let address = if length == 0 || element.alignment == 0 { no_memory(element) }
+                              else { self.lead(load(data, u8(Number.U64)), element)? }
+                Constant.Slice(address, length)
+            }
+            case .Dyn => {
+                let content = machine.tables[load(data.offset(8), u8(Number.U64)) as! usize - 1].0
+                Constant.Dyn(self.lead(load(data, u8(Number.U64)), machine.layouts.of(content)?)?, content)
+            }
+        }
+    }
+    private fn take_parts(self: *Self, parts: []const Part, block: u32, start: u64) -> ?[]const Constant {
+        let values = self.a.create_slice_uninit<Constant>(parts.len())
+        for i in 0..values.len() { values[i] = self.take(parts[i].layout, block, start + parts[i].start)? }
+        values
+    }
+
+    private fn take_pointer(self: *Self, layout: *const Layout, address: u64) -> ?Constant {
+        let (machine, shared) = (self.machine, self.machine.shared)
+        if let inner = shared.optional(layout.type_) {
+            if address == 0 { return .Some(.Variant(1 - layout.some, [])) }
+            let values = self.a.create_slice_uninit<Constant>(1)
+            values[0] = self.take_pointer(machine.layouts.of(shared.without_const(inner))?, address)?
+            return .Some(.Variant(layout.some, values))
+        }
+        if block_of(address) == FUNCTIONS { return .Some(.Function(machine.functions[start_of(address) as! usize].use_)) }
+        let target = match *shared.shape(layout.type_) {
+            case .Pointer(target, _) => target
+            default => UNIT
+        }
+        Constant.Pointer(self.lead(address, machine.layouts.of(shared.without_const(target))?)?)
+    }
+
+    /// What an address leads to. The target of a slice is its first element, so the path of one in an array ends with an element.
+    private fn lead(self: *Self, address: u64, target: *const Layout) -> ?Address {
+        let machine = self.machine
+        let (number, start) = (block_of(address), start_of(address))
+        if number == 0 { return Address { base: .Number(start), path: [] } }
+        if target.alignment == 0 { return no_memory(target) }
+        if number >= machine.memory.blocks.len() || machine.memory.block(number).flags & IS_DEAD != 0 {
+            machine.refuse("it uses a variable of a function that has returned")
+            return .None
+        }
+        let block = machine.memory.block(number)
+        var first: u64 = 0
+        var layout = target
+        let base = match block.owner {
+            case .Variable(id) => AddressBase.Global(id)
+            case .Constant(use_) => .Fixed(use_)
+            case .Storage(use_, index) => .StorageOf(use_, index)
+            case .Text(text, is_wide) => {
+                let index = if is_wide { start / 2 } else { start }
+                let path = self.a.create_slice_uninit<AddressPart>(1)
+                path[0] = .Element(index)
+                let name = machine.shared.name(text)
+                return Address { base: if is_wide { .WideText(name) } else { .Text(name) }, path }
+            }
+            case .Calls => {
+                let slot = self.slot_at(number, start) ?? {
+                    machine.refuse("it uses a variable of a function that has returned")
+                    return .None
+                }
+                first = self.start + self.slots[slot].0 as! u64
+                layout = self.slots[slot].1
+                AddressBase.Storage(self.keep(slot)?)
+            }
+            case .Heap => panic("no evaluation during compilation has a heap")
+        }
+        if let .Calls = block.owner {} else { layout = machine.layouts.of(block.type_)? }
+        var path = List<AddressPart>.init(self.a)
+        if !self.find_path(layout, number, first, start, target, &path) {
+            machine.refuse("it works with an address")
+            return .None
+        }
+        Address { base, path: path.items() }
+    }
+    private fn slot_at(self: *const Self, block: u32, start: u64) -> ?usize {
+        if block != self.block { return .None }
+        for i in 0..self.slots.len() {
+            let (place, layout) = self.slots[i]
+            if place < 0 { continue }
+            let first = self.start + place as! u64
+            if start >= first && start < first + layout.size { return i }
+        }
+        return .None
+    }
+    /// The index of a variable in `Evaluated.storage`.
+    private fn keep(self: *Self, slot: usize) -> ?u32 {
+        if let known = self.kept[slot] { return known }
+        let index = u32.wrap(self.storage.len())
+        let (place, layout) = self.slots[slot]
+        // The value can refer to itself.
+        self.kept.set(slot, index)
+        self.storage.push((layout.type_, .Uninit))
+        let value = self.take(layout, self.block, self.start + place as! u64)?
+        self.storage[index] = (layout.type_, value)
+        index
+    }
+
+    /// Finds the way from a value at `at` to a part at `wanted`.
+    private fn find_path(
+        self: *Self, layout: *const Layout, block: u32, at: u64, wanted: u64, target: *const Layout,
+        path: *List<AddressPart>
+    ) -> bool {
+        if at == wanted && layout.type_ == target.type_ { return true }
+        match layout.form {
+            case .Struct(parts) | .Union(parts) => {
+                for (i, part) in parts.iter().enumerate() {
+                    if self.find_part(.Field(u32.wrap(i)), part, block, at, wanted, target, path) { return true }
+                }
+            }
+            case .Array(inner, length) => {
+                if inner.size == 0 { return false }
+                let index = (wanted - at) / inner.size
+                if index > length { return false }
+                path.push(.Element(index))
+                if self.find_path(inner, block, at + index * inner.size, wanted, target, path) { return true }
+                _ = path.pop()
+            }
+            case .Enum(number, variants) => {
+                // The variant is only known if the memory has the value.
+                let memory = self.machine.memory.block(block)
+                var only: ?u64 = .None
+                if memory.flags == 0 { only = .Some(load(memory.data.offset(at), u8(number))) }
+                for (v, parts) in variants.iter().enumerate() {
+                    if let known = only { if known != v { continue } }
+                    for (i, part) in parts.iter().enumerate() {
+                        let step = AddressPart.VariantField(u32.wrap(v), u32.wrap(i))
+                        if self.find_part(step, part, block, at, wanted, target, path) { return true }
+                    }
+                }
+            }
+            case .Join(_, parts) => {
+                for part in parts {
+                    if part.layout.type_ != target.type_ && !is_large(part.layout) { continue }
+                    if self.find_part(.Joined(part.layout.type_), part, block, at, wanted, target, path) { return true }
+                }
+            }
+            // An `Option` of a pointer, and the address of the pointer in it.
+            case .Pointer => if at == wanted {
+                let inner = self.machine.shared.optional(layout.type_) ?? return false
+                if self.machine.shared.without_const(inner) == target.type_ {
+                    path.push(.VariantField(layout.some, 0))
+                    return true
+                }
+            }
+            default => {}
+        }
+        false
+    }
+    private fn find_part(
+        self: *Self, step: AddressPart, part: Part, block: u32, at: u64, wanted: u64, target: *const Layout,
+        path: *List<AddressPart>
+    ) -> bool {
+        let start = at + part.start
+        if wanted < start || wanted >= start + part.layout.size { return false }
+        path.push(step)
+        if self.find_path(part.layout, block, start, wanted, target, path) { return true }
+        _ = path.pop()
+        false
+    }
+}
+
+/// The address of something that nobody reads. It is not 0.
+private fn no_memory(layout: *const Layout) -> Address {
+    Address { base: .Number(if layout.alignment == 0 { 1 } else { layout.alignment }), path: [] }
+}
+private fn integer(bits: u64, number: Number) -> BigInt {
+    if number.is_signed() { BigInt.from_i64(i64.wrap(bits)) } else { BigInt.from_u64(bits) }
+}
+/// Whether a value can have parts.
+private fn is_large(layout: *const Layout) -> bool {
+    match layout.form {
+        case .Struct(_) | .Union(_) | .Array(_, _) | .Enum(_, _) | .Join(_, _) => true
+        default => false
+    }
+}

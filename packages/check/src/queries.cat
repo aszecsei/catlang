@@ -1,0 +1,283 @@
+// The questions that only this package asks. They come between the names of a declaration and what the rest of the compiler sees of it.
+
+import base.{Name}
+import model.{
+    Body, Bound, Contents, DeclarationId, GlobalId, GlobalKind, GlobalVariable, Mistake, ModuleId, NEVER, NO_CONTENTS, Shared, Type, UNKNOWN
+}
+import query.{Circle, Query, QueryInfo}
+import std.{List}
+import std.text
+import storing
+
+/// The declarations of a name. There are several only for functions.
+struct Declared { kind: GlobalKind, ids: []const DeclarationId, is_private: bool }
+
+struct DeclaredAs {}
+implement Query<Shared> for DeclaredAs {
+    type Key = GlobalId
+    type Value = Declared
+    fn info() -> QueryInfo { QueryInfo { number: 110, name: "declarations of" } }
+    fn show_key(key: *const GlobalId, shared: *Shared, out: dyn Writer) { show_global(key, shared, out) }
+}
+
+/// The functions and member types in a block, in their order. The last part is true for a function.
+struct MembersOf {}
+implement Query<Shared> for MembersOf {
+    type Key = DeclarationId
+    type Value = []const (DeclarationId, bool)
+    fn info() -> QueryInfo { QueryInfo { number: 111, name: "members" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// What an interface has, without the meaning of any type in it.
+struct DeclaredInterface {
+    id: GlobalId
+    declaration: DeclarationId
+    /// Its `Self`, and its type parameters.
+    self_type: Type
+    parameters: []const Type
+    members: []const DeclaredMember
+    functions: []const DeclarationId
+    has_requirements: bool
+}
+struct DeclaredMember { id: DeclarationId, parameters: []const Type }
+
+struct InterfaceOf {}
+implement Query<Shared> for InterfaceOf {
+    type Key = GlobalId
+    type Value = DeclaredInterface
+    fn info() -> QueryInfo { QueryInfo { number: 112, name: "interface" } }
+    fn show_key(key: *const GlobalId, shared: *Shared, out: dyn Writer) { show_global(key, shared, out) }
+}
+
+/// What a type parameter with this number requires.
+struct BoundsOf {}
+implement Query<Shared> for BoundsOf {
+    type Key = (DeclarationId, u32)
+    type Value = Requirements
+    fn info() -> QueryInfo { QueryInfo { number: 113, name: "requirements of type parameter" } }
+    fn show_key(key: *const (DeclarationId, u32), shared: *Shared, out: dyn Writer) {
+        key.0.show(shared, out)
+        f", {key.1}".display(out)
+    }
+    fn in_circle(key: (DeclarationId, u32), circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Requirements {
+        Requirements { bounds: [], is_maybe_owned: false, is_circle: true }
+    }
+}
+struct Requirements {
+    bounds: []const Bound
+    is_maybe_owned: bool
+    /// Whether it depends on itself, which is a mistake.
+    is_circle: bool
+}
+
+/// What an interface requires of the types that implement it, or what it requires of a member type. `Self` and the type parameters of
+/// the interface are still in it.
+struct RequirementsOf {}
+implement Query<Shared> for RequirementsOf {
+    type Key = DeclarationId
+    type Value = Requirements
+    fn info() -> QueryInfo { QueryInfo { number: 114, name: "requirements" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+    fn in_circle(key: DeclarationId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Requirements {
+        Requirements { bounds: [], is_maybe_owned: false, is_circle: true }
+    }
+}
+
+/// An `implement` block without what is inside of it.
+struct Header {
+    id: DeclarationId
+    parameters: []const Type
+    /// `.None` if it only adds methods to a type.
+    bound: ?Bound
+    target: Type
+    /// Whether the compiler writes the functions.
+    is_automatic: bool
+    members: []const DeclaredMember
+    functions: []const DeclarationId
+}
+struct HeaderOf {}
+implement Query<Shared> for HeaderOf {
+    type Key = DeclarationId
+    type Value = Header
+    fn info() -> QueryInfo { QueryInfo { number: 115, name: "block" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// The type that a block states for a member type of an interface.
+struct MemberMeaning {}
+implement Query<Shared> for MemberMeaning {
+    type Key = DeclarationId
+    type Value = Type
+    fn info() -> QueryInfo { QueryInfo { number: 125, name: "member type" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+    fn in_circle(key: DeclarationId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Type { UNKNOWN }
+}
+
+/// All blocks of the program that implement an interface.
+struct ImplementationsOf {}
+implement Query<Shared> for ImplementationsOf {
+    type Key = GlobalId
+    type Value = []const DeclarationId
+    fn info() -> QueryInfo { QueryInfo { number: 116, name: "implementations" } }
+    fn show_key(key: *const GlobalId, shared: *Shared, out: dyn Writer) { show_global(key, shared, out) }
+}
+/// The methods with a name that blocks without an interface declare: the block, and the function.
+struct MethodsNamed {}
+implement Query<Shared> for MethodsNamed {
+    type Key = Name
+    type Value = []const (DeclarationId, DeclarationId)
+    fn info() -> QueryInfo { QueryInfo { number: 117, name: "methods" } }
+    fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
+}
+/// The interfaces that have a function or a member type with a name. The last part is true for a function.
+struct InterfacesWith {}
+implement Query<Shared> for InterfacesWith {
+    type Key = Name
+    type Value = []const (GlobalId, bool)
+    fn info() -> QueryInfo { QueryInfo { number: 118, name: "interfaces with" } }
+    fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
+}
+
+/// Everything in the program that is not found through its own name.
+struct Blocks {
+    implementations: []const (GlobalId, DeclarationId)
+    methods: []const (Name, (DeclarationId, DeclarationId))
+    interfaces: []const (Name, (GlobalId, bool))
+}
+struct AllBlocks {}
+implement Query<Shared> for AllBlocks {
+    type Key = ()
+    type Value = Blocks
+    fn info() -> QueryInfo { QueryInfo { number: 119, name: "blocks" } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+
+/// The function of the interface that a function of a block is for, with the result that the interface says. `.None` if the block is for
+/// no interface, or nothing fits.
+struct Fitting { function: DeclarationId, result: Type }
+struct FittingOf {}
+implement Query<Shared> for FittingOf {
+    type Key = DeclarationId
+    type Value = ?Fitting
+    fn info() -> QueryInfo { QueryInfo { number: 126, name: "function of interface" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// What another name for a type means.
+struct Alias {
+    parameters: []const Type
+    meaning: Type
+    is_circle: bool
+}
+struct AliasOf {}
+implement Query<Shared> for AliasOf {
+    type Key = GlobalId
+    type Value = Alias
+    fn info() -> QueryInfo { QueryInfo { number: 120, name: "alias" } }
+    fn show_key(key: *const GlobalId, shared: *Shared, out: dyn Writer) { show_global(key, shared, out) }
+    fn in_circle(key: GlobalId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Alias {
+        Alias { parameters: [], meaning: UNKNOWN, is_circle: true }
+    }
+}
+
+/// The type parameters that a declaration has itself.
+struct OwnParameters {}
+implement Query<Shared> for OwnParameters {
+    type Key = DeclarationId
+    type Value = []const Type
+    fn info() -> QueryInfo { QueryInfo { number: 121, name: "type parameters" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// The parts of a struct, an enum, or a `bits` type, with its type parameters in them.
+struct TypeInfo {
+    parameters: []const Type
+    contents: Contents
+    /// The types whose contents need each other, which is a mistake.
+    circle: []const GlobalId = []
+}
+struct TypeInfoOf {}
+implement Query<Shared> for TypeInfoOf {
+    type Key = GlobalId
+    type Value = TypeInfo
+    fn info() -> QueryInfo { QueryInfo { number: 122, name: "type" } }
+    fn show_key(key: *const GlobalId, shared: *Shared, out: dyn Writer) { show_global(key, shared, out) }
+    fn in_circle(key: GlobalId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?TypeInfo {
+        var members = List<GlobalId>.init(a)
+        for i in 0..circle.len() { if let member = circle.key<Shared, TypeInfoOf>(i) { members.push(member) } }
+        TypeInfo { parameters: [], contents: NO_CONTENTS, circle: members.items() }
+    }
+}
+
+/// The type of a global variable.
+struct GlobalOf {}
+implement Query<Shared> for GlobalOf {
+    type Key = GlobalId
+    type Value = GlobalVariable
+    fn info() -> QueryInfo { QueryInfo { number: 123, name: "global variable" } }
+    fn show_key(key: *const GlobalId, shared: *Shared, out: dyn Writer) { show_global(key, shared, out) }
+}
+
+/// The type of a declaration that does not write it: the result of a function, or the type of what a global variable starts with.
+struct Inferred {
+    result: Type
+    /// After a mistake, `result` is `NEVER`, and the body is not checked again.
+    mistakes: []const Mistake
+    /// The declarations that need each other for their types. Then only `CircleResults` of the first one has them.
+    circle: []const DeclarationId
+}
+struct InferredOf {}
+implement Query<Shared> for InferredOf {
+    type Key = DeclarationId
+    type Value = Inferred
+    fn info() -> QueryInfo { QueryInfo { number: 127, name: "inferred type" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+    fn in_circle(key: DeclarationId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Inferred {
+        var members = List<DeclarationId>.init(a)
+        for i in 0..circle.len() { if let member = circle.key<Shared, InferredOf>(i) { members.push(member) } }
+        Inferred { result: NEVER, mistakes: [], circle: members.items() }
+    }
+}
+struct InferredMember { id: DeclarationId, result: Type, mistakes: []const Mistake }
+/// The key is the first declaration of the circle.
+struct CircleResults {}
+implement Query<Shared> for CircleResults {
+    type Key = DeclarationId
+    type Value = []const InferredMember
+    fn info() -> QueryInfo { QueryInfo { number: 128, name: "inferred types of a circle" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// The body of a declaration that needs its own value, after this is known. So it has the mistake.
+struct CircleBody {}
+implement Query<Shared> for CircleBody {
+    type Key = DeclarationId
+    type Value = Body
+    fn info() -> QueryInfo { QueryInfo { number: 129, name: "body in a circle" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// The modules whose methods a module can use: itself, the ones that it or a module around it imports something from, and the ones that
+/// those export something from.
+struct UsableModules {}
+implement Query<Shared> for UsableModules {
+    type Key = ModuleId
+    type Value = []const ModuleId
+    fn info() -> QueryInfo { QueryInfo { number: 130, name: "usable modules" } }
+    fn show_key(key: *const ModuleId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// The mistakes in everything of a declaration except for its body.
+struct CheckOf {}
+implement Query<Shared> for CheckOf {
+    type Key = DeclarationId
+    type Value = []const Mistake
+    fn info() -> QueryInfo { QueryInfo { number: 124, name: "check" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+private fn show_global(key: *const GlobalId, shared: *Shared, out: dyn Writer) {
+    key.owner.show(shared, out)
+    f".{shared.text(key.name)}".display(out)
+}

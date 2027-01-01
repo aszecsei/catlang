@@ -1,0 +1,84 @@
+// Checks the uses of types and interfaces that the declarations decide about.
+
+import queries
+import base.{Name}
+import contents
+import implementing
+import model.{Bound, GlobalId, NEVER, Shape, Type, UNIT}
+import queries.{InterfacesWith}
+import replacing
+import std.iterators
+import std.text
+import work.{Checker, Meanings, Typed}
+
+implement Checker {
+    /// Checks that the type arguments of a type implement what its declaration requires. `outer` is the meaning of other type parameters.
+    fn check_use(self: *Self, offset: u32, name: string, declared: []const Type, args: []const Type, outer: Meanings = []) -> ?() {
+        let meanings = self.join(outer, self.meanings(declared, args))
+        for (i, parameter) in declared.iter().enumerate() {
+            for stated in self.stated_for(parameter)? {
+                let bound = self.replace(stated, meanings)?
+                let type_ = args[i]
+                if self.meets(bound, type_)? { continue }
+                let (shown, needed) = (self.shared.show(type_), self.shared.show(bound))
+                if bound.interface_.id == self.core("core_AtomicValue") {
+                    return self.fail_at(offset, f"an `Atomic` can hold an integer, a bool, a `bits` type, or a pointer, but not {shown}")
+                }
+                let reason = self.unmet_reason(bound, type_)?
+                return self.fail_at(offset, f"`{name}` needs a type that implements `{needed}`, but {shown} does not{reason}")
+            }
+        }
+        return .Some(())
+    }
+
+    /// Reports a type that has no equivalent in C.
+    fn check_for_c(self: *Self, offset: u32, type_: Type) -> ?() {
+        var hint = ""
+        match *self.shape(type_) {
+            case .Integer(_) | .F32 | .F64 | .Bool | .Pointer(_, _) | .Parameter(_) | .Never | .Unknown => return .Some(())
+            case .Const(inner) => return self.check_for_c(offset, inner)
+            case .CFunction(parameters, result) => {
+                for parameter in parameters { self.check_for_c(offset, parameter)? }
+                if result != UNIT { self.check_for_c(offset, result)? }
+                return .Some(())
+            }
+            case .Struct(named) => {
+                if self.is_c_struct(named.id)? { return .Some(()) }
+                hint = ". Mark the struct with `@layout(c)`"
+            }
+            case .String => { hint = ". A C string is a `*const u8`, and `c\"...\"` makes one" }
+            case .Slice(_, _) | .Array(_, _) => { hint = ". Use a pointer to the first element" }
+            case .Char => { hint = ". Use `u32`, or `c.char` for a byte" }
+            case .Enum(_) => {
+                if let inner = self.shared.optional(type_) {
+                    match *self.shape(inner) {
+                        case .Pointer(_, _) => return .Some(())
+                        case .CFunction(_, _) => return self.check_for_c(offset, inner)
+                        default => { hint = ". Only a pointer can be missing" }
+                    }
+                } else if let (number, _) = self.numbers_of(type_)? {
+                    hint = f". Use {number.name()}, because C could give a number without a variant, and cast it".to_string(self.a)
+                }
+            }
+            default => {}
+        }
+        self.fail_at(offset, f"{self.shared.show(type_)} has no equivalent in C{hint}")
+    }
+
+    /// Whether some block or interface gives a type a function with this name.
+    fn has_method(self: *Self, type_: Type, name: Name) -> ?bool {
+        for (block, _) in *self.ask<queries.MethodsNamed>(name)? {
+            if self.applies(self.ask<queries.HeaderOf>(block)?, type_)? != .None { return .Some(true) }
+        }
+        for (id, is_function) in *self.ask<InterfacesWith>(name)? {
+            if is_function && self.matches(id, type_)?.len() > 0 { return .Some(true) }
+        }
+        return .Some(false)
+    }
+    fn has_member_type_named(self: *Self, type_: Type, name: Name) -> ?bool {
+        for (id, is_function) in *self.ask<InterfacesWith>(name)? {
+            if !is_function && self.matches(id, type_)?.len() > 0 { return .Some(true) }
+        }
+        return .Some(false)
+    }
+}

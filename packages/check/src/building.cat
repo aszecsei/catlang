@@ -1,0 +1,269 @@
+// The checked code as it grows, and questions about places in it.
+
+import base.{BigInt, Id, Name}
+import contents
+import model.{
+    BOOL, Contents, Expression, ExpressionKind, FieldContents, FunctionUse, IntKind, NEVER, Shape, Statement, Type, UNIT, UNKNOWN, Variable
+}
+import std.{List}
+import std.iterators
+import work.{Checker, Scope, Typed}
+
+/// Why a place cannot be changed.
+enum Permission {
+    CanBeChanged
+    /// The index of the variable.
+    FixedVariable(u32)
+    /// A global variable or a `const` expression.
+    FixedGlobal(Typed)
+    BehindConst(Type)
+    ConstantPart(Type)
+}
+
+implement Checker {
+    fn make(self: *Self, kind: ExpressionKind, type_: Type, offset: u32) -> Typed {
+        self.expressions.push(Expression { kind, type_, offset })
+        Id<Expression>.from_number(self.expressions.len() - 1)
+    }
+    fn get(self: *const Self, e: Typed) -> Expression { self.expressions[e.number()] }
+    fn kind_of(self: *const Self, e: Typed) -> ExpressionKind { self.expressions[e.number()].kind }
+    fn type_of(self: *const Self, e: Typed) -> Type { self.expressions[e.number()].type_ }
+    fn offset_of(self: *const Self, e: Typed) -> u32 { self.expressions[e.number()].offset }
+    fn shape_of(self: *const Self, e: Typed) -> Shape { *self.shape(self.type_of(e)) }
+    /// The same value at another place in the text.
+    fn moved(self: *Self, e: Typed, offset: u32) -> Typed {
+        let old = self.get(e)
+        self.make(old.kind, old.type_, offset)
+    }
+
+    fn unit(self: *Self, offset: u32) -> Typed { self.make(.Unit, UNIT, offset) }
+    fn bool_value(self: *Self, value: bool, offset: u32) -> Typed { self.make(.Bool(value), BOOL, offset) }
+    fn not(self: *Self, e: Typed) -> Typed { self.make(.Not(e), BOOL, self.offset_of(e)) }
+    fn call(self: *Self, use_: FunctionUse, args: []const Typed, result: Type, offset: u32) -> Typed {
+        self.make(.Call(use_, self.copy(args)), result, offset)
+    }
+    fn sequence(self: *Self, statements: []const Statement, value: Typed) -> Typed {
+        self.make(.Sequence(self.copy(statements), value), self.type_of(value), self.offset_of(value))
+    }
+    /// The parts of a tuple or a struct, in the order of its fields.
+    fn build(self: *Self, parts: []const Typed, type_: Type, offset: u32) -> Typed {
+        self.make(.Build(self.with_numbers(parts)), type_, offset)
+    }
+    fn build_variant(self: *Self, variant: u32, parts: []const Typed, type_: Type, offset: u32) -> Typed {
+        self.make(.BuildVariant(variant, self.with_numbers(parts)), type_, offset)
+    }
+    fn with_numbers(self: *Self, parts: []const Typed) -> []const (u32, Typed) {
+        let pairs = self.a.create_slice_uninit<(u32, Typed)>(parts.len())
+        for i in 0..parts.len() { pairs[i] = (i as! u32, parts[i]) }
+        pairs
+    }
+
+    // --- Variables ---
+
+    fn add_variable(self: *Self, name: Name, type_: Type, can_change: bool, start: u32) -> u32 {
+        self.variables.push(Variable { name, type_, can_change, start })
+        (self.variables.len() - 1) as! u32
+    }
+    fn read(self: *Self, variable: u32, offset: u32) -> Typed { self.make(.Local(variable), self.variables[usize(variable)].type_, offset) }
+    /// A hidden variable with a value: what declares it, and an expression that reads it.
+    fn hold(self: *Self, name: string, value: Typed) -> (Statement, Typed) {
+        let offset = self.offset_of(value)
+        let variable = self.add_variable(self.name(name), self.type_of(value), false, offset)
+        (.Declare(variable, value), self.read(variable, offset))
+    }
+
+    /// Says that a name of the program means a variable from now on.
+    fn bind(self: *Self, scope: *Scope, local: u32, variable: u32) {
+        self.locals[local].variable = .Some(variable)
+        self.locals[local].depth = if let closure = scope.closure { closure.depth } else { 0 }
+        self.locals[local].is_reference = false
+        self.renew(scope)
+    }
+    fn renew(self: *Self, scope: *Scope) {
+        self.next_scope += 1
+        scope.id = self.next_scope
+    }
+    fn new_scope(self: *Self) -> Scope {
+        self.next_scope += 1
+        Scope { id: self.next_scope, loops: [], is_unchecked: false, closed: .None, closure: .None }
+    }
+
+    // --- Places ---
+
+    /// An expression that names memory of a type.
+    fn place(self: *Self, kind: ExpressionKind, type_: Type, offset: u32) -> Typed {
+        match *self.shape(type_) {
+            case .Const(inner) => {
+                let whole = self.make(kind, inner, offset)
+                self.make(.Constant(whole), inner, offset)
+            }
+            default => self.make(kind, type_, offset)
+        }
+    }
+    /// Whether an expression names memory, so that it can have an address.
+    fn is_place(self: *const Self, e: Typed) -> bool {
+        match self.kind_of(e) {
+            case .Local(_) | .Global(_) | .Fixed(_) | .Follow(_) | .Temporary(_) => true
+            case .Part(inner, _) | .VariantPart(inner, _, _) | .Constant(inner) => self.is_place(inner)
+            case .FromJoin(inner) => self.is_place(inner) && !self.is_join(self.type_of(e))
+            case .Element(whole, _, _) => match self.shape_of(whole) {
+                case .Slice(_, _) => true
+                default => self.is_place(whole)
+            }
+            default => false
+        }
+    }
+    fn is_join(self: *const Self, type_: Type) -> bool {
+        match *self.shape(type_) {
+            case .Join(_) => true
+            default => false
+        }
+    }
+    /// The same as `add_variable`, for a name.
+    fn permission(self: *const Self, e: Typed) -> Permission {
+        match self.kind_of(e) {
+            case .Local(number) => if self.variables[usize(number)].can_change { .CanBeChanged } else { .FixedVariable(number) }
+            case .Global(_) | .Fixed(_) => if self.can_change_global(e) { .CanBeChanged } else { .FixedGlobal(e) }
+            case .Constant(inner) => .ConstantPart(self.type_of(inner))
+            case .Part(inner, _) | .VariantPart(inner, _, _) | .FromJoin(inner) => self.permission(inner)
+            case .Follow(pointer) => match self.shape_of(pointer) {
+                case .Pointer(_, true) => .BehindConst(self.type_of(pointer))
+                default => .CanBeChanged
+            }
+            case .Element(whole, _, _) => match self.shape_of(whole) {
+                case .Slice(_, is_const) => if is_const { .BehindConst(self.type_of(whole)) } else { .CanBeChanged }
+                default => self.permission(whole)
+            }
+            default => .CanBeChanged
+        }
+    }
+    private fn can_change_global(self: *const Self, e: Typed) -> bool {
+        match self.kind_of(e) {
+            case .Global(id) => self.changing.iter().any(other => other == id)
+            default => false
+        }
+    }
+    /// Why a place cannot be changed, or `.None` if it can.
+    fn obstacle(self: *const Self, e: Typed) -> ?string {
+        let shared = self.shared
+        let text = match self.permission(e) {
+            case .CanBeChanged => return .None
+            case .FixedVariable(number) => {
+                let name = self.text(self.variables[usize(number)].name)
+                if self.copies.iter().any(other => other == number) {
+                    f"`{name}` is a copy inside the closure. Write `[&{name}]` before the parameters to use the original".to_string(self.a)
+                } else { f"`{name}` is fixed. Declare it with `var` to change it".to_string(self.a) }
+            }
+            case .FixedGlobal(found) => match self.kind_of(found) {
+                case .Global(id) => f"`{self.text(id.name)}` is fixed. Declare it with `global var` to change it".to_string(self.a)
+                default => "this is the value of a `const` expression, so it cannot be changed"
+            }
+            case .BehindConst(type_) => f"this is behind a {shared.show(type_)}, so it cannot be changed".to_string(self.a)
+            case .ConstantPart(type_) => f"this has the type const {shared.show(type_)}, so it cannot be changed".to_string(self.a)
+        }
+        return .Some(text)
+    }
+
+    /// The `bits` type that has a place as its field: the whole value, and the number of the field.
+    fn field_of_bits(self: *Self, e: Typed) -> ??(Typed, u32) {
+        match self.kind_of(e) {
+            case .Constant(inner) => return self.field_of_bits(inner)
+            case .Part(whole, i) => {
+                if self.bits_integer(self.type_of(whole))? != .None { return .Some(.Some((whole, i))) }
+                return .Some(.None)
+            }
+            default => return .Some(.None)
+        }
+    }
+    /// Why no pointer can refer to a place. The inner `.None` means that one can.
+    fn no_address(self: *Self, e: Typed) -> ??string {
+        if let (whole, _) = self.field_of_bits(e)? {
+            let name = self.name_of_struct(self.type_of(whole))
+            return .Some(.Some(f"it is in the bits of `{name}`, and an address refers to a whole byte. Copy it to a variable first".to_string(self.a)))
+        }
+        let (pack, owner) = self.smallest_pack(e)? ?? return .Some(.None)
+        if self.alignment_of(self.type_of(e))? <= pack { return .Some(.None) }
+        let text = f"its address may not be aligned for {self.shared.show(self.type_of(e))}, because `{self.name_of_struct(owner)}` is packed. Copy it to a variable first"
+        return .Some(.Some(text.to_string(self.a)))
+    }
+    fn name_of_struct(self: *const Self, type_: Type) -> string {
+        match *self.shape(self.shared.without_const(type_)) {
+            case .Struct(named) | .Enum(named) => self.text(named.id.name)
+            default => ""
+        }
+    }
+    /// The smallest `pack` around a place, and its struct. A pointer or a variable always has an aligned address.
+    private fn smallest_pack(self: *Self, e: Typed) -> ??(u64, Type) {
+        match self.kind_of(e) {
+            case .Part(inner, _) => {
+                let outer = self.smallest_pack(inner)?
+                let type_ = self.type_of(inner)
+                match *self.shape(type_) {
+                    case .Struct(_) => {}
+                    default => return .Some(outer)
+                }
+                let pack = self.contents(type_)?.pack ?? return .Some(outer)
+                if let (other, _) = outer { if other <= pack { return .Some(outer) } }
+                return .Some(.Some((pack, type_)))
+            }
+            case .VariantPart(inner, _, _) | .Constant(inner) | .FromJoin(inner) => return self.smallest_pack(inner)
+            case .Element(whole, _, _) => match self.shape_of(whole) {
+                case .Array(_, _) => return self.smallest_pack(whole)
+                default => return .Some(.None)
+            }
+            default => return .Some(.None)
+        }
+    }
+    fn address_of(self: *Self, e: Typed) -> ?Typed {
+        if let reason = self.no_address(e)? { return self.fail_at(self.offset_of(e), f"no pointer can refer to this field: {reason}") }
+        self.make(.AddressOf(e), self.shared.pointer(self.type_of(e), self.obstacle(e) != .None), self.offset_of(e))
+    }
+    /// A pointer that cannot change anything, to a place that has an address.
+    fn constant_address(self: *Self, e: Typed) -> Typed {
+        self.make(.AddressOf(e), self.shared.pointer(self.type_of(e), true), self.offset_of(e))
+    }
+    fn temporary(self: *Self, e: Typed) -> Typed { self.make(.Temporary(e), self.type_of(e), self.offset_of(e)) }
+    /// A place for a value, so that a pointer can refer to it. This is a copy if the value has no address, or not one for a pointer.
+    fn as_place(self: *Self, e: Typed) -> ?Typed {
+        if self.is_place(e) && self.no_address(e)? == .None { e } else { self.temporary(e) }
+    }
+    /// The value behind a pointer, because a `.` works through one.
+    fn through_pointer(self: *Self, e: Typed) -> Typed {
+        match self.shape_of(e) {
+            case .Pointer(inner, _) => self.make(.Follow(e), inner, self.offset_of(e))
+            default => e
+        }
+    }
+    /// Whether finding a place twice could do something twice.
+    fn is_simple_place(self: *const Self, e: Typed) -> bool {
+        match self.kind_of(e) {
+            case .Local(_) | .Global(_) | .Fixed(_) => true
+            case .Part(inner, _) | .VariantPart(inner, _, _) | .Follow(inner) | .Constant(inner) | .FromJoin(inner) => self.is_simple_place(inner)
+            default => false
+        }
+    }
+    /// Whether two parts of the same value are the same part.
+    fn is_same_place(self: *const Self, a: Typed, b: Typed) -> bool {
+        match (self.kind_of(a), self.kind_of(b)) {
+            case (.Local(v), .Local(w)) => v == w
+            case (.Global(v), .Global(w)) => v == w
+            case (.Fixed(v), .Fixed(w)) => v == w
+            case (.Part(c, i), .Part(d, j)) => i == j && self.is_same_place(c, d)
+            case (.VariantPart(c, v, i), .VariantPart(d, w, j)) => v == w && i == j && self.is_same_place(c, d)
+            case (.Constant(c), .Constant(d)) | (.Follow(c), .Follow(d)) => self.is_same_place(c, d)
+            default => false
+        }
+    }
+    /// Whether evaluating an expression certainly changes no variable. Calls and blocks could.
+    fn changes_nothing(self: *const Self, e: Typed) -> bool {
+        match self.kind_of(e) {
+            case .Integer(_) | .Float(_) | .Bool(_) | .Text(_) | .Char(_) | .Unit | .Local(_) | .Global(_) | .Fixed(_) => true
+            case .Part(inner, _) | .VariantPart(inner, _, _) | .Follow(inner) | .Constant(inner) | .FromJoin(inner) | .IntoJoin(inner)
+                | .AddressOf(inner) | .Convert(inner) | .SameBits(inner) | .Temporary(inner) => self.changes_nothing(inner)
+            case .Element(inner, index, _) => self.changes_nothing(inner) && self.changes_nothing(index)
+            case .Build(parts) | .BuildVariant(_, parts) => parts.iter().all(part => self.changes_nothing(part.1))
+            case .BuildArray(parts) => parts.iter().all(part => self.changes_nothing(part))
+            default => false
+        }
+    }
+}

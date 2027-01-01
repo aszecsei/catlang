@@ -1,0 +1,139 @@
+// Options and results in expressions: `x ?? y`, `x!`, and `x?`.
+
+import functions
+import model
+import building
+import converting
+import expressions
+import joining.{Part}
+import model.{BOOL, NEVER, Shape, Statement, Type, UNIT, UNKNOWN}
+import std.text
+import syntax.{Kind}
+import work.{Checker, Returned, Scope, Typed}
+
+/// An option or a result in a hidden variable.
+private struct Opened {
+    declare: Statement
+    whole: Typed
+    /// Whether it has a value, and that value.
+    has: Typed
+    value: Typed
+    /// The error of a result.
+    error: ?Typed
+}
+
+implement Checker {
+    /// Nothing is there to look at if the value never comes, which is the second part then.
+    private fn open_value(self: *Self, scope: Scope, node: u32, operator: string) -> ?(?Opened, Typed) {
+        let value = self.infer(scope, .None, node)?
+        let type_ = self.type_of(value)
+        if type_ == NEVER || type_ == UNKNOWN { return (.None, value) }
+        let at = self.offset_of(value)
+        let (inner, error_type) = match self.shared.optional(type_) {
+            case .Some(inner) => (inner, Option<Type>.None)
+            case .None => {
+                let (inner, error) = self.shared.outcome(type_) ?? {
+                    return self.fail_at(at, f"`{operator}` needs an option or a result, but this is {self.shared.show(type_)}")
+                }
+                (inner, .Some(error))
+            }
+        }
+        let (declare, whole) = self.hold("value", value)
+        let error: ?Typed = match error_type {
+            case .Some(other) => .Some(self.place(.VariantPart(whole, 1, 0), other, at))
+            case .None => .None
+        }
+        let has = self.make(.HoldsVariant(whole, 0), BOOL, at)
+        (.Some(Opened { declare, whole, has, value: self.make(.VariantPart(whole, 0, 0), inner, at), error }), value)
+    }
+
+    fn fallback(self: *Self, scope: Scope, expected: ?Type, node: u32) -> ?Typed {
+        let (found, never) = self.open_value(scope, self.part(node, 0), "??")?
+        let opened = found ?? return .Some(never)
+        let otherwise = self.part(node, 1)
+        let is_dynamic = match expected {
+            case .Some(type_) => self.is_fixed_dynamic(type_)
+            case .None => false
+        }
+        let (values, type_) = if is_dynamic {
+            self.combined("value", expected, [.Settled(opened.value), self.branch(scope, expected, otherwise)?])?
+        } else {
+            let second = self.infer(scope, .Some(expected ?? self.type_of(opened.value)), otherwise)?
+            self.join_values("value", expected, [opened.value, second])?
+        }
+        let chosen = self.make(.Choose(opened.has, values[0], values[1]), type_, self.start_of(node))
+        self.sequence([opened.declare], chosen)
+    }
+    fn force(self: *Self, scope: Scope, node: u32) -> ?Typed {
+        let (found, never) = self.open_value(scope, node + 1, "!")?
+        let opened = found ?? return .Some(never)
+        let message = if opened.error == .None { "the value is missing" } else { "the result is a failure" }
+        self.sequence([opened.declare], self.check_at_run(scope, self.start_of(node), opened.has, message, opened.value)?)
+    }
+    fn propagate(self: *Self, scope: Scope, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        if let what = scope.closed { return self.fail_at(at, f"{what} cannot leave itself with `?`") }
+        let (found, never) = self.open_value(scope, node + 1, "?")?
+        let opened = found ?? return .Some(never)
+        let type_ = self.type_of(opened.value)
+        let leave = self.convert(self.leave(at, opened.error)?, type_)?
+        self.sequence([opened.declare], self.make(.Choose(opened.has, opened.value, leave), type_, at))
+    }
+
+    /// A value that needs a check while the program runs, which `unchecked` leaves out.
+    fn check_at_run(self: *Self, scope: Scope, at: u32, condition: Typed, message: string, value: Typed) -> ?Typed {
+        if scope.is_unchecked { return .Some(value) }
+        let stop = self.make(.Panic(self.make(.Text(self.name(message)), model.STRING, at)), NEVER, at)
+        let statement = self.stop_unless(at, condition, stop)?
+        self.make(.Sequence(self.copy([.Evaluate(statement)]), value), self.type_of(value), at)
+    }
+    /// `if !condition { stop }`
+    fn stop_unless(self: *Self, at: u32, condition: Typed, stop: Typed) -> ?Typed {
+        self.make(.Choose(self.make(.Not(condition), BOOL, at), self.convert(stop, UNIT)?, self.unit(at)), UNIT, at)
+    }
+
+    /// Returns `.None` or the error of a value to the caller, for `?`.
+    private fn leave(self: *Self, at: u32, error: ?Typed) -> ?Typed {
+        var returned = self.unit(at)
+        if let type_ = error { self.returned.push(.Failure(self.type_of(type_), at)) } else { self.returned.push(.NoValue(at)) }
+        if let result = self.expected_result {
+            let shown = self.shared.show(result)
+            if let value = error {
+                let own = self.type_of(value)
+                let (_, target) = self.shared.outcome(result) ?? {
+                    return self.fail_at(at, f"`?` can return the error {self.shared.show(own)}, but this function returns {shown}")
+                }
+                if !self.converts_to(own, target)? {
+                    return self.fail_at(at, f"`?` can return the error {self.shared.show(own)}, but this function returns {shown}")
+                }
+                returned = self.build_variant(1, [self.convert(value, target)?], result, at)
+            } else {
+                var type_ = result
+                while let (inner, _) = self.shared.outcome(type_) { type_ = inner }
+                if self.shared.optional(type_) == .None {
+                    return self.fail_at(at, f"`?` returns `.None` if the value is missing, but this function returns {shown}")
+                }
+                returned = self.convert(self.build_variant(1, [], type_, at), result)?
+            }
+        }
+        self.make(.Return(returned), NEVER, at)
+    }
+
+    /// `panic(message)`, where the message is any value that `print` takes.
+    fn panic_value(self: *Self, scope: Scope, at: u32, message: u32) -> ?Typed {
+        let type_ = self.ask<model.SignatureOf>(self.core_declaration("core_panic"))?.parameters[0].type_
+        let value = self.expect_start(scope, type_, message)?
+        // A `string` needs no `dyn` value, and an error during compilation can show it.
+        match self.kind_of(value) {
+            case .IntoDyn(pointer) => match self.kind_of(pointer) {
+                case .AddressOf(place) => match self.kind_of(place) {
+                    case .Temporary(text) if self.type_of(text) == model.STRING => return .Some(self.make(.Panic(text), NEVER, at))
+                    default => {}
+                }
+                default => {}
+            }
+            default => {}
+        }
+        self.make(.DisplayPanic(value), NEVER, at)
+    }
+}

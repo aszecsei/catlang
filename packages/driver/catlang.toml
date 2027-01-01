@@ -1,0 +1,5 @@
+name = "driver"
+dependencies = [
+    { path = "../base" }, { path = "../c_output" }, { path = "../check" }, { path = "../evaluate" }, { path = "../instances" }, { path = "../jobs" }, { path = "../json" }, { path = "../lower" },
+    { path = "../model" }, { path = "../names" }, { path = "../platforms" }, { path = "../query" }, { path = "../syntax" }
+]

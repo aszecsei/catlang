@@ -1,0 +1,382 @@
+// What a query about types has at hand while it runs.
+//
+// A function that gives `.None` has reported a mistake, or the engine wants the query to stop, which `is_stopped` says. What comes
+// after a mistake in the same statement or declaration is not checked, because it could be a mere consequence.
+
+import base.{Id, Name}
+import declarations.{place_in_program}
+import model.{
+    Bound, Code, Contents, CurrentSession, DeclarationId, Expression, FunctionId, GlobalId, InnerFunction, Mistake, Named, Parameter
+    ParameterId, Resolution
+    ResolutionOf, ResolvedNode, SELF, Session, Shape, Shared, Step, Type, Value, Variable
+}
+import query.{Context, Query}
+import queries.{DeclaredInterface, Header}
+import std.{HashMap, List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+
+/// What type parameters stand for.
+type Meanings = []const (Type, Type)
+
+/// A checked expression.
+type Typed = Id<Expression>
+
+/// A type parameter that has to be found. It requires the same as another one, with other types in it.
+struct OpenParameter { like: Type, meanings: Meanings }
+
+struct Checker {
+    context: *Context<Shared>
+    shared: *Shared
+    /// For the result, and for everything that only this query needs.
+    a: dyn Allocator
+    session: *const Session
+
+    /// The declaration that is checked.
+    at: DeclarationId
+    names: *const Resolution
+    /// The type parameters that `Target.TypeParameter` means.
+    parameters: []const Type
+    /// What `Self` is.
+    self_type: ?Type
+    /// The block around the declaration, if there is one.
+    block: ?*const Header
+    around: ?*const DeclaredInterface
+    /// Whether the type arguments in types are checked. Only one query does this for each declaration, and reports the mistakes.
+    is_thorough: bool
+
+    step: Step
+    mistakes: List<Mistake>
+    is_stopped: bool
+
+    opens: List<OpenParameter>
+    stand_ins: HashMap<Type, Type>
+    any_arguments: HashMap<(Type, Type, Name), []const Type>
+    required: HashMap<Type, []const Bound>
+    callees: HashMap<DeclarationId, []const *const Callee>
+    /// The searches for implementations that are not finished.
+    searches: List<Search>
+    joins: List<(Type, Named)>
+    is_endless: bool
+    /// How many member types are replaced in each other.
+    replacing: usize
+    /// How many member types have been replaced since the first one, and whether they lead to others without end.
+    replaced: usize
+    has_no_end: bool
+    /// Whether `replace` also looks for the meanings of member types that mention no type parameter.
+    finds_members: bool
+    contents_of: HashMap<Type, *const Contents>
+
+    // --- Code ---
+    expressions: List<Expression>
+    variables: List<Variable>
+    /// What the names in the declaration mean at present, by their numbers.
+    locals: []LocalMeaning
+    inner: List<InnerFunction>
+    constants: List<Code>
+    /// Where each constant is written, and the type that was expected there.
+    constant_keys: List<(u32, ?Type, bool)>
+    /// How many of the constants stay where they are, because other declarations use them.
+    kept_constants: usize
+    /// The types that are being inferred.
+    inferring: *Inferring
+    /// The functions in blocks that this query has seen, by their nodes.
+    local_functions: HashMap<u32, *LocalFunction>
+    /// The ones whose bodies are not checked yet. This happens at the end, when the results of the functions around them are known.
+    unfinished: List<*LocalFunction>
+    /// The result that the function around the code has to give, if it is known.
+    expected_result: ?Type
+    /// Every way in which the code leaves the function.
+    returned: List<Returned>
+    /// Arguments that were checked to find type arguments, so that they are not checked again, with the `Scope.id`.
+    known: HashMap<u32, (u32, Typed)>
+    /// What is known about each of the functions in `inner`.
+    made: List<MadeValue>
+    /// The constants in patterns that count as `_` for now, because the checker looks for an explanation.
+    ignored: []const u32
+    /// Whether a `const` expression hides the `Self` of the code around it, because it depends on a type parameter.
+    hides_self: bool
+    /// The type parameters with a smaller number are hidden too.
+    hidden_parameters: u32
+    /// The type parameters that the code can use. First comes the `Self` of an interface.
+    enclosing: []const Type
+    /// The global variables that can change, as far as the code has used them, and the variables that are copies in a closure.
+    changing: List<GlobalId>
+    copies: List<u32>
+    /// Gives each scope another number.
+    next_scope: u32
+    next_loop: u32
+}
+/// A name in the code. Nothing has checked the declaration if `variable` is `.None`.
+struct LocalMeaning {
+    variable: ?u32
+    /// How many closures of the function are around the declaration.
+    depth: u32
+    is_reference: bool
+    function: ?*const LocalFunctions
+}
+/// The functions in a block that have the same name.
+struct LocalFunctions { functions: []const *LocalFunction }
+/// A function in a block. It is checked where it is declared, and its result is found as soon as something needs it.
+struct LocalFunction {
+    node: u32
+    /// The type parameters that it can use, with its own ones.
+    enclosing: []const Type
+    parameters: []const Parameter
+    /// The functions that it stands for: itself, and one more for each default value, which take fewer arguments.
+    callees: []const *const Callee
+    state: *Inference
+    /// The same as in `Checker`, at the place of the declaration.
+    hides_self: bool
+    hidden_parameters: u32
+}
+/// How far the search for the result of a function is, if the program does not write it.
+struct Inference {
+    name: Name
+    /// Whether it looks like a function that gives no value.
+    gives_nothing: bool
+    is_running: bool
+    /// Where another function of the circle has used it as one without a result.
+    assumed_at: ?(DeclarationId, u32)
+    result: ?Type
+    has_mistakes: bool
+}
+/// The declarations whose types are found together, because they could need each other.
+struct Inferring {
+    members: List<(DeclarationId, *Inference)>
+    /// What is being checked now, with the last one at the end.
+    running: List<*Inference>
+    mistakes: List<Mistake>
+    /// Whether the declarations need each other. Then no other query can find the type of something that is not known yet.
+    is_circle: bool
+}
+
+/// A function as a call sees it.
+struct Callee {
+    function: FunctionId
+    /// The declaration of the function, or the one around it.
+    id: DeclarationId
+    name: Name
+    is_private: bool
+    /// All type parameters, in the order of the type arguments. First comes `Self` if it belongs to an interface.
+    parameters: []const Type
+    /// How many of them belong to the function itself. They are the last ones.
+    own_count: usize
+    values: []const Type
+    /// The written result.
+    result: ?Type
+    has_self: bool
+    /// What the block around it is for.
+    target: ?Type
+    takes_more: bool
+    /// Set for a function in a block.
+    local: ?*LocalFunction
+}
+/// A closure, a function in a block, or a formatted literal of this declaration.
+struct MadeValue {
+    node: u32
+    /// What makes a difference between two closures of one expression, which can be checked for several functions: the types of the
+    /// parameters, the result, and the captures, and the numbers of the captured names.
+    types: []const Type
+    locals: []const u32
+    /// The type parameters that the other types can mention.
+    parameters: []const Type
+    values: []const Type
+    result: Type
+    /// Set for a function in a block, which knows its types itself.
+    callee: ?*const Callee
+}
+
+/// A way for control to leave a function with a value.
+enum Returned {
+    Value(Type, u32)
+    /// `x?`, where `x` is an option.
+    NoValue(u32)
+    /// `x?`, where `x` is a result with this type of error.
+    Failure(Type, u32)
+}
+
+/// What the code around an expression means for it.
+struct Scope {
+    /// Another number whenever a name gets another meaning.
+    id: u32
+    loops: []const Loop
+    is_unchecked: bool
+    /// What the code is in, if `return`, `break`, `continue`, and `?` cannot leave it.
+    closed: ?string
+    closure: ?*Captures
+}
+struct Loop { number: u32, label: ?Name }
+/// What a closure captures, which is found while its body is checked.
+struct Captures {
+    outside: ?*Captures
+    depth: u32
+    /// The numbers of the names in `[&x]`.
+    by_reference: []const u32
+    captured: List<Captured>
+}
+struct Captured { local: u32, variable: u32, is_reference: bool, start: Typed }
+struct Search { block: DeclarationId, wanted: ?Named, types: []const Type }
+
+fn start_inferring(is_circle: bool, a: dyn Allocator) -> Inferring {
+    Inferring { members: List.init(a), running: List.init(a), mistakes: List.init(a), is_circle }
+}
+fn start_checker(context: *Context<Shared>, at: DeclarationId) -> ?Checker {
+    let a = context.allocator
+    Checker {
+        context, shared: context.shared, a, session: context.ask<CurrentSession>(())?, at, names: context.ask<ResolutionOf>(at.whole())?
+        parameters: [], self_type: .None, block: .None, around: .None, is_thorough: false, step: .Signatures, mistakes: List.init(a)
+        is_stopped: false, opens: List.init(a), stand_ins: HashMap.init(a), any_arguments: HashMap.init(a), required: HashMap.init(a)
+        callees: HashMap.init(a), inferring: a.create(start_inferring(false, a))
+        local_functions: HashMap.init(a), unfinished: List.init(a), searches: List.init(a), joins: List.init(a), is_endless: false, replacing: 0
+        replaced: 0, has_no_end: false, finds_members: false
+        contents_of: HashMap.init(a), expressions: List.init(a), variables: List.init(a), locals: [], inner: List.init(a)
+        constants: List.init(a), constant_keys: List.init(a), kept_constants: 0, expected_result: .None, returned: List.init(a), known: HashMap.init(a)
+        made: List.init(a), ignored: [], hides_self: false, hidden_parameters: 0, enclosing: []
+        changing: List.init(a), copies: List.init(a), next_scope: 1, next_loop: 0
+    }
+}
+
+implement Checker {
+    fn ask<Q: Query<Shared>>(self: *Self, key: Q.Key) -> ?*const Q.Value {
+        let answer = self.context.ask<Q>(key)
+        if answer == .None { self.is_stopped = true }
+        answer
+    }
+
+    fn text(self: *const Self, name: Name) -> string { self.shared.text(name) }
+    fn name(self: *const Self, text: string) -> Name { self.shared.name(text) }
+    fn shape(self: *const Self, type_: Type) -> *const Shape { self.shared.shape(type_) }
+    fn add(self: *const Self, shape: Shape) -> Type { self.shared.add(shape) }
+    /// A name in core.cat.
+    fn core(self: *const Self, name: string) -> GlobalId { self.shared.core(name) }
+
+    // --- The resolved tree ---
+
+    fn kind(self: *const Self, node: u32) -> Kind { self.names.tree.nodes[node].kind }
+    fn value(self: *const Self, node: u32) -> Value { self.names.tree.nodes[node].value }
+    /// The node after this one and everything inside of it.
+    fn after(self: *const Self, node: u32) -> u32 { node + self.names.tree.nodes[node].size }
+    fn parts(self: *const Self, node: u32) -> Parts { Parts { nodes: self.names.tree.nodes, next_: node + 1, end: self.after(node) } }
+    fn count(self: *const Self, node: u32) -> usize { self.parts(node).count() }
+    /// The part with this index, which has to be there.
+    fn part(self: *const Self, node: u32, index: usize) -> u32 {
+        var parts = self.parts(node).skip(index)
+        parts.next()!
+    }
+    fn last_part(self: *const Self, node: u32) -> u32 { self.part(node, self.count(node) - 1) }
+    /// The first part of a kind.
+    fn part_of(self: *const Self, node: u32, kind: Kind) -> ?u32 { self.parts(node).find(part => self.kind(part) == kind) }
+    /// The text of a node that has one.
+    fn text_of(self: *const Self, node: u32) -> Name {
+        match self.value(node) {
+            case .Text(name) => name
+            case .Target(target) => match target {
+                case .Global(id) => id.name
+                case .BuiltIn(name) | .Unknown(name) => name
+                case .Local(number) => self.names.locals[number].name
+                case .TypeParameter(number) => self.parameter_name(number)
+                case .Module(id) => id.path
+            }
+            case .None => self.name("")
+        }
+    }
+    private fn parameter_name(self: *const Self, number: u32) -> Name {
+        match *self.shape(self.parameters[number]) {
+            case .Parameter(id) => id.name
+            default => self.name("")
+        }
+    }
+    /// A message about an annotation points to its name, after the `@`.
+    fn start_of(self: *const Self, node: u32) -> u32 {
+        self.names.spans[node].start + if self.kind(node) == Kind.Annotation { 1 } else { 0 }
+    }
+
+    // --- Mistakes ---
+
+    fn report(self: *Self, node: u32, message: dyn const Display) { self.report_at(self.start_of(node), message) }
+    fn report_at(self: *Self, offset: u32, message: dyn const Display) {
+        let text = message.to_string(self.a)
+        // An expression can be checked several times.
+        for other in self.mistakes { if other.place == .Declaration(self.at.whole(), offset) && other.message == text { return } }
+        self.mistakes.push(Mistake { step: self.step, place: .Declaration(self.at.whole(), offset), message: text })
+    }
+    fn fail<T>(self: *Self, node: u32, message: dyn const Display) -> ?T {
+        self.report(node, message)
+        return .None
+    }
+    fn fail_at<T>(self: *Self, offset: u32, message: dyn const Display) -> ?T {
+        self.report_at(offset, message)
+        return .None
+    }
+    /// Tries something whose mistakes do not count. The outer `.None` means that the query has to stop, and the inner one that there
+    /// was a mistake.
+    fn attempt<T, F: fn() -> ?T>(self: *Self, action: F) -> ??T {
+        // A mistake that is known already would not be added.
+        let before = self.mistakes
+        self.mistakes = List.init(self.a)
+        let result = action()
+        let has_mistakes = self.mistakes.len() > 0
+        self.mistakes = before
+        if self.is_stopped { return .None }
+        return .Some(if has_mistakes { .None } else { result })
+    }
+    /// Whether something has no mistake.
+    fn succeeds<F: fn() -> ?bool>(self: *Self, action: F) -> ?bool { return .Some((self.attempt(action)? ?? false)) }
+
+    // --- Lists ---
+
+    fn copy<T>(self: *const Self, items: []const T) -> []const T {
+        let copy = self.a.create_slice_uninit<T>(items.len())
+        for i in 0..items.len() { copy[i] = items[i] }
+        copy
+    }
+    /// Changes every type of a list.
+    fn each<F: fn(Type) -> ?Type>(self: *const Self, types: []const Type, change: F) -> ?[]const Type {
+        let copy = self.a.create_slice_uninit<Type>(types.len())
+        for i in 0..types.len() { copy[i] = change(types[i])? }
+        copy
+    }
+    /// The first list, and then the second one.
+    fn join<T>(self: *const Self, first: []const T, second: []const T) -> []const T {
+        if first.len() == 0 { return second }
+        if second.len() == 0 { return first }
+        let all = self.a.create_slice_uninit<T>(first.len() + second.len())
+        for i in 0..first.len() { all[i] = first[i] }
+        for i in 0..second.len() { all[first.len() + i] = second[i] }
+        all
+    }
+    /// What each of the type parameters stands for.
+    fn meanings(self: *const Self, parameters: []const Type, args: []const Type) -> Meanings {
+        let count = if parameters.len() < args.len() { parameters.len() } else { args.len() }
+        let pairs = self.a.create_slice_uninit<(Type, Type)>(count)
+        for i in 0..count { pairs[i] = (parameters[i], args[i]) }
+        pairs
+    }
+    /// Whether a declaration is before another one in the program.
+    fn is_before(self: *Self, a: DeclarationId, b: DeclarationId) -> ?bool {
+        let (first, second) = (place_in_program(self.context, a), place_in_program(self.context, b))
+        if first == .None || second == .None { self.is_stopped = true }
+        first? < second?
+    }
+    fn self_of(self: *const Self, owner: DeclarationId) -> Type {
+        self.add(.Parameter(ParameterId { owner, number: SELF, name: self.name("Self") }))
+    }
+}
+
+struct Parts { private nodes: []const ResolvedNode, private next_: u32, private end: u32 }
+implement Iterator for Parts {
+    type Item = u32
+    fn next(self: *Self) -> ?u32 {
+        if self.next_ >= self.end { return .None }
+        let node = self.next_
+        self.next_ += self.nodes[node].size
+        node
+    }
+}
+
+fn find_meaning(type_: Type, meanings: Meanings) -> ?Type {
+    for (from, to) in meanings { if from == type_ { return to } }
+    return .None
+}

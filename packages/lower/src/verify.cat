@@ -1,0 +1,144 @@
+// Looks for mistakes of this package. Only a debug build of the compiler does this.
+
+import model.{Action, Compute, FunctionId, Lowered, Operand, PlaceBase, PlaceOf, Shared, StopReason, NEVER, UNIT}
+import std.{List}
+import std.iterators
+
+private struct Check { shared: *Shared, function: FunctionId, lowered: *const Lowered, labels: List<u32> }
+
+/// Stops the compiler if the steps do not fit together.
+fn verify(shared: *Shared, function: FunctionId, lowered: *const Lowered) {
+    let steps = lowered.steps ?? return
+    var check = Check { shared, function, lowered, labels: List.init() }
+    defer check.labels.free()
+    if lowered.parameter_count > lowered.slots.len() { check.fail("it has more parameters than slots") }
+    for slot in lowered.slots { if shared.without_const(slot.type_) != slot.type_ { check.fail("a slot has a `const` type") } }
+    if !check.steps(steps) { check.fail("control can come to its end") }
+}
+
+implement Check {
+    private fn fail(self: *const Self, problem: dyn const Display) -> Never {
+        panic(f"the steps of {self.shared.show(self.function)} are wrong: {problem}")
+    }
+
+    /// Whether control never comes to the end. Every step has to be one that control can come to.
+    private fn steps(self: *Self, steps: []const Action) -> bool {
+        var is_over = false
+        for step in steps {
+            if is_over { self.fail("nothing leads to one of them") }
+            match step {
+                case .Set(place, value, _) => {
+                    self.place(place)
+                    self.compute(value)
+                }
+                case .Run(value, _) => {
+                    self.compute(value)
+                    match value {
+                        case .Call(_, _) | .CallPointer(_, _) | .CallValue(_, _) => {}
+                        // An evaluation has to read a constant that nothing uses, because its value can be a mistake.
+                        case .Read(_) => {}
+                        default => self.fail("only a call or a read can run without a place for its result")
+                    }
+                }
+                case .If(condition, then, otherwise) => {
+                    self.operand(condition)
+                    let first = self.steps(then)
+                    is_over = self.steps(otherwise) && first
+                }
+                case .Block(label, inner) => { is_over = self.inside(label, inner) }
+                case .Loop(label, inner) => {
+                    _ = self.inside(label, inner)
+                    is_over = !leaves(inner, label)
+                }
+                case .Leave(label) => {
+                    let is_open = self.labels.iter().any(other => other == label)
+                    if !is_open { self.fail(f"nothing around a `Leave` has the label {label}") }
+                    is_over = true
+                }
+                case .Return(value) => {
+                    self.operand(value)
+                    if let .Unit = value {
+                        let result = self.lowered.result
+                        if result != UNIT && result != NEVER { self.fail("it returns nothing, but it has a result") }
+                    }
+                    is_over = true
+                }
+                case .Check(condition, reason, _, _) => {
+                    self.operand(condition)
+                    self.reason(reason)
+                }
+                case .Stop(reason, _) => {
+                    self.reason(reason)
+                    is_over = true
+                }
+                case .Unreachable => { is_over = true }
+            }
+        }
+        is_over
+    }
+    private fn inside(self: *Self, label: u32, inner: []const Action) -> bool {
+        self.labels.push(label)
+        let is_over = self.steps(inner)
+        _ = self.labels.pop()
+        is_over && !leaves(inner, label)
+    }
+
+    private fn operand(self: *const Self, operand: Operand) {
+        if let .Local(slot) = operand { if slot >= self.lowered.slots.len() { self.fail(f"there is no slot {slot}") } }
+    }
+    private fn place(self: *const Self, place: PlaceOf) {
+        match place.base {
+            case .Local(slot) => self.operand(.Local(slot))
+            case .Target(pointer) => self.operand(pointer)
+            case .Element(slice, index) => {
+                self.operand(slice)
+                self.operand(index)
+            }
+            default => {}
+        }
+        for part in place.path { if let .Element(index) = part { self.operand(index) } }
+    }
+    private fn reason(self: *const Self, reason: StopReason) {
+        match reason {
+            case .Message(_) | .Mistake => {}
+            case .Value(value) => self.operand(value)
+            case .Index(a, b) => self.operands([a, b])
+            case .Range(a, b, c, _) => self.operands([a, b, c])
+        }
+    }
+    private fn operands(self: *const Self, operands: []const Operand) { for operand in operands { self.operand(operand) } }
+
+    private fn compute(self: *const Self, value: Compute) {
+        match value {
+            case .Read(place) | .AddressOf(place) | .VariantNumber(place) | .HoldsVariant(place, _) | .HoldsType(place, _) => {
+                self.place(place)
+            }
+            case .Use(a) | .Negate(a) | .Not(a) | .BitNot(a) | .Convert(a) | .HasValueIn(a, _) | .CastAddress(a) | .PointsTo(a, _)
+                | .BytesOf(a) | .Length(a) | .FirstElement(a) | .SameBits(a) | .IntoJoin(a) | .IntoDyn(a) | .RefersTo(a, _)
+                | .FromDyn(a) => {
+                self.operand(a)
+            }
+            case .Binary(_, a, b) | .Fits(_, a, b) | .Compare(_, a, b) | .Offset(a, b) | .BuildSlice(a, b) => {
+                self.operands([a, b])
+            }
+            case .Build(parts) | .BuildVariant(_, parts) => { for (_, part) in parts { self.operand(part) } }
+            case .BuildArray(all) | .Call(_, all) => self.operands(all)
+            case .CallPointer(callee, all) | .CallValue(callee, all) => {
+                self.operand(callee)
+                self.operands(all)
+            }
+            case .EmptySlice | .SizeOf(_) | .AlignmentOf(_) | .FunctionPointer(_) => {}
+            case .CallTable(_, _) => self.fail("only `CodeOf` has calls through a table")
+        }
+    }
+}
+
+/// Whether some step ends the block or the loop with this label. No label of a function is used twice.
+private fn leaves(steps: []const Action, label: u32) -> bool {
+    steps.iter().any(step => match step {
+        case .Leave(other) => other == label
+        case .If(_, then, otherwise) => leaves(then, label) || leaves(otherwise, label)
+        case .Block(_, inner) | .Loop(_, inner) => leaves(inner, label)
+        default => false
+    })
+}

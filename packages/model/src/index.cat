@@ -1,14 +1,35 @@
 //! What the parts of the compiler tell each other: ids, the values of queries, and the queries themselves. It has only data.
 
+export import checked_queries.{
+    BodyOf, CodeInC, CodeOf, ContentsOf, ImplementationOf, KnownType, LoweredOf, MainBody, PartsOfProgram, ProgramCheck, ResultOf
+    SignatureOf, SizeOfType, SlotsOf, TableFor, ValueOf, value_with_name
+}
+export import declared.{
+    BitsPosition, Contents, FieldContents, Form, GlobalVariable, Linkage, NO_CONTENTS, Parameter, Signature, TypeParameter, VariantContents
+}
 export import files.{FileContents, FileSyntax, FolderContents, FolderEntry, ModulePlace, SourceFile, SyntaxMistake}
 export import ids.{DeclarationId, GlobalId, ModuleId, Shared}
+export import lowered.{Action, Compute, LocalSlot, Lowered, Operand, PlaceBase, PlaceOf, PlacePart, StopReason, code_with_mistake}
 export import mistakes.{Mistake, Place, Step}
 export import queries.{
-    CurrentRoots, CurrentSession, FileText, FolderEntries, MeaningOf, MemberOf, OutlineOf, ParsedFile, PlaceOfModule, PlainTable
-    ResolutionOf, ResolvedTreeOf, ScopeOf, SourceOf, TableOf, WholeProgram
+    CurrentRoots, CurrentSession, FileText, FolderEntries, LinesOf, MeaningOf, MemberOf, OutlineOf, ParsedFile, PlaceOfModule
+    PlainTable, ResolutionOf, ResolvedTreeOf, ScopeOf, SourceOf, TableOf, WholeProgram
 }
-export import resolved.{DeclarationSource, Local, LocalKind, Resolution, ResolvedNode, ResolvedTree, Span, Value}
+export import resolved.{DeclarationSource, Local, LocalKind, Resolution, ResolvedNode, ResolvedTree, SourceLines, Span, Value}
 export import session.{Library, Root, Roots, Session}
 export import tables.{
     Entry, FileScope, FileTable, Found, GlobalKind, Import, Item, Meaning, Member, ModuleScope, ModuleTable, Program, Target, Use
+}
+export import showing.{Shown, ShownBound, ShownFunction, ShownUse, write_bound, write_type}
+export import showing_steps.{write_steps}
+export import typed.{
+    Arm, Body, Code, DeferKind, Expression, ExpressionKind, InnerFunction, Operation, Operator, Overflow, RangeLoop, SliceParts, Statement
+    Variable
+}
+export import types.{
+    Bound, FunctionId, FunctionUse, IntKind, MadeKind, MadeType, MemberType, MemberValue, Named, ParameterId, SELF, Shape, Type, Types
+    integer_type, BOOL, CHAR, F32, F64, I32, I64, NEVER, NO_TYPES, STRING, U8, U16, U32, U64, UNIT, UNKNOWN, USIZE
+}
+export import values.{
+    Address, AddressBase, AddressPart, CheckedProgram, Constant, Evaluated, Failure, ProgramParts, Size
 }

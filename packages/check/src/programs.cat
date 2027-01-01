@@ -1,0 +1,173 @@
+// The program as a whole: all of its mistakes, and its `main`.
+
+import contents
+import model
+import base.{Name}
+import bodies
+import bodies.{body_with, enter_body}
+import building
+import functions
+import implementing
+import finishing
+import globals
+import model.{
+    Body, BodyOf, CheckedProgram, Code, CurrentSession, DeclarationId, FunctionUse, GlobalKind, I32, Mistake, NEVER, NO_TYPES, Place
+    ResolutionOf, ResultOf, Shared, SignatureOf, SourceFile, TableOf, Type, UNIT, ValueOf, WholeProgram
+}
+import numbers
+import queries.{CheckOf, CircleBody, DeclaredAs}
+import query.{Context}
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+import work.{Checker, Typed}
+
+/// The files that the user has written. The libraries of the compiler have tests of their own.
+fn own_files(context: *Context<Shared>) -> ?[]const SourceFile {
+    let shared = context.shared
+    let session = context.ask<CurrentSession>(())?
+    var files = List<SourceFile>.init(context.allocator)
+    for file in context.ask<WholeProgram>(())?.files {
+        if file.path == session.core || is_inside(shared, file.path, session.std_folder) || is_inside(shared, file.path, session.math_folder) { continue }
+        files.push(file)
+    }
+    files.items()
+}
+private fn is_inside(shared: *const Shared, path: Name, folder: Name) -> bool {
+    let (inner, outer) = (shared.text(path).bytes(), shared.text(folder).bytes())
+    outer.len() > 0 && inner.len() > outer.len() && inner[..outer.len()] == outer && inner[outer.len()] == 47
+}
+
+/// The functions `main`, of which the program needs one.
+private fn mains_of(context: *Context<Shared>) -> ?[]const DeclarationId {
+    let shared = context.shared
+    let session = context.ask<CurrentSession>(())?
+    let main = shared.name("main")
+    let none = shared.name("")
+    var found = List<DeclarationId>.init(context.allocator)
+    for file in context.ask<WholeProgram>(())?.files {
+        if file.owner.library != none { continue }
+        if shared.text(file.path).bytes()[shared.text(session.folder).bytes().len() + 1..].iter().any(byte => byte == 47) { continue }
+        for module_ in context.ask<TableOf>(file)?.modules {
+            if module_.around != .None || !module_.entries.iter().any(entry => entry.name == main && entry.kind == GlobalKind.Function) { continue }
+            for item in module_.items { if item.block == 0 && item.id.name == main && item.id.block == none { found.push(item.id) } }
+        }
+    }
+    found.items()
+}
+
+fn find_program_check(context: *Context<Shared>, _: ()) -> ?CheckedProgram {
+    let a = context.allocator
+    var ids = List<DeclarationId>.init(a)
+    for file in own_files(context)? {
+        for module_ in context.ask<TableOf>(file)?.modules { for item in module_.items { ids.push(item.id) } }
+    }
+    var mistakes = List<Mistake>.init(a)
+    for id in ids { for mistake in *context.ask<CheckOf>(id)? { mistakes.push(mistake) } }
+    if mistakes.len() > 0 { return CheckedProgram { mistakes: mistakes.items(), main: .None } }
+
+    let mains = mains_of(context)?
+    if mains.len() > 0 {
+        let signature = context.ask<SignatureOf>(mains[0])?
+        if mains.len() > 1 || signature.parameters.len() > 0 || signature.type_parameters.len() > 0 {
+            var c = enter_body(context, mains[0])?
+            c.step = .Signatures
+            c.report_at(c.name_start()?, "a program has one `main`, which takes no parameters")
+            return CheckedProgram { mistakes: c.mistakes.items(), main: .None }
+        }
+    }
+
+    for id in ids {
+        let body = context.ask<BodyOf>(id)?
+        let found = if body.circle.len() > 0 { context.ask<CircleBody>(id)?.mistakes } else { body.mistakes }
+        for mistake in found { mistakes.push(mistake) }
+    }
+    let main: ?DeclarationId = if mains.len() > 0 { mains[0] } else { .None }
+    if let id = main { for mistake in context.ask<model.MainBody>(())?.mistakes { mistakes.push(mistake) } }
+    // Nothing is computed from code with a mistake in its names.
+    var can_compute = mistakes.len() == 0
+    for id in ids { if can_compute && context.ask<ResolutionOf>(id)?.mistakes.len() > 0 { can_compute = false } }
+    if can_compute { for id in ids { check_values(context, id, &mistakes)? } }
+    CheckedProgram { mistakes: mistakes.items(), main }
+}
+
+/// Computes every value of a declaration that has to be known during compilation.
+private fn check_values(context: *Context<Shared>, id: DeclarationId, mistakes: *List<Mistake>) -> ?() {
+    let body = context.ask<BodyOf>(id)?
+    if body.constants.len() == 0 && body.globals.len() == 0 { return .Some(()) }
+    var c = enter_body(context, id)?
+    // No constant depends on a type parameter.
+    let count = c.all_parameters(id)?.len()
+    let args = if count == 0 { NO_TYPES } else { context.shared.pack(context.allocator.create_slice<Type>(count, UNIT)) }
+    // The default value of a field is only computed where it is used.
+    for i in c.default_count()..body.constants.len() {
+        let at = body.at(body.constants[i].value).offset
+        c.check_value(FunctionUse { function: .ConstantOf(id, i as! u32), args }, at)?
+    }
+    for i in 0..body.globals.len() {
+        let (variable, code) = body.globals[i]
+        c.check_value(FunctionUse { function: .StartOf(variable.id), args: NO_TYPES }, body.at(code.value).offset)?
+    }
+    for mistake in c.mistakes { mistakes.push(mistake) }
+    return .Some(())
+}
+
+implement Checker {
+    private fn check_value(self: *Self, use_: FunctionUse, at: u32) -> ?() {
+        let failure = self.ask<ValueOf>(use_)?.failure ?? return .Some(())
+        // Of values that need each other, the first one has the mistake.
+        for other in failure.circle {
+            match (other.function, use_.function) {
+                case (.StartOf(id), .StartOf(own)) => if id != own {
+                    if self.is_before(self.ask<DeclaredAs>(id)?.ids[0], self.at)? { return .Some(()) }
+                }
+                case (.StartOf(_), _) => return .Some(())
+                default => {}
+            }
+        }
+        let reason = self.reason_of(use_, &failure, at)? ?? return .Some(())
+        self.report_at(at, f"this value cannot be computed during compilation: {reason}")
+        return .Some(())
+    }
+    /// The number of fields with a default value, which are the first constants of the declaration.
+    private fn default_count(self: *const Self) -> usize {
+        if self.kind(0) != Kind.StructItem && self.kind(0) != Kind.EnumItem { return 0 }
+        var count: usize = 0
+        for i in 0..self.names.tree.nodes.len() {
+            let node = u32.wrap(i)
+            if self.kind(node) == Kind.Field && self.parts(node).any(part => self.kind(part).is_expression()) { count += 1 }
+        }
+        count
+    }
+
+    /// The call of `main`, whose value is the exit code or `()`.
+    private fn start_of_program(self: *Self) -> ?Typed {
+        let at = self.name_start()?
+        let use_ = FunctionUse { function: .Declared(self.at), args: NO_TYPES }
+        let result = *self.ask<ResultOf>(self.at)?
+        let run = self.call(use_, [], result, at)
+        if result == UNIT || result == NEVER { return run }
+        if let (type_, error) = self.shared.outcome(result) {
+            if type_ == UNIT || type_ == NEVER {
+                if !self.implements("Display", error)? {
+                    return self.fail_at(at, f"`main` can fail with {self.shared.show(error)}, which does not implement `Display`")
+                }
+                let finish = self.core_declaration("core_finish")
+                return self.call(self.shared.use_(.Declared(finish), [type_, error]), [run], I32, at)
+            }
+        }
+        self.fail_at(at, f"`main` returns {self.shared.show(result)}, but it must return nothing or a Result<(), E>")
+    }
+}
+
+/// Only asked if the program has a `main`.
+fn find_main_body(context: *Context<Shared>, _: ()) -> ?Body {
+    let mains = mains_of(context)?
+    if mains.len() == 0 { return body_with([]) }
+    var c = enter_body(context, mains[0])?
+    let value = c.start_of_program()
+    if c.is_stopped { return .None }
+    let code: ?Code = if let run = value { Code { parameters: [], result: c.type_of(run), value: run } } else { .None }
+    c.finish_body(code)
+}

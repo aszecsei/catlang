@@ -1,0 +1,685 @@
+// The types of expressions.
+//
+// `expected` is the type that the context asks for. It decides the type of a literal, but the result can still have another type.
+
+import implementing
+import methods
+import model
+import base.{BigInt, INFINITY_DIGITS, Name}
+import building
+import calling
+import closures
+import converting
+import formatted
+import functions
+import globals
+import joining
+import loops
+import matching
+import model.{
+    BOOL, CHAR, DeclarationId, F32, F64, GlobalId, GlobalKind, I32, IntKind, NEVER, Named, STRING, Shape, Statement, Type, U16, U8, UNIT
+    UNKNOWN, USIZE
+}
+import numbers
+import opening
+import operators.{Left}
+import queries.{DeclaredAs, InterfaceOf}
+import resolving.{built_in_type, quantity}
+import signatures
+import statements
+import std.{List}
+import std.iterators
+import std.text
+import structs
+import syntax.{Kind, string_value}
+import variants
+import work.{Captured, Checker, Returned, Scope, Typed}
+
+implement Checker {
+    // --- What is written ---
+
+    /// An expression without the parentheses around it.
+    fn strip(self: *const Self, given: u32) -> u32 {
+        var node = given
+        while self.kind(node) == Kind.Group { node += 1 }
+        node
+    }
+    /// Whether a name means something that belongs to the language.
+    fn is_built_in(self: *const Self, node: u32, name: string) -> bool {
+        if self.kind(node) != Kind.NameValue { return false }
+        match self.value(node) {
+            case .Target(.BuiltIn(text)) => self.text(text) == name
+            default => false
+        }
+    }
+    fn literal_kind(self: *const Self, node: u32) -> ?Kind { if self.kind(node) == Kind.Literal { self.kind(node + 1) } else { return .None } }
+    /// The type that a number takes if nothing else decides it, for an expression made only of literals.
+    fn literal_type(self: *const Self, given: u32) -> ?Type {
+        let node = self.strip(given)
+        match self.kind(node) {
+            case .Literal => match self.kind(node + 1) {
+                case .Int => I32
+                case .Float => F32
+                default => return .None
+            }
+            case .Unary => match self.kind(node + 1) {
+                case .Minus | .Tilde | .Const => return self.literal_type(node + 2)
+                default => return .None
+            }
+            case .Binary => {
+                let first = self.literal_type(self.part(node, 0))?
+                match self.operator_of(node) {
+                    case .ShiftLeft | .ShiftRight => return first
+                    case .Plus | .Minus | .Star | .Slash | .Percent | .WrapPlus | .WrapMinus | .WrapStar | .Ampersand | .Bar | .Caret => {
+                        let second = self.literal_type(self.right_of(node))?
+                        if first == F32 || second == F32 { F32 } else { I32 }
+                    }
+                    default => return .None
+                }
+            }
+            default => return .None
+        }
+    }
+    /// Whether an expression needs its context to have a type. It is `true` for the short form of a variant.
+    fn is_short_variant(self: *const Self, given: u32) -> bool {
+        let node = self.strip(given)
+        match self.kind(node) {
+            case .VariantValue => true
+            case .Call | .StructValue => self.is_short_variant(node + 1)
+            case .Unary => self.kind(node + 1) == Kind.Const && self.is_short_variant(node + 2)
+            default => false
+        }
+    }
+    /// Whether the value of an expression is the value of one of its parts, or the last value of a block.
+    private fn has_branches(self: *const Self, node: u32) -> bool {
+        match self.kind(node) {
+            case .IfValue => self.count(node) > 2
+            case .MatchValue | .Block | .UncheckedBlock | .Fallback => true
+            default => false
+        }
+    }
+    /// Whether an expression is written like something that can be assigned to.
+    fn looks_like_place(self: *const Self, given: u32) -> bool {
+        let node = self.strip(given)
+        match self.kind(node) {
+            case .NameValue | .SelfValue | .Index | .Access | .TupleAccess => true
+            case .Unary => self.kind(node + 1) == Kind.Star
+            default => false
+        }
+    }
+    /// `x` in an argument `&x` that needs temporary storage, or in `const x`. Its type can depend on the context like that of `x` alone.
+    fn behind_address(self: *const Self, node: u32) -> ?u32 {
+        if self.kind(node) != Kind.Unary { return .None }
+        let inner = self.strip(node + 2)
+        match self.kind(node + 1) {
+            case .Const => inner
+            case .Ampersand if !self.looks_like_place(inner) => inner
+            default => return .None
+        }
+    }
+
+    // --- Checking ---
+
+    /// Checks an expression that must have a type.
+    fn expect(self: *Self, scope: Scope, target: Type, given: u32) -> ?Typed {
+        let node = self.strip(given)
+        if let value = self.known_value_of(scope, node) { if self.type_of(value) == self.shared.without_const(target) { return .Some(value) } }
+        self.convert(self.infer(scope, .Some(target), node)?, target)
+    }
+    /// An argument that was checked already.
+    fn known_value_of(self: *const Self, scope: Scope, node: u32) -> ?Typed {
+        let (id, value) = self.known[node]?
+        if id == scope.id { value } else { return .None }
+    }
+    fn remember(self: *Self, scope: Scope, given: u32, value: Typed) { self.known.set(self.strip(given), (scope.id, value)) }
+    /// Checks an argument without knowing its parameter.
+    fn infer_argument(self: *Self, scope: Scope, given: u32) -> ?Typed {
+        let node = self.strip(given)
+        if let value = self.known_value_of(scope, node) { return .Some(value) }
+        let value = self.infer_start(scope, .None, node)?
+        self.remember(scope, node, value)
+        value
+    }
+
+    /// Checks an argument, or the starting value of a variable. Only there does an array literal with elements become a slice.
+    fn expect_start(self: *Self, scope: Scope, target: Type, given: u32) -> ?Typed {
+        let node = self.strip(given)
+        let at = self.start_of(node)
+        if let value = self.known_value_of(scope, node) { if self.type_of(value) == self.shared.without_const(target) { return .Some(value) } }
+        if self.kind(node) == Kind.Unary && self.kind(node + 1) == Kind.Const {
+            return self.convert(self.constant(scope, .Some(target), true, at, node + 2)?, target)
+        }
+        let inner = self.innermost(target)
+        match *self.shape(inner) {
+            case .Dyn(bound, true) if !self.is_short_variant(node) => {
+                // Each branch converts separately.
+                let value = if self.has_branches(node) {
+                    let part = self.branch(scope, .Some(target), node)?
+                    self.combined("branch", .Some(target), [part])?.0[0]
+                } else {
+                    // Only a closure or a function gets its type from a `dyn` type.
+                    let wanted: ?Type = if self.is_function_value(scope, node)? { target } else { .None }
+                    self.infer_start(scope, wanted, node)?
+                }
+                let type_ = self.type_of(value)
+                if !self.converts_to(type_, target)? && self.meets(bound, type_)? {
+                    let pointer = self.constant_address(self.temporary(value))
+                    return self.convert(self.convert(self.moved(pointer, at), inner)?, target)
+                }
+                return self.convert(value, target)
+            }
+            case .Slice(element, _) if self.kind(node) == Kind.Array && self.count(node) > 0 => {
+                let array = self.array_value(scope, .Some(self.add(.Array(element, u64(self.count(node))))), node, true)?
+                let place = self.temporary(array)
+                let parts = model.SliceParts { whole: place, start: .None, end: .None, includes_end: false, is_checked: false }
+                return self.convert(self.make(.TakeSlice(parts), self.shared.slice(self.shared.without_const(element), false), at), target)
+            }
+            default => {}
+        }
+        self.convert(self.infer_start(scope, .Some(target), node)?, target)
+    }
+    fn infer_start(self: *Self, scope: Scope, expected: ?Type, given: u32) -> ?Typed {
+        let node = self.strip(given)
+        if self.kind(node) == Kind.StructValue { return self.struct_value(scope, true, expected, node) }
+        if self.kind(node) == Kind.Unary && self.kind(node + 1) == Kind.Ampersand { return self.take_address(scope, true, expected, node) }
+        self.infer(scope, expected, node)
+    }
+
+    fn infer(self: *Self, scope: Scope, context: ?Type, given: u32) -> ?Typed {
+        let node = self.strip(given)
+        let at = self.start_of(node)
+        let kind = self.kind(node)
+        var expected = context
+        if let type_ = context {
+            // These cannot be an option or a result themselves, only the value in it.
+            let is_inner = match kind {
+                case .Literal => self.kind(node + 1) == Kind.Int || self.kind(node + 1) == Kind.Float
+                case .Unary => self.kind(node + 1) != Kind.Const
+                case .Binary | .Tuple | .Array => true
+                case .StructValue => self.kind(node + 1) == Kind.NameValue || self.kind(node + 1) == Kind.TypeArgumentsValue
+                default => false
+            }
+            expected = .Some(if is_inner { self.innermost(type_) } else { self.shared.without_const(type_) })
+        }
+        match kind {
+            case .Literal => self.literal(expected, node)
+            case .FormattedLiteral => self.formatted(scope, node)
+            case .NameValue => self.name_value(scope, expected, node)
+            case .SelfValue => match self.value(node) {
+                case .Target(.Local(number)) => self.variable(scope, number, at)
+                default => self.fail(node, "`self` is only allowed in a function that has it as a parameter")
+            }
+            case .SelfTypeValue => {
+                if self.hides_self { return self.refuse_dependent(node, "Self") }
+                self.fail(node, "`Self` is a type, not a value")
+            }
+            case .Unary => self.unary(scope, expected, node)
+            case .Binary => self.binary(scope, expected, at, self.operator_of(node), .Node(self.part(node, 0)), self.right_of(node))
+            case .Cast => self.cast(scope, node)
+            case .Call => self.call_value(scope, expected, node)
+            case .Block => self.block(scope, expected, node)
+            case .UncheckedBlock => {
+                var inner = scope
+                inner.is_unchecked = true
+                self.block(inner, expected, node + 1)
+            }
+            case .IfValue => self.if_value(scope, expected, node)
+            case .WhileLoop => self.while_loop(scope, node)
+            case .ForLoop => self.for_loop(scope, node)
+            case .ReturnValue => {
+                if let what = scope.closed { return self.fail(node, f"{what} cannot leave itself with `return`") }
+                var value = if self.count(node) == 0 { self.unit(at) } else { self.infer(scope, self.expected_result, node + 1)? }
+                self.returned.push(.Value(self.type_of(value), self.offset_of(value)))
+                if let result = self.expected_result { value = self.convert(value, result)? }
+                self.make(.Return(value), NEVER, at)
+            }
+            case .BreakValue => self.make(.Break(self.find_loop(scope, node, "break")?), NEVER, at)
+            case .ContinueValue => self.make(.Continue(self.find_loop(scope, node, "continue")?), NEVER, at)
+            case .VariantValue => self.short_variant(scope, expected, node, .Nothing)
+            case .MatchValue => self.match_value(scope, expected, node)
+            case .Tuple => self.tuple(scope, expected, node)
+            case .Expansion => self.not_yet(node, "a pack")
+            case .TupleAccess => self.element_of_tuple(scope, node)
+            case .Array => self.array_value(scope, expected, node, false)
+            case .Index => self.index(scope, expected, node)
+            case .Range => {
+                let (start, end) = self.ends_of(node)
+                if let (.Some(first), .Some(last)) = (start, end) { return self.range_value(scope, expected, at, first, last, self.includes_end(node)) }
+                self.fail(node, "a range without a start or an end can only take a part of an array or a slice")
+            }
+            case .Fallback => self.fallback(scope, expected, node)
+            case .Force => self.force(scope, node)
+            case .Propagate => self.propagate(scope, node)
+            case .Access => self.access(scope, expected, node)
+            case .StructValue => self.struct_value(scope, false, expected, node)
+            case .TypeArgumentsValue => {
+                if self.is_function_value(scope, node)? { return self.function_value(scope, node, .None) }
+                self.fail(node, "this is a type, not a value")
+            }
+            case .Closure => {
+                var types: ?[]const ?Type = .None
+                var result: ?Type = .None
+                if let type_ = expected {
+                    if let (wanted, wanted_result) = self.function_target(type_) {
+                        types = .Some(self.known_types(wanted))
+                        result = .Some(wanted_result)
+                    } else if let (wanted, wanted_result) = self.signature_of_value(type_)? {
+                        types = .Some(self.known_types(wanted))
+                        result = .Some(wanted_result)
+                    }
+                }
+                self.closure(scope, types, result, node, r => r)
+            }
+            case .Elided => self.fail(node, "`...` is only allowed in documentation")
+            // Something with a mistake that is reported already.
+            default => .None
+        }
+    }
+
+    private fn find_loop(self: *Self, scope: Scope, node: u32, what: string) -> ?u32 {
+        let label: ?Name = match self.value(node) {
+            case .Text(name) => name
+            default => .None
+        }
+        if scope.loops.len() == 0 {
+            if let closed = scope.closed { return self.fail(node, f"{closed} cannot leave itself with `{what}`") }
+            if label == .None { return self.fail(node, f"`{what}` is only allowed inside a loop") }
+        }
+        if label == .None { return scope.loops[0].number }
+        for loop in scope.loops { if loop.label == label { return loop.number } }
+        let message = f"there is no enclosing loop with the label `{self.text(label!)}`".to_string(self.a)
+        // `names` has said this already, except for a loop that is around a `defer`.
+        if self.names.mistakes.iter().any(mistake => mistake.message == message) { return .None }
+        self.fail(node, message)
+    }
+
+    // --- Literals ---
+
+    private fn literal(self: *Self, expected: ?Type, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        let token = node + 1
+        let text = self.text(self.text_of(token))
+        match self.kind(token) {
+            case .Int => self.integer_literal(at, self.integer_text(token), match expected {
+                case .Some(type_) if self.is_number(type_) => type_
+                default => I32
+            })
+            case .Float => self.float_literal(at, text, if expected == .Some(F64) { F64 } else { F32 })
+            case .True => self.bool_value(true, at)
+            case .False => self.bool_value(false, at)
+            case .String => self.make(.Text(self.name(self.string_text(token))), STRING, at)
+            case .CString | .WString => {
+                let value = self.content_of(text, 1)
+                let is_wide = self.kind(token) == Kind.WString
+                if value.bytes().iter().any(byte => byte == 0) {
+                    return self.fail(node, if is_wide { "a UTF-16 string ends at the first zero, so it cannot contain one" }
+                        else { "a C string ends at the first zero byte, so it cannot contain one" })
+                }
+                if is_wide { self.make(.WideText(self.name(value)), self.shared.pointer(U16, true), at) }
+                else { self.make(.CText(self.name(value)), self.shared.pointer(U8, true), at) }
+            }
+            case .Char => self.make(.Char(self.character(token)), CHAR, at)
+            case .Uninit => {
+                let type_ = expected ?? return self.fail(node, "`uninit` needs a type, as in `var x: i32 = uninit`")
+                self.make(.Uninit, type_, at)
+            }
+            default => .None
+        }
+    }
+    /// The text between the quotation marks, which come after a prefix.
+    private fn content_of(self: *const Self, literal: string, prefix: usize) -> string {
+        let bytes = literal.bytes()
+        if bytes.len() < prefix + 2 { return "" }
+        let inner = string.from_utf8(bytes[prefix + 1..bytes.len() - 1])!
+        string_value(f"\"{inner}\"".to_string(self.a), self.a)
+    }
+    fn character(self: *const Self, token: u32) -> u32 {
+        for c in self.content_of(self.text(self.text_of(token)), 0).chars() { return u32(c) }
+        0
+    }
+
+    private fn tuple(self: *Self, scope: Scope, expected: ?Type, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        let count = self.count(node)
+        if count == 0 { return .Some(self.unit(at)) }
+        var wanted: []const Type = []
+        if let type_ = expected {
+            match *self.shape(type_) {
+                case .Tuple(types) if types.len() == count => { wanted = types }
+                default => {}
+            }
+        }
+        let parts = self.a.create_slice_uninit<Typed>(count)
+        let types = self.a.create_slice_uninit<Type>(count)
+        for (i, part) in self.parts(node).enumerate() {
+            if self.kind(part) == Kind.Expansion { return self.not_yet(part, "a pack") }
+            parts[i] = if wanted.len() > 0 { self.expect(scope, wanted[i], part)? } else { self.infer(scope, .None, part)? }
+            types[i] = self.type_of(parts[i])
+        }
+        let fits = wanted.len() > 0 && wanted.iter().enumerate().all(((i, type_)) => self.shared.without_const(type_) == types[i])
+        self.build(parts, if fits { expected! } else { self.add(.Tuple(types)) }, at)
+    }
+    private fn element_of_tuple(self: *Self, scope: Scope, node: u32) -> ?Typed {
+        let value = self.through_pointer(self.infer(scope, .None, node + 1)?)
+        let token = self.part(node, 1)
+        let index = self.integer_text(token).to_u64() ?? 0xFFFFFFFF
+        let type_ = self.type_of(value)
+        match *self.shape(type_) {
+            case .Tuple(types) if index < types.len() => {
+                let i = index as! usize
+                self.place(.Part(value, i as! u32), types[i], self.start_of(node))
+            }
+            case .Never | .Unknown => value
+            default => self.fail(node, f"{self.shared.show(type_)} has no element {index}")
+        }
+    }
+    fn array_value(self: *Self, scope: Scope, expected: ?Type, node: u32, becomes_slice: bool) -> ?Typed {
+        let at = self.start_of(node)
+        let count = self.count(node)
+        for part in self.parts(node) {
+            if self.kind(part) == Kind.Expansion {
+                return self.fail(part, "an expansion cannot be in an array, because its elements can have different types. Make a tuple, as in `(...values)`")
+            }
+        }
+        if let type_ = expected {
+            match *self.shape(type_) {
+                case .Array(element, length) => {
+                    if length != count { return self.fail(node, f"expected {quantity(length as! usize, "element", self.a)}, but this array has {count}") }
+                    let values = self.a.create_slice_uninit<Typed>(count)
+                    for (i, part) in self.parts(node).enumerate() {
+                        values[i] = if becomes_slice { self.expect_start(scope, element, part)? } else { self.expect(scope, element, part)? }
+                    }
+                    return .Some(self.make(.BuildArray(values), type_, at))
+                }
+                case .Slice(element, _) => {
+                    if count > 0 {
+                        return self.fail(node, "an array literal becomes a slice only as an argument or as the starting value of a variable. Write `const` before it to keep the array until the program ends")
+                    }
+                    // Nothing refers to the array, because it has no elements. So the slice can outlive the block.
+                    let array = self.temporary(self.make(.BuildArray([]), self.add(.Array(element, 0)), at))
+                    let parts = model.SliceParts { whole: array, start: .None, end: .None, includes_end: false, is_checked: false }
+                    return .Some(self.make(.TakeSlice(parts), type_, at))
+                }
+                default => {}
+            }
+        }
+        if count == 0 { return self.fail(node, "the type of an empty array is not known here") }
+        let parts = self.a.create_slice_uninit<joining.Part>(count)
+        for (i, part) in self.parts(node).enumerate() { parts[i] = self.branch(scope, .None, part)? }
+        let (values, element) = self.combined("element", .None, parts)?
+        self.make(.BuildArray(values), self.add(.Array(element, u64(count))), at)
+    }
+
+    // --- Names ---
+
+    private fn name_value(self: *Self, scope: Scope, expected: ?Type, node: u32) -> ?Typed {
+        let name = self.text(self.text_of(node))
+        match self.value(node) {
+            case .None | .Text(_) => return self.fail(node, "`_` is not a variable, so it cannot be read")
+            case .Target(target) => match target {
+                case .Local(number) => if self.names.locals[number].kind != .Function { return self.variable(scope, number, self.start_of(node)) }
+                case .Global(id) => {
+                    let kind = self.ask<DeclaredAs>(id)?.kind
+                    if kind.is_variable() { return self.read_global(id, node) }
+                    if kind != GlobalKind.Function { return self.fail(node, f"`{name}` is a type, not a value") }
+                }
+                case .TypeParameter(number) => {
+                    if number < self.hidden_parameters { return self.refuse_dependent(node, name) }
+                    return self.fail(node, f"there is no variable `{name}`")
+                }
+                case .BuiltIn(_) => {
+                    if built_in_type(name) != .None { return self.fail(node, f"`{name}` is a type, not a value") }
+                    return self.fail(node, f"there is no variable `{name}`")
+                }
+                case .Module(_) | .Unknown(_) => return .None
+            }
+        }
+        self.function_value(scope, node, self.types_of_function(expected))
+    }
+    /// The parameters of a function that the context asks for.
+    private fn types_of_function(self: *Self, expected: ?Type) -> ?[]const ?Type {
+        let (types, _) = self.function_target(expected?)?
+        let known = self.a.create_slice_uninit<?Type>(types.len())
+        for i in 0..types.len() { known[i] = .Some(types[i]) }
+        known
+    }
+    /// Explains why a `const` expression cannot use a type or a function of the code around it.
+    fn refuse_dependent<T>(self: *Self, node: u32, name: string) -> ?T {
+        self.fail(node, f"a `const` expression cannot use `{name}`, because it depends on a type parameter of the code around it")
+    }
+
+    /// The value of a local variable. A closure that uses a variable from outside gets a copy of it, or a pointer to it.
+    fn variable(self: *Self, scope: Scope, local: u32, at: u32) -> ?Typed {
+        let meaning = self.locals[local]
+        // The declaration has a mistake.
+        let number = meaning.variable ?? return .None
+        let closure = scope.closure ?? return .Some(self.read_variable(number, meaning.is_reference, at))
+        if meaning.depth >= closure.depth { return .Some(self.read_variable(number, meaning.is_reference, at)) }
+        for captured in closure.captured {
+            if captured.local == local { return .Some(self.read_variable(captured.variable, captured.is_reference, at)) }
+        }
+        var outside = scope
+        outside.closure = closure.outside
+        let value = self.variable(outside, local, at)?
+        let is_reference = closure.by_reference.iter().any(other => other == local)
+        let has_value = self.type_of(value) != NEVER && self.type_of(value) != UNKNOWN
+        let start = if is_reference && has_value { self.address_of(value)? } else { value }
+        let copy = self.add_variable(self.names.locals[local].name, self.type_of(start), false, at)
+        if !is_reference { self.copies.push(copy) }
+        closure.captured.push(Captured { local, variable: copy, is_reference: is_reference && has_value, start })
+        self.read_variable(copy, is_reference && has_value, at)
+    }
+    private fn read_variable(self: *Self, number: u32, is_reference: bool, at: u32) -> Typed {
+        let type_ = self.variables[usize(number)].type_
+        if is_reference {
+            match *self.shape(type_) {
+                case .Pointer(inner, _) => return self.place(.Follow(self.make(.Local(number), type_, at)), inner, at)
+                default => {}
+            }
+        }
+        self.place(.Local(number), type_, at)
+    }
+
+    // --- Parts of a value ---
+
+    private fn access(self: *Self, scope: Scope, expected: ?Type, node: u32) -> ?Typed {
+        let (owner, name) = (self.part(node, 0), self.part(node, 1))
+        if let value = self.number_constant(node)? { return .Some(value) }
+        if let type_ = self.variant_owner(scope, owner, self.text_of(name))? {
+            return self.variant_value(scope, node, type_, expected, name, .Nothing)
+        }
+        if self.type_named(scope, node)? != .None { return self.fail(node, "this is a type, not a value") }
+        if self.is_interface(owner)? || self.type_named(scope, owner)? != .None {
+            return self.function_value(scope, node, self.types_of_function(expected))
+        }
+        self.field(self.infer(scope, .None, owner)?, name, self.start_of(node))
+    }
+    /// A constant that belongs to a type of number, such as `i32.MAX` or `f32.PI`.
+    fn number_constant(self: *Self, node: u32) -> ??Typed {
+        if self.kind(node) != Kind.Access || self.kind(node + 1) != Kind.NameValue { return .Some(.None) }
+        let owner = match self.value(node + 1) {
+            case .Target(.BuiltIn(name)) => self.text(name)
+            default => return .Some(.None)
+        }
+        return .Some(self.number_constant(owner, self.text(self.text_of(self.part(node, 1))), self.start_of(node)))
+    }
+    fn number_constant(self: *Self, owner: string, name: string, at: u32) -> ?Typed {
+        let type_ = built_in_type(owner)?
+        if let kind = self.integer_of(type_) {
+            return match name {
+                case "MAX" => self.make(.Integer(self.largest(kind)), type_, at)
+                case "MIN" => self.make(.Integer(self.smallest(kind)), type_, at)
+                default => return .None
+            }
+        }
+        if type_ != F32 && type_ != F64 { return .None }
+        let digits = match name {
+            case "PI" => "3.14159265358979323846"
+            case "TAU" => "6.28318530717958647693"
+            case "INFINITY" => INFINITY_DIGITS
+            case "MAX" => if type_ == F32 { "3.40282346638528859812e38" } else { "1.79769313486231570815e308" }
+            case "MIN" => if type_ == F32 { "-3.40282346638528859812e38" } else { "-1.79769313486231570815e308" }
+            default => return .None
+        }
+        self.make(.Float(self.name(digits)), type_, at)
+    }
+
+    private fn index(self: *Self, scope: Scope, expected: ?Type, node: u32) -> ?Typed {
+        let (whole, place) = (self.part(node, 0), self.strip(self.part(node, 1)))
+        let at = self.start_of(node)
+        let value = self.infer(scope, .None, whole)?
+        let type_ = self.type_of(value)
+        if self.kind(place) == Kind.Range {
+            let (start, end) = self.ends_of(place)
+            let is_own = match *self.shape(type_) {
+                case .Struct(_) | .Enum(_) | .Parameter(_) => start != .None && end != .None && self.has_elements(type_)?
+                default => false
+            }
+            if is_own { return self.indexed(scope, .None, at, value, place) }
+            let first: ?Typed = if let part = start { self.expect(scope, USIZE, part)? } else { .None }
+            let last: ?Typed = if let part = end { self.expect(scope, USIZE, part)? } else { .None }
+            return self.take_part(at, value, first, last, self.includes_end(place), !scope.is_unchecked)
+        }
+        match *self.shape(type_) {
+            case .Slice(element, _) | .Array(element, _) => {
+                if self.is_range(scope, place)? { return self.slice_by_value(scope, at, value, place) }
+                let index = self.expect(scope, USIZE, place)?
+                self.place(.Element(value, index, !scope.is_unchecked), element, at)
+            }
+            case .Never | .Unknown => value
+            case .Pointer(inner, _) if self.has_elements(inner)? => self.fail(node, "`[]` does not work through a pointer. Write `(*p)[i]`")
+            case .String => self.fail(node, "a string has no `[]`. Use `bytes()`")
+            default => self.indexed(scope, expected, at, value, place)
+        }
+    }
+    fn has_elements(self: *Self, type_: Type) -> ?bool {
+        match *self.shape(type_) {
+            case .Array(_, _) | .Slice(_, _) => return .Some(true)
+            default => {}
+        }
+        for name in ["Index", "IndexConst", "Lookup"] { if self.matches(self.core(name), type_)?.len() > 0 { return .Some(true) } }
+        return .Some(false)
+    }
+
+    // --- Ranges ---
+
+    /// The start and the end of a range, as far as they are written.
+    fn ends_of(self: *const Self, node: u32) -> (?u32, ?u32) {
+        var (start, end): (?u32, ?u32) = (.None, .None)
+        var is_after = false
+        for part in self.parts(node) {
+            if self.kind(part).is_token() { is_after = true } else if is_after { end = .Some(part) } else { start = .Some(part) }
+        }
+        (start, end)
+    }
+    fn includes_end(self: *const Self, node: u32) -> bool { self.part_of(node, .DotDotEquals) != .None }
+
+    private fn take_part(
+        self: *Self, at: u32, value: Typed, start: ?Typed, end: ?Typed, includes_end: bool, is_checked: bool
+    ) -> ?Typed {
+        let type_ = self.type_of(value)
+        let result = match *self.shape(type_) {
+            case .Slice(_, _) => type_
+            case .Array(element, _) => {
+                if let reason = self.no_address(value)? { return self.fail_at(at, f"no slice can refer to this field: {reason}") }
+                if !self.is_place(value) { return self.fail_at(at, "this array has no variable, so a slice of it would dangle. Store the array first") }
+                match *self.shape(element) {
+                    case .Const(inner) => self.shared.slice(inner, true)
+                    default => self.shared.slice(element, self.obstacle(value) != .None)
+                }
+            }
+            case .Never | .Unknown => return .Some(value)
+            case .String => return self.fail_at(at, "a string has no `[]`. Use `bytes()`")
+            default => return self.fail_at(at, f"{self.shared.show(type_)} has no elements")
+        }
+        self.make(.TakeSlice(model.SliceParts { whole: value, start, end, includes_end, is_checked }), result, at)
+    }
+    /// The type of the elements of a `Range`.
+    fn range_of(self: *const Self, type_: Type) -> ?Type {
+        match *self.shape(type_) {
+            case .Struct(named) if named.id == self.core("Range") => named.args[0]
+            default => return .None
+        }
+    }
+    /// Whether an index is the value of a range, such as a variable that holds one.
+    private fn is_range(self: *Self, scope: Scope, node: u32) -> ?bool {
+        match self.kind(node) {
+            case .NameValue | .Access | .Call => {}
+            case .Unary if self.kind(node + 1) == Kind.Const => {}
+            default => return .Some(false)
+        }
+        let value = self.attempt(() => self.infer(scope, .None, node))? ?? return .Some(false)
+        return .Some(self.range_of(self.type_of(value)) != .None)
+    }
+    /// `items[range]`, where the range is not written there.
+    private fn slice_by_value(self: *Self, scope: Scope, at: u32, value: Typed, node: u32) -> ?Typed {
+        let whole = self.take_part(at, value, .None, .None, false, false)?
+        let (declare_items, items) = self.hold("items", self.moved(whole, at))
+        let (declare_range, range) = self.hold("range", self.infer(scope, .None, node)?)
+        let number = self.range_of(self.type_of(range))!
+        let place = self.start_of(node)
+        let start = self.convert(self.make(.Part(range, 0), number, place), USIZE)?
+        let end = self.convert(self.make(.Part(range, 1), number, place), USIZE)?
+        let with_end = self.take_part(at, items, start, end, true, !scope.is_unchecked)?
+        let without_end = self.take_part(at, items, start, end, false, !scope.is_unchecked)?
+        let chosen = self.make(.Choose(self.make(.Part(range, 2), BOOL, place), with_end, without_end), self.type_of(whole), at)
+        self.sequence([declare_items, declare_range], chosen)
+    }
+    /// The two ends of a range, with one type.
+    fn range_ends(self: *Self, scope: Scope, at: u32, expected: ?Type, start: u32, end: u32) -> ?(Typed, Typed) {
+        let (a, b) = self.operand_values(scope, expected, .Node(start), end)?
+        let (first, last) = self.combine(at, .Less, a, b)?
+        match self.shape_of(first) {
+            case .Integer(_) | .Never | .Unknown => (first, last)
+            default => self.fail_at(at, f"a range needs integers, but these are {self.shared.show(self.type_of(first))}")
+        }
+    }
+    private fn range_value(self: *Self, scope: Scope, expected: ?Type, at: u32, start: u32, end: u32, includes_end: bool) -> ?Typed {
+        var wanted: ?Type = .None
+        if let type_ = expected {
+            if let number = self.range_of(self.innermost(type_)) { if self.integer_of(number) != .None { wanted = .Some(number) } }
+        }
+        let (first, last) = if let number = wanted { (self.expect(scope, number, start)?, self.expect(scope, number, end)?) }
+            else { self.range_ends(scope, at, .None, start, end)? }
+        let type_ = self.add(.Struct(Named { id: self.core("Range"), args: self.copy([self.type_of(first)]) }))
+        self.build([first, last, self.bool_value(includes_end, at)], type_, at)
+    }
+
+    /// `&operand`. An argument and a starting value can use temporary storage, if the operand has no address of its own.
+    fn take_address(self: *Self, scope: Scope, is_start: bool, expected: ?Type, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        let operand = self.strip(node + 2)
+        var wanted: ?(Type, bool) = .None
+        if let type_ = expected {
+            match *self.shape(self.innermost(type_)) {
+                case .Pointer(inner, is_const) => { wanted = .Some((inner, is_const)) }
+                default => {}
+            }
+        }
+        var target: ?Type = .None
+        if let (inner, _) = wanted { if !self.looks_like_place(operand) { target = .Some(inner) } }
+        let value = self.infer(scope, target, operand)?
+        if self.type_of(value) == NEVER || self.type_of(value) == UNKNOWN { return .Some(value) }
+        if self.is_place(value) { return .Some(self.moved(self.address_of(value)?, at)) }
+        if !is_start { return self.fail(node, "this value has no address. Store it in a variable first") }
+        if self.is_looked_up(scope, operand)? {
+            return self.fail(node, "`[]` gives a copy of this element, so `&` cannot point to the element itself. Use a method such as `get_ref`, or store the copy in a variable first")
+        }
+        if let (_, false) = wanted {
+            return self.fail(node, "a change through this pointer would be lost, because the value has no variable. Store it with `var` first")
+        }
+        self.moved(self.constant_address(self.temporary(value)), at)
+    }
+    /// Whether the operand is an element that `lookup` gives, or a part of one.
+    private fn is_looked_up(self: *Self, scope: Scope, given: u32) -> ?bool {
+        let node = self.strip(given)
+        match self.kind(node) {
+            case .Index => {
+                let whole = self.infer(scope, .None, self.part(node, 0))?
+                return .Some(self.candidates_in("Lookup", self.type_of(whole), "lookup")?.len() > 0)
+            }
+            case .Access | .TupleAccess | .Force | .Propagate => return self.is_looked_up(scope, node + 1)
+            default => return .Some(false)
+        }
+    }
+}

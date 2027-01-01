@@ -1,0 +1,191 @@
+// Closures, and what the code around them gives to them.
+
+import statements
+import model
+import queries
+import base.{Id, Name}
+import bodies
+import building
+import converting
+import declaring
+import expressions
+import functions
+import model.{Code, DeclarationId, GlobalKind, InnerFunction, MadeKind, MadeType, Statement, Type, UNIT}
+import replacing
+import resolving.{quantity}
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+import work.{Callee, Captured, Captures, Checker, MadeValue, Returned, Scope, Typed}
+
+/// The body of a closure, checked once.
+private struct Checked {
+    closure: *Captures
+    variables: []const u32
+    /// What takes the parameters apart.
+    declared: []const Statement
+    value: Typed
+    returned: []const Returned
+}
+
+implement Checker {
+    /// Adds a function that the code of this declaration makes, and gives its number.
+    fn add_inner(self: *Self, name: Name, offset: u32, made: MadeValue) -> u32 {
+        let nothing = Code { parameters: [], result: UNIT, value: Id<model.Expression>.from_number(0) }
+        self.inner.push(InnerFunction { name, offset, captures: [], code: nothing })
+        self.made.push(made)
+        (self.inner.len() - 1) as! u32
+    }
+    /// The same for an expression. Another attempt to check it can have made the same function.
+    fn add_made(self: *Self, name: Name, offset: u32, made: MadeValue) -> u32 {
+        for (i, other) in self.made.items().iter().enumerate() {
+            if other.node == made.node && other.types == made.types && other.locals == made.locals { return i as! u32 }
+        }
+        self.add_inner(name, offset, made)
+    }
+    /// The type of a value that an expression here makes.
+    fn made_type(self: *Self, kind: MadeKind, number: u32) -> ?Type {
+        let args = self.in_places(self.enclosing, [])?
+        self.add(.Made(MadeType { kind, function: .Inner(self.at, number), args }))
+    }
+
+    /// A closure. The types of its parameters and of its result are the ones that the context needs, as far as they are known.
+    /// `complete` changes the result that the body gives to the one that the closure has, if the context knows only a part.
+    fn closure<F: fn(Type) -> ?Type>(
+        self: *Self, scope: Scope, expected: ?[]const ?Type, known_result: ?Type, node: u32, complete: F
+    ) -> ?Typed {
+        let at = self.start_of(node)
+        let list = self.part_of(node, .ClosureParameters)!
+        let count = self.count(list)
+        if let wanted = expected {
+            if wanted.len() != count {
+                return self.fail(node, f"this closure has {quantity(count, "parameter", self.a)}, but the function that it is used for has {wanted.len()}")
+            }
+        }
+        let types = self.a.create_slice_uninit<Type>(count)
+        for (i, parameter) in self.parts(list).enumerate() {
+            let binding = parameter + 1
+            if self.count(parameter) > 1 {
+                types[i] = self.resolve_variable(self.part(parameter, 1))?
+                continue
+            }
+            var wanted: ?Type = .None
+            if let all = expected { wanted = all[i] }
+            types[i] = wanted ?? {
+                if self.kind(binding) != Kind.NameBinding {
+                    return self.fail(node, "the type of a parameter is not known here. Write it after the pattern")
+                }
+                let name = self.text(self.text_of(binding))
+                return self.fail(binding, f"the type of `{name}` is not known here. Write it, as in `({name}: i32) => ...`")
+            }
+        }
+        let by_reference = self.captured_by_reference(node)?
+
+        var result = UNIT
+        let checked = if let type_ = known_result {
+            result = type_
+            self.check_closure(scope, node, by_reference, types, .Some(type_))?
+        } else {
+            let found = self.check_closure(scope, node, by_reference, types, .None)?
+            result = complete(self.inferred_type("this closure", found.value, found.returned)?)?
+            // The body is checked again if knowing the result could make a difference.
+            if found.returned.len() == 0 && self.type_of(found.value) == result { found } else {
+                self.check_closure(scope, node, by_reference, types, .Some(result))?
+            }
+        }
+
+        let captured = checked.closure.captured.items()
+        var key = List<Type>.init(self.a)
+        for type_ in types { key.push(type_) }
+        key.push(result)
+        var locals = List<u32>.init(self.a)
+        let captures = self.a.create_slice_uninit<(Name, Type)>(captured.len())
+        for (i, one) in captured.iter().enumerate() {
+            let variable = self.variables[usize(one.variable)]
+            key.push(variable.type_)
+            locals.push(one.local)
+            captures[i] = (variable.name, variable.type_)
+        }
+        for local in by_reference { locals.push(local) }
+        let name = self.name("closure")
+        let number = self.add_made(name, at, MadeValue {
+            node, types: key.items(), locals: locals.items(), parameters: self.enclosing, values: types, result, callee: .None
+        })
+        // Checking the type needs to know what the closure captures.
+        self.inner[usize(number)].captures = captures
+        let type_ = self.made_type(.Closure, number)?
+
+        var parameters = List<u32>.init(self.a)
+        var statements = List<Statement>.init(self.a)
+        if captured.len() > 0 {
+            let own = self.add_variable(self.name("self"), type_, false, at)
+            parameters.push(own)
+            for (i, one) in captured.iter().enumerate() {
+                let part = self.make(.Part(self.read(own, at), i as! u32), self.variables[usize(one.variable)].type_, at)
+                statements.push(.Declare(one.variable, part))
+            }
+        }
+        for variable in checked.variables { parameters.push(variable) }
+        for statement in checked.declared { statements.push(statement) }
+        let value = self.mark_function_value(self.convert(checked.value, result)?)
+        let body = if statements.len() == 0 { value } else { self.sequence(statements.items(), value) }
+        let code = Code { parameters: parameters.items(), result, value: body }
+        self.inner[usize(number)] = InnerFunction { name, offset: at, captures, code }
+
+        let values = self.a.create_slice_uninit<Typed>(captured.len())
+        for i in 0..captured.len() { values[i] = captured[i].start }
+        self.build(values, type_, at)
+    }
+    /// The variables in `[&x]`.
+    private fn captured_by_reference(self: *Self, node: u32) -> ?[]const u32 {
+        let list = self.part_of(node, .Captures) ?? return .Some([])
+        var found = List<u32>.init(self.a)
+        for part in self.parts(list) {
+            let name = self.text(self.text_of(part))
+            match self.value(part) {
+                case .Target(.Local(number)) if self.names.locals[number].kind != .Function => found.push(number)
+                case .Target(.Global(id)) if self.ask<queries.DeclaredAs>(id)?.kind.is_variable() => {
+                    return self.fail(part, f"a closure does not capture `{name}`, but uses the copy of the thread that runs it. To pass on this copy, store it in a local variable first")
+                }
+                case .Target(.Unknown(_)) => return .None
+                default => return self.fail(part, f"there is no local variable `{name}`")
+            }
+        }
+        found.items()
+    }
+    /// Checks the body, which happens twice if the type of the result is not known.
+    private fn check_closure(
+        self: *Self, scope: Scope, node: u32, by_reference: []const u32, types: []const Type, result: ?Type
+    ) -> ?Checked {
+        let at = self.start_of(node)
+        let depth = if let outside = scope.closure { outside.depth + 1 } else { 1 }
+        let closure: *Captures = self.a.create(Captures { outside: scope.closure, depth, by_reference, captured: List.init(self.a) })
+        var inside = self.new_scope()
+        inside.closure = .Some(closure)
+        inside.is_unchecked = scope.is_unchecked
+
+        let variables = self.a.create_slice_uninit<u32>(types.len())
+        var declared = List<Statement>.init(self.a)
+        for (i, parameter) in self.parts(self.part_of(node, .ClosureParameters)!).enumerate() {
+            let binding = parameter + 1
+            if self.kind(binding) == Kind.NameBinding {
+                variables[i] = self.add_variable(self.text_of(binding), types[i], false, self.start_of(binding))
+                if let number = self.local_of(binding) { self.bind(&inside, number, variables[i]) }
+                continue
+            }
+            variables[i] = self.add_variable(self.name("_"), types[i], false, at)
+            for (variable, part) in self.divide(&inside, false, binding, variables[i], at)? { declared.push(.Declare(variable, part)) }
+        }
+
+        let (outer_result, outer_returned) = (self.expected_result, self.returned)
+        self.expected_result = result
+        self.returned = List.init(self.a)
+        let body = self.last_part(node)
+        let value = if let type_ = result { self.expect(inside, type_, body) } else { self.infer(inside, .None, body) }
+        let returned = self.returned.items()
+        self.expected_result = outer_result
+        self.returned = outer_returned
+        Checked { closure, variables, declared: declared.items(), value: value?, returned }
+    }
+}

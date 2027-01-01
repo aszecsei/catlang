@@ -1,0 +1,932 @@
+// Runs instructions.
+
+import asking.{Asker}
+import base.{Name}
+import code.{Code, Instruction, Marks, Native, Op, Reason}
+import constants
+import layout.{Layout, Layouts, Number}
+import memory.{
+    CAN_CHANGE, IS_DEAD, IS_EMPTY, IS_FIXED, Memory, NOWHERE, Owner, Site, address_in, block_of, copy, rest_after, start_of
+    text_of, wide_units
+}
+import model.{
+    CodeOf, CurrentSession, DeclarationId, FunctionId, FunctionUse, GlobalId, LinesOf, NO_TYPES, Operator, Place, Shared
+    TableFor, Type, UNIT, ValueOf
+}
+import natives
+import std.{HashMap, List, StringBuilder}
+import std.iterators
+import std.text
+import translation.{translate}
+
+/// The block of the functions. An address in it is the number of one.
+let FUNCTIONS: u32 = 0xFFFFFFFF
+/// What a program that stops gives as its exit code.
+let STOPPED: i32 = 2
+
+/// How deep calls can be during compilation.
+private let MOST_CALLS: usize = 5000
+private let FIRST_STACK: u64 = 16384
+private let MOST_STACK: u64 = 0x20000000
+
+private let READS: u8 = IS_DEAD | IS_EMPTY | CAN_CHANGE
+private let WRITES: u8 = READS | IS_FIXED
+
+enum Outcome {
+    Running
+    /// The first function has returned. Its frame is still there, with the result at this place.
+    Finished(i32)
+    /// The program has ended with an exit code.
+    Ended(i32)
+    /// The evaluation is not possible. The reason is empty if something else has a mistake.
+    Failed(string, Place)
+    /// Somebody edits an input.
+    Cancelled
+}
+
+struct Function { use_: FunctionUse, code: ?*const Code }
+
+/// The call of a function that has not returned.
+struct Frame {
+    number: u32
+    code: *const Code
+    /// The next instruction. It is up to date for all but the last call.
+    next: *const Instruction
+    memory: *u8
+    block: u32
+    start: u64
+    /// Where the result goes, in the frame of the caller.
+    result: i32
+    old_stack: usize
+    old_top: u64
+}
+
+/// Where the output of a program goes.
+struct Output { text: dyn Writer, errors: dyn Writer }
+
+struct Machine {
+    asker: Asker
+    shared: *Shared
+    /// For everything that stays until the end.
+    a: dyn Allocator
+    layouts: Layouts
+    memory: Memory
+    is_compiling: bool
+    is_release: bool
+    step_limit: u64
+    output: ?Output
+    outcome: Outcome
+
+    functions: List<Function>
+    function_numbers: HashMap<FunctionUse, u32>
+    tables: List<(Type, Type)>
+    table_numbers: HashMap<(Type, Type), u64>
+    /// The numbers of the functions in each table that the code has used.
+    table_functions: List<?[]const u32>
+    /// The blocks of texts, and of the values that `ValueOf` gives.
+    texts: HashMap<(Name, bool), u32>
+    values: HashMap<FunctionUse, u32>
+    storages: HashMap<(FunctionUse, u32), u32>
+    kept_layouts: List<*const Layout>
+    nothing: *const Layout
+    number_layouts: [8]Layout
+
+    frames: List<Frame>
+    /// The blocks for the frames, and how much of the last one is in use.
+    stacks: List<u32>
+    stack: usize
+    top: u64
+    steps: u64
+    current: *const Instruction
+    /// The `panic` whose message the program is displaying, and how many there were.
+    panic_site: Site
+    panic_cause: Place
+    panics: u32
+    /// What a program that stops during compilation displays.
+    message: ?*StringBuilder
+}
+
+implement Machine {
+    /// `.None` if the evaluation has to end. Without an `output`, this is an evaluation during compilation.
+    fn init(asker: Asker, shared: *Shared, output: ?Output, a: dyn Allocator) -> ?Machine {
+        let session = asker.ask<CurrentSession>(())?
+        let layouts = Layouts.init(asker, shared, if output == .None { session.address_bits } else { 64 }, a)
+        var number_layouts: [8]Layout = uninit
+        for number in 0..u8(8) {
+            let integer = number as! Number
+            number_layouts[number] = Layout {
+                type_: UNIT, size: integer.size(), alignment: integer.size(), form: .Integer(integer), has_address: false, some: 0
+            }
+        }
+        let nothing = Layout { type_: UNIT, size: 0, alignment: 0, form: .Nothing, has_address: false, some: 0 }
+        let no_code = const Instruction { op: .Stop, kind: 0, a: 0, b: 0, c: 0, more: 0 }
+        Machine {
+            asker, shared, a, layouts, memory: Memory.init(default()), is_compiling: output == .None
+            is_release: session.is_release, step_limit: if output == .None { session.evaluation_steps } else { ~u64(0) }, output
+            outcome: .Running, functions: List.init(a), function_numbers: HashMap.init(a), tables: List.init(a)
+            table_numbers: HashMap.init(a), table_functions: List.init(a), texts: HashMap.init(a), values: HashMap.init(a), storages: HashMap.init(a)
+            kept_layouts: List.init(a), nothing: a.create(nothing), number_layouts, frames: List.init(a), stacks: List.init(a)
+            stack: 0, top: 0, steps: 0, current: &no_code, panic_site: NOWHERE, panic_cause: .Program, panics: 0, message: .None
+        }
+    }
+    fn free_memory(self: *Self) { self.memory.free_all() }
+
+    fn keep(self: *const Self, text: dyn const Display) -> string { text.to_string(self.a) }
+    fn keep_layout(self: *Self, layout: *const Layout) -> u64 {
+        self.kept_layouts.push(layout)
+        self.kept_layouts.len() - 1
+    }
+
+    // --- What the code refers to ---
+
+    fn function_number(self: *Self, use_: FunctionUse) -> u32 {
+        if let known = self.function_numbers[use_] { return known }
+        let number = u32.wrap(self.functions.len())
+        self.functions.push(Function { use_, code: .None })
+        self.function_numbers.set(use_, number)
+        number
+    }
+    /// The number of the table for a value of a type as a `dyn` type. No table has the number 0.
+    fn table_number(self: *Self, content: Type, dyn_type: Type) -> u64 {
+        let key = self.shared.table_key(content, dyn_type)
+        if let known = self.table_numbers[key] { return known }
+        self.tables.push(key)
+        self.table_functions.push(.None)
+        self.table_numbers.set(key, self.tables.len())
+        self.tables.len()
+    }
+    fn text_block(self: *Self, name: Name, is_wide: bool) -> u32 {
+        if let known = self.texts[(name, is_wide)] { return known }
+        let text = self.shared.text(name)
+        let owner = Owner.Text(text, is_wide)
+        let block = if is_wide {
+            let units = wide_units(text, self.a)
+            let block = self.memory.add(units.len() * 2, owner, UNIT)
+            copy(self.memory.block(block).data, units.ptr() as! *const u8, units.len() * 2)
+            block
+        } else {
+            let content = text.bytes()
+            let block = self.memory.add(content.len() + 1, owner, UNIT)
+            let data = self.memory.block(block).data
+            if content.len() > 0 { copy(data, content.ptr(), content.len()) }
+            *data.offset(content.len()) = 0
+            block
+        }
+        self.memory.block(block).flags = IS_FIXED
+        self.texts.set((name, is_wide), block)
+        block
+    }
+
+    /// The name of a variable, if each thread has its own.
+    fn thread_variable(self: *Self, id: GlobalId) -> ?string {
+        let code = self.asker.ask<CodeOf>(FunctionUse { function: .StartOf(id), args: NO_TYPES })?
+        if code.variable?.is_thread { .Some(self.shared.text(id.name)) } else { .None }
+    }
+    /// The block with the value of a variable, which can still be empty. `.None` if the evaluation has to end.
+    fn variable_block(self: *Self, id: GlobalId) -> ?(u32, *const Layout) {
+        self.value_block(FunctionUse { function: .StartOf(id), args: NO_TYPES })
+    }
+    fn constant_block(self: *Self, use_: FunctionUse) -> ?(u32, *const Layout) { self.value_block(use_) }
+    private fn value_block(self: *Self, use_: FunctionUse) -> ?(u32, *const Layout) {
+        if let known = self.values[use_] { return .Some((known, self.layouts.of(self.memory.block(known).type_)?)) }
+        let code = self.asker.ask<CodeOf>(use_)?
+        let layout = self.layouts.of(code.result)?
+        var flags = IS_EMPTY | IS_FIXED
+        if let variable = code.variable {
+            if variable.can_change { flags = if self.is_compiling { CAN_CHANGE } else { IS_EMPTY } }
+        }
+        let owner = match use_.function {
+            case .StartOf(id) => Owner.Variable(id)
+            default => .Constant(use_)
+        }
+        let number = self.memory.add(layout.size, owner, code.result)
+        self.memory.block(number).flags = flags
+        self.values.set(use_, number)
+        (number, layout)
+    }
+
+    private fn code(self: *Self, number: u32) -> ?*const Code {
+        if let code = self.functions[number].code { return code }
+        let use_ = self.functions[number].use_
+        let lowered = self.asker.ask<CodeOf>(use_)?
+        var is_hidden = true
+        if let source = lowered.source {
+            is_hidden = if self.is_compiling { self.is_core(source) } else { self.asker.ask<LinesOf>(source)?.shown == .None }
+        }
+        let code: *Code = self.a.create(translate(self, use_, lowered, is_hidden)?)
+        if lowered.steps == .None { self.set_native(code, lowered) }
+        else if let source = lowered.source {
+            let path = self.shared.text(source.owner.path)
+            if path == "std.output" && (code.name == "print" || code.name == "print_part" || code.name == "print_error") {
+                code.refusal = .Some("it prints")
+            }
+        }
+        self.functions[number].code = .Some(code)
+        code
+    }
+    fn is_core(self: *const Self, id: DeclarationId) -> bool { self.shared.text(id.owner.library) == "core.cat" }
+
+    // --- Ends ---
+
+    /// Ends the evaluation, because the value cannot be known.
+    fn refuse(self: *Self, reason: string) {
+        if self.message == .None { self.outcome = .Failed(reason, self.cause()) }
+        else if reason == "" { self.outcome = .Failed(reason, self.panic_cause) }
+        else {
+            let text = f"it stops with a message that cannot be displayed during compilation, because {reason}"
+            self.outcome = .Failed(self.keep(text), self.panic_cause)
+        }
+    }
+    fn cancel(self: *Self) { self.outcome = .Cancelled }
+
+    /// The address of something does not lead to it.
+    fn fail(self: *Self, compiling: string, running: dyn const Display) {
+        if self.is_compiling { self.refuse(compiling) } else { self.stop_with(running) }
+    }
+    /// Stops the program with a message.
+    fn stop_with(self: *Self, message: dyn const Display) {
+        self.begin_panic(self.site())
+        let errors = self.output!.errors
+        message.display(errors)
+        errors.write("\n")
+        self.outcome = .Ended(STOPPED)
+    }
+    /// Writes what comes before the message of a program that stops.
+    fn begin_panic(self: *Self, site: Site) {
+        let errors = self.output!.errors
+        if self.panics > 0 { errors.write("\n") }
+        self.panics += 1
+        if !self.is_release {
+            self.write_site(site, errors)
+            if site.function != NOWHERE.function { errors.write(": ") }
+        }
+        errors.write("stopped: ")
+    }
+    fn write_site(self: *Self, site: Site, out: dyn Writer) {
+        if site.function == NOWHERE.function { return }
+        let code = self.functions[site.function].code ?? return
+        let lines = self.asker.ask<LinesOf>(code.source ?? return) ?? return
+        f"{self.shared.text(lines.shown ?? return)}:{lines.line(code.places[site.instruction])}".display(out)
+    }
+
+    /// The instruction that runs in the last call for which a message can show a line.
+    fn site(self: *const Self) -> Site {
+        var i = self.frames.len()
+        while i > 0 {
+            i -= 1
+            let frame = &self.frames.items()[i]
+            if frame.code.is_hidden { continue }
+            return Site { function: frame.number, instruction: self.instruction_in(i) }
+        }
+        NOWHERE
+    }
+    private fn instruction_in(self: *const Self, frame: usize) -> u32 {
+        let code = self.frames.items()[frame].code
+        let start = code.instructions.ptr().address()
+        if frame == self.frames.len() - 1 { return u32.wrap((self.current.address() - start) / size_of<Instruction>()) }
+        u32.wrap((self.frames.items()[frame].next.address() - start) / size_of<Instruction>() - 1)
+    }
+    private fn cause(self: *const Self) -> Place {
+        let site = self.site()
+        if site.function == NOWHERE.function { return .Program }
+        let code = self.functions.items()[site.function].code!
+        Place.Declaration(code.source!, code.places[site.instruction])
+    }
+
+    // --- Memory ---
+
+    /// The memory at an address.
+    fn reach(self: *Self, address: u64, size: u64, is_change: bool) -> ?*u8 {
+        unchecked {
+            let (number, start) = (block_of(address), start_of(address))
+            let blocks = self.memory.blocks.items()
+            if number < blocks.len() {
+                let block = &blocks[number]
+                if block.flags & (if is_change { WRITES } else { READS }) == 0 && start + size <= block.size {
+                    return block.data.offset(start)
+                }
+            }
+        }
+        self.reach_slowly(address, size, is_change)
+    }
+    private fn reach_slowly(self: *Self, address: u64, size: u64, is_change: bool) -> ?*u8 {
+        let (number, start) = (block_of(address), start_of(address))
+        if number == 0 || number >= self.memory.blocks.len() {
+            self.fail("it uses an address without memory", "the address leads to no memory")
+            return .None
+        }
+        if self.memory.block(number).flags & IS_EMPTY != 0 { if !self.load_value(number) { return .None } }
+        let block = self.memory.block(number)
+        if block.flags & IS_DEAD != 0 {
+            if self.is_compiling { self.refuse("it uses a variable of a function that has returned") }
+            else { self.stop_for_memory("this memory was used after it was freed", number) }
+            return .None
+        }
+        if block.flags & CAN_CHANGE != 0 {
+            let name = match block.owner {
+                case .Variable(id) => {
+                    // A mistake in the starting value has been reported there. The value can also need itself.
+                    let found = self.asker.ask<ValueOf>(FunctionUse { function: .StartOf(id), args: NO_TYPES }) ?? {
+                        self.cancel()
+                        return .None
+                    }
+                    if found.failure != .None {
+                        self.fail("", "the program needs a value that has a mistake")
+                        return .None
+                    }
+                    self.shared.text(id.name)
+                }
+                default => "memory"
+            }
+            self.refuse(self.keep(f"it uses `{name}`, which can change while the program runs"))
+            return .None
+        }
+        if is_change && block.flags & IS_FIXED != 0 {
+            self.fail("it changes a value that cannot change", "the program changes a value that cannot change")
+            return .None
+        }
+        if start + size > block.size {
+            self.fail("it uses an address after the end of its memory", "the address is not in the memory that it belongs to")
+            return .None
+        }
+        block.data.offset(start)
+    }
+    /// Stops the program, and says where a block of the heap comes from.
+    fn stop_for_memory(self: *Self, message: dyn const Display, number: u32) {
+        var text = StringBuilder.init(self.a)
+        message.display(&text)
+        let block = self.memory.block(number)
+        let (allocated, freed) = (block.allocated, block.freed)
+        if allocated.function != NOWHERE.function && !self.is_release {
+            text.write("; it was allocated at ")
+            self.write_site(allocated, &text)
+            if freed.function != NOWHERE.function {
+                text.write(" and freed at ")
+                self.write_site(freed, &text)
+            }
+        }
+        self.stop_with(text.text())
+    }
+
+    // --- Calls ---
+
+    /// Runs a function without parameters. `outcome` says how it ended.
+    fn run(self: *Self, use_: FunctionUse) {
+        let number = self.function_number(use_)
+        let no_arguments = const [i32(0)]
+        if self.call(number, self.nothing_here(), &no_arguments[0], 0) { self.execute() }
+    }
+    private fn nothing_here(self: *Self) -> *u8 { self.memory.block(0).data }
+
+    /// Begins a call. `caller` is the frame with the arguments. Gives `false` if the evaluation ends.
+    private fn call(self: *Self, number: u32, caller: *u8, args: *const i32, result: i32) -> bool {
+        let code = (if number < self.functions.len() { self.functions[number].code } else { .None }) ?? {
+            if number >= self.functions.len() {
+                self.fail("it calls something that is not a function", "the program calls something that is not a function")
+                return false
+            }
+            self.code(number) ?? {
+                self.cancel()
+                return false
+            }
+        }
+        if self.is_compiling {
+            if let refusal = code.refusal {
+                // A message can be displayed, and nobody sees it.
+                if !(code.native == .Some(Native.Write) && self.message != .None) {
+                    self.refuse(refusal)
+                    return false
+                }
+            }
+            if self.frames.len() >= MOST_CALLS {
+                self.refuse(self.keep(f"`{code.name}` calls itself too deeply"))
+                return false
+            }
+        }
+        if let native = code.native { return self.run_native(native, code, caller, args, caller.offset(result)) }
+
+        let (old_stack, old_top) = (self.stack, self.top)
+        let before = code.constants.len()
+        var (block, start) = (u32(0), u64(before + 15) / 16 * 16)
+        if self.is_compiling && code.gives_address {
+            block = self.memory.add(start + code.frame_size, .Calls, UNIT)
+        } else {
+            start += (self.top + 15) / 16 * 16
+            if self.stacks.len() == 0 || start + code.frame_size > self.memory.block(self.stacks[self.stack]).size {
+                start = (before + 15) / 16 * 16
+                if !self.grow_stack(start + code.frame_size) { return false }
+            }
+            block = self.stacks[self.stack]
+            self.top = start + code.frame_size
+            if self.memory.block(block).marks != .None {
+                self.memory.mark(block, start - before, before + code.frame_size, false)
+            }
+        }
+        let memory = self.memory.block(block).data.offset(start)
+        unchecked {
+            if before > 0 { copy(memory.offset(-(before as! isize)), code.constants.ptr(), before) }
+            for i in 0..*args {
+                let arg = args.offset(1 + 3 * i)
+                let size = *arg.offset(2)
+                if size > 0 { copy(memory.offset(*arg.offset(1)), caller.offset(*arg), u32.wrap(size)) }
+            }
+        }
+        if self.is_compiling && self.frames.len() > 0 {
+            let old = self.frames[self.frames.len() - 1]
+            if self.memory.block(old.block).marks != .None {
+                for i in 0..*args {
+                    let arg = args.offset(1 + 3 * i)
+                    let (to, from) = (moved(start, *arg.offset(1)), moved(old.start, *arg))
+                    self.copy_marks(block, to, old.block, from, u32.wrap(*arg.offset(2)))
+                }
+            }
+        }
+        self.frames.push(Frame { number, code, next: code.instructions.ptr(), memory, block, start, result, old_stack, old_top })
+        true
+    }
+    private fn grow_stack(self: *Self, size: u64) -> bool {
+        // A block that was in use before can be large enough.
+        while self.stack + 1 < self.stacks.len() {
+            self.stack += 1
+            if self.memory.block(self.stacks[self.stack]).size >= size { return true }
+        }
+        var wanted = FIRST_STACK << self.stacks.len()
+        if wanted > MOST_STACK {
+            self.fail("it calls functions too deeply", "the calls of functions are too deep")
+            return false
+        }
+        while wanted < size { wanted *= 2 }
+        self.stacks.push(self.memory.add(wanted, .Calls, UNIT))
+        self.stack = self.stacks.len() - 1
+        true
+    }
+    /// Ends the last call, and gives `false` if it was the first one.
+    private fn leave(self: *Self, from: i32, size: u64) -> bool {
+        if self.frames.len() == 1 {
+            self.outcome = .Finished(from)
+            return false
+        }
+        let frame = self.frames.pop()!
+        let caller = self.frames[self.frames.len() - 1]
+        if size > 0 {
+            copy(caller.memory.offset(frame.result), frame.memory.offset(from), size)
+            if self.is_compiling {
+                self.copy_marks(caller.block, moved(caller.start, frame.result), frame.block, moved(frame.start, from), size)
+            }
+        }
+        if self.is_compiling && frame.code.gives_address { self.memory.end(frame.block) }
+        self.stack = frame.old_stack
+        self.top = frame.old_top
+        true
+    }
+
+    /// Calls the function that displays the message of a `panic`.
+    private fn display_panic(self: *Self, message: i32, caller: *u8) -> bool {
+        self.panic_site = self.site()
+        let display = self.function_number(self.shared.core_function("core_panic"))
+        let args = self.a.create_slice_uninit<i32>(4)
+        args[0] = 1
+        args[1] = message
+        args[2] = 0
+        args[3] = 16
+        self.call(display, caller, &args[0], 0)
+    }
+
+    private fn stop(self: *Self, reason: *const Reason, is_check: bool, memory: *u8) -> bool {
+        let quoted = (text: string) => self.keep(f"it stops with \"{text}\"")
+        match *reason {
+            case .Message(text) => {
+                if self.is_compiling { self.refuse(if is_check { self.reworded(text) } else { quoted(text) }) }
+                else { self.stop_with(text) }
+            }
+            case .Text(place) => {
+                let text = self.text_at(read_u64(memory.offset(place)), read_u64(memory.offset(place + 8))) ?? return false
+                if self.is_compiling { self.refuse(quoted(text)) } else { self.stop_with(text) }
+            }
+            case .Display(place) => {
+                if self.is_compiling {
+                    if self.message != .None {
+                        self.refuse("it stops while it displays a message")
+                        return false
+                    }
+                    self.panic_cause = self.cause()
+                    self.message = .Some(self.a.create(StringBuilder.init(self.a)))
+                }
+                return self.display_panic(place, memory)
+            }
+            case .Index(index, length, first, second) => {
+                let index_value = load(memory.offset(index), u8(first))
+                let text = f"index {index_value} is out of bounds for the length {load(memory.offset(length), u8(second))}"
+                if self.is_compiling { self.refuse(self.keep(text)) } else { self.stop_with(text) }
+            }
+            case .Range(from, to, whole, _, _, includes_end) => {
+                let (start, end) = (read_u64(memory.offset(from)), read_u64(memory.offset(to)))
+                let length = read_u64(memory.offset(whole))
+                if self.is_compiling {
+                    let last = if includes_end { end +% 1 } else { end }
+                    self.refuse(self.keep(f"the range {start}..{last} is out of bounds for the length {length}"))
+                } else { self.stop_with(f"the range from {start} to {end} is out of bounds for the length {length}") }
+            }
+            case .Mistake => if self.is_compiling { self.refuse("") } else { self.stop_with("the source has a mistake here") }
+            case .Impossible(text) => if self.is_compiling { self.refuse(text) } else { self.stop_with(text) }
+        }
+        false
+    }
+    /// The reason in the words of the evaluation during compilation.
+    private fn reworded(self: *const Self, text: string) -> string {
+        if text == "integer overflow" { return "an integer overflows" }
+        if text == "integer division by zero" { return "it divides an integer by zero" }
+        if text == "the value is not a valid character" { return "a value is not a valid character" }
+        if let rest = rest_after(text, "the value does not fit in the ") {
+            // The number of the bits comes first.
+            let bytes = rest.bytes()
+            for i in 0..bytes.len() {
+                let field = rest_after(text_of(bytes[i..]), " of ") ?? continue
+                return self.keep(f"a value does not fit in the bits of {field}")
+            }
+        }
+        if let rest = rest_after(text, "the value does not fit in ") { return self.keep(f"a value does not fit in {rest}") }
+        if let rest = rest_after(text, "the character does not fit in ") { return self.keep(f"a value does not fit in {rest}") }
+        for i in 0..text.bytes().len() { if text_of(text.bytes()[i..]) == " has no variant with this number" { return text } }
+        self.keep(f"it stops with \"{text}\"")
+    }
+
+    /// A text in the memory of the program. It stays valid only until the program changes it.
+    fn text_at(self: *Self, address: u64, length: u64) -> ?string {
+        if length == 0 { return "" }
+        text_of(slice_from(self.reach(address, length, false)?, length as! usize))
+    }
+
+    // --- Values without a defined content ---
+
+    fn copy_marks(self: *Self, to: u32, to_start: u64, from: u32, from_start: u64, size: u64) {
+        if size == 0 || self.memory.block(to).marks == .None && self.memory.block(from).marks == .None { return }
+        for i in 0..size { self.memory.mark(to, to_start + i, 1, self.memory.is_undefined(from, from_start + i, 1)) }
+    }
+    /// Gives `false` if the evaluation ends.
+    private fn change_marks(self: *Self, i: *const Instruction) -> bool {
+        let frame = self.frames[self.frames.len() - 1]
+        let here = (place: i32) => address_in(frame.block, moved(frame.start, place))
+        let there = (place: i32) => read_u64(frame.memory.offset(place)) + u32.wrap(i.c)
+        let size = i.more
+        let what = i.kind as! Marks
+        let address = match what {
+            case .CheckHere | .CopyHere | .CopyOut => here(i.b)
+            case .CheckThere | .CopyIn => there(i.b)
+            case .DefineHere | .ForgetHere => here(i.a)
+            case .DefineThere | .ForgetThere => there(i.a)
+        }
+        let (block, start) = (block_of(address), start_of(address))
+        match what {
+            case .CheckHere | .CheckThere => {
+                // This comes before the access, so the address can be wrong.
+                let _checked = self.reach(address, size, false) ?? return false
+                if !self.memory.is_undefined(block, start, size) { return true }
+                self.refuse(if i.a == 1 { "it changes a part of memory that has no defined value" }
+                            else { "it reads memory that has no defined value" })
+                return false
+            }
+            case .DefineHere | .DefineThere => self.memory.mark(block, start, size, false)
+            case .ForgetHere | .ForgetThere => {
+                let _checked = self.reach(address, size, true) ?? return false
+                self.memory.mark(block, start, size, true)
+            }
+            case .CopyHere | .CopyIn => {
+                let to = here(i.a)
+                self.copy_marks(block_of(to), start_of(to), block, start, size)
+            }
+            case .CopyOut => {
+                let to = there(i.a)
+                self.copy_marks(block_of(to), start_of(to), block, start, size)
+            }
+        }
+        true
+    }
+
+    // --- Instructions ---
+
+    private fn execute(self: *Self) {
+        var frame = self.frames[self.frames.len() - 1]
+        var (next, memory) = (frame.next, frame.memory)
+        while true {
+            unchecked {
+                let i = next
+                next = next.offset(1)
+                self.current = i
+                self.steps += 1
+                if self.steps > self.step_limit {
+                    let text = f"it takes more than {self.step_limit} steps. The option --evaluation-steps raises the limit"
+                    return self.refuse(self.keep(text))
+                }
+                let (a, b, c) = (memory.offset(i.a), memory.offset(i.b), memory.offset(i.c))
+                match i.op {
+                    case .Copy => copy(a, b, i.more)
+                    case .Load => {
+                        let from = self.reach(read_u64(b) + u32.wrap(i.c), i.more, false) ?? return
+                        copy(a, from, i.more)
+                    }
+                    case .Store => {
+                        let to = self.reach(read_u64(a) + u32.wrap(i.c), i.more, true) ?? return
+                        copy(to, b, i.more)
+                    }
+                    case .Address => write_u64(a, address_in(frame.block, moved(frame.start, i.b)))
+                    case .Move => write_u64(a, read_u64(b) + i.more)
+                    case .Index => {
+                        let address = read_u64(b)
+                        let start = i64.wrap(start_of(address)) +% i64.wrap(read_u64(c) *% i.more)
+                        // No memory is there, if this is before or after the block.
+                        let place = if start < 0 || start > 0xFFFFFFFF { 0xFFFFFFFF } else { u64.wrap(start) }
+                        write_u64(a, address_in(block_of(address), place))
+                    }
+                    case .Add => store(a, i.kind, load(b, i.kind) +% load(c, i.kind))
+                    case .Subtract => store(a, i.kind, load(b, i.kind) -% load(c, i.kind))
+                    case .Multiply => store(a, i.kind, load(b, i.kind) *% load(c, i.kind))
+                    case .And => store(a, i.kind, load(b, i.kind) & load(c, i.kind))
+                    case .Or => store(a, i.kind, load(b, i.kind) | load(c, i.kind))
+                    case .Xor => store(a, i.kind, load(b, i.kind) ^ load(c, i.kind))
+                    case .Divide | .Remainder => {
+                        let (left, right) = (load(b, i.kind), load(c, i.kind))
+                        if right == 0 { return self.fail("it divides an integer by zero", "integer division by zero") }
+                        store(a, i.kind, divide(left, right, i.kind, i.op == .Remainder))
+                    }
+                    case .ShiftLeft | .ShiftRight => {
+                        let count = load(c, u8.wrap(i.more))
+                        store(a, i.kind, shift(load(b, i.kind), count, i.kind, i.op == .ShiftLeft))
+                    }
+                    case .Negate => store(a, i.kind, 0 -% load(b, i.kind))
+                    case .Complement => store(a, i.kind, ~load(b, i.kind))
+                    case .IsZero => write_bool(a, load(b, i.kind) == 0)
+                    case .Fits => {
+                        let (operator, number) = (u8.wrap(i.more) as! Operator, u8.wrap(i.more >> 32))
+                        write_bool(a, fits(operator, load(b, i.kind), load(c, number), i.kind, number))
+                    }
+                    case .Equal => write_bool(a, load(b, i.kind) == load(c, i.kind))
+                    case .NotEqual => write_bool(a, load(b, i.kind) != load(c, i.kind))
+                    case .Less => {
+                        let (left, right) = (load(b, i.kind), load(c, i.kind))
+                        write_bool(a, if i.kind < 4 { i64.wrap(left) < i64.wrap(right) } else { left < right })
+                    }
+                    case .LessEqual => {
+                        let (left, right) = (load(b, i.kind), load(c, i.kind))
+                        write_bool(a, if i.kind < 4 { i64.wrap(left) <= i64.wrap(right) } else { left <= right })
+                    }
+                    case .FloatOperation => {
+                        let operator = u8.wrap(i.more) as! Operator
+                        if i.kind == 4 { *(a as! *f32) = calculate(operator, *(b as! *f32), *(c as! *f32)) }
+                        else { *(a as! *f64) = calculate(operator, *(b as! *f64), *(c as! *f64)) }
+                    }
+                    case .FloatNegate => if i.kind == 4 { *(a as! *f32) = -*(b as! *f32) } else { *(a as! *f64) = -*(b as! *f64) }
+                    case .FloatEqual => write_bool(a, read_float(b, i.kind) == read_float(c, i.kind))
+                    case .FloatNotEqual => write_bool(a, read_float(b, i.kind) != read_float(c, i.kind))
+                    case .FloatLess => write_bool(a, read_float(b, i.kind) < read_float(c, i.kind))
+                    case .FloatLessEqual => write_bool(a, read_float(b, i.kind) <= read_float(c, i.kind))
+                    case .TextEqual | .TextNotEqual => {
+                        let first = self.text_at(read_u64(b), read_u64(b.offset(8))) ?? return
+                        let second = self.text_at(read_u64(c), read_u64(c.offset(8))) ?? return
+                        write_bool(a, (first == second) == (i.op == .TextEqual))
+                    }
+                    case .Convert => store(a, u8.wrap(i.more), load(b, i.kind))
+                    case .FloatToFloat => {
+                        if i.kind == 4 { *(a as! *f64) = *(b as! *f32) } else { *(a as! *f32) = f32(*(b as! *f64)) }
+                    }
+                    case .FloatToInteger => store(a, u8.wrap(i.more), integer_from(read_float(b, i.kind), u8.wrap(i.more)))
+                    case .IntegerToFloat => {
+                        let number = load(b, u8.wrap(i.more))
+                        let is_signed = i.more < 4
+                        // An `f32` is rounded only once.
+                        if i.kind == 4 { *(a as! *f32) = if is_signed { f32(i64.wrap(number)) } else { f32(number) } }
+                        else { *(a as! *f64) = if is_signed { f64(i64.wrap(number)) } else { f64(number) } }
+                    }
+                    case .FitsIn => write_bool(a, fits_in(load(b, i.kind), i.kind, u8.wrap(i.more)))
+                    case .FitsInChar => {
+                        let code = load(b, i.kind)
+                        write_bool(a, code < 0xD800 || code > 0xDFFF && code <= 0x10FFFF)
+                    }
+                    case .FitsInEnum => {
+                        let code = load(b, i.kind)
+                        var is_known = false
+                        if let .Numbered(number, numbers) = self.kept_layouts[i.more as! usize].form {
+                            if fits_in(code, i.kind, u8(number)) {
+                                for other in numbers {
+                                    if wrapped(other, u8(number)) == wrapped(code, u8(number)) { is_known = true }
+                                }
+                            }
+                        }
+                        write_bool(a, is_known)
+                    }
+                    case .FloatFitsIn => write_bool(a, float_fits_in(read_float(b, i.kind), u8.wrap(i.more)))
+                    case .Is => write_bool(a, load(b, i.kind) == wrapped(i.more, i.kind))
+                    case .Choose => store(a, 2, if read_u64(b) == 0 { u32.wrap(i.more) } else { u32.wrap(i.more >> 32) })
+                    case .SetNumber => if i.kind == 0 { write_bool(a, i.more != 0) } else { store(a, i.kind, i.more) }
+                    case .TakeBits => {
+                        let (start, count) = (u32.wrap(i.more), u32.wrap(i.more >> 32))
+                        let field = u8.wrap(i.c)
+                        // The highest bit of a field of a type with a sign is the sign.
+                        let high = load(b, i.kind) << (64 - start - count)
+                        store(a, field, if field < 4 { u64.wrap(i64.wrap(high) >> (64 - count)) } else { high >> (64 - count) })
+                    }
+                    case .PutBits => {
+                        let (start, count) = (u32.wrap(i.more), u32.wrap(i.more >> 32))
+                        let mask = (~u64(0) >> (64 - count)) << start
+                        store(a, i.kind, load(a, i.kind) & ~mask | load(b, u8.wrap(i.c)) << start & mask)
+                    }
+                    case .ChangeJoin => {
+                        let index = (u32.wrap(i.c) + load(b, i.kind)) as! usize
+                        store(a, u8.wrap(i.more), u32.wrap(frame.code.numbers[index]))
+                    }
+                    case .IsAligned => write_bool(a, read_u64(b) != 0 && start_of(read_u64(b)) % i.more == 0)
+                    case .IsTableFor => {
+                        let table = read_u64(b)
+                        let wanted = self.tables[(i.more - 1) as! usize].0
+                        write_bool(a, table > 0 && table <= self.tables.len() && self.tables[(table - 1) as! usize].0 == wanted)
+                    }
+                    case .Marks => {
+                        self.steps -= 1
+                        if !self.change_marks(i) { return }
+                    }
+                    case .Jump => { next = frame.code.instructions.ptr().offset(i.more) }
+                    case .JumpIfNot => if *b == 0 { next = frame.code.instructions.ptr().offset(i.more) }
+                    case .Call | .CallPointer | .CallTable => {
+                        let number = match i.op {
+                            case .Call => u32.wrap(i.more)
+                            // No function has the number `FUNCTIONS`.
+                            case .CallPointer => {
+                                if block_of(read_u64(b)) == FUNCTIONS { u32.wrap(read_u64(b)) } else { FUNCTIONS }
+                            }
+                            default => self.table_function(read_u64(b.offset(8)), i.more) ?? return
+                        }
+                        self.frames[self.frames.len() - 1].next = next
+                        if !self.call(number, memory, &frame.code.numbers[i.c as! usize], i.a) { return }
+                        frame = self.frames[self.frames.len() - 1]
+                        next = frame.next
+                        memory = frame.memory
+                    }
+                    case .Return => {
+                        if !self.leave(i.b, i.more) { return }
+                        frame = self.frames[self.frames.len() - 1]
+                        next = frame.next
+                        memory = frame.memory
+                    }
+                    case .Check => if *b == 0 {
+                        _ = self.stop(&frame.code.reasons[i.more as! usize], true, memory)
+                        return
+                    }
+                    case .Stop | .Refuse => {
+                        if !self.stop(&frame.code.reasons[i.more as! usize], false, memory) { return }
+                        frame = self.frames[self.frames.len() - 1]
+                        next = frame.next
+                        memory = frame.memory
+                    }
+                    case .RefuseEmpty => if read_u64(b) == 0 {
+                        _ = self.stop(&frame.code.reasons[i.more as! usize], true, memory)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    /// The number of a function in a table.
+    private fn table_function(self: *Self, table: u64, slot: u64) -> ?u32 {
+        if table == 0 || table > self.tables.len() {
+            self.fail("it calls something that is not a function", "the program calls something that is not a function")
+            return .None
+        }
+        let index = (table - 1) as! usize
+        let functions = self.table_functions[index] ?? {
+            let uses = self.asker.ask<TableFor>(self.tables[index]) ?? {
+                self.cancel()
+                return .None
+            }
+            let numbers = self.a.create_slice_uninit<u32>(uses.len())
+            for i in 0..numbers.len() { numbers[i] = self.function_number((*uses)[i]) }
+            self.table_functions[index] = .Some(numbers)
+            numbers
+        }
+        functions[slot as! usize]
+    }
+}
+
+/// A place in a block, from the start of a frame and a place in it.
+private fn moved(start: u64, place: i32) -> u64 { start +% u64.wrap(i64(place)) }
+
+fn read_u64(from: *const u8) -> u64 { *(from as! *const u64) }
+fn write_u64(to: *u8, value: u64) { *(to as! *u64) = value }
+fn write_bool(to: *u8, value: bool) { *to = if value { 1 } else { 0 } }
+private fn read_float(from: *const u8, size: u8) -> f64 {
+    if size == 4 { *(from as! *const f32) } else { *(from as! *const f64) }
+}
+
+/// Reads an integer. `number` is a `Number`. All bits above a negative one are 1.
+fn load(from: *const u8, number: u8) -> u64 {
+    unchecked {
+        match number {
+            case 0 => u64.wrap(i64(*(from as! *const i8)))
+            case 1 => u64.wrap(i64(*(from as! *const i16)))
+            case 2 => u64.wrap(i64(*(from as! *const i32)))
+            case 4 => *from
+            case 5 => *(from as! *const u16)
+            case 6 => *(from as! *const u32)
+            default => *(from as! *const u64)
+        }
+    }
+}
+/// Writes the lower bits of an integer.
+fn store(to: *u8, number: u8, value: u64) {
+    unchecked {
+        match number & 3 {
+            case 0 => { *to = u8.wrap(value) }
+            case 1 => { *(to as! *u16) = u16.wrap(value) }
+            case 2 => { *(to as! *u32) = u32.wrap(value) }
+            default => { *(to as! *u64) = value }
+        }
+    }
+}
+/// The value that `load` gives after a `store`.
+fn wrapped(value: u64, number: u8) -> u64 {
+    var memory: u64 = 0
+    store(&memory as! *u8, number, value)
+    load(&memory as! *u8, number)
+}
+
+private fn divide(left: u64, right: u64, number: u8, wants_rest: bool) -> u64 {
+    if number >= 4 { return if wants_rest { left % right } else { left / right } }
+    let (a, b) = (i64.wrap(left), i64.wrap(right))
+    // The lowest number divided by -1 does not fit.
+    if b == -1 { return if wants_rest { 0 } else { 0 -% left } }
+    u64.wrap(if wants_rest { a % b } else { a / b })
+}
+private fn shift(value: u64, count: u64, number: u8, is_left: bool) -> u64 {
+    let bits = u64(8) << (number & 3)
+    let fill_bits: u64 = if number < 4 && i64.wrap(value) < 0 { ~u64(0) } else { 0 }
+    if count >= bits { return if is_left { 0 } else { fill_bits } }
+    if is_left { value << count } else if number < 4 { u64.wrap(i64.wrap(value) >> count) } else { value >> count }
+}
+
+/// Whether an integer has a value in another type.
+private fn fits_in(value: u64, from: u8, to: u8) -> bool {
+    let is_same = wrapped(value, to) == value
+    // All bits of a negative number can be right, although the other type has no sign, and the other way around.
+    if (from < 4) != (to < 4) && i64.wrap(value) < 0 { return false }
+    is_same
+}
+private fn fits(operator: Operator, a: u64, b: u64, number: u8, other: u8) -> bool {
+    let (x, y) = (i64.wrap(a), i64.wrap(b))
+    let is_signed = number < 4
+    let is_wide = number & 3 == 3
+    match operator {
+        case .Add => {
+            let sum = a +% b
+            if !is_wide { wrapped(sum, number) == sum }
+            else if is_signed { (x < 0) != (y < 0) || (i64.wrap(sum) < 0) == (x < 0) }
+            else { sum >= a }
+        }
+        case .Subtract => {
+            let difference = a -% b
+            if !is_wide { wrapped(difference, number) == difference }
+            else if is_signed { (x < 0) == (y < 0) || (i64.wrap(difference) < 0) == (x < 0) }
+            else { a >= b }
+        }
+        case .Multiply => {
+            let product = a *% b
+            if !is_wide { return wrapped(product, number) == product }
+            if a == 0 || b == 0 { return true }
+            if !is_signed { return product / a == b }
+            if x == -1 { return y != i64.wrap(u64(1) << 63) }
+            if y == -1 { return x != i64.wrap(u64(1) << 63) }
+            i64.wrap(product) / y == x
+        }
+        case .Divide | .Remainder => !(is_signed && y == -1 && x == i64.wrap(~u64(0) << ((u64(8) << (number & 3)) - 1)))
+        case .ShiftLeft | .ShiftRight => b < u64(8) << (number & 3)
+        default => true
+    }
+}
+
+private fn calculate(operator: Operator, a: f32, b: f32) -> f32 {
+    match operator {
+        case .Add => a + b
+        case .Subtract => a - b
+        case .Multiply => a * b
+        case .Divide => a / b
+        default => a % b
+    }
+}
+private fn calculate(operator: Operator, a: f64, b: f64) -> f64 {
+    match operator {
+        case .Add => a + b
+        case .Subtract => a - b
+        case .Multiply => a * b
+        case .Divide => a / b
+        default => a % b
+    }
+}
+/// Whether the value without its fraction is in an integer type. The limits are powers of two, so they are exact.
+private fn float_fits_in(value: f64, number: u8) -> bool {
+    let bits = u64(8) << (number & 3)
+    let half = f64(u64(1) << (bits - 1))
+    if number < 4 { value > -half - 1.0 && value < half || value == -half } else { value > -1.0 && value < 2.0 * half }
+}
+private fn integer_from(value: f64, number: u8) -> u64 {
+    if !float_fits_in(value, number) { return 0 }
+    if number < 4 { u64.wrap(value as! i64) } else { value as! u64 }
+}

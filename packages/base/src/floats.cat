@@ -6,6 +6,9 @@ import fast_text.{to_double}
 import std.{GrowingArena}
 
 private extern union DoubleBits { value: f64, bits: u64 }
+/// The bits of a number as IEEE 754 arranges them, and the reverse.
+fn bits_of(value: f64) -> u64 { DoubleBits { value }.bits }
+fn float_of(bits: u64) -> f64 { DoubleBits { bits }.value }
 private extern union SingleBits { value: f32, bits: u32 }
 
 /// A floating-point type. `lowest` is the exponent of the last bit of its smallest number.
@@ -44,6 +47,18 @@ private fn fast_single(number: *const Decimal) -> ?f32 {
     let bits = DoubleBits { value: double }.bits
     if double < SMALLEST_NORMAL || double > f32.MAX || bits & 0x1FFFFFFF == 0x10000000 { return .None }
     f32(double)
+}
+
+/// How the compiler writes the constant `INFINITY` where it keeps the digits of a number. No number in a program looks like this.
+let INFINITY_DIGITS = "Infinity"
+/// The value of digits that the checker has accepted, or of `INFINITY_DIGITS`.
+fn known_f64(digits: string) -> f64 {
+    if digits == INFINITY_DIGITS { return f64.INFINITY }
+    parse_f64(digits) ?? panic(f"`{digits}` is not an `f64`")
+}
+fn known_f32(digits: string) -> f32 {
+    if digits == INFINITY_DIGITS { return f32.INFINITY }
+    parse_f32(digits) ?? panic(f"`{digits}` is not an `f32`")
 }
 
 /// A number that is digits * 10^exponent.

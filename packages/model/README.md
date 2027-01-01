@@ -11,9 +11,15 @@ What the parts of the compiler tell each other: ids, the values of queries, and 
 | `FileContents`, `FolderContents` | what is on disk, or why nobody can read it |
 | `FileTable`, `FileScope`, `Meaning`, `Member` | what a file declares, what its imports mean, and what a name means in a module or in another one |
 | `DeclarationSource`, `Resolution`, `ResolvedTree` | a declaration alone, what its names mean, and its tree with ids instead of names |
+| `SourceLines` | the file of a declaration and where its lines start, which only a program that stops needs |
+| `Type`, `Shape`, `FunctionId`, `FunctionUse` | a type, what it consists of, a function, and a function with its type arguments |
+| `Signature`, `Contents` | what others see of a function, and what a value of a type is made of |
+| `Body`, `Expression` | the checked code of a declaration, with every type and every conversion |
+| `Lowered`, `Action`, `Compute` | the same code as simple steps, for the evaluation and for C |
+| `Constant`, `Evaluated` | a value that is known during compilation |
 | `Target` | what a name means. `Unknown` stands for a name that means nothing |
 
-`queries.cat` has a declaration for each question, such as `TableOf`, with the types of its key and its value.
+`queries.cat` and `checked_queries.cat` have a declaration for each question, such as `TableOf`, with the types of its key and its value. The second one has the questions about types and code. If declarations can need each other, `in_circle` of a question is its answer for them.
 
 ## Rules
 

@@ -3,7 +3,27 @@
 [[package]]
 name = "base"
 path = "../base"
-used_by = ["catc", "model", "names", "platforms", "query", "syntax"]
+used_by = ["c_output", "check", "driver", "evaluate", "instances", "lower", "model", "names", "platforms", "query", "syntax"]
+
+[[package]]
+name = "c_output"
+path = "../c_output"
+used_by = ["driver"]
+
+[[package]]
+name = "check"
+path = "../check"
+used_by = ["driver"]
+
+[[package]]
+name = "driver"
+path = "../driver"
+used_by = ["catc"]
+
+[[package]]
+name = "evaluate"
+path = "../evaluate"
+used_by = ["driver"]
 
 [[package]]
 name = "fast_text"
@@ -11,36 +31,46 @@ path = "../fast_text"
 used_by = ["base", "catc", "json", "syntax"]
 
 [[package]]
+name = "instances"
+path = "../instances"
+used_by = ["driver"]
+
+[[package]]
 name = "jobs"
 path = "../jobs"
-used_by = ["catc", "query"]
+used_by = ["driver", "query"]
 
 [[package]]
 name = "json"
 path = "../json"
-used_by = ["catc"]
+used_by = ["driver"]
+
+[[package]]
+name = "lower"
+path = "../lower"
+used_by = ["driver"]
 
 [[package]]
 name = "model"
 path = "../model"
-used_by = ["catc", "names"]
+used_by = ["c_output", "catc", "check", "driver", "evaluate", "instances", "lower", "names"]
 
 [[package]]
 name = "names"
 path = "../names"
-used_by = ["catc"]
+used_by = ["catc", "driver"]
 
 [[package]]
 name = "platforms"
 path = "../platforms"
-used_by = ["catc", "model", "names"]
+used_by = ["catc", "driver", "model", "names"]
 
 [[package]]
 name = "query"
 path = "../query"
-used_by = ["catc", "model", "names"]
+used_by = ["c_output", "check", "driver", "evaluate", "instances", "lower", "model", "names"]
 
 [[package]]
 name = "syntax"
 path = "../syntax"
-used_by = ["catc", "model", "names"]
+used_by = ["catc", "check", "driver", "model", "names"]

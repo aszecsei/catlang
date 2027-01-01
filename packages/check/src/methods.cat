@@ -1,0 +1,217 @@
+// The functions that belong to a type: methods from blocks, and functions of the interfaces that it implements.
+
+import base.{Name}
+import building
+import calls.{Candidate}
+import converting
+import declarations.{can_use_private, is_in_scope}
+import functions
+import implementing
+import model
+import model.{GlobalId, ModuleId, Shape, SignatureOf, Type}
+import queries.{HeaderOf, InterfaceOf, InterfacesWith, MethodsNamed}
+import replacing
+import std.{List}
+import std.iterators
+import std.text
+import using
+import work
+import work.{Checker, Typed, find_meaning}
+
+implement Checker {
+    /// The functions of an interface that a type implements, as candidates for a call.
+    fn candidates_in(self: *Self, interface_: string, type_: Type, function: string) -> ?[]const Candidate {
+        self.candidates_of(self.core(interface_), type_, self.name(function))
+    }
+    private fn candidates_of(self: *Self, id: GlobalId, type_: Type, name: Name) -> ?[]const Candidate {
+        var all = List<Candidate>.init(self.a)
+        let interface_ = self.ask<InterfaceOf>(id)?
+        var is_dynamic = false
+        match *self.shape(type_) {
+            case .Dyn(bound, _) if bound.interface_.id != self.shared.function_interface() => {
+                for other in self.with_required(type_, bound)? {
+                    if other.interface_.id != id { continue }
+                    for function in interface_.functions {
+                        if function.name != name || !self.is_dynamic(interface_, self.ask<SignatureOf>(function)?, false)? { continue }
+                        is_dynamic = true
+                        let bound = self.interface_meanings(interface_, type_, other.interface_.args)
+                        for callee in self.callees_of(function)? { all.push(Candidate { callee, given: [], bound, open: [] }) }
+                    }
+                }
+            }
+            default => {}
+        }
+        let found = self.matches(id, type_)?
+        for (i, match_) in found.iter().enumerate() {
+            if found[..i].iter().any(other => other.args == match_.args && other.open == match_.open) { continue }
+            var bound = self.interface_meanings(interface_, type_, match_.args)
+            // What the requirements of the open type parameters can mention.
+            match match_.reason {
+                case .Declared(header, args) if match_.open.len() > 0 => {
+                    let stand_ins = self.stand_ins_of(header)
+                    var pairs = List<(Type, Type)>.init(self.a)
+                    for (j, parameter) in header.parameters.iter().enumerate() {
+                        if let meaning = find_meaning(parameter, args) { pairs.push((stand_ins[j], meaning)) }
+                    }
+                    bound = self.join(bound, pairs.items())
+                }
+                default => {}
+            }
+            for function in interface_.functions {
+                if function.name != name { continue }
+                if is_dynamic && all.iter().any(other => other.callee.id == function) { continue }
+                for callee in self.callees_of(function)? { all.push(Candidate { callee, given: [], bound, open: match_.open }) }
+            }
+        }
+        all.items()
+    }
+    private fn interface_candidates(self: *Self, type_: Type, name: Name) -> ?[]const Candidate {
+        // What a type parameter requires, or what a `dyn` type names, can always be called.
+        let is_known = match *self.shape(type_) {
+            case .Parameter(_) | .Open(_, _) | .Member(_) | .Dyn(_, _) => true
+            default => false
+        }
+        var all = List<Candidate>.init(self.a)
+        for (id, is_function) in *self.ask<InterfacesWith>(name)? {
+            if !is_function || !is_known && !self.is_in_scope(id.owner)? { continue }
+            for candidate in self.candidates_of(id, type_, name)? { all.push(candidate) }
+        }
+        all.items()
+    }
+    private fn is_in_scope(self: *Self, owner: ModuleId) -> ?bool {
+        let found = is_in_scope(self.context, self.at.owner, owner)
+        if found == .None { self.is_stopped = true }
+        found
+    }
+
+    /// The functions with a name that a type gets from blocks without an interface.
+    private fn block_methods(self: *Self, type_: Type, name_node: u32) -> ?[]const Candidate {
+        let name = self.text_of(name_node)
+        // The methods in the same module as the type are always in scope.
+        let home: ?ModuleId = match *self.shape(type_) {
+            case .Struct(named) | .Enum(named) => named.id.owner
+            default => .None
+        }
+        var all = List<Candidate>.init(self.a)
+        var hidden: ?ModuleId = .None
+        for (block, function) in *self.ask<MethodsNamed>(name)? {
+            if home != .Some(block.owner) && !self.is_in_scope(block.owner)? { continue }
+            let bound = self.applies(self.ask<HeaderOf>(block)?, type_)? ?? continue
+            for callee in self.callees_of(function)? {
+                if callee.is_private && !can_use_private(self.shared, self.at.owner, block.owner) {
+                    hidden = hidden ?? block.owner
+                    continue
+                }
+                all.push(Candidate { callee, given: [], bound, open: [] })
+            }
+        }
+        if all.len() == 0 {
+            if let owner = hidden { return self.fail(name_node, f"`{self.text(name)}` is private to the module `{self.text(owner.path)}`") }
+        }
+        all.items()
+    }
+    fn methods_of(self: *Self, type_: Type, name_node: u32) -> ?[]const Candidate {
+        let own = self.block_methods(type_, name_node)?
+        self.join(own, self.interface_candidates(type_, self.text_of(name_node))?)
+    }
+    /// Explains that a method exists, but in a module that is not imported.
+    fn import_hint(self: *Self, type_: Type, name: Name) -> ?string {
+        var owner: ?ModuleId = .None
+        for (block, _) in *self.ask<MethodsNamed>(name)? {
+            if owner != .None || self.is_in_scope(block.owner)? { continue }
+            if self.applies(self.ask<HeaderOf>(block)?, type_)? != .None { owner = .Some(block.owner) }
+        }
+        for (id, is_function) in *self.ask<InterfacesWith>(name)? {
+            if owner != .None || !is_function || self.is_in_scope(id.owner)? { continue }
+            if self.matches(id, type_)?.len() > 0 { owner = .Some(id.owner) }
+        }
+        let found = owner ?? return ""
+        f". The module `{self.text(found.path)}` adds one, so import it".to_string(self.a)
+    }
+
+    /// Whether a requirement names an interface, or another one that it requires.
+    private fn names_interface(self: *Self, type_: Type, block: ?model.DeclarationId) -> ?bool {
+        let id = block ?? return .Some(false)
+        match *self.shape(type_) {
+            case .Dyn(bound, _) => {
+                for other in self.with_required(type_, bound)? {
+                    if other.interface_.id.name == id.name && other.interface_.id.owner == id.owner { return .Some(true) }
+                }
+                return .Some(false)
+            }
+            default => return .Some(false)
+        }
+    }
+    private fn interface_around(self: *const Self, id: model.DeclarationId) -> GlobalId {
+        let block = id.around(self.shared)!
+        GlobalId { owner: block.owner, name: block.name }
+    }
+    /// Gives a method the value before the dot, or the address of it. The inner `.None` means that the method cannot have it.
+    private fn try_adapt(self: *Self, receiver: Typed, given: Candidate) -> ??Candidate {
+        var c = given
+        let type_ = self.type_of(receiver)
+        let parameter = c.callee.values[0]
+        match *self.shape(type_) {
+            // The function finds the value through the `dyn` value, which does not have to be changed itself.
+            case .Dyn(_, is_fixed) if c.callee.target != .None && self.names_interface(type_, c.callee.id.around(self.shared))? => {
+                match *self.shape(parameter) {
+                    case .Pointer(_, false) if is_fixed => return .Some(.None)
+                    default => {}
+                }
+                let interface_ = self.ask<InterfaceOf>(self.interface_around(c.callee.id))?
+                let is_dynamic = self.is_dynamic(interface_, self.ask<SignatureOf>(c.callee.id)?, false)?
+                c.given = self.copy([match *self.shape(parameter) {
+                    // An ordinary function of the interface, for which the `dyn` value is `Self`.
+                    case .Pointer(_, is_const) if !is_dynamic => {
+                        let pointer = self.shared.pointer(type_, is_const)
+                        self.make(.AddressOf(self.temporary(receiver)), pointer, self.offset_of(receiver))
+                    }
+                    default => receiver
+                }])
+                return .Some(.Some(c))
+            }
+            default => {}
+        }
+        match *self.shape(parameter) {
+            case .Pointer(self_type, is_const) if c.callee.target == .Some(self_type) => {
+                if self.no_address(receiver)? != .None { return .Some(.None) }
+                let address = if is_const {
+                    let pointer = self.address_of(self.as_place(receiver)?)?
+                    self.convert(pointer, self.shared.pointer(type_, true))?
+                } else {
+                    if !self.is_place(receiver) || self.obstacle(receiver) != .None { return .Some(.None) }
+                    self.address_of(receiver)?
+                }
+                c.given = self.copy([address])
+            }
+            default => { c.given = self.copy([receiver]) }
+        }
+        return .Some(.Some(c))
+    }
+    fn adapt(self: *Self, receiver: Typed, candidates: []const Candidate) -> ?[]const Candidate {
+        var all = List<Candidate>.init(self.a)
+        for c in candidates { if let adapted = self.try_adapt(receiver, c)? { all.push(adapted) } }
+        all.items()
+    }
+
+    /// The functions that `owner.name` can mean, where the owner is a type or an interface.
+    fn qualified_candidates(self: *Self, scope: work.Scope, owner: u32, name_node: u32) -> ?[]const Candidate {
+        let name = self.text_of(name_node)
+        if let type_ = self.type_named(scope, owner)? {
+            let found = self.methods_of(type_, name_node)?
+            if found.len() > 0 { return .Some(found) }
+            return self.fail(name_node, f"{self.shared.show(type_)} has no function `{self.text(name)}`{self.import_hint(type_, name)?}")
+        }
+        let id = match self.value(owner) {
+            case .Target(.Global(id)) => id
+            default => return .None
+        }
+        var all = List<Candidate>.init(self.a)
+        for function in self.ask<InterfaceOf>(id)?.functions {
+            if function.name != name { continue }
+            for callee in self.callees_of(function)? { all.push(Candidate { callee, given: [], bound: [], open: [] }) }
+        }
+        if all.len() == 0 { return self.fail(name_node, f"`{self.text(id.name)}` has no function `{self.text(name)}`") }
+        all.items()
+    }
+}

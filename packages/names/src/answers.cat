@@ -1,10 +1,11 @@
 // Connects the queries about names to the functions that find their answers.
 
 import model.{
-    CurrentRoots, CurrentSession, FileContents, FileText, FolderContents, FolderEntries, MeaningOf, MemberOf, OutlineOf, ParsedFile
-    PlaceOfModule, PlainTable, ResolutionOf, ResolvedTreeOf, ScopeOf, Shared, SourceOf, TableOf, WholeProgram
+    CurrentRoots, CurrentSession, FileContents, FileText, FolderContents, FolderEntries, LinesOf, MeaningOf, MemberOf, OutlineOf
+    ParsedFile, PlaceOfModule, PlainTable, ResolutionOf, ResolvedTreeOf, ScopeOf, Shared, SourceOf, TableOf, WholeProgram
 }
 import base.{Name}
+import lines.{find_lines}
 import modules.{find_module, find_program}
 import parsing.{find_outline, find_syntax}
 import query.{Engine}
@@ -35,6 +36,7 @@ fn add_queries(
     engine.add_query<MemberOf>(find_member)
     engine.add_query<WholeProgram>(find_program)
     engine.add_query<SourceOf>(find_source)
+    engine.add_query<LinesOf>(find_lines)
     engine.add_query<ResolutionOf>(find_resolution)
     engine.add_query<ResolvedTreeOf>(find_resolved_tree)
 }

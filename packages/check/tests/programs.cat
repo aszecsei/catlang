@@ -1,0 +1,151 @@
+// Programs with one file, which is only in memory. The core of the language and the standard library are the real ones.
+
+import base.{Name}
+import check
+import evaluate
+import instances
+import jobs.{JobSystem}
+import lower
+import model.{
+    BodyOf, CurrentSession, FileContents, FileText, FolderContents, FolderEntry, ProgramCheck, Session, Shared, TableOf, WholeProgram
+}
+import names.{add_queries, find_names, place_mistakes}
+import query.{Engine}
+import std.{List, StringBuilder, read_file, read_folder}
+import std.iterators
+import std.testing.{equal}
+import std.text
+
+private let CORE = "../../compiler/runtime/core.cat"
+private let STD = "../../std"
+private let MAIN = "/program/main.cat"
+
+/// An engine that knows a program.
+struct Checked { engine: *Engine<Shared>, shared: *Shared, a: dyn Allocator }
+implement Checked {
+    /// Changes the text of the program.
+    fn change(self: *const Self, text: string) {
+        let edit = self.engine.edit()
+        defer edit.free()
+        edit.set<FileText>(self.shared.name(MAIN), FileContents { text, problem: .None })
+    }
+
+    /// The mistakes, one in each line, as in `3:5: this is not a function`.
+    fn mistakes(self: *const Self) -> string {
+        let reading = self.engine.read()
+        defer reading.free()
+        let names = find_names(&reading, self.a)!
+        var out = StringBuilder.init(self.a)
+        for mistake in place_mistakes(&reading, names.mistakes, reading.ask<ProgramCheck>(())!.mistakes, self.a)! {
+            let path = names.files[mistake.file].path
+            let text = reading.ask<FileText>(path)!.text
+            if self.shared.text(path) != MAIN { f"{self.shared.text(path)}:".display(&out) }
+            let (line, column) = place_in(text, mistake.position)
+            f"{line}:{column}: {mistake.message}\n".display(&out)
+        }
+        out.text()
+    }
+
+    /// The variables of a function with their types, one in each line, as in `count: usize`.
+    fn variables(self: *const Self, function: string) -> string {
+        let reading = self.engine.read()
+        defer reading.free()
+        var out = StringBuilder.init(self.a)
+        for file in reading.ask<WholeProgram>(())!.files {
+            if self.shared.text(file.path) != MAIN { continue }
+            for module_ in reading.ask<TableOf>(file)!.modules {
+                for item in module_.items {
+                    if self.shared.text(item.id.name) != function { continue }
+                    for variable in reading.ask<BodyOf>(item.id)!.variables {
+                        f"{self.shared.text(variable.name)}: {self.shared.show(variable.type_)}\n".display(&out)
+                    }
+                }
+            }
+        }
+        out.text()
+    }
+}
+
+/// The line and the column of a position. Both start at 1.
+private fn place_in(text: string, position: usize) -> (usize, usize) {
+    var (line, column) = (usize(1), usize(1))
+    for byte in text.bytes()[..position] {
+        column += 1
+        if byte == 10 {
+            line += 1
+            column = 1
+        }
+    }
+    (line, column)
+}
+
+private fn load_text(path: Name, shared: *Shared, a: dyn Allocator) -> FileContents {
+    match read_file(shared.text(path), a) {
+        case .Ok(bytes) => FileContents { text: string.from_utf8(bytes)!, problem: .None }
+        case .Err(error) => FileContents { text: "", problem: .Some(error.to_string(a)) }
+    }
+}
+private fn load_folder(path: Name, shared: *Shared, a: dyn Allocator) -> FolderContents {
+    var entries = List<FolderEntry>.init(a)
+    if let .Ok(found) = read_folder(shared.text(path), a) {
+        for entry in found.items() { entries.push(FolderEntry { name: shared.name(entry.name), is_folder: entry.is_folder }) }
+    }
+    FolderContents { entries: entries.items(), problem: .None }
+}
+
+/// Calls `body` with a program.
+fn with_program<F: fn(*const Checked)>(main: string, a: dyn Allocator, body: F) {
+    let jobs = JobSystem.init(4, default(), 64 * 1024 * 1024)
+    defer jobs.free()
+    var shared = Shared.init()
+    defer shared.free()
+    let read_text = [&main] (path: Name, shared: *Shared, a: dyn Allocator) => {
+        if shared.text(path) == MAIN { FileContents { text: main, problem: .None } } else { load_text(path, shared, a) }
+    }
+    let read_entries = (path: Name, shared: *Shared, a: dyn Allocator) => {
+        if shared.text(path) != "/program" { return load_folder(path, shared, a) }
+        let entries = a.create_slice_uninit<FolderEntry>(1)
+        entries[0] = FolderEntry { name: shared.name("main.cat"), is_folder: false }
+        FolderContents { entries, problem: .None }
+    }
+    var engine = Engine<Shared>.init(&shared, &jobs)
+    defer engine.free()
+    add_queries(&engine, &read_text, &read_entries)
+    check.add_queries(&engine)
+    lower.add_queries(&engine)
+    evaluate.add_queries(&engine)
+    instances.add_queries(&engine)
+    {
+        let edit = engine.edit()
+        defer edit.free()
+        edit.set<CurrentSession>((), Session {
+            folder: shared.name("/program"), file: .None, is_missing: false, imports: .None, shown: shared.name("")
+            libraries: [], std_folder: shared.name(STD), math_folder: shared.name("../../math"), core: shared.name(CORE)
+            is_test: false, tested: .None, platforms: [shared.name("linux")], long_bits: 64, address_bits: 64, wide_bits: 64
+            is_release: false, checks_overflow: false, evaluation_steps: 10000000
+        })
+    }
+    body(&Checked { engine: &engine, shared: &shared, a })
+}
+
+/// The mistakes in a program.
+fn mistakes_in(main: string, a: dyn Allocator) -> string {
+    var found = ""
+    with_program(main, a, [&found] program => { found = program.mistakes() })
+    found
+}
+/// The variables of `main` in a program without mistakes.
+fn variables_in(main: string, a: dyn Allocator) -> string {
+    var found = ""
+    with_program(main, a, [&found] program => {
+        equal(program.mistakes(), "")
+        found = program.variables("main")
+    })
+    found
+}
+/// Lines as one text.
+fn lines(texts: []const string, a: dyn Allocator) -> string {
+    var out = StringBuilder.init(a)
+    for text in texts { f"{text}\n".display(&out) }
+    out.text()
+}

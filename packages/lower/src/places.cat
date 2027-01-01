@@ -1,0 +1,36 @@
+// Small things that both the code of a program and the automatic code need.
+
+import base.{BigInt}
+import model.{BOOL, DeclarationId, GlobalId, Operand, Operator, PlaceOf, PlacePart, Shared, Type, USIZE}
+import steps.{Steps}
+
+fn whole_number(value: u64) -> Operand { .Integer(BigInt.from_u64(value), USIZE) }
+
+implement Steps {
+    /// A part of a place.
+    fn part(self: *const Self, place: PlaceOf, part: PlacePart, type_: Type) -> PlaceOf {
+        let path = self.a.create_slice_uninit<PlacePart>(place.path.len() + 1)
+        for i in 0..place.path.len() { path[i] = place.path[i] }
+        path[place.path.len()] = part
+        PlaceOf { base: place.base, path, type_: self.shared.without_const(type_) }
+    }
+    fn target(self: *const Self, pointer: Operand, type_: Type) -> PlaceOf {
+        PlaceOf { base: .Target(pointer), path: [], type_: self.shared.without_const(type_) }
+    }
+    /// The type that a pointer leads to, or the one of the elements of an array or a slice.
+    fn inner_type(self: *const Self, type_: Type) -> Type {
+        match *self.shared.shape(type_) {
+            case .Pointer(inner, _) | .Slice(inner, _) | .Array(inner, _) => inner
+            default => panic(f"{self.shared.show(type_)} has no inner type")
+        }
+    }
+    fn compare(self: *Self, operator: Operator, left: Operand, right: Operand, offset: u32) -> Operand {
+        self.keep(BOOL, .Compare(operator, left, right), offset)
+    }
+}
+
+/// A declaration in core.cat: a function, or a member of an interface.
+fn core_id(shared: *Shared, block: string, name: string) -> DeclarationId {
+    let GlobalId { owner, name: member } = shared.core(name)
+    DeclarationId { owner, block: shared.name(block), block_number: 0, name: member, number: 0 }
+}

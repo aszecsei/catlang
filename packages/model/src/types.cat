@@ -1,0 +1,335 @@
+// What a value can be. A program has each type only once, so two types are equal if their numbers are.
+
+import base.{Name}
+import ids.{DeclarationId, GlobalId, ModuleId, Shared}
+import std.{GrowingArena, HashMap, Mutex}
+import std.iterators
+
+/// The number of a type in `Types`. Like a `Name`, it is another one in the next run, so it must never be sorted by or written.
+struct Type { private number: u32 }
+implement Equal for Type
+implement Hash for Type
+
+/// The order matters: first come the ones with a sign.
+enum IntKind: u8 { I8, I16, I32, I64, ISize, U8, U16, U32, U64, USize }
+implement Equal for IntKind
+implement Hash for IntKind
+implement IntKind {
+    fn is_signed(self) -> bool { u8(self) <= u8(IntKind.ISize) }
+    /// An address has as many bits as the platform says.
+    fn bits(self, address_bits: u32) -> u32 {
+        match self {
+            case .I8 | .U8 => 8
+            case .I16 | .U16 => 16
+            case .I32 | .U32 => 32
+            case .I64 | .U64 => 64
+            case .ISize | .USize => address_bits
+        }
+    }
+    fn name(self) -> string {
+        match self {
+            case .I8 => "i8"
+            case .I16 => "i16"
+            case .I32 => "i32"
+            case .I64 => "i64"
+            case .ISize => "isize"
+            case .U8 => "u8"
+            case .U16 => "u16"
+            case .U32 => "u32"
+            case .U64 => "u64"
+            case .USize => "usize"
+        }
+    }
+}
+
+/// A type parameter. One of a block has the block as its owner, also in the members of the block.
+struct ParameterId {
+    owner: DeclarationId
+    /// The index in `Signature.parameters`, or `SELF` for the `Self` of an interface.
+    number: u32
+    name: Name
+}
+implement Equal for ParameterId
+implement Hash for ParameterId
+
+let SELF: u32 = 0xFFFFFFFF
+
+/// A declared type or interface with its type arguments.
+struct Named { id: GlobalId, args: []const Type }
+implement Equal for Named
+implement Hash for Named
+
+/// `Item = Enemy` in `Iterator<Item = Enemy>`. `own` are the type arguments of the member type itself.
+struct MemberValue { name: Name, own: []const Type, type_: Type }
+implement Equal for MemberValue
+implement Hash for MemberValue
+
+/// An interface with its type arguments and the member types that are stated.
+struct Bound { interface_: Named, members: []const MemberValue }
+implement Equal for Bound
+implement Hash for Bound
+
+/// `T.Item`, where the implementation is not known because it depends on a type parameter.
+struct MemberType { of: Type, interface_: Named, name: Name, own: []const Type }
+implement Equal for MemberType
+implement Hash for MemberType
+
+/// A type that an expression makes: one of a closure, a function as a value, or a formatted literal.
+struct MadeType { kind: MadeKind, function: FunctionId, args: []const Type }
+implement Equal for MadeType
+implement Hash for MadeType
+enum MadeKind: u8 { Closure, Function, Formatted }
+implement Equal for MadeKind
+implement Hash for MadeKind
+
+enum Shape {
+    Integer(IntKind)
+    F32
+    F64
+    Bool
+    Char
+    String
+    Unit
+    /// The type of an expression that never finishes.
+    Never
+    /// What a mistake has in place of a type. Everything accepts it, so that one mistake does not lead to others.
+    Unknown
+    Tuple([]const Type)
+    /// The second part says whether what is there cannot be changed.
+    Pointer(Type, bool)
+    Slice(Type, bool)
+    Array(Type, u64)
+    /// A `bits` type is a struct too.
+    Struct(Named)
+    Enum(Named)
+    /// Different types, sorted by their names.
+    Join([]const Type)
+    Parameter(ParameterId)
+    /// A type parameter that a call has to find. It never leaves the query that made it.
+    Open(u32, Name)
+    Member(MemberType)
+    Dyn(Bound, bool)
+    /// `extern "C" fn(A, B) -> R`
+    CFunction([]const Type, Type)
+    /// `const T`, for a part of a value. Neither an expression nor the target of a pointer or a slice has this type.
+    Const(Type)
+    Made(MadeType)
+    /// A list of types, such as the type arguments of a call. No value has this type.
+    Pack([]const Type)
+}
+implement Equal for Shape
+implement Hash for Shape
+
+/// Something with code. Together with type arguments, it is a function of the finished program.
+enum FunctionId {
+    Declared(DeclarationId)
+    /// Takes only the first parameters, and calls the function with the default values of the others.
+    FillsIn(DeclarationId, u32)
+    /// A closure or a function in a body, or the `display` of a formatted literal. The number is the index in `Body.inner`.
+    Inner(DeclarationId, u32)
+    /// A function of an interface that the compiler writes for a type, in which no type parameter is left.
+    Automatic(DeclarationId, Type)
+    /// Gives the value of a global variable.
+    StartOf(GlobalId)
+    /// Gives the value of a `const` expression. The number is the index in `Body.constants`.
+    ConstantOf(DeclarationId, u32)
+    /// Calls a closure or a function as a value of the type. It takes a pointer to the value, and then what the value takes. The
+    /// tables of `dyn fn(...)` need this.
+    Through(Type)
+    /// Runs the `main` of the program, and gives the exit code.
+    Main
+}
+implement Equal for FunctionId
+implement Hash for FunctionId
+
+/// A function with its type arguments: first `Self` if it belongs to an interface, then the ones of the block or of the function around
+/// it, and then its own.
+struct FunctionUse {
+    function: FunctionId
+    /// A `Pack`, so that the use can be the key of a query.
+    args: Type
+}
+implement Equal for FunctionUse
+implement Hash for FunctionUse
+
+// The types that `Types.init` adds first, in this order.
+let UNKNOWN = Type { number: 1 }
+let UNIT = Type { number: 2 }
+let NEVER = Type { number: 3 }
+let BOOL = Type { number: 4 }
+let CHAR = Type { number: 5 }
+let STRING = Type { number: 6 }
+let F32 = Type { number: 7 }
+let F64 = Type { number: 8 }
+let NO_TYPES = Type { number: 9 }
+private let FIRST_INTEGER: u32 = 10
+let I32 = integer_type(.I32)
+let I64 = integer_type(.I64)
+let U8 = integer_type(.U8)
+let U16 = integer_type(.U16)
+let U32 = integer_type(.U32)
+let U64 = integer_type(.U64)
+let USIZE = integer_type(.USize)
+
+fn integer_type(kind: IntKind) -> Type { Type { number: FIRST_INTEGER + u8(kind) } }
+
+private let FIRST_BLOCK: usize = 1024
+private let BLOCK_COUNT: usize = 21
+
+/// Every type once. Several threads can use it at the same time. A shape never moves.
+struct Types {
+    private blocks: [BLOCK_COUNT]Atomic<?*Shape>
+    private lock: Mutex
+    // The lock protects these.
+    private numbers: HashMap<Shape, u32>
+    private count: u32
+    private memory: GrowingArena
+    private allocator: dyn Allocator
+}
+
+implement Types {
+    fn init(a: dyn Allocator = default()) -> Types {
+        var blocks: [BLOCK_COUNT]Atomic<?*Shape> = uninit
+        for &block in blocks { *block = Atomic<?*Shape>.init(.None) }
+        var types = Types {
+            blocks, lock: Mutex.init(), numbers: HashMap.init(a), count: 0, memory: GrowingArena.init(65536, a), allocator: a
+        }
+        let first: []const Shape = [.Unknown, .Unit, .Never, .Bool, .Char, .String, .F32, .F64, .Pack([])]
+        for shape in first { _ = types.add(shape) }
+        for number in 0..u8(10) { _ = types.add(.Integer(number as! IntKind)) }
+        types
+    }
+
+    /// What a type is. The result stays valid until this is freed.
+    fn shape(self: *const Self, type_: Type) -> *const Shape {
+        let (block, index) = place_of(type_.number)
+        // Whoever passed the type to this thread did so after the shape was written.
+        self.blocks[block].load(.Acquire)!.offset(index)
+    }
+
+    /// The type with this shape. Its lists are copied if it is new.
+    fn add(self: *Self, shape: Shape) -> Type {
+        self.lock.lock()
+        defer self.lock.unlock()
+        if let number = self.numbers[shape] { return Type { number } }
+        self.count += 1
+        let (block, index) = place_of(self.count)
+        let start = self.blocks[block].load(.Relaxed) ?? {
+            let start = self.memory.create_slice_uninit<Shape>(FIRST_BLOCK << (block as! u32)).ptr()
+            self.blocks[block].store(start, .Release)
+            start
+        }
+        let copy = self.copy(shape)
+        *start.offset(index) = copy
+        self.numbers.set(copy, self.count)
+        Type { number: self.count }
+    }
+
+    private fn copy(self: *Self, shape: Shape) -> Shape {
+        match shape {
+            case .Tuple(types) => .Tuple(self.copy(types))
+            case .Struct(named) => .Struct(self.copy(named))
+            case .Enum(named) => .Enum(self.copy(named))
+            case .Join(types) => .Join(self.copy(types))
+            case .Member(m) => {
+                .Member(MemberType { of: m.of, interface_: self.copy(m.interface_), name: m.name, own: self.copy(m.own) })
+            }
+            case .Dyn(bound, is_const) => {
+                let members = self.memory.create_slice_uninit<MemberValue>(bound.members.len())
+                for (i, m) in bound.members.iter().enumerate() {
+                    members[i] = MemberValue { name: m.name, own: self.copy(m.own), type_: m.type_ }
+                }
+                return .Dyn(Bound { interface_: self.copy(bound.interface_), members }, is_const)
+            }
+            case .CFunction(types, result) => .CFunction(self.copy(types), result)
+            case .Made(made) => .Made(MadeType { kind: made.kind, function: made.function, args: self.copy(made.args) })
+            case .Pack(types) => .Pack(self.copy(types))
+            default => shape
+        }
+    }
+    private fn copy(self: *Self, named: Named) -> Named { Named { id: named.id, args: self.copy(named.args) } }
+    private fn copy(self: *Self, types: []const Type) -> []const Type {
+        let copy = self.memory.create_slice_uninit<Type>(types.len())
+        for i in 0..types.len() { copy[i] = types[i] }
+        copy
+    }
+}
+implement Free for Types {
+    fn free(self) {
+        self.numbers.free()
+        var memory = self.memory
+        memory.free_all()
+    }
+}
+
+/// The block of a shape, and its index there. Each block is twice as large as the one before it.
+private fn place_of(number: u32) -> (usize, usize) {
+    let shifted = u64(number) + FIRST_BLOCK
+    let block = 53 - shifted.leading_zeros()
+    (block, (shifted - (u64(FIRST_BLOCK) << block)) as! usize)
+}
+
+implement Shared {
+    fn shape(self: *const Self, type_: Type) -> *const Shape { self.types.shape(type_) }
+    fn add(self: *Self, shape: Shape) -> Type { self.types.add(shape) }
+    /// The types in a `Pack`.
+    fn types_in(self: *const Self, pack: Type) -> []const Type {
+        match *self.shape(pack) {
+            case .Pack(types) => types
+            default => panic("this type is not a list of types")
+        }
+    }
+    fn pack(self: *Self, types: []const Type) -> Type { self.add(.Pack(types)) }
+    fn use_(self: *Self, function: FunctionId, args: []const Type) -> FunctionUse { FunctionUse { function, args: self.pack(args) } }
+
+    fn pointer(self: *Self, type_: Type, is_const: bool) -> Type { self.add(.Pointer(type_, is_const)) }
+    fn slice(self: *Self, type_: Type, is_const: bool) -> Type { self.add(.Slice(type_, is_const)) }
+    /// A declaration in core.cat.
+    fn core(self: *Self, name: string) -> GlobalId {
+        let core = self.name("core.cat")
+        GlobalId { owner: ModuleId { library: core, path: core }, name: self.name(name) }
+    }
+    /// A function in core.cat that has its name alone, and no type parameters.
+    fn core_function(self: *Self, name: string) -> FunctionUse {
+        let GlobalId { owner, name } = self.core(name)
+        FunctionUse { function: .Declared(DeclarationId { owner, block: self.name(""), block_number: 0, name, number: 0 }), args: NO_TYPES }
+    }
+    /// The key of `TableFor` for a pointer to a value and a `dyn` type. `const` makes no difference.
+    fn table_key(self: *Self, content: Type, dyn_type: Type) -> (Type, Type) {
+        match *self.shape(self.without_const(dyn_type)) {
+            case .Dyn(bound, _) => (self.without_const(content), self.add(.Dyn(bound, false)))
+            default => panic("only a `dyn` type has a table")
+        }
+    }
+    /// The interface of all functions. Its type arguments are the types of the parameters, and then the one of the result.
+    fn function_interface(self: *Self) -> GlobalId { self.core("fn") }
+    fn option(self: *Self, type_: Type) -> Type {
+        let args = [type_]
+        self.add(.Enum(Named { id: self.core("Option"), args: args[..] }))
+    }
+    fn result(self: *Self, type_: Type, error: Type) -> Type {
+        let args = [type_, error]
+        self.add(.Enum(Named { id: self.core("Result"), args: args[..] }))
+    }
+    /// The type in an `Option`.
+    fn optional(self: *Self, type_: Type) -> ?Type {
+        match *self.shape(type_) {
+            case .Enum(named) if named.id == self.core("Option") => named.args[0]
+            default => return .None
+        }
+    }
+    /// The type of a value and the one of an error in a `Result`.
+    fn outcome(self: *Self, type_: Type) -> ?(Type, Type) {
+        match *self.shape(type_) {
+            case .Enum(named) if named.id == self.core("Result") => (named.args[0], named.args[1])
+            default => return .None
+        }
+    }
+    /// The type of a copy.
+    fn without_const(self: *const Self, type_: Type) -> Type {
+        match *self.shape(type_) {
+            case .Const(inner) => inner
+            default => type_
+        }
+    }
+}

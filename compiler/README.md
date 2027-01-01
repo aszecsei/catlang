@@ -329,11 +329,28 @@ A program with mistakes or warnings must have exactly the ones in its comments. 
 
 `packages/` has parts of a new compiler, which is written in CatLang. The compiler in F# still makes every release. Each part is a package for `purr`, with tests and a README of its own. A package imports only from the root of another one, as in `import base.{Interner}`. The language does not hide the other modules, so `test_packages.py` reports imports of them.
 
-[`packages/catc`](../packages/catc) is the new compiler. So far, it only checks the syntax, with [`packages/syntax`](../packages/syntax), and what names mean, with [`packages/names`](../packages/names). Each suite that starts `catc` can also test this one. `CATLANG_SUITES` in `tools/dev.py` has the ones that it must pass, and `python tools/dev.py --compiler cat test` runs them.
+[`packages/catc`](../packages/catc) is the new compiler. It can compile and run everything in `tests/1-basics` and `tests/2-data`, but not the whole language yet. A program goes through these packages:
+
+| Package | What it does |
+| --- | --- |
+| [`syntax`](../packages/syntax) | reads the text |
+| [`names`](../packages/names) | finds what names mean |
+| [`check`](../packages/check) | finds the type of every expression, and the mistakes |
+| [`lower`](../packages/lower) | writes the code as simple steps |
+| [`evaluate`](../packages/evaluate) | runs the steps, for values that have to be known during compilation and for `catc interpret` |
+| [`instances`](../packages/instances) | finds each function with its type arguments, and the sizes of types |
+| [`c_output`](../packages/c_output) | writes C |
+| [`driver`](../packages/driver) | connects all of them, and starts Clang |
+
+[`model`](../packages/model) has the data that they give each other, and [`query`](../packages/query) the engine that computes each answer once.
+
+Each suite that starts `catc` can also test this one. `CATLANG_SUITES` in `tools/dev.py` has the ones that it must pass, and `python tools/dev.py --compiler cat test` runs them.
+
+With `--interpret`, `run_tests.py` runs the test programs without compiling them. Only the new compiler can do this, so it is the suite "interpreter" of `--compiler cat`.
 
 `test_syntax.py` lets both compilers read every `.cat` file and every document, and thousands of files with random changes. They have to report the same mistakes, and a tree has to contain the whole text of its file. `--minutes 60` looks for new failures for an hour, and `--debug` uses a debug build, which finds more mistakes. The nightly run does both.
 
-`test_names.py` lets both compilers check the test programs, the packages, and all of `std` and `math`. Each name has to mean the same declaration for both. `catc check --dump names` prints these meanings, and `--dump all-names` also those inside of `std` and `math`. The comparison is the reason why the compiler in F# has this option. If a program has mistakes, those about names have to be the same. With `--changed 1000`, the script compares copies of the test programs with wrong names. A few of them can still differ, because the compiler in CatLang does not know the types yet.
+`test_names.py` lets both compilers check the test programs, the packages, and all of `std` and `math`. Each name has to mean the same declaration for both. `catc check --dump names` prints these meanings, and `--dump all-names` also those inside of `std` and `math`. The comparison is the reason why the compiler in F# has this option. If a program has mistakes, those about names have to be the same. With `--changed 1000`, the script compares copies of the test programs with wrong names. A few of them can still differ, because this command of the compiler in CatLang does not look at types.
 
 If the two compilers disagree about the syntax, [the grammar](../docs/grammar.md) decides. If it says nothing, the answer of the compiler in F# becomes a part of it, with a test. A changed message has to change in both.
 

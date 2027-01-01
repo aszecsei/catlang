@@ -1,0 +1,143 @@
+// What an evaluation runs: instructions that know the place of every value.
+
+import layout.{Layout, Number}
+import model.{DeclarationId, FunctionUse}
+
+/// The letters stand for the fields of an `Instruction`. A value is given by its place in the frame, which is the memory of a
+/// call.
+enum Op: u8 {
+    /// Copies `more` bytes from b to a.
+    Copy
+    /// Copies `more` bytes to a from the memory at the address b, c bytes after it.
+    Load
+    /// Copies `more` bytes from b to the memory at the address a, c bytes after it.
+    Store
+    /// a = the address of b
+    Address
+    /// a = the address b, and c times `more` bytes after it
+    Index
+    /// a = the address b, and `more` bytes after it
+    Move
+    /// Integers of the type `kind`: a = b op c. They wrap. The type of c in a shift is in `more`.
+    Add, Subtract, Multiply, Divide, Remainder, And, Or, Xor, ShiftLeft, ShiftRight
+    Negate, Complement
+    /// a = b == 0, for an integer
+    IsZero
+    /// Whether the exact result of an operation fits. `more` is the number of the operator.
+    Fits
+    Equal, NotEqual, Less, LessEqual
+    /// The same for two floating-point numbers, strings, or `f32`. `kind` is the size of a number.
+    FloatOperation, FloatEqual, FloatNotEqual, FloatLess, FloatLessEqual, FloatNegate
+    TextEqual, TextNotEqual
+    /// a = b as another integer. The type of b is in `kind`, and the one of a in `more`.
+    Convert
+    /// `kind` is the size of the floating-point number.
+    FloatToInteger, IntegerToFloat, FloatToFloat
+    /// Whether the value has one in another type.
+    FitsIn, FitsInChar, FitsInEnum, FloatFitsIn
+    /// a = b == `more`, for an integer
+    Is
+    /// a = if b == 0 { the lower half of `more` } else { the upper half }, for addresses, as a `u32`
+    Choose
+    /// Writes `more` to a.
+    SetNumber
+    /// The bits of a field, from the integer b.
+    TakeBits
+    /// Changes the bits of a field in the integer a to the number b.
+    PutBits
+    /// The number of a variant in another join, from a table.
+    ChangeJoin
+    /// Whether the address b is a multiple of `more`, and not 0.
+    IsAligned
+    /// Whether the table of a `dyn` value is for the type of another table, which is `more`.
+    IsTableFor
+    /// What only an evaluation during compilation does, to know which memory has a defined value. See `Marks`.
+    Marks
+    /// Goes to `more`.
+    Jump
+    /// Goes to `more` if b is false.
+    JumpIfNot
+    /// Calls the function `more`. The arguments are at c in `Code.numbers`, and the result goes to a.
+    Call
+    /// The same with a pointer to the function in b.
+    CallPointer
+    /// The same with a `dyn` value in b, and the function at `more` in its table.
+    CallTable
+    /// Returns `more` bytes from b.
+    Return
+    /// Stops for the reason `more` if b is false.
+    Check
+    Stop
+    /// The evaluation is not possible here, because of the reason `more`.
+    Refuse
+    /// The same if the length b is 0.
+    RefuseEmpty
+}
+implement Equal for Op
+
+/// What an instruction does with the marks of `more` bytes. The address of memory outside of the frame is in the frame, and the
+/// memory starts c bytes after it.
+enum Marks: u8 {
+    /// Stops if something in b has no defined value.
+    CheckHere, CheckThere
+    /// Everything in a has a defined value now.
+    DefineHere, DefineThere
+    ForgetHere, ForgetThere
+    /// From b to a.
+    CopyHere
+    /// From outside.
+    CopyIn
+    CopyOut
+}
+
+struct Instruction { op: Op, kind: u8, a: i32, b: i32, c: i32, more: u64 }
+
+/// The same as `StopReason` with places in the frame.
+enum Reason {
+    Message(string)
+    Text(i32)
+    Display(i32)
+    /// The index and the length, which are integers of the type.
+    Index(i32, i32, Number, Number)
+    Range(i32, i32, i32, Number, Number, bool)
+    Mistake
+    /// Why an evaluation is not possible.
+    Impossible(string)
+}
+
+/// The function `core_write` and others, which have no code.
+enum Native: u8 {
+    Address, HeapAlloc, HeapFree, Write, BeginMessage, EndMessage, BeginPanic, EndPanic
+    CountOnes, LeadingZeros, TrailingZeros, SwapBytes, Char
+    TextSigned, TextUnsigned, TextF32, TextF64, TextDecimals, TextChar
+    AtomicLoad, AtomicStore, AtomicSwap, AtomicCompareSwap, AtomicAdd, AtomicSub, VolatileRead, VolatileWrite
+    Random
+    /// A function of C that the interpreter cannot call.
+    Unknown
+}
+implement Equal for Native
+
+struct Code {
+    use_: FunctionUse
+    name: string
+    source: ?DeclarationId
+    /// Whether it belongs to core.cat, or has no source. A message names the call of it instead.
+    is_hidden: bool
+    instructions: []const Instruction
+    /// For each instruction, its place in bytes after the start of the source.
+    places: []const u32
+    numbers: []const i32
+    reasons: []const Reason
+    /// The constants. They are in the frame before everything else, at negative places.
+    constants: []const u8
+    /// Without the constants.
+    frame_size: u64
+    slots: []const (i32, *const Layout)
+    parameter_count: u32
+    result: *const Layout
+    /// Whether the address of a slot can be somewhere else than in the frame.
+    gives_address: bool
+    native: ?Native
+    /// Why it cannot run during compilation.
+    refusal: ?string
+}

@@ -1,0 +1,238 @@
+// A declaration in which every type is known and every conversion is written out. What comes after this makes no decision about the
+// language.
+
+import base.{BigInt, Id, Name}
+import declared.{GlobalVariable}
+import ids.{GlobalId}
+import mistakes.{Mistake}
+import types.{FunctionUse, Type}
+
+/// A local variable, a parameter, or what the compiler needs one for.
+struct Variable {
+    /// Without a name, it is an empty text.
+    name: Name
+    type_: Type
+    can_change: bool
+    start: u32
+}
+
+/// How an operation with integers treats a result that does not fit.
+enum Overflow: u8 {
+    Wraps
+    /// It stops the program.
+    Stops
+}
+implement Equal for Overflow
+
+enum Operator: u8 {
+    Add, Subtract, Multiply, Divide, Remainder, And, Or, Xor, ShiftLeft, ShiftRight
+    Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual
+}
+implement Equal for Operator
+
+/// An expression. Its parts are at other indexes in `Body.expressions`, and always have smaller ones.
+struct Expression {
+    kind: ExpressionKind
+    type_: Type
+    /// Bytes after the start of the declaration, for what stops the program.
+    offset: u32
+}
+
+enum ExpressionKind {
+    /// Of an integer type.
+    Integer(BigInt)
+    /// The digits as written, so that an `f32` is rounded only once.
+    Float(Name)
+    Bool(bool)
+    Text(Name)
+    /// `c"text"` and `w"text"`: a pointer to the first unit of a text that ends with a zero.
+    CText(Name)
+    WideText(Name)
+    Char(u32)
+    Unit
+    Uninit
+    Local(u32)
+    Global(GlobalId)
+    /// A `const` expression, with its index in `Body.constants`.
+    Fixed(u32)
+    /// An element of a tuple, or a field of a struct, a `bits` type, or of what a closure captures.
+    Part(Id<Expression>, u32)
+    /// A part of a variant: the value, the variant, and the field. The value has to hold the variant.
+    VariantPart(Id<Expression>, u32, u32)
+    HoldsVariant(Id<Expression>, u32)
+    /// The number of the variant that an enum holds, or of the type that a join holds. If the enum declares numbers, it is the
+    /// declared one.
+    VariantNumber(Id<Expression>)
+    /// Converts a value to a join that includes its type, or all of its types.
+    IntoJoin(Id<Expression>)
+    /// Whether a join holds the type, or one of its types.
+    HoldsType(Id<Expression>, Type)
+    /// The value in a join, which has to hold the type of the expression.
+    FromJoin(Id<Expression>)
+    /// `*p`
+    Follow(Id<Expression>)
+    /// A place that is fixed because its own type is `const`.
+    Constant(Id<Expression>)
+    /// An element of an array or a slice: the whole, the index, and whether the index is checked.
+    Element(Id<Expression>, Id<Expression>, bool)
+    /// `&x`. The operand is a place.
+    AddressOf(Id<Expression>)
+    /// Storage for a value that has no variable. It lasts until the block around it ends.
+    Temporary(Id<Expression>)
+    TakeSlice(SliceParts)
+    /// The length of a slice, its first element, and the bytes of a string.
+    Length(Id<Expression>)
+    FirstElement(Id<Expression>)
+    BytesOf(Id<Expression>)
+    /// The address of a function, for C.
+    FunctionPointer(FunctionUse)
+    CallPointer(Id<Expression>, []const Id<Expression>)
+    BuildArray([]const Id<Expression>)
+    /// A tuple, a struct, or what a closure captures. The parts are in the order in which they run, each with the index of its
+    /// field.
+    Build([]const (u32, Id<Expression>))
+    BuildVariant(u32, []const (u32, Id<Expression>))
+    Negate(Id<Expression>, Overflow)
+    Not(Id<Expression>)
+    BitNot(Id<Expression>)
+    /// Both operands have the type of the result. Only the right side of a shift can be another integer.
+    Arithmetic(Operation)
+    /// Numbers, truth values, characters, pointers, or strings.
+    Compare(Operator, Id<Expression>, Id<Expression>)
+    /// `&&` if the first part is true, and otherwise `||`.
+    ShortCircuit(bool, Id<Expression>, Id<Expression>)
+    /// A conversion that cannot fail. It can round a number to a floating-point type.
+    Convert(Id<Expression>)
+    /// Whether a number has a value in another numeric type, or belongs to a variant of an enum with numbers.
+    Fits(Id<Expression>, Type)
+    /// From a pointer or a `usize` to a pointer or a `usize`. A pointer can be one of a C function.
+    CastAddress(Id<Expression>)
+    /// Whether an address is not 0 and is aligned for a value of the type.
+    PointsTo(Id<Expression>, Type)
+    /// `p.offset(n)`
+    Offset(Id<Expression>, Id<Expression>)
+    /// `slice_from(p, count)`
+    SliceFrom(Id<Expression>, Id<Expression>)
+    SizeOf(Type)
+    AlignmentOf(Type)
+    /// Between a `bits` type and its integer.
+    SameBits(Id<Expression>)
+    /// A new value for a field of a `bits` type. It stops the program if the value does not fit.
+    IntoField(Id<Expression>, Type, u32)
+    /// `T.wrap(x)`
+    Wrap(Id<Expression>)
+    /// `x as! T`, and whether it stops the program if the value does not fit.
+    CheckedCast(Id<Expression>, bool)
+    /// The function can belong to an interface. A finished program then calls the one of an implementation.
+    Call(FunctionUse, []const Id<Expression>)
+    /// Calls a closure, a function that is a value, or a `dyn fn(...)`.
+    CallValue(Id<Expression>, []const Id<Expression>)
+    /// Converts a pointer to a `dyn` type.
+    IntoDyn(Id<Expression>)
+    /// Whether a `dyn` value refers to a value of the type.
+    RefersTo(Id<Expression>, Type)
+    /// The pointer in a `dyn` value, which has to refer to a value of the right type.
+    FromDyn(Id<Expression>)
+    /// Stops the program with a `string`, or with a `dyn const Display` that is written only then.
+    Panic(Id<Expression>)
+    DisplayPanic(Id<Expression>)
+    Sequence([]const Statement, Id<Expression>)
+    Choose(Id<Expression>, Id<Expression>, Id<Expression>)
+    /// The number of the loop, the condition, and the body.
+    While(u32, Id<Expression>, Id<Expression>)
+    ForRange(RangeLoop)
+    /// Runs the first arm that matches. Some arm always does.
+    Select([]const Arm)
+    Return(Id<Expression>)
+    Break(u32)
+    Continue(u32)
+}
+
+struct SliceParts {
+    /// A slice, or an array that is a place.
+    whole: Id<Expression>
+    start: ?Id<Expression>
+    end: ?Id<Expression>
+    includes_end: bool
+    is_checked: bool
+}
+struct Operation {
+    operator: Operator
+    left: Id<Expression>
+    right: Id<Expression>
+    overflow: Overflow
+    /// Whether it stops the program if it divides by zero, or shifts by too many bits.
+    is_checked: bool
+}
+struct RangeLoop {
+    number: u32
+    variable: u32
+    start: Id<Expression>
+    end: Id<Expression>
+    includes_end: bool
+    body: Id<Expression>
+}
+struct Arm {
+    /// Whether the pattern matches. `.None` if it always does.
+    test: ?Id<Expression>
+    bindings: []const (u32, Id<Expression>)
+    guard: ?Id<Expression>
+    body: Id<Expression>
+}
+
+enum Statement {
+    /// Declares a variable with its first value.
+    Declare(u32, Id<Expression>)
+    /// The place, and the new value.
+    Store(Id<Expression>, Id<Expression>)
+    Evaluate(Id<Expression>)
+    /// Runs when control leaves the sequence. What it runs is an expression with the type `()`.
+    Deferred(Id<Expression>, DeferKind)
+}
+enum DeferKind: u8 {
+    Always
+    /// `errdefer`: only if the function returns a failure from inside the sequence.
+    OnFailure
+    /// `errdefer` in a sequence whose value is the one of the function, so that the value can be the failure.
+    OnFailureOrValue
+}
+implement Equal for DeferKind
+
+/// Something that runs: the body of a function, or what a variable starts with.
+struct Code {
+    /// The indexes of the variables that are its parameters.
+    parameters: []const u32
+    result: Type
+    value: Id<Expression>
+}
+
+/// A closure, a function in a body, or the `display` of a formatted literal.
+struct InnerFunction {
+    name: Name
+    offset: u32
+    /// What a value of the closure contains. A function without this takes no value of the closure. Otherwise the first parameter is
+    /// that value, or for a formatted literal a pointer to it.
+    captures: []const (Name, Type)
+    /// The own type parameters of a function in a body are in its `Signature`. All others have those of the code around it.
+    code: Code
+}
+
+/// The code of a declaration. All parts of it share the expressions and the variables.
+struct Body {
+    expressions: []const Expression
+    variables: []const Variable
+    /// `.None` if the declaration has no code itself, such as a function from C.
+    code: ?Code
+    /// For each parameter with a default value, the function that takes only the parameters before it.
+    fills: []const (u32, Code)
+    inner: []const InnerFunction
+    constants: []const Code
+    /// What the declaration declares if it is one of global variables. Each value is code without parameters.
+    globals: []const (GlobalVariable, Code)
+    mistakes: []const Mistake
+    /// The values that need this body and that it needs itself. It then has nothing else, and the package `check` finds the mistake.
+    circle: []const FunctionUse = []
+}
+implement Body {
+    fn at(self: *const Self, expression: Id<Expression>) -> *const Expression { &self.expressions[expression.number()] }
+}

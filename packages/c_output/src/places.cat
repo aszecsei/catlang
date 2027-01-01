@@ -1,0 +1,275 @@
+// Places and simple values as expressions in C, which have no effects.
+
+import emitter.{Emitter}
+import literals.{float_text, integer_name, integer_text, limits, literal, string_parts, wide_literal}
+import model.{
+    BOOL, CHAR, CodeOf, FunctionUse, GlobalId, IntKind, NO_TYPES, Operand, PlaceOf, STRING, Type, U16, U8, UNIT, integer_type
+}
+import std.{StringBuilder}
+import std.iterators
+import types.{CType, Kind}
+
+/// An expression for a place.
+struct Placed {
+    text: string
+    type_: Type
+    /// The part of an integer that it is, if it is a field of a `bits` type.
+    bits: ?BitsPart
+}
+struct BitsPart { kind: IntKind, start: u32, count: u32 }
+
+/// The address of everything that takes no memory.
+let NOTHING = "((char *)&cat_nothing)"
+
+implement Emitter {
+    // --- Operands ---
+
+    fn operand_type(self: *Self, operand: Operand) -> Type {
+        match operand {
+            case .Local(slot) => self.slots[slot].type_
+            case .Integer(_, type_) | .Float(_, type_) | .Uninit(type_) => type_
+            case .Bool(_) => BOOL
+            case .Char(_) => CHAR
+            case .Text(_) => STRING
+            case .CText(_) => self.shared.pointer(U8, false)
+            case .WideText(_) => self.shared.pointer(U16, false)
+            case .Unit => UNIT
+        }
+    }
+
+    fn operand(self: *Self, operand: Operand) -> string {
+        match operand {
+            case .Local(slot) => self.names[slot]
+            case .Integer(value, type_) => match self.type_(type_).kind {
+                case .Integer(kind) | .Bits(kind, _) => integer_text(value, kind, self.a)
+                default => panic("an integer has another type")
+            }
+            case .Float(digits, type_) => float_text(self.shared.text(digits), is_f32(self.type_(type_)), self.a)
+            case .Bool(value) => if value { "true" } else { "false" }
+            case .Char(value) => self.keep(f"((uint32_t){value})")
+            case .Text(text) => self.keep(f"((cat_string){{{string_parts(self.shared.text(text), self.a)}}})")
+            case .CText(text) => self.c_text(self.shared.text(text))
+            case .WideText(text) => self.wide_text(self.shared.text(text))
+            case .Unit => ""
+            case .Uninit(type_) => {
+                let name = self.c_type(type_)
+                // A pattern that is easy to recognize makes a mistake easier to notice.
+                let fill = if self.session.is_release { "" } else { " memset(&cat_new, 0xAA, sizeof cat_new);" }
+                self.keep(f"({{ {name} cat_new;{fill} cat_new; }})")
+            }
+        }
+    }
+    fn c_text(self: *Self, text: string) -> string { self.keep(f"((uint8_t *){literal(text, self.a)})") }
+    fn wide_text(self: *Self, text: string) -> string { self.keep(f"((uint16_t *){wide_literal(text, self.a)})") }
+
+    /// The values that C sees, with `, ` between them.
+    fn arguments(self: *Self, operands: []const Operand) -> string {
+        var text = StringBuilder.init(self.a)
+        for operand in operands {
+            let type_ = self.operand_type(operand)
+            if !self.has_value(type_) { continue }
+            _ = self.c_type(type_)
+            f"{if text.len() > 0 { ", " } else { "" }}{self.operand(operand)}".display(&text)
+        }
+        text.text()
+    }
+
+    // --- Places ---
+
+    fn place(self: *Self, place: PlaceOf) -> Placed {
+        var at = match place.base {
+            case .Local(slot) => Placed { text: self.names[slot], type_: self.slots[slot].type_, bits: .None }
+            case .Global(id) => self.value_place(FunctionUse { function: .StartOf(id), args: NO_TYPES })
+            case .Fixed(use_) => self.value_place(use_)
+            case .Target(pointer) => {
+                let inner = match self.type_(self.operand_type(pointer)).kind {
+                    case .Pointer(inner) | .Optional(inner) => inner
+                    default => UNIT
+                }
+                _ = self.c_type(inner)
+                Placed { text: self.keep(f"(*{self.operand(pointer)})"), type_: inner, bits: .None }
+            }
+            case .Element(slice, index) => {
+                let inner = match self.type_(self.operand_type(slice)).kind {
+                    case .Slice(inner) => inner
+                    case .Text => U8
+                    default => UNIT
+                }
+                _ = self.c_type(inner)
+                Placed { text: self.keep(f"{self.operand(slice)}.ptr[{self.operand(index)}]"), type_: inner, bits: .None }
+            }
+        }
+        for part in place.path {
+            at = match part {
+                case .Field(index) => self.field(at, index)
+                case .VariantField(variant, index) => self.variant_field(at, variant, index)
+                case .Element(index) => self.element(at, self.operand(index))
+                case .Joined(type_) => self.joined(at, type_)
+            }
+        }
+        at
+    }
+    fn value_place(self: *Self, use_: FunctionUse) -> Placed {
+        let code = self.ask<CodeOf>(use_) ?? return Placed { text: "", type_: UNIT, bits: .None }
+        _ = self.c_type(code.result)
+        Placed { text: self.value_name(use_), type_: code.result, bits: .None }
+    }
+
+    fn field(self: *Self, at: Placed, index: u32) -> Placed {
+        let whole = self.type_(at.type_)
+        self.define(whole)
+        let fields = whole.fields(0)
+        let type_ = if usize(index) < fields.len() { fields[index].type_ } else { UNIT }
+        match whole.kind {
+            case .Bits(kind, positions) => {
+                let position = positions[index]
+                let bits = match at.bits {
+                    case .Some(outer) => BitsPart { kind: outer.kind, start: outer.start + position.start, count: position.count }
+                    case .None => BitsPart { kind, start: position.start, count: position.count }
+                }
+                Placed { text: at.text, type_, bits }
+            }
+            default => Placed { text: self.keep(f"{at.text}.f{index}"), type_, bits: .None }
+        }
+    }
+    fn variant_field(self: *Self, at: Placed, variant: u32, index: u32) -> Placed {
+        let whole = self.type_(at.type_)
+        self.define(whole)
+        let fields = whole.fields(variant)
+        let type_ = if usize(index) < fields.len() { fields[index].type_ } else { UNIT }
+        match whole.kind {
+            case .Optional(_) => Placed { text: at.text, type_, bits: .None }
+            default => Placed { text: self.keep(f"{at.text}.as.v{variant}.f{index}"), type_, bits: .None }
+        }
+    }
+    fn element(self: *Self, at: Placed, index: string) -> Placed {
+        let whole = self.type_(at.type_)
+        self.define(whole)
+        match whole.kind {
+            case .Array(inner, _) => Placed { text: self.keep(f"{at.text}.e[{index}]"), type_: inner, bits: .None }
+            default => at
+        }
+    }
+    /// The value in a join. If only some types of the join are left, this is still the place of the whole one.
+    fn joined(self: *Self, at: Placed, type_: Type) -> Placed {
+        let whole = self.type_(at.type_)
+        match whole.kind {
+            case .Join(types) => {
+                self.define(whole)
+                let wanted = self.plain(type_)
+                for (i, one) in types.iter().enumerate() {
+                    if one == wanted { return Placed { text: self.keep(f"{at.text}.as.v{i}.f0"), type_: one, bits: .None } }
+                }
+                at
+            }
+            default => at
+        }
+    }
+
+    /// The value at a place. `wanted` is the type that the program sees there.
+    fn read(self: *Self, at: Placed, wanted: Type) -> string {
+        if !self.has_value(at.type_) { return "" }
+        match at.bits {
+            case .Some(bits) => self.from_bits(at.text, self.type_(at.type_), bits)
+            case .None => self.change_join(at.text, at.type_, wanted)
+        }
+    }
+    /// The address of a place, for a pointer to `wanted`.
+    fn address_of(self: *Self, place: PlaceOf) -> string {
+        if !self.has_value(place.type_) { return NOTHING }
+        if place.path.len() == 0 {
+            match place.base {
+                case .Target(pointer) => return self.operand(pointer)
+                default => {}
+            }
+        }
+        let at = self.place(place)
+        if self.plain(at.type_) == self.plain(place.type_) { return self.keep(f"(&{at.text})") }
+        // The part of a join has a form of its own, so it has to be a copy.
+        let copy = self.new_variable(place.type_)
+        self.line(f"{copy} = {self.read(at, place.type_)};")
+        self.keep(f"(&{copy})")
+    }
+
+    // --- Fields of `bits` types ---
+
+    private fn mask(self: *const Self, bits: BitsPart) -> string {
+        integer_text(limits(bits.count, false, self.a).1, bits.kind, self.a)
+    }
+    fn from_bits(self: *Self, whole: string, type_: *const CType, bits: BitsPart) -> string {
+        let low = self.keep(f"(({integer_name(bits.kind)})({whole} >> {bits.start}) & {self.mask(bits)})")
+        let number = (kind: IntKind) => {
+            let name = integer_name(kind)
+            let free = 64 - bits.count
+            // This copies the highest bit of the field to all bits before it.
+            if kind.is_signed() { self.keep(f"(({name})((int64_t)((uint64_t){low} << {free}) >> {free}))") }
+            else { self.keep(f"(({name}){low})") }
+        }
+        match type_.kind {
+            case .Bool => self.keep(f"({low} != 0)")
+            case .Integer(kind) => number(kind)
+            case .Numbered(kind) => self.keep(f"(({self.c_type(type_.type_)}){{ .tag = {number(kind)} }})")
+            default => self.keep(f"(({type_.name}){low})")
+        }
+    }
+    /// A value at the place of a field in the integer. The bits that do not fit are dropped.
+    fn into_bits(self: *Self, value: string, type_: *const CType, bits: BitsPart) -> string {
+        let name = integer_name(bits.kind)
+        let tag = match type_.kind {
+            case .Numbered(_) => ".tag"
+            default => ""
+        }
+        self.keep(f"({name})((({name}){value}{tag} & {self.mask(bits)}) << {bits.start})")
+    }
+    /// The statement that changes only the field.
+    fn store_bits(self: *Self, at: Placed, bits: BitsPart, value: string) {
+        let name = integer_name(bits.kind)
+        let new = self.into_bits(value, self.type_(at.type_), bits)
+        self.line(f"{at.text} = ({name})(({at.text} & ({name})~(({name}){self.mask(bits)} << {bits.start})) | {new});")
+    }
+
+    // --- Joins ---
+
+    /// The index of a type in a join, in which the types have no `const`.
+    fn member_index(self: *Self, types: []const Type, type_: Type) -> ?usize {
+        let wanted = self.plain(type_)
+        for i in 0..types.len() { if types[i] == wanted { return i } }
+        return .None
+    }
+
+    /// Converts a value to a join, or a join to another one. Every other value stays as it is.
+    fn change_join(self: *Self, value: string, from: Type, to: Type) -> string {
+        if self.plain(from) == self.plain(to) { return value }
+        let types = match self.type_(to).kind {
+            case .Join(types) => types
+            default => return value
+        }
+        let name = self.c_type(to)
+        let sources = match self.type_(from).kind {
+            case .Join(sources) => sources
+            default => {
+                let i = self.member_index(types, from) ?? panic("the join does not have the type of the value")
+                return if self.has_value(from) { self.keep(f"(({name}){{ .tag = {i}, .as.v{i} = {{ .f0 = {value} }} }})") }
+                    else { self.keep(f"(({name}){{ .tag = {i} }})") }
+            }
+        }
+        _ = self.c_type(from)
+        var text = StringBuilder.init(self.a)
+        f"({{ {self.c_type(from)} cat_old = {value}; {name} cat_new; switch (cat_old.tag) {{".display(&text)
+        for (i, type_) in sources.iter().enumerate() {
+            let number = self.member_index(types, type_) ?? continue
+            f" case {i}: cat_new.tag = {number};".display(&text)
+            if self.has_value(type_) { f" cat_new.as.v{number}.f0 = cat_old.as.v{i}.f0;".display(&text) }
+            text.write(" break;")
+        }
+        text.write(" } cat_new; })")
+        text.text()
+    }
+}
+
+fn is_f32(type_: *const CType) -> bool {
+    match type_.kind {
+        case .F32 => true
+        default => false
+    }
+}

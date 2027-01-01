@@ -1,0 +1,105 @@
+// The size of every type, which is the same as in C. The output of C checks this.
+
+import model.{
+    Contents, ContentsOf, CurrentSession, FieldContents, IntKind, Shape, Shared, Size, SizeOfType, Type, VariantContents, integer_type
+}
+import query.{Context}
+
+private let NO_MEMORY = Size { size: 0, alignment: 0 }
+private let NO_LIMIT = ~u64(0)
+
+/// A value without memory has the size 0 and the alignment 0.
+fn find_size(context: *Context<Shared>, type_: Type) -> ?Size {
+    let session = context.ask<CurrentSession>(())?
+    let address = u64(session.address_bits / 8)
+    let wide = Size { size: 8, alignment: session.wide_bits / 8 }
+    let pair = Size { size: 2 * address, alignment: address }
+    match *context.shared.shape(type_) {
+        case .Integer(kind) => match kind {
+            case .I64 | .U64 => wide
+            default => {
+                let size = u64(kind.bits(session.address_bits) / 8)
+                Size { size, alignment: size }
+            }
+        }
+        case .F64 => wide
+        case .F32 | .Char => Size { size: 4, alignment: 4 }
+        case .Bool => Size { size: 1, alignment: 1 }
+        case .Pointer(_, _) | .CFunction(_, _) => Size { size: address, alignment: address }
+        case .String | .Slice(_, _) | .Dyn(_, _) => pair
+        case .Unit | .Never => NO_MEMORY
+        case .Const(inner) => *context.ask<SizeOfType>(inner)?
+        case .Array(inner, length) => {
+            let one = *context.ask<SizeOfType>(inner)?
+            if one.alignment == 0 { Size { size: 1, alignment: 1 } }
+            else { Size { size: one.size *% (if length == 0 { 1 } else { length }), alignment: one.alignment } }
+        }
+        case .Tuple(_) | .Struct(_) | .Enum(_) | .Join(_) | .Made(_) => {
+            if is_address(context.shared, type_) { return Size { size: address, alignment: address } }
+            size_of_contents(context, context.ask<ContentsOf>(type_)?)
+        }
+        case .Parameter(_) | .Open(_, _) | .Member(_) | .Pack(_) | .Unknown => {
+            panic(f"the size of `{context.shared.show(type_)}` is not known")
+        }
+    }
+}
+
+/// Every pointer has an address, so 0 stands for a missing one in an `Option`.
+private fn is_address(shared: *Shared, type_: Type) -> bool {
+    match shared.optional(type_) {
+        case .Some(inner) => match *shared.shape(shared.without_const(inner)) {
+            case .Pointer(_, _) | .CFunction(_, _) => true
+            default => false
+        }
+        case .None => false
+    }
+}
+
+private fn size_of_contents(context: *Context<Shared>, contents: *const Contents) -> ?Size {
+    let size = match contents.form {
+        case .Struct => together(context, contents.variants[0].fields, contents.pack ?? NO_LIMIT)?
+        case .Union => {
+            var result = Size { size: 0, alignment: 1 }
+            for field in contents.variants[0].fields { result = largest(result, *context.ask<SizeOfType>(field.type_)?) }
+            Size { size: round_up(result.size, result.alignment), alignment: result.alignment }
+        }
+        case .Bits(kind, _) | .NumberedEnum(kind, _) => *context.ask<SizeOfType>(integer_type(kind))?
+        case .Enum | .Join => with_tag(context, contents.variants)?
+    }
+    let alignment = contents.alignment ?? 0
+    if alignment > size.alignment { Size { size: round_up(size.size, alignment), alignment } } else { size }
+}
+
+private fn largest(a: Size, b: Size) -> Size {
+    Size { size: if a.size > b.size { a.size } else { b.size }, alignment: if a.alignment > b.alignment { a.alignment } else { b.alignment } }
+}
+private fn round_up(size: u64, alignment: u64) -> u64 { (size + alignment - 1) / alignment * alignment }
+
+private fn together(context: *Context<Shared>, fields: []const FieldContents, pack: u64) -> ?Size {
+    var result = NO_MEMORY
+    for field in fields {
+        let part = *context.ask<SizeOfType>(field.type_)?
+        if part.alignment == 0 { continue }
+        let alignment = if part.alignment < pack { part.alignment } else { pack }
+        result = largest(result, Size { size: round_up(result.size, alignment) + part.size, alignment })
+    }
+    // An empty struct contains one byte in C.
+    if result.alignment == 0 { return Size { size: 1, alignment: 1 } }
+    Size { size: round_up(result.size, result.alignment), alignment: result.alignment }
+}
+
+private fn with_tag(context: *Context<Shared>, variants: []const VariantContents) -> ?Size {
+    let tag: u64 = if variants.len() <= 256 { 1 } else { 4 }
+    var contents = NO_MEMORY
+    for variant in variants {
+        for field in variant.fields {
+            if context.ask<SizeOfType>(field.type_)?.alignment == 0 { continue }
+            contents = largest(contents, together(context, variant.fields, NO_LIMIT)?)
+            break
+        }
+    }
+    if contents.alignment == 0 { return Size { size: tag, alignment: tag } }
+    let whole = if contents.alignment > tag { contents.alignment } else { tag }
+    let size = round_up(tag, contents.alignment) + round_up(contents.size, contents.alignment)
+    Size { size: round_up(size, whole), alignment: whole }
+}

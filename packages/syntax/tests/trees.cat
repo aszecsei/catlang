@@ -271,6 +271,8 @@ fn damaged_bytes_give_no_wrong_tree() {
 fn every_keyword_and_symbol_is_one_token() {
     for number in u8(Kind.As)..=u8(Kind.CloseBrace) {
         let kind = number as! Kind
+        // The tree has two `Greater` tokens instead, because `>` also ends type arguments.
+        if kind == .ShiftRight { continue }
         let file = parse_file(kind.text())
         defer file.free()
         assert(file.tree.elements.iter().any(element => element.kind == kind), f"`{kind.text()}` needs the kind {kind}")

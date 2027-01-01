@@ -1,0 +1,89 @@
+// The types that the checker finds.
+
+import programs.{lines, mistakes_in, variables_in}
+import std.{GrowingArena}
+import std.testing.{equal}
+
+private fn has_variables(main: []const string, expected: []const string) {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    equal(variables_in(lines(main, &arena), &arena), lines(expected, &arena))
+}
+private fn has_mistakes(main: []const string, expected: []const string) {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    equal(mistakes_in(lines(main, &arena), &arena), lines(expected, &arena))
+}
+
+@test
+fn a_literal_takes_the_type_that_is_needed() {
+    has_variables([
+        "fn main() {",
+        "    let a = 1",
+        "    let b = 1.5",
+        "    let c = a + 2",
+        "    let d: u8 = 3",
+        "    let e = d * 4",
+        "}"
+    ], ["a: i32", "b: f32", "c: i32", "d: u8", "e: u8"])
+}
+
+@test
+fn type_arguments_come_from_the_arguments_and_the_expected_type() {
+    has_variables([
+        "struct Pair<T> { first: T, second: T }",
+        "fn same<T>(value: T) -> T { value }",
+        "fn none<T>() -> ?T { .None }",
+        "fn main() {",
+        "    let a = Pair { first: u8(1), second: 2 }",
+        "    let b = same(a.second)",
+        "    let c: ?bool = none()",
+        "    let d = same(\"text\")",
+        "}"
+    ], ["a: Pair<u8>", "b: u8", "c: ?bool", "d: string"])
+}
+
+@test
+fn the_parts_of_a_pattern_have_types() {
+    // `subject`, `value`, and `_` come from the checker, and hold what the patterns take apart.
+    has_variables([
+        "fn find() -> ?(i32, string) { .Some((1, \"one\")) }",
+        "fn main() {",
+        "    if let .Some((number, text)) = find() { _ = (number, text) }",
+        "    let (a, b) = find()!",
+        "}"
+    ], [
+        "subject: ?(i32, string)", "number: i32", "text: string", "value: ?(i32, string)", "_: (i32, string)", "a: i32", "b: string"
+    ])
+}
+
+@test
+fn a_mistake_is_at_its_place() {
+    has_mistakes([
+        "fn main() {",
+        "    let x: i32 = \"text\"",
+        "    _ = half(1, 2)",
+        "}",
+        "fn half(a: i32) -> i32 { a / 2 }"
+    ], ["2:18: expected i32, but this is string", "3:9: `half` takes 1 argument, but this call has 2"])
+}
+
+@test
+fn a_wrong_expression_has_one_mistake() {
+    // Nothing is known about `a` after this, so what uses it can be right.
+    has_mistakes([
+        "fn main() {",
+        "    let a = 1 + true",
+        "    let b = a.size",
+        "    _ = b + 1",
+        "}"
+    ], ["2:13: `+` cannot combine i32 and bool"])
+}
+
+@test
+fn a_wrong_signature_hides_the_mistakes_in_bodies() {
+    has_mistakes([
+        "fn main() { let a: i32 = true }",
+        "fn other(a: Option) { let b: i32 = true }"
+    ], ["2:13: `Option` needs 1 type argument, but this has 0"])
+}

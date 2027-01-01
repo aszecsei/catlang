@@ -1,0 +1,252 @@
+// Programs that a test writes as steps, without the packages that come before this one.
+
+import base.{BigInt, Name}
+import evaluate.{add_queries, run_program}
+import jobs.{JobSystem}
+import model.{
+    Action, Address, CodeOf, Compute, Constant, Contents, ContentsOf, CurrentSession, DeclarationId, FieldContents, Form
+    FunctionUse, GlobalId, GlobalVariable, I32, LinesOf, LocalSlot, Lowered, ModuleId, NO_TYPES, Named, Operand, PlaceBase
+    PlaceOf, PlacePart, Session, Shared, Size, SizeOfType, SourceLines, TableFor, Type, UNIT, ValueOf, VariantContents
+}
+import query.{Engine}
+import std.{GrowingArena, HashMap, List, StringBuilder, print}
+import std.testing.{equal}
+import std.iterators
+import std.text
+
+/// What the queries of the other packages answer.
+struct Draft {
+    shared: *Shared
+    a: dyn Allocator
+    codes: HashMap<FunctionUse, Lowered>
+    contents: HashMap<Type, Contents>
+    tables: HashMap<(Type, Type), []const FunctionUse>
+    session: Session
+}
+implement Draft {
+    fn init(shared: *Shared, a: dyn Allocator) -> Draft {
+        let none = shared.name("")
+        let session = Session {
+            folder: none, file: .None, is_missing: false, imports: .None, shown: none, libraries: [], std_folder: none
+            math_folder: none, core: none, is_test: false, tested: .None, platforms: [], long_bits: 32, address_bits: 64
+            wide_bits: 64, is_release: false, checks_overflow: true, evaluation_steps: 100_000_000
+        }
+        Draft { shared, a, codes: HashMap.init(a), contents: HashMap.init(a), tables: HashMap.init(a), session }
+    }
+
+    // Each of these keeps a list until the end of the test.
+    fn all(self: *Self, steps: []const Action) -> []const Action { steps.iter().to_list(self.a).items() }
+    fn args(self: *Self, values: []const Operand) -> []const Operand { values.iter().to_list(self.a).items() }
+    fn path(self: *Self, parts: []const PlacePart) -> []const PlacePart { parts.iter().to_list(self.a).items() }
+    fn parts(self: *Self, values: []const (u32, Operand)) -> []const (u32, Operand) { values.iter().to_list(self.a).items() }
+
+    fn function(self: *Self, name: string) -> FunctionUse {
+        let empty = self.shared.name("")
+        let owner = ModuleId { library: empty, path: self.shared.name("main") }
+        let id = DeclarationId { owner, block: empty, block_number: 0, name: self.shared.name(name), number: 0 }
+        FunctionUse { function: .Declared(id), args: NO_TYPES }
+    }
+    fn global_id(self: *Self, name: string) -> GlobalId {
+        let owner = ModuleId { library: self.shared.name(""), path: self.shared.name("main") }
+        GlobalId { owner, name: self.shared.name(name) }
+    }
+    fn start_of(self: *Self, name: string) -> FunctionUse {
+        FunctionUse { function: .StartOf(self.global_id(name)), args: NO_TYPES }
+    }
+    fn define(self: *Self, use_: FunctionUse, slots: []const Type, parameter_count: u32, result: Type, steps: []const Action) {
+        self.define_any(use_, slots, parameter_count, result, .Some(self.all(steps)))
+    }
+    private fn define_any(
+        self: *Self, use_: FunctionUse, slots: []const Type, parameter_count: u32, result: Type, steps: ?[]const Action
+    ) {
+        let list = self.a.create_slice_uninit<LocalSlot>(slots.len())
+        for i in 0..list.len() { list[i] = LocalSlot { name: self.shared.name(""), type_: slots[i] } }
+        let source: ?DeclarationId = match use_.function {
+            case .Declared(id) => id
+            case .StartOf(id) => match self.function(self.shared.text(id.name)).function {
+                case .Declared(id) => id
+                default => panic("this is a declaration")
+            }
+            default => .None
+        }
+        let name = if let id = source { id.name } else { self.shared.name("main") }
+        self.codes.set(use_, Lowered {
+            name, source, slots: list, parameter_count, result
+            steps, linkage: .OnlyHere, is_inline: .None, section: .None, variable: .None
+        })
+    }
+    fn define_global(
+        self: *Self, name: string, can_change: bool, slots: []const Type, result: Type, steps: []const Action,
+        is_thread: bool = false
+    ) {
+        let use_ = self.start_of(name)
+        self.define(use_, slots, 0, result, steps)
+        var code = self.codes[use_]!
+        code.variable = .Some(GlobalVariable { id: self.global_id(name), type_: result, can_change, is_thread, section: .None })
+        self.codes.set(use_, code)
+    }
+    /// A function of core.cat without code.
+    fn define_core(self: *Self, name: string, parameters: []const Type, result: Type) -> FunctionUse {
+        let use_ = self.shared.core_function(name)
+        self.define_any(use_, parameters, u32.wrap(parameters.len()), result, .None)
+        use_
+    }
+
+    fn struct_type(self: *Self, name: string, fields: []const Type, form: Form = .Struct) -> Type {
+        let type_ = self.shared.add(.Struct(Named { id: self.global_id(name), args: [] }))
+        self.add_contents(type_, form, [fields])
+        type_
+    }
+    fn enum_type(self: *Self, name: string, variants: []const []const Type, form: Form = .Enum) -> Type {
+        let type_ = self.shared.add(.Enum(Named { id: self.global_id(name), args: [] }))
+        self.add_contents(type_, form, variants)
+        type_
+    }
+    fn option(self: *Self, inner: Type) -> Type {
+        let type_ = self.shared.option(inner)
+        self.add_contents(type_, .Enum, [[inner], []])
+        type_
+    }
+    fn tuple(self: *Self, parts: []const Type) -> Type {
+        let type_ = self.shared.add(.Tuple(parts))
+        self.add_contents(type_, .Struct, [parts])
+        type_
+    }
+    fn add_contents(self: *Self, type_: Type, form: Form, variants: []const []const Type) {
+        let list = self.a.create_slice_uninit<VariantContents>(variants.len())
+        let none = self.shared.name("")
+        for i in 0..list.len() {
+            let fields = self.a.create_slice_uninit<FieldContents>(variants[i].len())
+            for j in 0..fields.len() {
+                fields[j] = FieldContents { name: none, type_: variants[i][j], is_private: false, default_: .None }
+            }
+            list[i] = VariantContents { name: none, fields, has_names: false }
+        }
+        self.contents.set(type_, Contents { form, variants: list, alignment: .None, pack: .None, is_owned: false })
+    }
+
+    fn with_engine(self: *Self, work: dyn fn(*Engine<Shared>)) {
+        let jobs = JobSystem.init(1)
+        defer jobs.free()
+        var engine = Engine<Shared>.init(self.shared, &jobs)
+        defer engine.free()
+        engine.add_query<CodeOf>((context, use_) => .Some(self.codes[use_] ?? panic("this function is missing")))
+        engine.add_query<ContentsOf>((context, type_) => .Some(self.contents[type_] ?? panic("these contents are missing")))
+        engine.add_query<TableFor>((context, key) => .Some(self.tables[key] ?? panic("this table is missing")))
+        engine.add_query<SizeOfType>((context, type_) => .Some(Size { size: 4, alignment: 4 }))
+        engine.add_query<CurrentSession>((context, _) => .Some(self.session))
+        engine.add_query<LinesOf>((context, id) => .Some(SourceLines {
+            path: id.owner.path, shown: if self.shared.text(id.owner.path) == "core.cat" { .None } else { .Some(id.owner.path) }
+            first: 1, starts: const [10, 20, 30, 40, 50]
+        }))
+        add_queries(&engine)
+        work(&engine)
+    }
+    /// Evaluates a global variable, and gives the value as text, or why it is not known.
+    fn value(self: *Self, name: string) -> string {
+        var out = StringBuilder.init(self.a)
+        self.with_engine([&out] engine => {
+            let reading = engine.read()
+            defer reading.free()
+            let found = reading.ask<ValueOf>(self.start_of(name))!
+            if let failure = found.failure {
+                out.write(failure.reason)
+                if let .Declaration(id, offset) = failure.cause { f" (in {self.shared.text(id.name)} at {offset})".display(&out) }
+            }
+            if let value = found.value { show(self.shared, value, &out) }
+            for (i, (_, stored)) in found.storage.iter().enumerate() {
+                f"; {i} = ".display(&out)
+                show(self.shared, stored, &out)
+            }
+        })
+        out.text()
+    }
+    /// Runs the program, and gives its output and its exit code.
+    fn run(self: *Self) -> string {
+        var out = StringBuilder.init(self.a)
+        self.with_engine([&out] engine => {
+            let reading = engine.read()
+            defer reading.free()
+            let code = run_program(&reading, self.shared, &out, &out)!
+            f"exit code {code}".display(&out)
+        })
+        out.text()
+    }
+}
+
+fn show(shared: *Shared, value: Constant, out: dyn Writer) -> () {
+    let list = (values: []const Constant) => {
+        for (i, part) in values.iter().enumerate() {
+            if i > 0 { out.write(", ") }
+            show(shared, part, out)
+        }
+        out.write(")")
+    }
+    match value {
+        case .Uninit => out.write("uninit")
+        case .Unit => out.write("()")
+        case .Integer(number) => number.display(out)
+        case .Bits(number) => f"bits {number}".display(out)
+        case .Float(bits) => f"float {bits:x}".display(out)
+        case .Bool(value) => value.display(out)
+        case .Char(code) => f"char {code}".display(out)
+        case .Text(text) => f"\"{shared.text(text)}\"".display(out)
+        case .Parts(values) => {
+            out.write("(")
+            list(values)
+        }
+        case .Variant(variant, values) => {
+            f"#{variant}(".display(out)
+            list(values)
+        }
+        case .Joined(type_, values) => {
+            f"{shared.show(type_)}(".display(out)
+            list(values)
+        }
+        case .Pointer(address) => show_address(shared, address, out)
+        case .Slice(address, length) => {
+            show_address(shared, address, out)
+            f"[{length}]".display(out)
+        }
+        case .Function(use_) => shared.show(use_).display(out)
+        case .Dyn(address, type_) => {
+            show_address(shared, address, out)
+            f" as {shared.show(type_)}".display(out)
+        }
+    }
+}
+private fn show_address(shared: *Shared, address: Address, out: dyn Writer) {
+    out.write("&")
+    match address.base {
+        case .Number(number) => number.display(out)
+        case .Global(id) => out.write(shared.text(id.name))
+        case .Fixed(use_) => shared.show(use_).display(out)
+        case .Storage(number) => f"${number}".display(out)
+        case .StorageOf(use_, number) => f"{shared.show(use_)}${number}".display(out)
+        case .Text(text) | .WideText(text) => f"\"{shared.text(text)}\"".display(out)
+    }
+    for part in address.path {
+        match part {
+            case .Field(field) => f".{field}".display(out)
+            case .VariantField(variant, field) => f".{variant}.{field}".display(out)
+            case .Element(index) => f"[{index}]".display(out)
+            case .Joined(type_) => f".({shared.show(type_)})".display(out)
+        }
+    }
+}
+
+fn with_draft(work: dyn fn(*Draft)) {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var shared = Shared.init()
+    defer shared.free()
+    var draft = Draft.init(&shared, &arena)
+    work(&draft)
+}
+
+// --- Steps ---
+
+fn integer(value: i64, type_: Type = I32) -> Operand { .Integer(BigInt.from_i64(value), type_) }
+fn slot(number: u32, type_: Type, path: []const PlacePart = []) -> PlaceOf { PlaceOf { base: .Local(number), path, type_ } }
+fn at(base: PlaceBase, type_: Type, path: []const PlacePart = []) -> PlaceOf { PlaceOf { base, path, type_ } }
+fn set(number: u32, type_: Type, value: Compute, offset: u32 = 0) -> Action { .Set(slot(number, type_), value, offset) }

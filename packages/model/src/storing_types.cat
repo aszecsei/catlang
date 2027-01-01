@@ -1,0 +1,250 @@
+// How types are written: as what they are, because the number of a `Type` is another one in the next run.
+
+import base.{Decoder, Encoder, Name}
+import ids.{DeclarationId, GlobalId, Shared}
+import query.{Stored}
+import storing
+import types.{
+    Bound, FunctionId, FunctionUse, IntKind, MadeKind, MadeType, MemberType, MemberValue, NEVER, Named, NO_TYPES, ParameterId, Shape, Type
+}
+
+private fn read_list<T: Stored<Shared>>(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?[]const T {
+    let items = a.create_slice_uninit<T>(from.read_length(1)?)
+    for &item in items { *item = T.read(from, shared, a)? }
+    items
+}
+
+implement Stored<Shared> for IntKind {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u8(u8(*self)) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?IntKind { from.read_u8()? as IntKind }
+}
+implement Stored<Shared> for MadeKind {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u8(u8(*self)) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?MadeKind { from.read_u8()? as MadeKind }
+}
+implement Stored<Shared> for ParameterId {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.owner.write(shared, out)
+        out.write_u32(self.number)
+        self.name.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ParameterId {
+        ParameterId { owner: DeclarationId.read(from, shared, a)?, number: from.read_u32()?, name: Name.read(from, shared, a)? }
+    }
+}
+implement Stored<Shared> for Named {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.id.write(shared, out)
+        self.args.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Named {
+        Named { id: GlobalId.read(from, shared, a)?, args: read_list<Type>(from, shared, a)? }
+    }
+}
+implement Stored<Shared> for MemberValue {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        self.own.write(shared, out)
+        self.type_.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?MemberValue {
+        MemberValue {
+            name: Name.read(from, shared, a)?, own: read_list<Type>(from, shared, a)?, type_: Type.read(from, shared, a)?
+        }
+    }
+}
+implement Stored<Shared> for Bound {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.interface_.write(shared, out)
+        self.members.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Bound {
+        Bound { interface_: Named.read(from, shared, a)?, members: read_list<MemberValue>(from, shared, a)? }
+    }
+}
+
+implement Stored<Shared> for Type {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { shared.shape(*self).write(shared, out) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Type { shared.add(Shape.read(from, shared, a)?) }
+}
+implement Stored<Shared> for Shape {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        let simple = (number: u8) => out.write_u8(number)
+        let list = (number: u8, types: []const Type) => {
+            out.write_u8(number)
+            types.write(shared, out)
+        }
+        let inner = (number: u8, type_: Type) => {
+            out.write_u8(number)
+            type_.write(shared, out)
+        }
+        match *self {
+            case .Integer(kind) => {
+                simple(0)
+                kind.write(shared, out)
+            }
+            case .F32 => simple(1)
+            case .F64 => simple(2)
+            case .Bool => simple(3)
+            case .Char => simple(4)
+            case .String => simple(5)
+            case .Unit => simple(6)
+            case .Never => simple(7)
+            case .Unknown => simple(8)
+            case .Tuple(types) => list(9, types)
+            case .Pointer(type_, is_const) => {
+                inner(10, type_)
+                out.write_bool(is_const)
+            }
+            case .Slice(type_, is_const) => {
+                inner(11, type_)
+                out.write_bool(is_const)
+            }
+            case .Array(type_, length) => {
+                inner(12, type_)
+                out.write_u64(length)
+            }
+            case .Struct(named) => {
+                simple(13)
+                named.write(shared, out)
+            }
+            case .Enum(named) => {
+                simple(14)
+                named.write(shared, out)
+            }
+            case .Join(types) => list(15, types)
+            case .Parameter(id) => {
+                simple(16)
+                id.write(shared, out)
+            }
+            case .Open(number, name) => {
+                simple(17)
+                out.write_u32(number)
+                name.write(shared, out)
+            }
+            case .Member(member) => {
+                inner(18, member.of)
+                member.interface_.write(shared, out)
+                member.name.write(shared, out)
+                member.own.write(shared, out)
+            }
+            case .Dyn(bound, is_const) => {
+                simple(19)
+                bound.write(shared, out)
+                out.write_bool(is_const)
+            }
+            case .CFunction(types, result) => {
+                list(20, types)
+                result.write(shared, out)
+            }
+            case .Const(type_) => inner(21, type_)
+            case .Made(made) => {
+                simple(22)
+                made.kind.write(shared, out)
+                made.function.write(shared, out)
+                made.args.write(shared, out)
+            }
+            case .Pack(types) => list(23, types)
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Shape {
+        let one = () => Type.read(from, shared, a)
+        let many = () => read_list<Type>(from, shared, a)
+        let shape: Shape = match from.read_u8()? {
+            case 0 => .Integer(IntKind.read(from, shared, a)?)
+            case 1 => .F32
+            case 2 => .F64
+            case 3 => .Bool
+            case 4 => .Char
+            case 5 => .String
+            case 6 => .Unit
+            case 7 => .Never
+            case 8 => .Unknown
+            case 9 => .Tuple(many()?)
+            case 10 => .Pointer(one()?, from.read_bool()?)
+            case 11 => .Slice(one()?, from.read_bool()?)
+            case 12 => .Array(one()?, from.read_u64()?)
+            case 13 => .Struct(Named.read(from, shared, a)?)
+            case 14 => .Enum(Named.read(from, shared, a)?)
+            case 15 => .Join(many()?)
+            case 16 => .Parameter(ParameterId.read(from, shared, a)?)
+            case 17 => .Open(from.read_u32()?, Name.read(from, shared, a)?)
+            case 18 => .Member(MemberType {
+                of: one()?, interface_: Named.read(from, shared, a)?, name: Name.read(from, shared, a)?, own: many()?
+            })
+            case 19 => .Dyn(Bound.read(from, shared, a)?, from.read_bool()?)
+            case 20 => .CFunction(many()?, one()?)
+            case 21 => .Const(one()?)
+            case 22 => .Made(MadeType {
+                kind: MadeKind.read(from, shared, a)?, function: FunctionId.read(from, shared, a)?, args: many()?
+            })
+            case 23 => .Pack(many()?)
+            default => return .None
+        }
+        shape
+    }
+}
+
+implement Stored<Shared> for FunctionId {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Declared(id) => {
+                out.write_u8(0)
+                id.write(shared, out)
+            }
+            case .FillsIn(id, number) => {
+                out.write_u8(1)
+                id.write(shared, out)
+                out.write_u32(number)
+            }
+            case .Inner(id, number) => {
+                out.write_u8(2)
+                id.write(shared, out)
+                out.write_u32(number)
+            }
+            case .Automatic(id, type_) => {
+                out.write_u8(3)
+                id.write(shared, out)
+                type_.write(shared, out)
+            }
+            case .StartOf(id) => {
+                out.write_u8(4)
+                id.write(shared, out)
+            }
+            case .ConstantOf(id, number) => {
+                out.write_u8(5)
+                id.write(shared, out)
+                out.write_u32(number)
+            }
+            case .Through(type_) => {
+                out.write_u8(6)
+                type_.write(shared, out)
+            }
+            case .Main => out.write_u8(7)
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FunctionId {
+        let id = () => DeclarationId.read(from, shared, a)
+        let function: FunctionId = match from.read_u8()? {
+            case 0 => .Declared(id()?)
+            case 1 => .FillsIn(id()?, from.read_u32()?)
+            case 2 => .Inner(id()?, from.read_u32()?)
+            case 3 => .Automatic(id()?, Type.read(from, shared, a)?)
+            case 4 => .StartOf(GlobalId.read(from, shared, a)?)
+            case 5 => .ConstantOf(id()?, from.read_u32()?)
+            case 6 => .Through(Type.read(from, shared, a)?)
+            case 7 => .Main
+            default => return .None
+        }
+        function
+    }
+}
+implement Stored<Shared> for FunctionUse {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.function.write(shared, out)
+        self.args.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FunctionUse {
+        FunctionUse { function: FunctionId.read(from, shared, a)?, args: Type.read(from, shared, a)? }
+    }
+}

@@ -1,0 +1,28 @@
+// Runs a whole program without compiling it.
+
+import asking.{Asker}
+import machine.{Machine, Output}
+import model.{FunctionUse, NO_TYPES, Shared}
+import natives
+import query.{Reading}
+import std.{GrowingArena}
+
+/// Runs the `main` of the program, and gives its exit code. `.None` if somebody wants to edit an input. The program must not have
+/// any mistakes.
+fn run_program(reading: *const Reading<Shared>, shared: *Shared, text: dyn Writer, errors: dyn Writer) -> ?i32 {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var machine = Machine.init(.Outside(reading), shared, .Some(Output { text, errors }), &arena)?
+    defer machine.free_memory()
+    machine.run(FunctionUse { function: .Main, args: NO_TYPES })
+    match machine.outcome {
+        case .Finished(place) => {
+            if !machine.is_release { machine.report_leaks() }
+            let frame = machine.frames[0]
+            // A `main` without a result succeeds.
+            if frame.code.result.size == 0 { 0 } else { *(frame.memory.offset(place) as! *const i32) }
+        }
+        case .Ended(code) => code
+        default => .None
+    }
+}

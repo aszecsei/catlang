@@ -1,0 +1,3 @@
+name = "c_output"
+dependencies = [{ path = "../base" }, { path = "../model" }, { path = "../query" }]
+test_dependencies = [{ path = "../instances" }, { path = "../jobs" }]

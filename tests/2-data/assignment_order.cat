@@ -1,0 +1,63 @@
+import std.{print}
+
+// The place on the left is found before the right side runs, also if that changes what leads to the place.
+struct Point { all: [2]i32, last: i32 }
+
+fn change(p: **[2]i32, other: *[2]i32) -> i32 {
+    *p = other
+    5
+}
+fn change(p: **Point, other: *Point) -> i32 {
+    *p = other
+    5
+}
+fn change_index(p: **[2]i32, other: *[2]i32) -> usize {
+    *p = other
+    1
+}
+
+fn work() -> i32 {
+    var a = [1, 2]
+    var b = [3, 4]
+    var p = &a
+    (*p)[0] = change(&p, &b)
+    a[0] * 10 + b[0]
+}
+let WORK = work()
+
+fn main() {
+    print(work())                   //> 53
+    print(WORK)                     //> 53
+
+    var a = [1, 2]
+    var b = [3, 4]
+    var p = &a
+    (*p)[0] += change(&p, &b)
+    print(a[0])                     //> 6
+    print(b[0])                     //> 3
+    p = &a
+    (*p)[change_index(&p, &b)] = 9
+    print(a[1])                     //> 9
+    print(b[1])                     //> 4
+
+    var s = Point { all: [1, 2], last: 3 }
+    var t = Point { all: [4, 5], last: 6 }
+    var q = &s
+    q.all[1] = change(&q, &t)
+    print(s.all[1])                 //> 5
+    print(t.all[1])                 //> 5
+    q = &s
+    q.last = change(&q, &t)
+    print(s.last)                   //> 5
+    print(t.last)                   //> 6
+
+    var table = [[1, 2], [3, 4]]
+    var i: usize = 0
+    let set = [&i](n: usize) => {
+        i = n
+        7
+    }
+    table[i][i] = set(1)
+    print(table[0][0])              //> 7
+    print(table[1][1])              //> 4
+}

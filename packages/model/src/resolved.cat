@@ -39,6 +39,28 @@ implement Equal for ResolvedNode
 
 struct ResolvedTree { nodes: []const ResolvedNode }
 
+/// Where a declaration is in its file.
+struct SourceLines {
+    /// The full path, and the one that a running program shows. The libraries of the compiler have no second one.
+    path: Name
+    shown: ?Name
+    /// The line with the start of the declaration.
+    first: u32
+    /// How many bytes after the start of the declaration each other line starts.
+    starts: []const u32
+}
+implement SourceLines {
+    /// The line of a place, which is given in bytes after the start of the declaration.
+    fn line(self: *const Self, offset: u32) -> u32 {
+        var (low, high) = (usize(0), self.starts.len())
+        while low < high {
+            let middle = (low + high) / 2
+            if self.starts[middle] <= offset { low = middle + 1 } else { high = middle }
+        }
+        self.first + u32.wrap(low)
+    }
+}
+
 /// Bytes after the start of the declaration.
 struct Span { start: u32, end: u32 }
 

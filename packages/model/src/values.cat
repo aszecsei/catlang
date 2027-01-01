@@ -1,0 +1,93 @@
+// What the evaluation at compile time finds out, and what the finished program consists of.
+
+import base.{BigInt, Name}
+import ids.{DeclarationId, GlobalId}
+import mistakes.{Mistake, Place}
+import types.{FunctionUse, Type}
+
+/// A value that does not depend on anything that happens while the program runs.
+enum Constant {
+    Uninit
+    Unit
+    Integer(BigInt)
+    /// The bits of an `f64` with the value.
+    Float(u64)
+    Bool(bool)
+    Char(u32)
+    Text(Name)
+    /// The fields of a struct or a tuple, or the elements of an array.
+    Parts([]const Constant)
+    /// A `bits` type as its integer.
+    Bits(BigInt)
+    Variant(u32, []const Constant)
+    /// The value in a join, which is the only element of the list.
+    Joined(Type, []const Constant)
+    Pointer(Address)
+    Slice(Address, u64)
+    /// A pointer to a C function.
+    Function(FunctionUse)
+    /// The address of the value, and the type of the value.
+    Dyn(Address, Type)
+}
+struct Address { base: AddressBase, path: []const AddressPart }
+enum AddressBase {
+    /// No memory, only a number.
+    Number(u64)
+    Global(GlobalId)
+    Fixed(FunctionUse)
+    /// Memory that the value needs for itself. The number is the index in `Evaluated.storage`.
+    Storage(u32)
+    /// The same of another value, which this one refers to: a `FunctionId.StartOf` or a `FunctionId.ConstantOf`.
+    StorageOf(FunctionUse, u32)
+    /// The bytes of a text, which ends with a zero.
+    Text(Name)
+    /// The same with units of 16 bits.
+    WideText(Name)
+}
+enum AddressPart {
+    Field(u32)
+    VariantField(u32, u32)
+    Element(u64)
+    Joined(Type)
+}
+
+struct Evaluated {
+    /// `.None` if there is a failure.
+    value: ?Constant
+    storage: []const (Type, Constant)
+    failure: ?Failure
+}
+
+/// Why a value is not known during compilation.
+struct Failure {
+    /// The end of a message, such as `it divides an integer by zero`. It is empty if the value needs something that has a mistake
+    /// itself, which is reported there.
+    reason: string
+    /// What was not possible. The message shows its line. `.Program` stands for the value itself.
+    cause: Place
+    /// The values that need each other, if this is the reason. Each of them has this failure, but only one mistake is reported.
+    circle: []const FunctionUse
+}
+
+/// What a program needs of its declarations, in an order that does not depend on anything else.
+struct ProgramParts {
+    functions: []const FunctionUse
+    /// The global variables. The second list has the `const` expressions, as a `FunctionId.ConstantOf`.
+    globals: []const GlobalId
+    constants: []const FunctionUse
+    /// The type of a value and the `dyn` type, for each table of functions.
+    tables: []const (Type, Type)
+    /// The libraries in `@link`.
+    libraries: []const Name
+    mistakes: []const Mistake
+}
+
+/// In bytes.
+struct Size { size: u64, alignment: u64 }
+
+/// What is wrong in the types and the bodies of a program.
+struct CheckedProgram {
+    mistakes: []const Mistake
+    /// The `main` of the program.
+    main: ?DeclarationId
+}

@@ -1,0 +1,294 @@
+// Decides whether the arms of a `match` cover every value, and whether each arm can be used.
+//
+// This is the usual algorithm for pattern matching: it goes through the values one part at a time, and for each part tries every way in
+// which the value could have been built.
+
+import base.{BigInt}
+import contents
+import converting
+import model.{CHAR, FieldContents, NEVER, Shape, Type}
+import operators
+import std.{List}
+import std.iterators
+import std.text
+import work.{Checker}
+
+/// One way to build a value.
+enum Constructor {
+    /// The only way, as for a tuple or a struct.
+    Whole
+    /// A variant of an enum, or a type of a join.
+    Variant(u32)
+    Truth(bool)
+    /// All integers or characters from the first to the last number.
+    Numbers(BigInt, BigInt)
+    /// One value of a type that has too many to list, such as a string.
+    One(string)
+    /// Every value that no pattern names.
+    Unnamed
+}
+implement Equal for Constructor
+
+/// What a pattern matches, without its names.
+enum Cover {
+    Anything
+    Built(Constructor, []const Cover)
+    OneOf([]const Cover)
+}
+implement Cover {
+    fn is_anything(self: *const Self) -> bool {
+        match *self {
+            case .Anything => true
+            default => false
+        }
+    }
+}
+
+/// The type of a part, and the smallest and the largest number in it, if its type can hold more.
+private struct Part { type_: Type, limits: ?(BigInt, BigInt) }
+private type Row = []const Cover
+
+/// The constructors at the start of a pattern.
+private fn add_heads(cover: Cover, found: *List<Constructor>) -> () {
+    match cover {
+        case .Anything => {}
+        case .Built(constructor, _) => if !found.iter().any(other => other == constructor) { found.push(constructor) }
+        case .OneOf(covers) => for inner in covers { add_heads(inner, found) }
+    }
+}
+private fn includes(outer: *const Constructor, inner: *const Constructor) -> bool {
+    match (*outer, *inner) {
+        case (.Numbers(a, b), .Numbers(c, d)) => a <= c && d <= b
+        default => *outer == *inner
+    }
+}
+
+implement Checker {
+    private fn parts_of(self: *Self, type_: Type, constructor: *const Constructor) -> ?[]const Part {
+        let variants = self.contents(type_)?.variants
+        let index: usize = match *constructor {
+            case .Variant(i) => usize(i)
+            case .Whole => 0
+            default => return .Some([])
+        }
+        if index >= variants.len() { return .Some([]) }
+        let fields = variants[index].fields
+        let positions = self.bits_positions(type_)?
+        let parts = self.a.create_slice_uninit<Part>(fields.len())
+        for i in 0..parts.len() {
+            let limits: ?(BigInt, BigInt) = if positions.len() > 0 {
+                self.numbers_in_field(self.shared.without_const(fields[i].type_), positions[i].count)?
+            } else { .None }
+            parts[i] = Part { type_: self.shared.without_const(fields[i].type_), limits }
+        }
+        parts
+    }
+
+    /// Divides the values of a type into groups that the patterns cannot tell apart. With `counts_never`, `Never` has a value.
+    private fn constructors(self: *Self, counts_never: bool, part: *const Part, used: []const Constructor) -> ?[]const Constructor {
+        var all = List<Constructor>.init(self.a)
+        match *self.shape(part.type_) {
+            case .Bool => {
+                all.push(.Truth(true))
+                all.push(.Truth(false))
+            }
+            case .Enum(_) | .Join(_) => for i in 0..self.contents(part.type_)?.variants.len() { all.push(.Variant(i as! u32)) }
+            case .Integer(kind) => {
+                let (low, high) = part.limits ?? (self.smallest(kind), self.largest(kind))
+                self.add_numbers(low, high, used, &all)
+            }
+            case .Char => {
+                self.add_numbers(BigInt.zero(), BigInt.from_u64(0xD7FF), used, &all)
+                self.add_numbers(BigInt.from_u64(0xE000), BigInt.from_u64(0x10FFFF), used, &all)
+            }
+            case .Tuple(_) | .Struct(_) | .Unit | .Made(_) => all.push(.Whole)
+            case .Never if !counts_never => {}
+            default => {
+                for constructor in used { all.push(constructor) }
+                all.push(.Unnamed)
+            }
+        }
+        all.items()
+    }
+    private fn add_numbers(self: *const Self, low: BigInt, high: BigInt, used: []const Constructor, all: *List<Constructor>) {
+        let one = BigInt.from_u64(1)
+        var start = low
+        while true {
+            // The first place after the start where some pattern begins or has ended.
+            var next: ?BigInt = .None
+            for constructor in used {
+                match constructor {
+                    case .Numbers(a, b) => for n in [a, b.add(&one, self.a)] {
+                        let is_first = match next {
+                            case .Some(other) => n < other
+                            case .None => true
+                        }
+                        if n > start && n <= high && is_first { next = .Some(n) }
+                    }
+                    default => {}
+                }
+            }
+            let after = next ?? {
+                all.push(.Numbers(start, high))
+                return
+            }
+            all.push(.Numbers(start, after.subtract(&one, self.a)))
+            start = after
+        }
+    }
+
+    /// The rows that still match if the first part is built with a constructor, with the contents of that part in front.
+    private fn specialize(self: *Self, constructor: *const Constructor, count: usize, row: Row, all: *List<Row>) -> () {
+        match row[0] {
+            case .Anything => {
+                let parts = self.a.create_slice<Cover>(count, .Anything)
+                all.push(self.join(parts, row[1..]))
+            }
+            case .Built(other, parts) => if includes(&other, constructor) { all.push(self.join(parts, row[1..])) }
+            case .OneOf(covers) => for cover in covers { self.specialize(constructor, count, self.join(self.copy([cover]), row[1..]), all) }
+        }
+    }
+
+    /// Finds values that `row` matches and that none of `rows` does.
+    private fn find_uncovered(self: *Self, counts_never: bool, parts: []const Part, rows: []const Row, row: Row) -> ??Row {
+        if parts.len() == 0 { return .Some(if rows.len() == 0 { .Some([]) } else { .None }) }
+        let part = parts[0]
+        if row[0].is_anything() && rows.iter().all(other => other[0].is_anything()) {
+            // No pattern looks at this part, so its value does not matter.
+            if part.type_ == NEVER && !counts_never { return .Some(.None) }
+            let rest = self.a.create_slice_uninit<Row>(rows.len())
+            for i in 0..rest.len() { rest[i] = rows[i][1..] }
+            let found = self.find_uncovered(counts_never, parts[1..], rest, row[1..])? ?? return .Some(.None)
+            return .Some(.Some(self.join(self.copy([Cover.Anything]), found)))
+        }
+        var used = List<Constructor>.init(self.a)
+        add_heads(row[0], &used)
+        for other in rows { add_heads(other[0], &used) }
+        for constructor in self.constructors(counts_never, &part, used.items())? {
+            let inner = self.parts_of(part.type_, &constructor)?
+            var next = List<Row>.init(self.a)
+            for other in rows { self.specialize(&constructor, inner.len(), other, &next) }
+            var wanted = List<Row>.init(self.a)
+            self.specialize(&constructor, inner.len(), row, &wanted)
+            for one in wanted {
+                let found = self.find_uncovered(counts_never, self.join(inner, parts[1..]), next.items(), one)? ?? continue
+                let first: Cover = match constructor {
+                    case .Unnamed => .Anything
+                    default => .Built(constructor, found[..inner.len()])
+                }
+                return .Some(.Some(self.join(self.copy([first]), found[inner.len()..])))
+            }
+        }
+        return .Some(.None)
+    }
+
+    private fn rows_of(self: *const Self, covers: []const Cover) -> []const Row {
+        let rows = self.a.create_slice_uninit<Row>(covers.len())
+        for i in 0..rows.len() { rows[i] = self.copy([covers[i]]) }
+        rows
+    }
+    private fn search(self: *Self, counts_never: bool, type_: Type, covers: []const Cover, cover: Cover) -> ??Cover {
+        let part = self.copy([Part { type_: self.shared.without_const(type_), limits: .None }])
+        let found = self.find_uncovered(counts_never, part, self.rows_of(covers), self.copy([cover]))? ?? return .Some(.None)
+        return .Some(.Some(found[0]))
+    }
+    /// An example of a value that no pattern matches.
+    fn uncovered(self: *Self, type_: Type, covers: []const Cover) -> ??Cover { self.search(false, type_, covers, .Anything) }
+    /// Whether a pattern matches every value. A part of the type `Never` is no reason for that: in a program that is not finished, `Never`
+    /// often stands for a type that comes later.
+    fn always_matches(self: *Self, type_: Type, cover: Cover) -> ?bool { return .Some(self.search(true, type_, [cover], .Anything)? == .None) }
+    /// Whether a pattern matches some value that the earlier ones do not. Here too, `Never` counts as a type with values.
+    fn is_useful(self: *Self, type_: Type, earlier: []const Cover, cover: Cover) -> ?bool {
+        return .Some(self.search(true, type_, earlier, cover)? != .None)
+    }
+
+    // --- Examples ---
+
+    /// Writes an example as a pattern.
+    fn write_example(self: *Self, given: Type, cover: Cover, out: dyn Writer) -> ?() {
+        let type_ = self.shared.without_const(given)
+        let (constructor, parts) = match cover {
+            case .Built(constructor, parts) => (constructor, parts)
+            default => {
+                out.write("_")
+                return .Some(())
+            }
+        }
+        match constructor {
+            case .Truth(value) => value.display(out)
+            case .Numbers(a, b) => {
+                self.write_number(type_, &a, out)
+                if a != b {
+                    out.write("..=")
+                    self.write_number(type_, &b, out)
+                }
+            }
+            case .One(text) => out.write(text)
+            case .Unnamed => out.write("_")
+            case .Whole => {
+                let fields = self.fields_of(type_)?
+                match *self.shape(type_) {
+                    case .Tuple(_) => self.write_values(fields, parts, out)?
+                    case .Struct(named) => {
+                        out.write(self.text(named.id.name))
+                        self.write_fields(fields, parts, out)?
+                    }
+                    default => out.write("_")
+                }
+            }
+            case .Variant(i) => {
+                match *self.shape(type_) {
+                    case .Join(types) => {
+                        match parts[0] {
+                            case .Built(.Variant(_), _) => return self.write_example(types[i], parts[0], out)
+                            default => f"_: {self.shared.show(types[i])}".display(out)
+                        }
+                        return .Some(())
+                    }
+                    default => {}
+                }
+                let variant = self.contents(type_)?.variants[i]
+                f".{self.text(variant.name)}".display(out)
+                if variant.fields.len() == 0 { return .Some(()) }
+                if variant.has_names { self.write_fields(variant.fields, parts, out)? } else { self.write_values(variant.fields, parts, out)? }
+            }
+        }
+        return .Some(())
+    }
+    private fn write_values(self: *Self, fields: []const FieldContents, parts: []const Cover, out: dyn Writer) -> ?() {
+        out.write("(")
+        for i in 0..parts.len() {
+            if i > 0 { out.write(", ") }
+            self.write_example(fields[i].type_, parts[i], out)?
+        }
+        out.write(")")
+        return .Some(())
+    }
+    private fn write_fields(self: *Self, fields: []const FieldContents, parts: []const Cover, out: dyn Writer) -> ?() {
+        out.write(" { ")
+        var is_first = true
+        for i in 0..parts.len() {
+            if parts[i].is_anything() { continue }
+            if !is_first { out.write(", ") }
+            is_first = false
+            f"{self.text(fields[i].name)}: ".display(out)
+            self.write_example(fields[i].type_, parts[i], out)?
+        }
+        out.write(" }")
+        return .Some(())
+    }
+    private fn write_number(self: *const Self, type_: Type, number: *const BigInt, out: dyn Writer) {
+        if type_ != CHAR { return number.display(out) }
+        let code = number.to_u64()! as! u32
+        if code >= 32 && code < 127 { return f"'{code as! char}'".display(out) }
+        out.write("'\\u{")
+        var is_first = true
+        for i in 0..u32(8) {
+            let digit = code >> (28 - 4 * i) & 15
+            if is_first && digit == 0 && i < 7 { continue }
+            is_first = false
+            f"{(if digit < 10 { digit + 48 } else { digit + 55 }) as! char}".display(out)
+        }
+        out.write("}'")
+    }
+}

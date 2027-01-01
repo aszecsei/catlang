@@ -1,0 +1,191 @@
+// `f"..."`: a struct with a copy of each value, and a function that writes them.
+
+import base.{BigInt, Name}
+import building
+import closures
+import converting
+import expressions
+import functions
+import implementing
+import model.{
+    CHAR, Code, F32, F64, FunctionUse, I32, I64, InnerFunction, NEVER, Named, STRING, Shape, Statement, Type, U64, UNIT, UNKNOWN, USIZE
+}
+import operators
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind, string_value}
+import work.{Checker, MadeValue, Scope, Typed}
+
+/// What comes after the `:` in `{value:format}`.
+private struct WrittenFormat { align: ?u8, has_zeros: bool, width: ?u32, decimals: ?u32, base: ?u8 }
+
+private fn is_digit(byte: u8) -> bool { byte >= 48 && byte <= 57 }
+/// A number that is at most a million.
+private fn read_number(bytes: []const u8, place: *usize) -> u32 {
+    var number: u32 = 0
+    while *place < bytes.len() && is_digit(bytes[*place]) {
+        if number < 1000000 { number = number * 10 + bytes[*place] - 48 }
+        *place += 1
+    }
+    if number > 1000000 { 1000000 } else { number }
+}
+/// An alignment or a `0`, a width, a number of decimal places, and `x` or `b`.
+private fn read_format(text: string) -> ?WrittenFormat {
+    let bytes = text.bytes()
+    var format = WrittenFormat { align: .None, has_zeros: false, width: .None, decimals: .None, base: .None }
+    var i: usize = 0
+    if bytes.len() == 0 { return .None }
+    if bytes[0] == 60 || bytes[0] == 62 || bytes[0] == 94 {
+        format.align = .Some(bytes[0])
+        i += 1
+    }
+    if i < bytes.len() && bytes[i] == 48 {
+        format.has_zeros = true
+        i += 1
+    }
+    if i < bytes.len() && is_digit(bytes[i]) && bytes[i] != 48 { format.width = .Some(read_number(bytes, &i)) }
+    if i + 1 < bytes.len() && bytes[i] == 46 && is_digit(bytes[i + 1]) {
+        i += 1
+        format.decimals = .Some(read_number(bytes, &i))
+    }
+    if i < bytes.len() && (bytes[i] == 120 || bytes[i] == 98) {
+        format.base = .Some(bytes[i])
+        i += 1
+    }
+    if i < bytes.len() || format.width == .None && (format.align != .None || format.has_zeros) { return .None }
+    if format.align != .None && format.has_zeros { return .None }
+    format
+}
+
+implement Checker {
+    fn formatted(self: *Self, scope: Scope, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        var values = List<Typed>.init(self.a)
+        var types = List<Type>.init(self.a)
+        for part in self.parts(node) {
+            if self.kind(part) == Kind.FormatText || self.kind(part) == Kind.HoleFormat { continue }
+            let value = self.infer(scope, .None, part)?
+            values.push(value)
+            types.push(self.type_of(value))
+        }
+        let name = self.name("display")
+        let number = self.add_made(name, at, MadeValue {
+            node, types: types.items(), locals: [], parameters: self.enclosing, values: [], result: UNIT, callee: .None
+        })
+        let captures = self.a.create_slice_uninit<(Name, Type)>(types.len())
+        for i in 0..types.len() { captures[i] = (self.name(f"{i}".to_string(self.a)), types[i]) }
+        self.inner[usize(number)].captures = captures
+        let type_ = self.made_type(.Formatted, number)?
+
+        let display = self.callees_of(self.function_in("Display", "display")?)?[0]
+        let pointer = self.add_variable(self.name("self"), self.shared.pointer(type_, true), false, at)
+        let out = self.add_variable(self.name("out"), display.values[1], false, at)
+        let write = self.function_in("Writer", "write")?
+        var statements = List<Statement>.init(self.a)
+        var next: u32 = 0
+        for part in self.parts(node) {
+            if self.kind(part) == Kind.HoleFormat { continue }
+            if self.kind(part) == Kind.FormatText {
+                let text = self.make(.Text(self.name(self.text_between(self.text(self.text_of(part))))), STRING, at)
+                let use_ = self.shared.use_(.Declared(write), [display.values[1]])
+                statements.push(.Evaluate(self.call(use_, [self.read(out, at), text], UNIT, at)))
+                continue
+            }
+            let offset = self.start_of(part)
+            let whole = self.make(.Follow(self.read(pointer, at)), type_, at)
+            var place = self.make(.Part(whole, next), types[usize(next)], offset)
+            // `{&x}` shows `x`, and copies only the pointer.
+            if self.kind(part) == Kind.Unary && self.kind(part + 1) == Kind.Ampersand { place = self.through_pointer(place) }
+            next += 1
+            let shown = self.type_of(place)
+            if shown == NEVER || shown == UNKNOWN { continue }
+            let after = self.after(part)
+            if after < self.after(node) && self.kind(after) == Kind.HoleFormat {
+                let text = self.text(self.text_of(after)).bytes()
+                let format = string.from_utf8(text[if text.len() > 0 && text[0] == 58 { 1 } else { 0 }..])!
+                statements.push(.Evaluate(self.formatted_value(place, format, self.read(out, at))?))
+                continue
+            }
+            if !self.implements("Display", shown)? {
+                return self.fail(part, f"{self.shared.show(shown)} does not implement `Display`, so it cannot be converted to text")
+            }
+            let address = self.make(.AddressOf(place), self.shared.pointer(shown, true), offset)
+            let use_ = self.shared.use_(.Declared(display.id), [shown])
+            statements.push(.Evaluate(self.call(use_, [address, self.read(out, at)], UNIT, offset)))
+        }
+        let code = Code { parameters: self.copy([pointer, out]), result: UNIT, value: self.sequence(statements.items(), self.unit(at)) }
+        self.inner[usize(number)] = InnerFunction { name, offset: at, captures, code }
+        self.build(values.items(), type_, at)
+    }
+    /// What the text between two holes means.
+    private fn text_between(self: *const Self, raw: string) -> string {
+        let text = string_value(f"\"{raw}\"".to_string(self.a), self.a).bytes()
+        var result = List<u8>.init(self.a)
+        var i: usize = 0
+        while i < text.len() {
+            result.push(text[i])
+            // `{{` and `}}` are one brace.
+            i += if (text[i] == 123 || text[i] == 125) && i + 1 < text.len() && text[i + 1] == text[i] { 2 } else { 1 }
+        }
+        string.from_utf8(result.items())!
+    }
+
+    /// `{value:format}`
+    private fn formatted_value(self: *Self, value: Typed, text: string, out: Typed) -> ?Typed {
+        let at = self.offset_of(value)
+        let type_ = self.type_of(value)
+        let shown = self.shared.show(type_)
+        let format = read_format(text) ?? {
+            return self.fail_at(at, f"there is no format `{text}`. A format is an alignment (`<`, `>`, or `^`) or a `0`, a width, a number of decimal places such as `.2`, and `x` or `b`")
+        }
+        if (format.width ?? 0) > 10000 { return self.fail_at(at, "the largest width in a format is 10000") }
+        if (format.decimals ?? 0) > 100 { return self.fail_at(at, "the largest number of decimal places in a format is 100") }
+        let is_float = type_ == F32 || type_ == F64
+        let integer = self.integer_of(type_)
+        if format.decimals != .None && !is_float {
+            return self.fail_at(at, f"a number of decimal places is for floating-point numbers, but this is {shown}")
+        }
+        if let base = format.base {
+            if integer == .None { return self.fail_at(at, f"`{if base == 120 { "x" } else { "b" }}` is for integers, but this is {shown}") }
+        }
+        if format.has_zeros && !is_float && integer == .None {
+            return self.fail_at(at, f"a width filled with zeros is for numbers, but this is {shown}")
+        }
+        let align: u32 = match format.align {
+            case .Some(60) => 0
+            case .Some(94) => 1
+            case .Some(_) => 2
+            case .None => if is_float || integer != .None { 2 } else { 0 }
+        }
+        let base: u64 = match format.base {
+            case .Some(120) => 16
+            case .Some(_) => 2
+            case .None => 10
+        }
+        let decimals = if let count = format.decimals { BigInt.from_u64(count) } else { BigInt.from_i64(-1) }
+        let parts = [
+            self.make(.Integer(BigInt.from_u64(format.width ?? 0)), USIZE, at),
+            self.build_variant(align, [], self.add(.Enum(Named { id: self.core("core_Align"), args: [] })), at),
+            self.bool_value(format.has_zeros, at),
+            self.make(.Integer(BigInt.from_u64(base)), I32, at),
+            self.make(.Integer(decimals), I32, at),
+        ]
+        let how = self.build(parts[..], self.add(.Struct(Named { id: self.core("core_Format"), args: [] })), at)
+
+        let target = if let kind = integer { if kind.is_signed() { I64 } else { U64 } } else { type_ }
+        if integer != .None || is_float || type_ == STRING || type_ == CHAR {
+            for candidate in self.core_candidates("core_format")? {
+                if candidate.callee.values[0] != target { continue }
+                let same = if target == type_ { value } else { self.make(.Wrap(value), target, at) }
+                return .Some(self.call(self.shared.use_(candidate.callee.function, []), [same, how, out], UNIT, at))
+            }
+            panic("core.cat has no `core_format` for this type")
+        }
+        if !self.implements("Display", type_)? { return self.fail_at(at, f"{shown} does not implement `Display`") }
+        // In generic code, the type can still turn out to be a number, which is aligned right.
+        let helper = self.core_declaration(if format.align != .None { "core_format_any" } else { "core_format_default" })
+        let address = self.make(.AddressOf(value), self.shared.pointer(type_, true), at)
+        self.call(self.shared.use_(.Declared(helper), [type_]), [address, how, out], UNIT, at)
+    }
+}

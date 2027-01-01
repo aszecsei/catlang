@@ -1,0 +1,99 @@
+// The whole program as one file in C.
+
+import emitter.{Emitter}
+import model.{CodeOf, CurrentSession, FileText, FunctionUse, NO_TYPES, PartsOfProgram, Shared, TableFor}
+import query.{Context}
+import std.{GrowingArena, List, StringBuilder}
+import std.iterators
+import std.text
+import steps
+import types
+import values
+
+/// The library in `@link` that stands for system.c.
+private let SYSTEM = "cat_system"
+
+/// The runtime is next to core.cat.
+fn find_c(context: *Context<Shared>, key: ()) -> ?string {
+    let session = context.ask<CurrentSession>(())?
+    let parts = context.ask<PartsOfProgram>(())?
+    let shared = context.shared
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var out = Emitter.init(context, session, &arena)
+
+    for (content, dyn_type) in parts.tables {
+        let types = [content, dyn_type]
+        let name = f"table_{out.type_hash(shared.add(.Tuple(types[..])))}".to_string(&arena)
+        out.tables.set((content, dyn_type), name)
+    }
+    for use_ in parts.functions { out.write_prototype(use_) }
+    for table in parts.tables {
+        f"static const cat_function {out.tables[table]!}[] = {{ ".display(&out.prototypes)
+        let functions = *context.ask<TableFor>(table)?
+        for (i, use_) in functions.iter().enumerate() {
+            f"{if i > 0 { ", " } else { "" }}(cat_function){out.function_name(use_)}".display(&out.prototypes)
+        }
+        out.prototypes.write(if functions.len() == 0 { "0 };\n" } else { " };\n" })
+    }
+    var values = List<FunctionUse>.init(&arena)
+    for id in parts.globals { values.push(FunctionUse { function: .StartOf(id), args: NO_TYPES }) }
+    for use_ in parts.constants { values.push(use_) }
+    for use_ in values { out.find_changing(use_) }
+    out.write_values(values.items())
+    for use_ in parts.functions { out.write_function(use_) }
+    write_main(&out)
+
+    let folder = folder_of(shared.text(session.core))
+    let uses_system = session.is_test || parts.libraries.iter().any(name => shared.text(name) == SYSTEM)
+    var text = StringBuilder.init(context.allocator)
+    if !session.is_release { text.write("#define CAT_DEBUG 1\n") }
+    if !session.has_system { text.write("#define CAT_NO_SYSTEM 1\n") }
+    // A debugger steps over the functions of the runtime, whose C code is in no file that it could show.
+    if session.has_lines {
+        text.write("#pragma clang attribute push(__attribute__((nodebug)), apply_to = hasType(functionType))\n")
+    }
+    for name in ["runtime.c", "system.c"] {
+        if name == "system.c" && !uses_system { continue }
+        let path = f"{folder}{name}".to_string(&arena)
+        let file = context.ask<FileText>(shared.name(path))?
+        if let problem = file.problem { f"#error \"{path} cannot be read: {problem}\"".display(&text) }
+        text.write(file.text)
+        text.write("\n")
+    }
+    if session.has_lines { text.write("#pragma clang attribute pop\n") }
+    // The compiler used these sizes, also in values that it has computed.
+    let (address, long, wide) = (session.address_bits / 8, session.long_bits / 8, session.wide_bits / 8)
+    text.write("struct cat_wide { char c; uint64_t n; };\n")
+    f"_Static_assert(sizeof(void *) == {address} && sizeof(size_t) == {address} && sizeof(long) == {long}".display(&text)
+    f" && offsetof(struct cat_wide, n) == {wide}, \"catc has other sizes for this platform\");\n".display(&text)
+    for &part in [&out.declarations, &out.definitions, &out.prototypes, &out.data, &out.code] { text.write((*part).text()) }
+    if out.is_stopped { return .None }
+    text.text()
+}
+
+/// The `main` of C starts the runtime, and then the program.
+private fn write_main(out: *Emitter) {
+    let start = FunctionUse { function: .Main, args: NO_TYPES }
+    let code = out.ask<CodeOf>(start) ?? return
+    out.lines = .None
+    let hidden = if out.session.has_lines { "__attribute__((nodebug)) " } else { "" }
+    let has_system = out.session.has_system
+    // The code that starts a computer without an operating system has no arguments to pass on.
+    let parameters = if has_system { "int argument_count, char **arguments" } else { "void" }
+    let arguments = if has_system { "argument_count, arguments" } else { "0, NULL" }
+    out.code.write("\n")
+    out.write_line(&out.code, f"{hidden}int main({parameters}) {{")
+    f"    cat_start({arguments});\n".display(&out.code)
+    let has_result = out.has_value(code.result)
+    f"    {if has_result { "int result = " } else { "" }}{out.function_name(start)}();\n".display(&out.code)
+    if !out.session.is_release { out.code.write("    cat_report_leaks();\n") }
+    f"    return {if has_result { "result" } else { "0" }};\n}}\n".display(&out.code)
+}
+
+private fn folder_of(path: string) -> string {
+    let bytes = path.bytes()
+    var end = bytes.len()
+    while end > 0 && bytes[end - 1] != 47 { end -= 1 }
+    string.from_utf8(bytes[..end])!
+}

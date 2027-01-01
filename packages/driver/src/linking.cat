@@ -1,0 +1,165 @@
+// Makes programs from C code with Clang.
+
+import options.{Options}
+import platforms.{Platform, compiler_options, is_mingw, line_options, linker_options, no_console_options}
+import std.{IoError, List, StringBuilder, environment_variable, print_error, read_process, stderr}
+import std.iterators
+import std.text
+
+/// The library in `@link` that stands for the system.c of the compiler.
+private let SYSTEM = "cat_system"
+private let FIRST_LINE = "/* Libraries to link: "
+private let LINE_END = " */"
+
+/// The libraries that the C code of a program needs. `names` are the ones of `@link`.
+fn linked_libraries(platform: *const Platform, names: []const string, a: dyn Allocator) -> []const string {
+    var found = List<string>.init(a)
+    for name in names { if name != SYSTEM { found.push(name) } }
+    let uses_system = names.iter().any(name => name == SYSTEM)
+    if platform.has_system && platform.is("windows") {
+        // Windows keeps the functions that are inline in its headers, such as `printf`, in a library of their own.
+        if !is_mingw(platform.target ?? "") { found.push("legacy_stdio_definitions") }
+        if uses_system {
+            found.push("synchronization")
+            found.push("shell32")
+        }
+    } else if platform.has_system {
+        found.push("m")
+        if uses_system { found.push("pthread") }
+    }
+    found.items()
+}
+
+/// The first line of the C code, which names its libraries.
+fn libraries_line(names: []const string, a: dyn Allocator) -> string {
+    var out = StringBuilder.init(a)
+    out.write(FIRST_LINE)
+    for (i, name) in names.iter().enumerate() { f"{if i > 0 { ", " } else { "" }}{name}".display(&out) }
+    out.write(LINE_END)
+    out.text()
+}
+/// The names in this line. `.None` if the code does not begin with one.
+fn libraries_of(code: string, a: dyn Allocator) -> ?[]const string {
+    let bytes = code.bytes()
+    var end: usize = 0
+    while end < bytes.len() && bytes[end] != 10 && bytes[end] != 13 { end += 1 }
+    let (first, last) = (FIRST_LINE.bytes(), LINE_END.bytes())
+    if end < first.len() || bytes[..first.len()] != first { return .None }
+    var found = List<string>.init(a)
+    if end >= first.len() + last.len() && bytes[end - last.len()..end] == last {
+        for part in string.from_utf8(bytes[first.len()..end - last.len()])!.split(',') {
+            let name = part.trim()
+            if name != "" { found.push(name) }
+        }
+    }
+    let all: []const string = found.items()
+    all
+}
+
+/// How to make a program from its C code.
+struct Linking {
+    options: *const Options
+    /// Files that are compiled already.
+    parts: []const string = []
+}
+
+/// Compiles a file with C code. `names` are the ones of its first line. Gives the exit code, after the messages.
+fn link(linking: Linking, names: []const string, source: string, output: string, a: dyn Allocator) -> i32 {
+    let Linking { options, parts } = linking
+    let platform = &options.platform
+    let clang = environment_variable("CATC_CLANG", a) ?? "clang"
+    var all = List<string>.init(a)
+    // -ffp-contract=off: a result must not depend on whether Clang joins two operations into one.
+    for option in ["-std=c17", "-w", "-ffp-contract=off", "-fno-strict-aliasing", if options.is_release { "-O2" } else { "-O0" }] {
+        all.push(option)
+    }
+    compiler_options(platform, &options.tools, &all, a)
+    linker_options(platform, &options.tools, &all)
+    if options.has_lines { line_options(platform, &all) }
+    if !options.has_console { no_console_options(platform, &all) }
+    all.push(source)
+    for part in parts { all.push(part) }
+    all.push("-o")
+    all.push(output)
+    for folder in options.folders { all.push(f"-L{folder}".to_string(a)) }
+    for name in names { all.push(if name == "pthread" { "-pthread" } else { f"-l{name}".to_string(a) }) }
+
+    let done = match read_process(clang, all.items(), "", a) {
+        case .Ok(done) => done
+        case .Err(_) => {
+            print_error(f"catc needs Clang to build a program, and could not start `{clang}`")
+            return 1
+        }
+    }
+    // The linker of Visual Studio writes its mistakes to the standard output. Its texts do not have to be UTF-8.
+    let (first, second) = (readable(done.output, a), readable(done.errors, a))
+    stderr().write(first)
+    stderr().write(second)
+    // Some versions of Clang end with the number of the linker's message.
+    if done.exit_code == 0 { return 0 }
+    for (i, name) in names.iter().enumerate() {
+        if names[..i].iter().any(other => other == name) || !is_missing(name, first) && !is_missing(name, second) { continue }
+        print_error(f"the program needs the C library `{name}`, which was not found. `-L` names the folder that contains it, as in `-L path/to/{name}/lib`")
+    }
+    1
+}
+
+private fn readable(bytes: []const u8, a: dyn Allocator) -> string {
+    string.from_utf8(bytes) ?? {
+        let copy = a.create_slice_uninit<u8>(bytes.len())
+        for i in 0..bytes.len() { copy[i] = if bytes[i] < 128 { bytes[i] } else { 63 } }
+        string.from_utf8(copy)!
+    }
+}
+
+/// Whether a linker did not find a library. Each linker says it in its own way, but always names the file or the option, such as
+/// 'raylib.lib' or -lraylib. A function can have the same name as the library, so the name alone does not count.
+private fn is_missing(name: string, messages: string) -> bool {
+    let (all, wanted) = (messages.bytes(), name.bytes())
+    let is_word = (i: usize) => i < all.len() && is_word_byte(all[i])
+    let is_at = (i: usize, text: string) => i + text.bytes().len() <= all.len() && all[i..i + text.bytes().len()] == text.bytes()
+    for start in 0..all.len() {
+        if start + wanted.len() > all.len() { return false }
+        if all[start..start + wanted.len()] != wanted { continue }
+        let end = start + wanted.len()
+        if start >= 2 && is_at(start - 2, "-l") && !is_word(end) && !is_at(end, "-") { return true }
+        if (start == 0 || !is_word(start - 1)) && is_at(end, ".lib") && !is_word(end + 4) { return true }
+        if start >= 9 && is_at(start - 9, "library '") && is_at(end, "'") { return true }
+    }
+    false
+}
+private fn is_word_byte(byte: u8) -> bool {
+    match byte {
+        case 48..=57 | 65..=90 | 97..=122 | 95 => true
+        default => byte >= 128
+    }
+}
+
+module tests {
+    import linking.{is_missing, libraries_line, libraries_of, linked_libraries}
+    import platforms.{Platform}
+    import std.{GrowingArena}
+    import std.testing.{equal}
+
+    @test
+    fn the_first_line_names_the_libraries() {
+        var arena = GrowingArena.init()
+        defer arena.free_all()
+        let names = linked_libraries(&Platform { name: "windows" }, ["raylib", "cat_system"], &arena)
+        let line = libraries_line(names, &arena)
+        equal(line, "/* Libraries to link: raylib, legacy_stdio_definitions, synchronization, shell32 */")
+        assert(libraries_of(f"{line}\nint x;".to_string(&arena), &arena)! == names, "the same names again")
+        assert(libraries_of("/* Libraries to link:  */\n", &arena)!.len() == 0, "no libraries")
+        assert(libraries_of("int main(void) {}", &arena) == .None, "another file in C")
+        assert(linked_libraries(&Platform { name: "linux" }, ["cat_system"], &arena).len() == 2, "`m` and `pthread`")
+    }
+
+    @test
+    fn libraries_that_a_linker_did_not_find() {
+        assert(is_missing("raylib", "lld-link: error: could not open 'raylib.lib': no such file"), "Visual Studio")
+        assert(is_missing("raylib", "ld: cannot find -lraylib: No such file"), "GNU")
+        assert(is_missing("raylib", "ld: library 'raylib' not found"), "macOS")
+        assert(!is_missing("ray", "cannot find -lraylib") && !is_missing("ray", "cannot find -lray-x"), "a longer name")
+        assert(!is_missing("init", "undefined symbol: init"), "a function with the name")
+    }
+}

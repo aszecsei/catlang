@@ -1,0 +1,257 @@
+// What the other parts of the program see of functions and blocks.
+
+import resolving
+import work
+import base.{Name}
+import contents
+import declarations.{declared_members}
+import implementing
+import model.{
+    Bound, DeclarationId, GlobalId, Linkage, OutlineOf, Parameter, PlaceOfModule, ResolvedNode, ResolvedTreeOf, Shape, Shared, Signature
+    SignatureOf, TableOf, Type, TypeParameter, UNIT, UNKNOWN
+}
+import queries.{BoundsOf, DeclaredAs, Header, OwnParameters, Requirements}
+import query.{Context}
+import resolving.{enter}
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind, string_value}
+import using
+import work.{Checker}
+
+/// What the annotations of a function say.
+struct FunctionMarks { is_inline: ?bool, is_shared: bool, section: ?Name }
+
+implement Checker {
+    /// The text of a `String` token.
+    fn string_text(self: *const Self, node: u32) -> string { string_value(self.text(self.text_of(node)), self.a) }
+    /// The argument of the annotation with a name. The inner `.None` means that it has none.
+    private fn annotation(self: *const Self, name: string) -> ??string {
+        for part in self.parts(0) {
+            if self.kind(part) != Kind.Annotation || self.text(self.text_of(part)) != name { continue }
+            for inner in self.parts(part) {
+                if self.kind(inner) == Kind.AnnotationName && self.kind(inner + 1) == Kind.String { return .Some(.Some(self.string_text(inner + 1))) }
+            }
+            return .Some(.None)
+        }
+        return .None
+    }
+    private fn marks(self: *const Self) -> FunctionMarks {
+        let is_inline: ?bool = if self.annotation("inline") != .None { true } else if self.annotation("noinline") != .None { false } else { .None }
+        let section: ?Name = match self.annotation("section") {
+            case .Some(.Some(text)) => self.name(text)
+            default => .None
+        }
+        FunctionMarks { is_inline, is_shared: self.annotation("shared") != .None, section }
+    }
+    /// The annotation `@section` of a global variable.
+    fn section(self: *const Self) -> ?Name { self.marks().section }
+
+    fn type_parameters(self: *Self, types: []const Type) -> ?[]const TypeParameter {
+        let all = self.a.create_slice_uninit<TypeParameter>(types.len())
+        for i in 0..types.len() {
+            match *self.shape(types[i]) {
+                case .Parameter(id) => {
+                    let requirements = self.ask<BoundsOf>((id.owner, id.number))?
+                    all[i] = TypeParameter { id, bounds: requirements.bounds, is_maybe_owned: requirements.is_maybe_owned }
+                }
+                default => panic("this is not a type parameter")
+            }
+        }
+        all
+    }
+
+    /// The parameters of the function in a node, and its result if it is written.
+    fn parameters_of(self: *Self, node: u32) -> ?([]const Parameter, ?Type, bool) {
+        var parameters = List<Parameter>.init(self.a)
+        var has_self = false
+        var result: ?Type = .None
+        var has_body = false
+        var needs_default = false
+        for part in self.parts(node) {
+            let kind = self.kind(part)
+            if kind == Kind.Block { has_body = true }
+            if kind.is_type() { result = .Some(self.known_or_nothing(r => r.resolve_variable(part))?) }
+            if kind != Kind.Parameters { continue }
+            for (i, parameter) in self.parts(part).enumerate() {
+                match self.kind(parameter) {
+                    case .SelfParameter => {
+                        let type_ = self.known_or_nothing(r => r.self_parameter(parameter, i == 0))?
+                        has_self = true
+                        parameters.push(Parameter { name: self.name("self"), type_, has_default: false })
+                    }
+                    case .Parameter => {
+                        let name = self.text_of(parameter)
+                        if self.part_of(parameter, .Params) != .None { return self.not_yet(parameter, "`params`") }
+                        let written = self.parts(parameter).find(inner => self.kind(inner).is_type())!
+                        let type_ = self.known_or_nothing(r => r.resolve_variable(written))?
+                        let has_default = self.parts(parameter).any(inner => self.kind(inner).is_expression())
+                        if needs_default && !has_default {
+                            self.report(parameter, f"`{self.text(name)}` needs a default value, because the parameter before it has one")
+                        }
+                        needs_default = needs_default || has_default
+                        parameters.push(Parameter { name, type_, has_default })
+                    }
+                    default => {}
+                }
+            }
+        }
+        (parameters.items(), result ?? if has_body { .None } else { UNIT }, has_self)
+    }
+    /// Goes on after a mistake, because a declaration can have several of them.
+    private fn known_or_nothing<F: fn(*Checker) -> ?Type>(self: *Self, find: F) -> ?Type {
+        let found = find(self)
+        if self.is_stopped { return .None }
+        found ?? UNKNOWN
+    }
+    private fn self_parameter(self: *Self, node: u32, is_first: bool) -> ?Type {
+        let owner = self.self_type ?? return self.fail(node, "`self` is only allowed inside an `implement` block")
+        if !is_first { return self.fail(node, "`self` must be the first parameter") }
+        let written = self.parts(node).find(part => self.kind(part).is_type()) ?? return .Some(owner)
+        let type_ = self.resolve_variable(written)?
+        if type_ == owner || type_ == UNKNOWN { return .Some(type_) }
+        match *self.shape(type_) {
+            case .Pointer(inner, _) if inner == owner => type_
+            default => self.fail(written, "`self` must be a `Self`, a `*Self`, or a `*const Self`")
+        }
+    }
+
+    private fn read_signature(self: *Self) -> ?Signature {
+        let (parameters, result, has_self) = self.parameters_of(0)?
+        // The ones of functions in the body come after these.
+        let outer_count = if let block = self.at.around(self.shared) { self.ask<OwnParameters>(block)?.len() } else { 0 }
+        let count = outer_count + self.ask<OwnParameters>(self.at)?.len()
+        let own = self.type_parameters(self.parameters[..count])?
+        let has_body = self.part_of(0, .Block) != .None
+        let FunctionMarks { is_inline, is_shared, section } = self.marks()
+        var signature = Signature {
+            id: self.at, type_parameters: own, outer_count: outer_count as! u32, parameters, result, has_self
+            is_in_interface: self.around != .None, has_body, is_private: self.part_of(0, .Private) != .None, linkage: .OnlyHere, is_inline
+            is_shared, section, libraries: []
+        }
+        if self.at.block != self.name("") { return .Some(signature) }
+        let block = self.extern_block()? ?? return .Some(signature)
+        if has_body { signature.linkage = .ForC } else {
+            let list = self.part_of(0, .Parameters)!
+            signature.linkage = .FromC(self.parts(list).any(part => self.kind(part) == Kind.OpenParameter))
+        }
+        let nodes = self.ask<ResolvedTreeOf>(block)?.nodes
+        var libraries = List<Name>.init(self.a)
+        for (i, node) in nodes.iter().enumerate() {
+            if node.kind != Kind.Annotation || node.value != .Text(self.name("link")) { continue }
+            for inner in nodes[i..i + node.size] {
+                match inner.value {
+                    case .Text(text) if inner.kind == .String => libraries.push(self.name(string_value(self.text(text), self.a)))
+                    default => {}
+                }
+            }
+        }
+        signature.libraries = libraries.items()
+        signature
+    }
+    /// The `extern` block around the function. The inner `.None` means that there is none.
+    fn extern_block(self: *Self) -> ??DeclarationId {
+        let place = (*self.ask<PlaceOfModule>((self.at.owner, false))?)?
+        let items = self.ask<TableOf>(place.file)?.modules[place.index].items
+        var block: ?(DeclarationId, u32) = .None
+        for item in items {
+            if item.id == self.at {
+                let (id, start) = block ?? return .Some(.None)
+                let tree = self.ask<OutlineOf>(place.file.path)?
+                return .Some(if item.element < start + tree.elements[start].size { .Some(id) } else { .None })
+            }
+            if item.block == 0 && self.ask<ResolvedTreeOf>(item.id)?.nodes[0].kind == Kind.ExternItem { block = (item.id, item.element) }
+        }
+        return .Some(.None)
+    }
+
+    // --- The thorough checks ---
+
+    /// Checks everything of a function besides its body.
+    fn check_signature(self: *Self) -> ?() {
+        let signature = self.read_signature()?
+        for parameter in self.parameters { self.check_requirements(parameter)? }
+        if signature.linkage != .OnlyHere {
+            let at = self.name_start()?
+            if signature.type_parameters.len() > 0 { return self.fail_at(at, "a C function has no type parameters") }
+            for parameter in signature.parameters { self.check_for_c(at, parameter.type_)? }
+            let result = signature.result ?? {
+                return self.fail_at(at, f"`{self.text(self.at.name)}` can be called from C, so it needs a written return type")
+            }
+            if result != UNIT { self.check_for_c(at, result)? }
+            return .Some(())
+        }
+        let is_core = self.text(self.at.owner.path) == "core.cat"
+        if !signature.has_body && !signature.is_in_interface && !is_core {
+            return self.fail_at(self.name_start()?, f"`{self.text(self.at.name)}` has no body")
+        }
+        return .Some(())
+    }
+    /// Resolves what a type parameter of this declaration requires once more, to report the mistakes.
+    fn check_requirements(self: *Self, parameter: Type) -> ?() {
+        match *self.shape(parameter) {
+            case .Parameter(id) if id.owner == self.at => {
+                let node = resolving.parameter_node(self, id.number) ?? return .Some(())
+                _ = self.resolve_requirements(self.part_of(node, .Requirements))?
+                if self.ask<BoundsOf>((id.owner, id.number))?.is_circle {
+                    return self.fail(node, f"the requirements of `{self.text(id.name)}` depend on themselves")
+                }
+            }
+            default => {}
+        }
+        return .Some(())
+    }
+}
+
+/// A signature of something that is no function.
+private fn no_signature(shared: *Shared, id: DeclarationId) -> Signature {
+    Signature {
+        id, type_parameters: [], outer_count: 0, parameters: [], result: UNIT, has_self: false, is_in_interface: false, has_body: false
+        is_private: false, linkage: .OnlyHere, is_inline: .None, is_shared: false, section: .None, libraries: []
+    }
+}
+fn find_signature(context: *Context<Shared>, id: DeclarationId) -> ?Signature {
+    if id.part > 0 || context.ask<ResolvedTreeOf>(id)?.nodes[0].kind != Kind.FunctionItem { return no_signature(context.shared, id) }
+    var c = enter(context, id)?
+    let signature = c.read_signature()
+    if c.is_stopped { return .None }
+    signature ?? no_signature(context.shared, id)
+}
+
+fn find_header(context: *Context<Shared>, id: DeclarationId) -> ?Header {
+    var c = work.start_checker(context, id)?
+    c.parameters = *context.ask<OwnParameters>(id)?
+    let header = c.read_header()
+    if c.is_stopped { return .None }
+    let (members, functions) = declared_members(context, id)?
+    header ?? Header { id, parameters: c.parameters, bound: .None, target: UNKNOWN, is_automatic: false, members, functions }
+}
+implement Checker {
+    fn read_header(self: *Self) -> ?Header {
+        let (members, functions) = declared_members(self.context, self.at)?
+        var types = self.parts(0).filter(part => self.kind(part).is_type())
+        let first = types.next()!
+        var bound: ?Bound = .None
+        var target = first
+        if let second = types.next() {
+            target = second
+            // `Self` can be in what it implements.
+            self.self_type = self.resolve_variable(target)?
+            bound = .Some(self.resolve_bound(first)?)
+        }
+        Header {
+            id: self.at, parameters: self.parameters, bound, target: self.resolve_variable(target)?
+            is_automatic: self.part_of(0, .Members) == .None, members, functions
+        }
+    }
+}
+
+/// The type that a block states for a member type.
+fn find_member_meaning(context: *Context<Shared>, id: DeclarationId) -> ?Type {
+    var c = enter(context, id)?
+    let node = c.parts(0).find(part => c.kind(part).is_type()) ?? return .Some(UNKNOWN)
+    let meaning = c.resolve_variable(node)
+    if c.is_stopped { return .None }
+    meaning ?? UNKNOWN
+}

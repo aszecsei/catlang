@@ -1,0 +1,105 @@
+// What the rest of the program sees of a declaration. An edit in a body does not change any of this.
+
+import base.{BigInt, Name}
+import ids.{DeclarationId, GlobalId}
+import types.{Bound, FunctionUse, IntKind, ParameterId, Type}
+
+/// A type parameter with what it requires.
+struct TypeParameter {
+    id: ParameterId
+    bounds: []const Bound
+    /// `maybe_owned`
+    is_maybe_owned: bool
+}
+
+struct Parameter {
+    name: Name
+    type_: Type
+    has_default: bool
+}
+
+/// What a function has to do with C.
+enum Linkage {
+    OnlyHere
+    /// C defines it, and it can take any number of further arguments.
+    FromC(bool)
+    /// It has a body, and C can call it.
+    ForC
+}
+implement Equal for Linkage
+
+/// A function for those who call it.
+struct Signature {
+    id: DeclarationId
+    /// The ones of the block around it come first. `Self` is not among them, but comes before them in a `FunctionUse`.
+    type_parameters: []const TypeParameter
+    outer_count: u32
+    parameters: []const Parameter
+    /// `.None` if the body decides. `ResultOf` has it then.
+    result: ?Type
+    /// Whether it has a parameter `self`.
+    has_self: bool
+    is_in_interface: bool
+    has_body: bool
+    is_private: bool
+    linkage: Linkage
+    /// `@inline` or `@noinline`
+    is_inline: ?bool
+    is_shared: bool
+    section: ?Name
+    /// The libraries in `@link` of the `extern` block around it.
+    libraries: []const Name
+}
+
+struct FieldContents {
+    name: Name
+    type_: Type
+    is_private: bool
+    /// A function without parameters that gives the default value: a `FunctionId.ConstantOf` of the declaration of the type.
+    default_: ?FunctionUse
+}
+struct VariantContents {
+    name: Name
+    fields: []const FieldContents
+    /// `Sword { sharpness: i32 }`, and not `Bow(i32)`.
+    has_names: bool
+}
+
+/// What the integer of a `bits` type has for a field.
+struct BitsPosition { start: u32, count: u32 }
+
+enum Form {
+    /// It has one variant, with the fields.
+    Struct
+    /// An `extern union`, where all fields start at the same place.
+    Union
+    Bits(IntKind, []const BitsPosition)
+    Enum
+    /// The type of the numbers, and the one of each variant.
+    NumberedEnum(IntKind, []const BigInt)
+    /// Each type of the join is a variant with one field.
+    Join
+}
+
+/// The parts of a value: of a struct, an enum, a tuple, a join, a closure, or a formatted literal. Type arguments are in their places.
+struct Contents {
+    form: Form
+    variants: []const VariantContents
+    /// `@align(n)`
+    alignment: ?u64
+    /// The largest alignment of a field, from `@layout(c, pack: n)`.
+    pack: ?u64
+    is_owned: bool
+}
+/// What stands for the contents of a type with a mistake.
+let NO_CONTENTS = Contents { form: .Struct, variants: [], alignment: .None, pack: .None, is_owned: false }
+
+/// A name that a declaration of global variables declares.
+struct GlobalVariable {
+    id: GlobalId
+    type_: Type
+    can_change: bool
+    /// `global thread var`
+    is_thread: bool
+    section: ?Name
+}

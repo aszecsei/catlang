@@ -1,0 +1,504 @@
+// What a value of a type is made of: the fields of structs, the variants of enums, and what closures capture.
+
+import model
+import work
+import base.{BigInt, Name}
+import building
+import converting
+import model.{
+    BitsPosition, BodyOf, Constant, Contents, DeclarationId, FieldContents, FunctionId, FunctionUse, Form, GlobalId, IntKind
+    MadeType, NO_CONTENTS, Named, ResolutionOf, Shape, SizeOfType, SourceOf, Type, UNKNOWN, VariantContents, integer_type
+}
+import numbers
+import queries.{DeclaredAs, OwnParameters, TypeInfo, TypeInfoOf}
+import query.{Context}
+import model.{Shared}
+import replacing
+import resolving.{enter, quantity}
+import declarations.{parameter_types}
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+import work.{Checker}
+
+
+implement Checker {
+    // --- The parts of a type ---
+
+    /// The parts of a struct, an enum, a tuple, a join, or a made type. Any other type has none.
+    fn contents(self: *Self, type_: Type) -> ?*const Contents {
+        let plain = self.shared.without_const(type_)
+        if let known = self.contents_of[plain] { return .Some(known) }
+        let found = self.find_contents(plain)?
+        let kept: *const Contents = self.a.create(found)
+        self.contents_of.set(plain, kept)
+        kept
+    }
+    private fn find_contents(self: *Self, type_: Type) -> ?Contents {
+        var contents = NO_CONTENTS
+        match *self.shape(type_) {
+            case .Struct(named) | .Enum(named) => {
+                let info = self.ask<TypeInfoOf>(named.id)?
+                contents = info.contents
+                if named.args.len() > 0 {
+                    let meanings = self.meanings(info.parameters, named.args)
+                    let variants = self.a.create_slice_uninit<VariantContents>(contents.variants.len())
+                    for (i, variant) in contents.variants.iter().enumerate() {
+                        let fields = self.a.create_slice_uninit<FieldContents>(variant.fields.len())
+                        for (j, field) in variant.fields.iter().enumerate() {
+                            var copy = field
+                            copy.type_ = self.replace(field.type_, meanings)?
+                            if let default_ = field.default_ {
+                                copy.default_ = self.shared.use_(default_.function, named.args)
+                            }
+                            fields[j] = copy
+                        }
+                        variants[i] = VariantContents { name: variant.name, fields, has_names: variant.has_names }
+                    }
+                    contents.variants = variants
+                }
+            }
+            case .Tuple(types) => {
+                let fields = self.a.create_slice_uninit<FieldContents>(types.len())
+                for i in 0..types.len() { fields[i] = self.plain_field(self.name(f"{i}".to_string(self.a)), types[i]) }
+                contents.variants = self.copy([VariantContents { name: self.name(""), fields, has_names: false }])
+            }
+            case .Join(types) => {
+                let variants = self.a.create_slice_uninit<VariantContents>(types.len())
+                for i in 0..types.len() {
+                    let fields = self.copy([self.plain_field(self.name("0"), types[i])])
+                    variants[i] = VariantContents { name: self.name(self.shared.name_of(types[i], self.a)), fields, has_names: false }
+                }
+                contents.form = .Join
+                contents.variants = variants
+            }
+            case .Made(made) => {
+                let captures = self.captured_by(made)?
+                let fields = self.a.create_slice_uninit<FieldContents>(captures.len())
+                for i in 0..captures.len() { fields[i] = self.plain_field(captures[i].0, captures[i].1) }
+                contents.variants = self.copy([VariantContents { name: self.name(""), fields, has_names: true }])
+            }
+            default => {}
+        }
+        contents
+    }
+    private fn plain_field(self: *const Self, name: Name, type_: Type) -> FieldContents {
+        FieldContents { name, type_, is_private: false, default_: .None }
+    }
+    /// The fields of a struct, or the elements of a tuple.
+    fn fields_of(self: *Self, type_: Type) -> ?[]const FieldContents {
+        let contents = self.contents(type_)?
+        if contents.variants.len() == 0 { [] } else { contents.variants[0].fields }
+    }
+
+    /// What a value of a made type contains.
+    private fn captured_by(self: *Self, made: MadeType) -> ?[]const (Name, Type) {
+        let (id, number) = match made.function {
+            case .Inner(id, number) => (id, number)
+            default => return .Some([])
+        }
+        // A function in a body is not a closure, so it captures nothing.
+        if made.kind == .Function { return .Some([]) }
+        if id == self.at { return .Some(self.inner[number].captures) }
+        let inner = self.ask<BodyOf>(id)?.inner
+        // The declaration has a mistake.
+        if usize(number) >= inner.len() { return .Some([]) }
+        let found = inner[number].captures
+        let meanings = self.meanings(self.all_parameters(id)?, made.args)
+        let copy = self.a.create_slice_uninit<(Name, Type)>(found.len())
+        for i in 0..found.len() { copy[i] = (found[i].0, self.replace(found[i].1, meanings)?) }
+        copy
+    }
+    fn captures_of(self: *Self, type_: Type) -> []const FieldContents { self.fields_of(type_) ?? [] }
+
+    /// Every type parameter that code in a declaration can use, in the order of the arguments of a `FunctionId.Inner`.
+    fn all_parameters(self: *Self, id: DeclarationId) -> ?[]const Type {
+        if id.part > 0 { return .Some([]) }
+        let own = parameter_types(self.shared, id, self.ask<ResolutionOf>(id.whole())?, self.a)
+        let block = id.around(self.shared) ?? return .Some(own)
+        let outer = self.join(*self.ask<OwnParameters>(block)?, own)
+        if self.ask<model.ResolvedTreeOf>(block)?.nodes[0].kind != Kind.InterfaceItem { return .Some(outer) }
+        self.join(self.copy([self.self_of(block)]), outer)
+    }
+
+    // --- Questions ---
+
+    /// The integer of a `bits` type.
+    fn bits_integer(self: *Self, type_: Type) -> ??IntKind {
+        match *self.shape(self.shared.without_const(type_)) {
+            case .Struct(named) => return self.bits_integer(named.id)
+            default => return .Some(.None)
+        }
+    }
+    private fn bits_integer(self: *Self, id: GlobalId) -> ??IntKind {
+        // Most types are none, which is visible without their fields.
+        if self.ask<DeclaredAs>(id)?.kind != .Bits { return .Some(.None) }
+        match self.ask<TypeInfoOf>(id)?.contents.form {
+            case .Bits(kind, _) => return .Some(.Some(kind))
+            default => return .Some(.None)
+        }
+    }
+    fn is_bits(self: *Self, id: GlobalId) -> ?bool { .Some(self.ask<DeclaredAs>(id)?.kind == .Bits) }
+    fn bits_positions(self: *Self, type_: Type) -> ?[]const BitsPosition {
+        match self.contents(type_)?.form {
+            case .Bits(_, positions) => positions
+            default => []
+        }
+    }
+    /// The type of the numbers that an enum declares, and the number of each variant.
+    fn numbers_of(self: *Self, type_: Type) -> ??(IntKind, []const BigInt) {
+        match *self.shape(self.shared.without_const(type_)) {
+            case .Enum(named) => match self.ask<TypeInfoOf>(named.id)?.contents.form {
+                case .NumberedEnum(kind, values) => return .Some(.Some((kind, values)))
+                default => {}
+            }
+            default => {}
+        }
+        return .Some(.None)
+    }
+    /// Whether C can use a struct.
+    fn is_c_struct(self: *Self, id: GlobalId) -> ?bool {
+        let declared = self.ask<DeclaredAs>(id)?
+        if declared.kind == .Bits { return .Some(true) }
+        let nodes = self.ask<model.ResolvedTreeOf>(declared.ids[0])?.nodes
+        for node in nodes { if node.kind == Kind.Annotation && node.value == .Text(self.name("layout")) { return .Some(true) } }
+        return .Some(nodes[0].kind == Kind.ExternUnionItem)
+    }
+    fn alignment_of(self: *Self, type_: Type) -> ?u64 {
+        if self.is_generic(type_) { return .Some(1) }
+        self.ask<SizeOfType>(self.shared.without_const(type_))?.alignment
+    }
+
+    /// Where the name of the declaration is.
+    fn name_start(self: *Self) -> ?u32 {
+        let name = self.ask<SourceOf>(self.at.whole())?.tree.root().name() ?? return .Some(0)
+        u32.wrap(name.start)
+    }
+
+    // --- Declarations ---
+
+    /// The contents of the declaration that is checked, which is a struct, an enum, or a `bits` type.
+    private fn read_contents(self: *Self) -> ?Contents {
+        var contents = NO_CONTENTS
+        var count: u32 = 0
+        for part in self.parts(0) {
+            if self.kind(part) == Kind.Owned { contents.is_owned = true }
+            if self.kind(part) != Kind.Annotation { continue }
+            for option in self.parts(part) {
+                let value = if self.count(option) > 1 { self.part(option, 1) } else { option + 1 }
+                if self.kind(value) != Kind.Int { continue }
+                let number = self.integer_text(value).to_u64()
+                if self.kind(option) == Kind.AnnotationOption { contents.pack = number }
+                if self.text(self.text_of(part)) == "align" { contents.alignment = number }
+            }
+        }
+        match self.kind(0) {
+            case .StructItem | .ExternUnionItem => {
+                if self.kind(0) == Kind.ExternUnionItem { contents.form = .Union }
+                let fields = match self.part_of(0, .Fields) {
+                    case .Some(list) => self.read_fields(list, &count)?
+                    case .None => []
+                }
+                contents.variants = self.copy([VariantContents { name: self.at.name, fields, has_names: true }])
+            }
+            case .BitsItem => {
+                let list = self.part_of(0, .BitsFields)!
+                let fields = self.read_bits_fields(list)?
+                contents.variants = self.copy([VariantContents { name: self.at.name, fields, has_names: true }])
+                contents.form = self.read_bits(list, fields)?
+            }
+            default => {
+                let list = self.part_of(0, .Variants)
+                contents.form = .Enum
+                if let variants = list {
+                    self.refuse_second(variants, "variants")?
+                    contents.form = self.read_numbers(variants)?
+                    var found = List<VariantContents>.init(self.a)
+                    for variant in self.parts(variants) { found.push(self.read_variant(variant, &count)?) }
+                    contents.variants = found.items()
+                }
+            }
+        }
+        contents
+    }
+    /// Reports two parts of a list with one name.
+    private fn refuse_second(self: *Self, list: u32, what: string) -> ?() {
+        var names = List<Name>.init(self.a)
+        for part in self.parts(list) {
+            let name = self.text_of(self.part_of(part, .Name)!)
+            if names.iter().any(other => other == name) { return self.fail(part, f"there are two {what} `{self.text(name)}`") }
+            names.push(name)
+        }
+        return .Some(())
+    }
+    private fn read_fields(self: *Self, list: u32, count: *u32) -> ?[]const FieldContents {
+        self.refuse_second(list, "fields")?
+        var fields = List<FieldContents>.init(self.a)
+        for part in self.parts(list) {
+            var type_: ?Type = .None
+            var name = self.name("")
+            var is_private = false
+            var default_: ?FunctionUse = .None
+            for inner in self.parts(part) {
+                let kind = self.kind(inner)
+                match kind {
+                    case .Name => { name = self.text_of(inner) }
+                    case .Private => { is_private = true }
+                    case .Embed => return self.not_yet(part, "`embed`")
+                    default => {
+                        if kind.is_type() { type_ = self.resolve(inner)? }
+                        if kind.is_expression() {
+                            default_ = self.shared.use_(.ConstantOf(self.at, *count), self.parameters)
+                            *count += 1
+                        }
+                    }
+                }
+            }
+            fields.push(FieldContents { name, type_: type_ ?? UNKNOWN, is_private, default_ })
+        }
+        fields.items()
+    }
+    private fn read_variant(self: *Self, variant: u32, count: *u32) -> ?VariantContents {
+        let name = self.text_of(self.part_of(variant, .Name)!)
+        if let list = self.part_of(variant, .Fields) {
+            for field in self.parts(list) {
+                if self.part_of(field, .Private) != .None { return self.fail(field, "the contents of a variant cannot be `private`") }
+                if self.part_of(field, .Embed) != .None { return self.fail(field, "`embed` is only allowed in a struct") }
+            }
+            return VariantContents { name, fields: self.read_fields(list, count)?, has_names: true }
+        }
+        var fields = List<FieldContents>.init(self.a)
+        if let list = self.part_of(variant, .VariantTypes) {
+            for (i, type_) in self.parts(list).enumerate() {
+                fields.push(self.plain_field(self.name(f"{i}".to_string(self.a)), self.resolve(type_)?))
+            }
+        }
+        VariantContents { name, fields: fields.items(), has_names: false }
+    }
+
+    /// Finds the numbers of the variants of an enum, if it declares them.
+    private fn read_numbers(self: *Self, variants: u32) -> ?Form {
+        let written = self.parts(0).find(part => self.kind(part).is_type()) ?? {
+            for variant in self.parts(variants) {
+                for part in self.parts(variant) {
+                    if !self.kind(part).is_expression() { continue }
+                    return self.fail(part, f"the numbers of variants need a type, as in `enum {self.text(self.at.name)}: u8`")
+                }
+            }
+            return Form.Enum
+        }
+        let type_ = self.resolve(written)?
+        let kind = self.integer_of(type_) ?? {
+            return self.fail(written, f"the numbers of an enum need an integer type, but this is {self.shared.show(type_)}")
+        }
+        if self.parameters.len() > 0 { return self.fail(written, "an enum with numbers has no type parameters") }
+        var names = List<Name>.init(self.a)
+        var values = List<BigInt>.init(self.a)
+        var next = BigInt.zero()
+        for variant in self.parts(variants) {
+            let name = self.text_of(self.part_of(variant, .Name)!)
+            if self.part_of(variant, .Fields) != .None || self.part_of(variant, .VariantTypes) != .None {
+                return self.fail(variant, f"`{self.text(name)}` cannot carry a value, because the variants of `{self.text(self.at.name)}` are numbers")
+            }
+            var at = variant
+            if let number = self.parts(variant).find(part => self.kind(part).is_expression()) {
+                at = number
+                next = self.known_number("number", kind, number)?
+            }
+            if next > self.largest(kind) {
+                return self.fail(at, f"the number of `{self.text(name)}` would be {next}, which does not fit in {kind.name()}")
+            }
+            for (i, other) in values.iter().enumerate() {
+                if other == next { return self.fail(at, f"`{self.text(names[i])}` already has the number {next}") }
+            }
+            names.push(name)
+            values.push(next)
+            next = next.add(&BigInt.from_u64(1), self.a)
+        }
+        Form.NumberedEnum(kind, values.items())
+    }
+
+    private fn read_bits_fields(self: *Self, list: u32) -> ?[]const FieldContents {
+        self.refuse_second(list, "fields")?
+        var fields = List<FieldContents>.init(self.a)
+        for part in self.parts(list) {
+            let is_private = self.part_of(part, .Private) != .None
+            let type_ = self.resolve(self.parts(part).find(inner => self.kind(inner).is_type())!)?
+            fields.push(FieldContents { name: self.text_of(self.part_of(part, .Name)!), type_, is_private, default_: .None })
+        }
+        fields.items()
+    }
+    /// Finds the integer of a `bits` type and the positions of its fields.
+    private fn read_bits(self: *Self, list: u32, fields: []const FieldContents) -> ?Form {
+        let written = self.parts(0).find(part => self.kind(part).is_type())!
+        let type_ = self.resolve(written)?
+        let kind = match self.integer_of(type_) {
+            case .Some(kind) if !kind.is_signed() && kind != .USize => kind
+            default => return self.fail(written, f"a `bits` type needs u8, u16, u32, or u64, but this is {self.shared.show(type_)}")
+        }
+        if fields.len() == 0 { return self.fail_at(self.name_start()?, "a `bits` type needs at least one field") }
+        let size = kind.bits(64)
+        let owners = self.a.create_slice<?Name>(64, .None)
+        var positions = List<BitsPosition>.init(self.a)
+        for (i, part) in self.parts(list).enumerate() {
+            let at = self.parts(part).find(inner => self.kind(inner).is_expression())!
+            let (first, last) = self.position_of(at)?
+            if last < first { return self.fail(at, "this range contains no bits") }
+            let end = BigInt.from_u64(size)
+            for bit in [first, last] {
+                if bit.is_negative() || bit >= end {
+                    return self.fail(at, f"{kind.name()} has the bits 0 to {size - 1}, but not {bit}")
+                }
+            }
+            let (start, stop) = (first.to_u64()! as! u32, last.to_u64()! as! u32)
+            for bit in start..=stop {
+                if let other = owners[bit] { return self.fail(at, f"bit {bit} already belongs to `{self.text(other)}`") }
+                owners[bit] = fields[i].name
+            }
+            let count = stop - start + 1
+            self.check_bits_field(self.parts(part).find(inner => self.kind(inner).is_type())!, &fields[i], count)?
+            positions.push(BitsPosition { start, count })
+        }
+        Form.Bits(kind, positions.items())
+    }
+    /// The first and the last bit of a position.
+    private fn position_of(self: *Self, node: u32) -> ?(BigInt, BigInt) {
+        if self.kind(node) == Kind.Literal && self.kind(node + 1) == Kind.Int {
+            let number = self.integer_text(node + 1)
+            return (number, number)
+        }
+        match self.known_value("position", node)? {
+            case .Integer(number) => (number, number)
+            case .Parts(parts) => {
+                let (first, end) = match (parts[0], parts[1]) {
+                    case (.Integer(a), .Integer(b)) => (a, b)
+                    default => panic("a range has two integers")
+                }
+                match parts[2] {
+                    case .Bool(true) => (first, end)
+                    default => (first, end.subtract(&BigInt.from_u64(1), self.a))
+                }
+            }
+            default => panic("this is not a position")
+        }
+    }
+
+    /// Reports a field of a `bits` type whose type does not fit its number of bits.
+    private fn check_bits_field(self: *Self, at: u32, field: *const FieldContents, count: u32) -> ?() {
+        let type_ = self.shared.without_const(field.type_)
+        let (name, shown) = (self.text(field.name), self.shared.show(type_))
+        let have = quantity(usize(count), "bit", self.a)
+        if type_ == UNKNOWN { return .Some(()) }
+        match *self.shape(type_) {
+            case .Bool => {
+                if count != 1 { return self.fail(at, f"a bool has exactly 1 bit, but `{name}` has {count}") }
+                return .Some(())
+            }
+            case .Integer(kind) => return self.check_bits_integer(at, name, kind, count)
+            default => {}
+        }
+        if let (kind, values) = self.numbers_of(type_)? {
+            self.check_bits_integer(at, name, kind, count)?
+            let (low, high) = self.numbers_in(kind.is_signed(), count)
+            let advice = f"Use {kind.name()} for the field, and cast it to {shown}".to_string(self.a)
+            for (i, value) in values.iter().enumerate() {
+                if value >= low && value <= high { continue }
+                let variant = self.text(self.contents(type_)?.variants[i].name)
+                return self.fail(at, f"`{name}` has {have}, which cannot hold the number {value} of `{self.name_of_struct(type_)}.{variant}`. {advice}")
+            }
+            var missing = low
+            while missing <= high {
+                if !values.iter().any(value => value == missing) {
+                    return self.fail(at, f"`{name}` can hold the number {missing}, but {shown} has no variant with this number. {advice}")
+                }
+                missing = missing.add(&BigInt.from_u64(1), self.a)
+            }
+            return .Some(())
+        }
+        if let inner = self.bits_integer(type_)? {
+            var needed: u32 = 0
+            for position in self.bits_positions(type_)? {
+                if position.start + position.count > needed { needed = position.start + position.count }
+            }
+            if count > inner.bits(64) { return self.fail(at, f"{shown} has only {inner.bits(64)} bits, but `{name}` has {count}") }
+            if count < needed { return self.fail(at, f"{shown} needs {quantity(usize(needed), "bit", self.a)}, but `{name}` has {count}") }
+            return .Some(())
+        }
+        match *self.shape(type_) {
+            case .Enum(_) if self.shared.optional(type_) == .None && self.shared.outcome(type_) == .None => {
+                self.fail(at, f"{shown} has no numbers. Declare them with a type, as in `enum {shown}: u8`")
+            }
+            default => self.fail(at, f"a field of a `bits` type is a bool, an integer, an enum with numbers, or another `bits` type, but this is {shown}")
+        }
+    }
+    private fn check_bits_integer(self: *Self, at: u32, name: string, kind: IntKind, count: u32) -> ?() {
+        let size = kind.bits(self.session.address_bits)
+        if count > size { return self.fail(at, f"{kind.name()} has only {size} bits, but `{name}` has {count}") }
+        if kind.is_signed() && count < 2 { return self.fail(at, f"a signed field needs at least 2 bits, but `{name}` has 1") }
+        return .Some(())
+    }
+
+    /// Checks the contents of a type, and that they have an end.
+    fn check_contents(self: *Self) -> ?() {
+        let id = GlobalId { owner: self.at.owner, name: self.at.name }
+        let circle = self.ask<TypeInfoOf>(id)?.circle
+        if circle.len() > 0 {
+            for other in circle { if self.is_before(self.ask<DeclaredAs>(other)?.ids[0], self.at)? { return .Some(()) } }
+            return self.fail_at(self.name_start()?, f"the contents of `{self.text(id.name)}` depend on themselves")
+        }
+        _ = self.read_contents()?
+        var path = List<Type>.init(self.a)
+        let whole = Named { id, args: self.parameters }
+        let type_ = self.add(if self.kind(0) == Kind.EnumItem { .Enum(whole) } else { .Struct(whole) })
+        if self.contains_type(type_, id, &path)? {
+            let name = self.text(self.at.name)
+            return self.fail_at(self.name_start()?, f"`{name}` contains itself, so it would have no fixed size. Store a pointer to it instead")
+        }
+        return .Some(())
+    }
+    /// Whether a value contains one of a declared type, without a pointer between them.
+    private fn contains_type(self: *Self, type_: Type, id: GlobalId, path: *List<Type>) -> ?bool {
+        match *self.shape(type_) {
+            case .Tuple(types) | .Join(types) => {
+                for part in types { if self.contains_type(part, id, path)? { return .Some(true) } }
+                return .Some(false)
+            }
+            case .Array(inner, _) => return self.contains_type(inner, id, path)
+            case .Const(inner) => return self.contains_type(inner, id, path)
+            case .Struct(named) | .Enum(named) => {
+                if named.id == id && path.len() > 0 { return .Some(true) }
+                // With other type arguments, a type can go on without repeating itself.
+                if path.iter().any(other => other == type_) || path.len() >= 64 { return .Some(false) }
+                path.push(type_)
+                for variant in self.contents(type_)?.variants {
+                    for field in variant.fields { if self.contains_type(field.type_, id, path)? { return .Some(true) } }
+                }
+                _ = path.pop()
+                return .Some(false)
+            }
+            default => return .Some(false)
+        }
+    }
+}
+
+fn find_type_info(context: *Context<Shared>, id: GlobalId) -> ?TypeInfo {
+    let declaration = context.ask<DeclaredAs>(id)?.ids[0]
+    var c = enter(context, declaration)?
+    let contents = c.read_contents()
+    if c.is_stopped { return .None }
+    TypeInfo { parameters: c.parameters, contents: contents ?? NO_CONTENTS }
+}
+fn find_contents(context: *Context<Shared>, type_: Type) -> ?Contents {
+    // Nothing is checked, so any declaration can be the one around it.
+    var c = work.start_checker(context, declaration_of(context.shared, type_))?
+    *c.contents(type_)?
+}
+/// A declaration that exists.
+fn declaration_of(shared: *Shared, type_: Type) -> DeclarationId {
+    let id = match *shared.shape(type_) {
+        case .Struct(named) | .Enum(named) => named.id
+        default => shared.core("Option")
+    }
+    DeclarationId { owner: id.owner, block: shared.name(""), block_number: 0, name: id.name, number: 0 }
+}

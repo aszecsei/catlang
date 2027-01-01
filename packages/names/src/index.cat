@@ -1,4 +1,5 @@
 //! Finds the files of a program, and what every name in it means.
 
 export import answers.{add_queries}
-export import findings.{Findings, PlacedMistake, PlacedUse, find_names}
+export import findings.{Findings, PlacedMistake, PlacedUse, find_names, place_mistakes}
+export import lines.{is_provided, path_inside, short_path}

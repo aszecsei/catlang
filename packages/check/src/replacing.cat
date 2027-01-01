@@ -1,0 +1,165 @@
+// Replaces type parameters in types, and looks for them.
+
+import implementing
+import model.{Bound, MemberValue, Named, Shape, Shared, Type}
+import std.{List}
+import std.iterators
+import work.{Checker, Meanings, find_meaning}
+
+/// Every type inside of a type, one level deep.
+fn types_in(shared: *const Shared, type_: Type, found: *List<Type>) {
+    match *shared.shape(type_) {
+        case .Tuple(types) | .Join(types) | .Pack(types) => add_all(found, types)
+        case .Pointer(inner, _) | .Slice(inner, _) => found.push(inner)
+        case .Array(inner, _) => found.push(inner)
+        case .Const(inner) => found.push(inner)
+        case .Struct(named) | .Enum(named) => add_all(found, named.args)
+        case .Member(member) => {
+            found.push(member.of)
+            add_all(found, member.interface_.args)
+            add_all(found, member.own)
+        }
+        case .Dyn(bound, _) => types_of_bound(&bound, found)
+        case .CFunction(types, result) => {
+            add_all(found, types)
+            found.push(result)
+        }
+        case .Made(made) => add_all(found, made.args)
+        default => {}
+    }
+}
+fn types_of_bound(bound: *const Bound, found: *List<Type>) {
+    add_all(found, bound.interface_.args)
+    for member in bound.members {
+        add_all(found, member.own)
+        found.push(member.type_)
+    }
+}
+private fn add_all(found: *List<Type>, types: []const Type) { for type_ in types { found.push(type_) } }
+
+implement Checker {
+    /// Whether a type or a type inside of it passes a test.
+    fn contains<F: fn(Type) -> bool>(self: *const Self, type_: Type, test: F) -> bool {
+        var rest = List<Type>.init()
+        defer rest.free()
+        rest.push(type_)
+        while let next = rest.pop() {
+            if test(next) { return true }
+            types_in(self.shared, next, &rest)
+        }
+        false
+    }
+    fn is_parameter(self: *const Self, type_: Type) -> bool {
+        match *self.shape(type_) {
+            case .Parameter(_) | .Open(_, _) => true
+            default => false
+        }
+    }
+    fn mentions(self: *const Self, type_: Type, wanted: []const Type) -> bool {
+        if wanted.len() == 0 { return false }
+        self.contains(type_, t => self.is_parameter(t) && wanted.iter().any(other => other == t))
+    }
+    fn bound_mentions(self: *const Self, bound: *const Bound, wanted: []const Type) -> bool {
+        var types = List<Type>.init()
+        defer types.free()
+        types_of_bound(bound, &types)
+        for type_ in types { if self.mentions(type_, wanted) { return true } }
+        false
+    }
+    /// Whether the type depends on a type parameter.
+    fn is_generic(self: *const Self, type_: Type) -> bool { self.contains(type_, t => self.is_parameter(t)) }
+    fn has_member_type(self: *const Self, type_: Type) -> bool {
+        self.contains(type_, t => match *self.shape(t) {
+            case .Member(_) => true
+            default => false
+        })
+    }
+    fn bound_has_member_type(self: *const Self, bound: *const Bound) -> bool {
+        var types = List<Type>.init()
+        defer types.free()
+        types_of_bound(bound, &types)
+        for type_ in types { if self.has_member_type(type_) { return true } }
+        false
+    }
+    /// The number of parts of a type. It stops at 10000, because a type can double with each step.
+    fn is_huge(self: *const Self, type_: Type) -> bool {
+        var left: u32 = 10000
+        self.count_down(type_, &left)
+    }
+    private fn count_down(self: *const Self, type_: Type, left: *u32) -> bool {
+        if *left == 0 { return true }
+        *left -= 1
+        var inner = List<Type>.init()
+        defer inner.free()
+        types_in(self.shared, type_, &inner)
+        for part in inner { if self.count_down(part, left) { return true } }
+        *left == 0
+    }
+
+    /// Whether a type parameter can be found from a type, which is not the case if only a member type mentions it.
+    fn is_visible(self: *const Self, parameter: Type, type_: Type) -> bool {
+        if type_ == parameter { return true }
+        match *self.shape(type_) {
+            case .Member(_) | .Made(_) => return false
+            default => {}
+        }
+        var inner = List<Type>.init()
+        defer inner.free()
+        types_in(self.shared, type_, &inner)
+        for part in inner { if self.is_visible(parameter, part) { return true } }
+        false
+    }
+
+    // --- Replacing ---
+
+    fn replace(self: *Self, type_: Type, meanings: Meanings) -> ?Type {
+        if meanings.len() == 0 && !self.finds_members { return .Some(type_) }
+        match *self.shape(type_) {
+            case .Parameter(_) | .Open(_, _) => return .Some(find_meaning(type_, meanings) ?? type_)
+            case .Integer(_) | .Bool | .String | .Unit | .F32 | .F64 | .Char | .Never | .Unknown => return .Some(type_)
+            default => if !self.is_generic(type_) && !(self.finds_members && self.has_member_type(type_)) { return .Some(type_) }
+        }
+        let shape: Shape = match *self.shape(type_) {
+            case .Tuple(types) => .Tuple(self.replace(types, meanings)?)
+            case .Pointer(inner, is_const) => .Pointer(self.replace(inner, meanings)?, is_const)
+            case .Slice(inner, is_const) => .Slice(self.replace(inner, meanings)?, is_const)
+            case .Array(inner, length) => .Array(self.replace(inner, meanings)?, length)
+            case .Const(inner) => .Const(self.shared.without_const(self.replace(inner, meanings)?))
+            case .Struct(named) => .Struct(self.replace(named, meanings)?)
+            case .Enum(named) => .Enum(self.replace(named, meanings)?)
+            case .Join(types) => return .Some(self.shared.join(self.replace(types, meanings)?))
+            case .Member(m) => {
+                let of = self.replace(m.of, meanings)?
+                let interface_ = self.replace(m.interface_, meanings)?
+                return self.member_type(of, interface_, m.name, self.replace(m.own, meanings)?)
+            }
+            case .Dyn(bound, is_const) => .Dyn(self.replace(bound, meanings)?, is_const)
+            case .CFunction(types, result) => .CFunction(self.replace(types, meanings)?, self.replace(result, meanings)?)
+            case .Made(made) => {
+                var copy = made
+                copy.args = self.replace(made.args, meanings)?
+                Shape.Made(copy)
+            }
+            case .Pack(types) => .Pack(self.replace(types, meanings)?)
+            default => return .Some(type_)
+        }
+        self.add(shape)
+    }
+    fn replace(self: *Self, types: []const Type, meanings: Meanings) -> ?[]const Type {
+        if meanings.len() == 0 && !self.finds_members || types.len() == 0 { return .Some(types) }
+        let copy = self.a.create_slice_uninit<Type>(types.len())
+        for i in 0..types.len() { copy[i] = self.replace(types[i], meanings)? }
+        copy
+    }
+    fn replace(self: *Self, named: Named, meanings: Meanings) -> ?Named {
+        Named { id: named.id, args: self.replace(named.args, meanings)? }
+    }
+    fn replace(self: *Self, bound: Bound, meanings: Meanings) -> ?Bound {
+        if meanings.len() == 0 && !self.finds_members { return .Some(bound) }
+        let members = self.a.create_slice_uninit<MemberValue>(bound.members.len())
+        for (i, m) in bound.members.iter().enumerate() {
+            members[i] = MemberValue { name: m.name, own: self.replace(m.own, meanings)?, type_: self.replace(m.type_, meanings)? }
+        }
+        Bound { interface_: self.replace(bound.interface_, meanings)?, members }
+    }
+}

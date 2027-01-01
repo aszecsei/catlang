@@ -1,0 +1,193 @@
+// The code of a function with its type arguments, in which every call says which function runs.
+
+import model.{
+    Action, Compute, ContentsOf, FunctionUse, GlobalVariable, ImplementationOf, LocalSlot, Lowered, LoweredOf, NEVER, NO_TYPES, Operand
+    PlaceOf, Shared, SignatureOf, SlotsOf, StopReason, Type
+}
+import query.{Context}
+import replacing.{Replacer}
+import std.iterators
+import std.text
+
+fn find_code(context: *Context<Shared>, use_: FunctionUse) -> ?Lowered {
+    let lowered = context.ask<LoweredOf>(use_.function)?
+    var writer = Writing { replacer: Replacer.init(context, use_)?, slots: [], missing: .None }
+    writer.slots = writer.replacer.slots(lowered.slots)?
+    let steps: ?[]const Action = match missing_function(context, use_)? {
+        // Only its address is used. A call stops before.
+        case .Some(reason) => .Some(context.allocator.create_slice<Action>(1, .Stop(reason, 0)))
+        case .None => match lowered.steps {
+            case .Some(steps) => .Some(writer.actions(steps)?)
+            case .None => .None
+        }
+    }
+    let variable: ?GlobalVariable = match lowered.variable {
+        case .Some(v) => .Some(GlobalVariable {
+            id: v.id, type_: writer.replacer.type_(v.type_)?, can_change: v.can_change, is_thread: v.is_thread, section: v.section
+        })
+        case .None => .None
+    }
+    Lowered {
+        name: lowered.name, source: lowered.source, slots: writer.slots, parameter_count: lowered.parameter_count
+        result: writer.replacer.type_(lowered.result)?, steps, linkage: lowered.linkage, is_inline: lowered.is_inline
+        section: lowered.section, variable
+    }
+}
+
+fn find_table(context: *Context<Shared>, key: (Type, Type)) -> ?[]const FunctionUse {
+    let (type_, dyn_type) = key
+    let shared = context.shared
+    if is_function(shared, dyn_type) {
+        let only = context.allocator.create_slice_uninit<FunctionUse>(1)
+        only[0] = FunctionUse { function: .Through(type_), args: NO_TYPES }
+        return only
+    }
+    let slots = context.ask<SlotsOf>(dyn_type)?
+    let functions = context.allocator.create_slice_uninit<FunctionUse>(slots.len())
+    for (i, slot) in slots.iter().enumerate() {
+        let types = shared.types_in(slot.args)
+        let args = context.allocator.create_slice_uninit<Type>(types.len())
+        for j in 0..args.len() { args[j] = if j == 0 { type_ } else { types[j] } }
+        functions[i] = implementation(context, FunctionUse { function: slot.function, args: shared.pack(args) })?
+    }
+    functions
+}
+
+/// Whether it is `dyn fn(...)`.
+private fn is_function(shared: *Shared, dyn_type: Type) -> bool {
+    match *shared.shape(dyn_type) {
+        case .Dyn(bound, _) => bound.interface_.id == shared.function_interface()
+        default => false
+    }
+}
+
+/// The function that runs for one of an interface, whose types are all known. A function without an implementation stays as it is:
+/// it does not belong to an interface, or the interface provides it.
+private fn implementation(context: *Context<Shared>, use_: FunctionUse) -> ?FunctionUse {
+    match use_.function {
+        case .Declared(id) => {
+            if !context.ask<SignatureOf>(id)?.is_in_interface { return use_ }
+            *context.ask<ImplementationOf>(use_)? ?? use_
+        }
+        default => use_
+    }
+}
+
+/// Why a function of an interface cannot run for `Never`, which fits every type parameter but implements almost nothing.
+private fn missing_function(context: *Context<Shared>, use_: FunctionUse) -> ??StopReason {
+    let shared = context.shared
+    let args = shared.types_in(use_.args)
+    if args.len() == 0 || args[0] != NEVER { return .Some(.None) }
+    match use_.function {
+        case .Declared(id) => {
+            if !context.ask<SignatureOf>(id)?.is_in_interface || *context.ask<ImplementationOf>(use_)? != .None { return .Some(.None) }
+            let text = f"`Never` has no function `{shared.text(id.name)}`".to_string(context.allocator)
+            return .Some(.Some(.Message(shared.name(text))))
+        }
+        default => return .Some(.None)
+    }
+}
+
+private struct Writing {
+    replacer: Replacer
+    slots: []const LocalSlot
+    /// Why the call that was just written cannot run.
+    missing: ?StopReason
+}
+
+implement Writing {
+    fn actions(self: *Self, actions: []const Action) -> ?[]const Action {
+        let copy = self.replacer.a.create_slice_uninit<Action>(actions.len())
+        for i in 0..copy.len() {
+            copy[i] = match actions[i] {
+                case .Set(place, compute, offset) => self.action(.Some(place), compute, offset)?
+                case .Run(compute, offset) => self.action(.None, compute, offset)?
+                case .If(condition, first, second) => {
+                    .If(self.replacer.operand(condition)?, self.actions(first)?, self.actions(second)?)
+                }
+                case .Block(label, steps) => .Block(label, self.actions(steps)?)
+                case .Loop(label, steps) => .Loop(label, self.actions(steps)?)
+                case .Return(value) => .Return(self.replacer.operand(value)?)
+                case .Check(condition, reason, is_kept, offset) => {
+                    .Check(self.replacer.operand(condition)?, self.replacer.reason(reason)?, is_kept, offset)
+                }
+                case .Stop(reason, offset) => .Stop(self.replacer.reason(reason)?, offset)
+                case .Leave(_) | .Unreachable => actions[i]
+            }
+        }
+        copy
+    }
+
+    private fn action(self: *Self, old_place: ?PlaceOf, old: Compute, offset: u32) -> ?Action {
+        self.missing = .None
+        let compute = self.compute(old)?
+        if let reason = self.missing { return Action.Stop(reason, offset) }
+        match old_place {
+            case .Some(place) => .Set(self.replacer.place(place)?, compute, offset)
+            case .None => .Run(compute, offset)
+        }
+    }
+
+    private fn compute(self: *Self, old: Compute) -> ?Compute {
+        let context = self.replacer.context
+        let new = self.replacer.compute(old)?
+        match new {
+            case .Call(use_, operands) => self.call(use_, operands)
+            case .FunctionPointer(use_) => .FunctionPointer(implementation(context, use_)?)
+            case .CallValue(value, operands) => {
+                let type_ = self.type_of(value)
+                match *context.shared.shape(type_) {
+                    case .Made(made) => {
+                        let use_ = context.shared.use_(made.function, made.args)
+                        let has_value = match made.kind {
+                            case .Function => false
+                            case .Closure | .Formatted => context.ask<ContentsOf>(type_)?.variants[0].fields.len() > 0
+                        }
+                        self.call(use_, if has_value { self.with_first(value, operands) } else { operands })
+                    }
+                    default => .CallTable(0, self.with_first(value, operands))
+                }
+            }
+            default => new
+        }
+    }
+
+    /// A call of a function of an interface goes through the table if `Self` is a `dyn` type.
+    private fn call(self: *Self, use_: FunctionUse, operands: []const Operand) -> ?Compute {
+        let context = self.replacer.context
+        let shared = context.shared
+        let args = shared.types_in(use_.args)
+        if args.len() > 0 {
+            match *shared.shape(args[0]) {
+                case .Dyn(bound, _) => {
+                    // The functions in the table do not depend on `const`.
+                    let changing = shared.add(.Dyn(bound, false))
+                    for (i, slot) in context.ask<SlotsOf>(changing)?.iter().enumerate() {
+                        let types = shared.types_in(slot.args)
+                        if slot.function == use_.function && types.len() > 0 && types[1..] == args[1..] {
+                            return Compute.CallTable(u32.wrap(i), operands)
+                        }
+                    }
+                }
+                default => {}
+            }
+        }
+        self.missing = missing_function(context, use_)?
+        let found = implementation(context, use_)?
+        return .Some(.Call(found, operands))
+    }
+
+    private fn with_first(self: *const Self, first: Operand, others: []const Operand) -> []const Operand {
+        let all = self.replacer.a.create_slice_uninit<Operand>(others.len() + 1)
+        all[0] = first
+        for i in 0..others.len() { all[i + 1] = others[i] }
+        all
+    }
+    private fn type_of(self: *const Self, value: Operand) -> Type {
+        match value {
+            case .Local(slot) => self.replacer.shared.without_const(self.slots[slot].type_)
+            case .Uninit(type_) => self.replacer.shared.without_const(type_)
+            default => panic("only a closure or a function that is a value can be called")
+        }
+    }
+}

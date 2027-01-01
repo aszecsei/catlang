@@ -1,0 +1,19 @@
+// Who an evaluation asks.
+
+import model.{Shared}
+import query.{Context, Query, Reading}
+
+/// A query asks its context, and everything else asks a reading.
+enum Asker {
+    InQuery(*Context<Shared>)
+    Outside(*const Reading<Shared>)
+}
+implement Asker {
+    /// `.None` means that the evaluation has to end, because somebody edits an input.
+    fn ask<Q: Query<Shared>>(self, key: Q.Key) -> ?*const Q.Value {
+        match self {
+            case .InQuery(context) => context.ask<Q>(key)
+            case .Outside(reading) => reading.ask<Q>(key)
+        }
+    }
+}

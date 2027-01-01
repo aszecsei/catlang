@@ -1,0 +1,259 @@
+// Programs whose steps are written by hand, and that Clang compiles. The steps test themselves with checks.
+
+import base.{BigInt, Name}
+import c_output
+import instances
+import jobs.{JobSystem}
+import model.{
+    Action, BOOL, Body, BodyOf, CodeInC, Compute, Contents, ContentsOf, CurrentSession, DeclarationId, Evaluated, FieldContents
+    FileContents, FileText, FolderContents, FolderEntries, Form, FunctionId, FunctionUse, GlobalId, I32, ImplementationOf
+    KnownType, LinesOf, LocalSlot, Lowered, LoweredOf, ModuleId, NO_TYPES, Named, Operand, Operator, ParameterId, PlaceBase
+    PlaceOf, PlacePart, Program, Session, Shared, Signature, SignatureOf, SlotsOf, SourceFile, SourceLines, TableOf, Type
+    TypeParameter, UNIT, ValueOf, VariantContents, WholeProgram
+}
+import query.{Context, Engine}
+import std.{
+    HashMap, List, delete_file, file_exists, full_path, join_paths, parent_folder, program_path, read_file, read_process, replace_file, temp_folder, unix_time
+}
+import std.build.{is_platform}
+import std.c
+import std.iterators
+import std.text
+
+struct Sample {
+    shared: *Shared
+    a: dyn Allocator
+    functions: HashMap<FunctionId, Lowered>
+    signatures: HashMap<DeclarationId, Signature>
+    contents: HashMap<Type, Contents>
+    values: HashMap<FunctionUse, Evaluated>
+    implementations: HashMap<FunctionUse, FunctionUse>
+    slots: HashMap<Type, []const FunctionUse>
+}
+struct Outcome { code: i32, output: string, errors: string, text: string }
+
+implement Sample {
+    fn init(shared: *Shared, a: dyn Allocator) -> Sample {
+        Sample {
+            shared, a, functions: HashMap.init(a), signatures: HashMap.init(a), contents: HashMap.init(a), values: HashMap.init(a)
+            implementations: HashMap.init(a), slots: HashMap.init(a)
+        }
+    }
+    fn id(self: *const Self, name: string) -> DeclarationId {
+        let empty = self.shared.name("")
+        let owner = ModuleId { library: empty, path: self.shared.name("game") }
+        DeclarationId { owner, block: empty, block_number: 0, name: self.shared.name(name), number: 0 }
+    }
+    fn parameter(self: *const Self, name: string) -> Type {
+        self.shared.add(.Parameter(ParameterId { owner: self.id(name), number: 0, name: self.shared.name("T") }))
+    }
+
+    /// The code of a new function. Its first slots are the parameters.
+    fn code(self: *Self, parameters: []const Type) -> Code {
+        var code = Code { sample: self, slots: List.init(self.a), steps: List.init(self.a), parameter_count: u32.wrap(parameters.len()) }
+        for type_ in parameters { _ = code.local(type_) }
+        code
+    }
+    fn add(self: *Self, name: string, code: *const Code, result: Type, type_parameters: u32 = 0, is_in_interface: bool = false) {
+        let id = self.id(name)
+        self.sign(id, type_parameters, is_in_interface)
+        self.functions.set(.Declared(id), self.lowered(name, .Some(id), code, result))
+    }
+    fn sign(self: *Self, id: DeclarationId, type_parameters: u32, is_in_interface: bool) {
+        let parameters = self.a.create_slice_uninit<TypeParameter>(type_parameters)
+        for i in 0..parameters.len() {
+            parameters[i] = TypeParameter {
+                id: ParameterId { owner: id, number: u32.wrap(i), name: self.shared.name("T") }, bounds: [], is_maybe_owned: false
+            }
+        }
+        self.signatures.set(id, Signature {
+            id, type_parameters: parameters, outer_count: 0, parameters: [], result: UNIT, has_self: false, is_in_interface
+            has_body: true, is_private: false, linkage: .OnlyHere, is_inline: .None, is_shared: false, section: .None, libraries: []
+        })
+    }
+    fn lowered(self: *const Self, name: string, source: ?DeclarationId, code: *const Code, result: Type) -> Lowered {
+        Lowered {
+            name: self.shared.name(name), source, slots: code.slots.items(), parameter_count: code.parameter_count, result
+            steps: code.steps.items(), linkage: .OnlyHere, is_inline: .None, section: .None, variable: .None
+        }
+    }
+    /// A function of the runtime.
+    fn add_core(self: *Self, name: string, parameters: []const Type, result: Type) -> FunctionUse {
+        let use_ = self.shared.core_function(name)
+        var lowered = self.lowered(name, .None, &self.code(parameters), result)
+        lowered.steps = .None
+        self.functions.set(use_.function, lowered)
+        match use_.function {
+            case .Declared(id) => self.sign(id, 0, false)
+            default => {}
+        }
+        use_
+    }
+    fn structure(self: *Self, name: string, form: Form, variants: []const []const Type) -> Type {
+        let empty = self.id(name)
+        let id = GlobalId { owner: empty.owner, name: empty.name }
+        let type_ = match form {
+            case .Enum | .NumberedEnum(_, _) => self.shared.add(.Enum(Named { id, args: [] }))
+            default => self.shared.add(.Struct(Named { id, args: [] }))
+        }
+        self.describe(type_, form, variants)
+        type_
+    }
+    fn describe(self: *Self, type_: Type, form: Form, variants: []const []const Type) {
+        let all = self.a.create_slice_uninit<VariantContents>(variants.len())
+        for (i, types) in variants.iter().enumerate() {
+            let fields = self.a.create_slice_uninit<FieldContents>(types.len())
+            for j in 0..types.len() {
+                fields[j] = FieldContents { name: self.shared.name(f"{j}".to_string(self.a)), type_: types[j], is_private: false, default_: .None }
+            }
+            all[i] = VariantContents { name: self.shared.name(f"V{i}".to_string(self.a)), fields, has_names: false }
+        }
+        self.contents.set(type_, Contents { form, variants: all, alignment: .None, pack: .None, is_owned: false })
+    }
+
+    /// Writes the program in C, and runs it.
+    fn run(self: *Self, is_release: bool, has_lines: bool) -> Outcome {
+        let jobs = JobSystem.init(2, default(), 16 * 1024 * 1024)
+        defer jobs.free()
+        var engine = Engine<Shared>.init(self.shared, &jobs)
+        defer engine.free()
+        let sample: *const Sample = self
+        let a = self.a
+        let shared = self.shared
+        let runtime = join_paths(source_folder(a), "compiler/runtime", a)
+        let read_text = [&runtime] (path: Name, shared: *Shared, a: dyn Allocator) => {
+            let text = string.from_utf8(read_file(join_paths(runtime, shared.text(path), a), a)!)!
+            FileContents { text, problem: .None }
+        }
+        engine.add_input_from<FileText>(&read_text)
+        engine.add_input<CurrentSession>()
+        let lowered = [&sample] (context: *Context<Shared>, key: FunctionId) => sample.find_lowered(key)
+        engine.add_query<LoweredOf>(&lowered)
+        let signature = [&sample] (context: *Context<Shared>, key: DeclarationId) => sample.find_signature(key)
+        engine.add_query<SignatureOf>(&signature)
+        let contents = [&sample] (context: *Context<Shared>, key: Type) => sample.find_contents(key)
+        engine.add_query<ContentsOf>(&contents)
+        let value = [&sample] (context: *Context<Shared>, key: FunctionUse) => sample.find_value(key)
+        engine.add_query<ValueOf>(&value)
+        let implementation = [&sample] (context: *Context<Shared>, key: FunctionUse) => sample.find_implementation(key)
+        engine.add_query<ImplementationOf>(&implementation)
+        let slots = [&sample] (context: *Context<Shared>, key: Type) => sample.find_slots(key)
+        engine.add_query<SlotsOf>(&slots)
+        engine.add_query<KnownType>(find_known)
+        engine.add_query<WholeProgram>(find_program)
+        engine.add_query<BodyOf>(find_body)
+        engine.add_query<LinesOf>(find_lines)
+        instances.add_queries(&engine)
+        c_output.add_queries(&engine)
+        {
+            let edit = engine.edit()
+            defer edit.free()
+            let empty = shared.name("")
+            edit.set<CurrentSession>((), Session {
+                folder: empty, file: .None, is_missing: false, imports: .None, shown: empty, libraries: [], std_folder: empty
+                math_folder: empty, core: shared.name("core.cat"), is_test: false, tested: .None, platforms: []
+                long_bits: u32.wrap(size_of<c.long>() * 8), address_bits: 64, wide_bits: 64, is_release, checks_overflow: false
+                evaluation_steps: 1000, has_lines
+            })
+        }
+        let reading = engine.read()
+        defer reading.free()
+        let text = reading.ask<CodeInC>(())!.to_string(a)
+        compile(text, if is_release { "-O2" } else { "-O0" }, a)
+    }
+}
+
+/// The folder of the repository. The test program is in packages/c_output/build.
+private fn source_folder(a: dyn Allocator) -> string {
+    var folder = parent_folder(full_path(program_path(), a)!)
+    while !file_exists(join_paths(folder, "compiler/runtime/runtime.c", a)) {
+        let outer = parent_folder(folder)
+        assert(outer != folder, "the test does not run inside of the repository")
+        folder = outer
+    }
+    folder
+}
+
+private fn compile(text: string, level: string, a: dyn Allocator) -> Outcome {
+    let folder = temp_folder(a)!
+    let start = join_paths(folder, f"c_output-{unix_time()}-{u64(text.bytes().len())}-{level}".to_string(a), a)
+    let (source, program) = (f"{start}.c".to_string(a), f"{start}.exe".to_string(a))
+    replace_file(source, text.bytes())!
+    var options = List<string>.init(a)
+    for option in ["-std=c17", "-w", "-ffp-contract=off", "-fno-strict-aliasing", level, source, "-o", program] { options.push(option) }
+    if is_platform("windows") { options.push("-llegacy_stdio_definitions") } else { options.push("-lm") }
+    let compiled = read_process("clang", options.items(), "", a)!
+    let messages = string.from_utf8(compiled.errors)!
+    assert(compiled.exit_code == 0, f"Clang does not accept {source}: {messages}")
+    let done = read_process(program, [], "", a)!
+    _ = delete_file(source)
+    _ = delete_file(program)
+    Outcome { code: done.exit_code, output: string.from_utf8(done.output)!, errors: string.from_utf8(done.errors)!, text }
+}
+
+/// Steps that are written one after another.
+struct Code { sample: *Sample, slots: List<LocalSlot>, steps: List<Action>, parameter_count: u32 }
+
+implement Code {
+    fn local(self: *Self, type_: Type) -> u32 {
+        self.slots.push(LocalSlot { name: self.sample.shared.name(if self.slots.len() % 2 == 0 { "x" } else { "" }), type_ })
+        u32.wrap(self.slots.len() - 1)
+    }
+    fn list<T>(self: *const Self, items: []const T) -> []const T {
+        let copy = self.sample.a.create_slice_uninit<T>(items.len())
+        for i in 0..items.len() { copy[i] = items[i] }
+        copy
+    }
+    fn place(self: *const Self, slot: u32, path: []const PlacePart, type_: Type) -> PlaceOf {
+        PlaceOf { base: .Local(slot), path: self.list(path), type_ }
+    }
+    fn target(self: *const Self, pointer: Operand, path: []const PlacePart, type_: Type) -> PlaceOf {
+        PlaceOf { base: .Target(pointer), path: self.list(path), type_ }
+    }
+    fn store(self: *Self, place: PlaceOf, compute: Compute) { self.steps.push(.Set(place, compute, u32.wrap(self.steps.len()))) }
+    /// A new variable with the result.
+    fn set(self: *Self, type_: Type, compute: Compute) -> u32 {
+        let slot = self.local(type_)
+        self.store(self.place(slot, [], type_), compute)
+        slot
+    }
+    /// The program stops with the message if the result is not `true`.
+    fn expect(self: *Self, message: string, compute: Compute) {
+        let slot = self.set(BOOL, compute)
+        self.steps.push(.Check(.Local(slot), .Message(self.sample.shared.name(message)), true, 0))
+    }
+    fn expect_number(self: *Self, message: string, place: PlaceOf, value: i64) {
+        let found = self.set(place.type_, .Read(place))
+        self.expect(message, .Compare(.Equal, .Local(found), number(value, place.type_)))
+    }
+}
+
+fn number(value: i64, type_: Type = I32) -> Operand { .Integer(BigInt.from_i64(value), type_) }
+
+// The answers of the queries that other packages have.
+implement Sample {
+    private fn find_lowered(self: *const Self, key: FunctionId) -> ?Lowered {
+        self.functions[key] ?? panic(f"there is no function {self.shared.show(key)}")
+    }
+    private fn find_signature(self: *const Self, key: DeclarationId) -> ?Signature {
+        self.signatures[key] ?? panic(f"there is no signature of {self.shared.text(key.name)}")
+    }
+    private fn find_contents(self: *const Self, key: Type) -> ?Contents {
+        self.contents[key] ?? panic(f"nothing is known about {self.shared.show(key)}")
+    }
+    private fn find_value(self: *const Self, key: FunctionUse) -> ?Evaluated { self.values[key] }
+    private fn find_implementation(self: *const Self, key: FunctionUse) -> ??FunctionUse {
+        return .Some(self.implementations[key])
+    }
+    private fn find_slots(self: *const Self, key: Type) -> ?[]const FunctionUse { self.slots[key] ?? [] }
+}
+private fn find_known(context: *Context<Shared>, key: Type) -> ?Type { key }
+private fn find_body(context: *Context<Shared>, key: DeclarationId) -> ?Body {
+    Body { expressions: [], variables: [], code: .None, fills: [], inner: [], constants: [], globals: [], mistakes: [] }
+}
+private fn find_program(context: *Context<Shared>, key: ()) -> ?Program { Program { files: [], mistakes: [] } }
+private fn find_lines(context: *Context<Shared>, key: DeclarationId) -> ?SourceLines {
+    SourceLines {
+        path: context.shared.name("/program/game.cat"), shown: .Some(context.shared.name("game.cat")), first: 7, starts: const [10, 20]
+    }
+}

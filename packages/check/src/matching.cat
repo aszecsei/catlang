@@ -1,0 +1,176 @@
+// `match`, and the conditions of `if let` and `while let`.
+
+import bodies
+import base.{Name}
+import building
+import coverage.{Cover}
+import expressions
+import joining.{Part}
+import model.{Arm, BOOL, NEVER, Statement, Type, UNKNOWN}
+import patterns.{Binding, Matched}
+import std.{List, StringBuilder}
+import std.iterators
+import std.text
+import syntax.{Kind}
+import work.{Checker, Scope, Typed}
+
+/// A value in a variable, so that the tests of a pattern can look at it several times.
+struct Matching { declare: Statement, subject: Typed }
+/// What a pattern becomes: its test, and the variables that it declares.
+struct Chosen { test: ?Typed, bindings: []const (u32, Typed) }
+
+implement Checker {
+    /// If a pattern takes a pointer with `&`, the variable holds a pointer to the original value.
+    private fn start(self: *Self, scope: Scope, value_node: u32, patterns: []const u32) -> ?Matching {
+        let value = self.infer(scope, .None, value_node)?
+        let at = self.offset_of(value)
+        let type_ = self.type_of(value)
+        if type_ == NEVER || type_ == UNKNOWN || !patterns.iter().any(node => self.takes_pointer(node)) {
+            let (declare, subject) = self.hold("subject", value)
+            return Matching { declare, subject }
+        }
+        if !self.is_place(value) {
+            return self.fail_at(at, "this value has no address, so `&` in a pattern has nothing to point to. Store it in a variable first")
+        }
+        let (declare, pointer) = self.hold("subject", self.address_of(value)?)
+        Matching { declare, subject: self.make(.Follow(pointer), type_, at) }
+    }
+    private fn takes_pointer(self: *const Self, pattern: u32) -> bool {
+        for node in pattern..self.after(pattern) {
+            if self.kind(node) == Kind.NamePattern && self.part_of(node, .Ampersand) != .None { return true }
+        }
+        false
+    }
+    /// The node is a `LetCondition`: a pattern, and a value.
+    fn start_matching(self: *Self, scope: Scope, condition: u32) -> ?Matching {
+        self.start(scope, self.part(condition, 1), [condition + 1])
+    }
+    fn finish_matching(self: *Self, matching: *const Matching, body: Typed) -> Typed { self.sequence([matching.declare], body) }
+
+    /// The names of a pattern mean something in the scope from now on.
+    fn bind_all(self: *Self, scope: *Scope, bindings: []const Binding) -> []const (u32, Typed) {
+        let values = self.a.create_slice_uninit<(u32, Typed)>(bindings.len())
+        for (i, binding) in bindings.iter().enumerate() {
+            values[i] = (binding.variable, binding.value)
+            for local in binding.locals { self.bind(scope, local, binding.variable) }
+        }
+        values
+    }
+
+    /// The pattern of an `if let` or a `while let`, and the scope of what comes after it. Such a pattern has to be able to fail.
+    fn failing_arm(self: *Self, outer: Scope, matching: *const Matching, pattern: u32, word: string) -> ?(Chosen, Scope) {
+        var scope = outer
+        let found = self.inner_pattern(matching.subject, pattern)?
+        // Two variables with the same name are a mistake already.
+        for (i, binding) in found.bindings.iter().enumerate() {
+            let name = self.variables[usize(binding.variable)].name
+            if found.bindings[..i].iter().any(other => self.variables[usize(other.variable)].name == name) { return .None }
+        }
+        let bindings = self.bind_all(&scope, found.bindings)
+        let type_ = self.type_of(matching.subject)
+        if type_ != NEVER && type_ != UNKNOWN && self.always_matches(type_, found.cover)? {
+            return self.fail(pattern, f"this pattern always matches. Use `let` instead of `{word} let`")
+        }
+        (Chosen { test: found.test, bindings }, scope)
+    }
+
+    fn match_value(self: *Self, outer: Scope, expected: ?Type, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        // The patterns that decide the coverage are the ones without a condition.
+        var patterns = List<u32>.init(self.a)
+        var unguarded = List<u32>.init(self.a)
+        for arm in self.parts(node).skip(1) {
+            if self.kind(arm) == Kind.DefaultArm { continue }
+            patterns.push(arm + 1)
+            if self.part_of(arm, .Guard) == .None { unguarded.push(arm + 1) }
+        }
+        let matching = self.start(outer, node + 1, patterns.items())?
+        let subject = matching.subject
+        let type_ = self.type_of(subject)
+        let is_known = type_ != NEVER && type_ != UNKNOWN
+
+        var earlier = List<Cover>.init(self.a)
+        var arms = List<(Chosen, ?Typed)>.init(self.a)
+        var parts = List<Part>.init(self.a)
+        for arm in self.parts(node).skip(1) {
+            var scope = outer
+            let found = if self.kind(arm) == Kind.DefaultArm { Matched { test: .None, bindings: [], cover: .Anything } }
+                else { self.pattern(subject, arm + 1)? }
+            let bindings = self.bind_all(&scope, found.bindings)
+            if is_known && !self.is_useful(type_, earlier.items(), found.cover)? {
+                return self.fail(arm, "this arm can never be used, because the arms above it match everything that it matches")
+            }
+            var condition: ?Typed = .None
+            if let guard = self.part_of(arm, .Guard) { condition = .Some(self.expect(scope, BOOL, guard + 1)?) } else { earlier.push(found.cover) }
+            arms.push((Chosen { test: found.test, bindings }, condition))
+            parts.push(self.branch(scope, expected, self.last_part(arm))?)
+        }
+        if is_known {
+            if let example = self.uncovered(type_, earlier.items())? {
+                var text = StringBuilder.init(self.a)
+                self.write_example(type_, example, &text)?
+                let hint = self.hint_about_constants(subject, unguarded.items(), example)?
+                return self.fail(node, f"this `match` does not handle every value, for example `{text.text()}`{hint}")
+            }
+        }
+
+        let (bodies, result) = self.combined("branch", expected, parts.items())?
+        let all = self.a.create_slice_uninit<Arm>(bodies.len())
+        for (i, (chosen, guard)) in arms.items().iter().enumerate() {
+            all[i] = Arm { test: chosen.test, bindings: chosen.bindings, guard, body: bodies[i] }
+        }
+        self.finish_matching(&matching, self.make(.Select(all), result, at))
+    }
+
+    /// Whether a pattern would match the example with a variable in the place of some of its constants.
+    private fn would_match(self: *Self, subject: Typed, pattern: u32, example: Cover, ignored: []const u32) -> ?bool {
+        self.ignored = self.copy(ignored)
+        let found = self.pattern(subject, pattern)
+        self.ignored = []
+        return .Some(!self.is_useful(self.type_of(subject), [found?.cover], example)?)
+    }
+    /// A name in a pattern can mean a constant although it looks like a variable.
+    private fn hint_about_constants(self: *Self, subject: Typed, patterns: []const u32, example: Cover) -> ?string {
+        let all = self.a.create_slice_uninit<[]const (u32, ?string)>(patterns.len())
+        for (i, pattern) in patterns.iter().enumerate() {
+            var found = List<(u32, ?string)>.init(self.a)
+            self.bare_constants(pattern, .Some(""), 0, &found)?
+            all[i] = found.items()
+            for (node, text) in found {
+                if !self.would_match(subject, pattern, example, [node])? { continue }
+                let name = self.text(self.text_of(node))
+                let matching = match text {
+                    case .Some(whole) if whole != name => f"`{whole}`".to_string(self.a)
+                    default => "it"
+                }
+                return f". `{name}` is a constant, so {matching} matches only one value".to_string(self.a)
+            }
+        }
+        for (i, pattern) in patterns.iter().enumerate() {
+            if all[i].len() < 2 { continue }
+            var needed = List<u32>.init(self.a)
+            for (node, _) in all[i] { needed.push(node) }
+            if !self.would_match(subject, pattern, example, needed.items())? { continue }
+            // A constant that can stay does not explain the example.
+            for (node, _) in all[i] {
+                var others = List<u32>.init(self.a)
+                for other in needed { if other != node { others.push(other) } }
+                if self.would_match(subject, pattern, example, others.items())? { needed = others }
+            }
+            var names = List<Name>.init(self.a)
+            for node in needed {
+                let name = self.text_of(node)
+                if !names.iter().any(other => other == name) { names.push(name) }
+            }
+            if names.len() == 1 { return f". `{self.text(names[0])}` is a constant, so it matches only one value".to_string(self.a) }
+            var text = StringBuilder.init(self.a)
+            for (j, name) in names.items().iter().enumerate() {
+                if j > 0 { text.write(if names.len() > 2 { ", " } else { " " }) }
+                if j == names.len() - 1 { text.write("and ") }
+                f"`{self.text(name)}`".display(&text)
+            }
+            return f". {text.text()} are constants, so they match only one value each".to_string(self.a)
+        }
+        ""
+    }
+}

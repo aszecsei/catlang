@@ -8,6 +8,7 @@ What every part of the CatLang compiler needs. This package knows nothing about 
 | `Interner`, `Name` | gives equal texts the same small number. Several threads can use it at the same time |
 | `BigInt` | an integer of any size |
 | `parse_f64(text)`, `parse_f32(text)` | the nearest number, on every platform, or `.None` if the text is not a number or the number is too large |
+| `bits_of(value)`, `float_of(bits)` | the bits of an `f64`, and the reverse |
 | `Fingerprint`, `fingerprint_of(bytes)`, `Fingerprinter` | a hash with 128 bits, which stays the same between runs and platforms |
 | `Encoder`, `Decoder` | write values as bytes, and read them again |
 | `seal(encoder)`, `unseal(bytes)`, `crc32(bytes)` | add a checksum to the bytes, and check it |

@@ -1,0 +1,30 @@
+import std.{print}
+
+// The result of a call that nobody needs changes no variable, in the program and in an evaluation during compilation.
+fn number() -> i32 { 123 }
+fn pair() -> (i64, i64) { (4, 5) }
+fn same<T>(x: T) -> T { x }
+
+fn work() -> i32 {
+    let x = 7
+    _ = number()
+    x
+}
+fn more_work() -> i32 {
+    let a = 1
+    let b = 2
+    let c = 3
+    _ = pair()
+    _ = same("text")
+    _ = same(())
+    a * 100 + b * 10 + c
+}
+let WORK = work()
+let MORE_WORK = more_work()
+
+fn main() {
+    print(work())                   //> 7
+    print(WORK)                     //> 7
+    print(more_work())              //> 123
+    print(MORE_WORK)                //> 123
+}

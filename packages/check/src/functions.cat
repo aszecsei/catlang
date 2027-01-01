@@ -1,0 +1,571 @@
+// What a name in an expression can mean besides a variable: types, interfaces, and functions.
+
+import contents
+import converting
+import operators
+import statements
+import blocks
+import solver
+import base.{Name}
+import bodies
+import building
+import calls
+import calls.{Candidate}
+import closures
+import declaring
+import declarations.{can_use_private}
+import expressions
+import implementing
+import joining
+import methods
+import model
+import model.{
+    BodyOf, DeclarationId, F32, FunctionId, GlobalKind, MadeKind, MadeType, Named, Shape, SignatureOf, Target, Type, UNIT
+}
+import queries.{DeclaredAs, HeaderOf, InterfaceOf, OwnParameters}
+import replacing
+import resolving.{built_in_type}
+import solver.{Condition, Solver}
+import std.{List}
+import std.iterators
+import std.text
+import structs
+import syntax.{Kind}
+import using
+import variants.{Given}
+import work.{Callee, Checker, LocalFunctions, Meanings, Scope, Typed, find_meaning}
+
+implement Checker {
+    // --- Types in expressions ---
+
+    /// The type that an expression names. The inner `.None` means that it is something else. Type arguments that are not written are the
+    /// type parameters of the type, and follow from the context.
+    fn type_named(self: *Self, scope: Scope, node: u32) -> ??Type {
+        match self.kind(node) {
+            case .SelfTypeValue => {
+                if self.hides_self { return self.refuse_dependent(node, "Self") }
+                return .Some(self.self_type)
+            }
+            case .Access => return self.member_type_named(scope, node, .None)
+            case .TypeArgumentsValue => {
+                let list = self.part(node, 1)
+                if self.kind(node + 1) == Kind.Access { return self.member_type_named(scope, node + 1, .Some(list)) }
+                if self.kind(node + 1) != Kind.NameValue || !self.is_declared_type(node + 1)? { return .Some(.None) }
+                return .Some(.Some(self.named_type(node + 1, self.value(node + 1), self.path_arguments(list)?)?))
+            }
+            case .NameValue => {}
+            default => return .Some(.None)
+        }
+        match self.value(node) {
+            case .Target(.TypeParameter(_)) => {}
+            case .Target(.BuiltIn(name)) => if built_in_type(self.text(name)) == .None { return .Some(.None) }
+            case .Target(.Global(id)) => {
+                let declared = self.ask<DeclaredAs>(id)?
+                match declared.kind {
+                    case .Struct | .Bits | .Enum => {
+                        let named = Named { id, args: *self.ask<OwnParameters>(declared.ids[0])? }
+                        return .Some(.Some(self.add(if declared.kind == GlobalKind.Enum { .Enum(named) } else { .Struct(named) })))
+                    }
+                    case .Alias => {}
+                    default => return .Some(.None)
+                }
+            }
+            default => return .Some(.None)
+        }
+        return .Some(.Some(self.named_type(node, self.value(node), [])?))
+    }
+    private fn is_declared_type(self: *Self, node: u32) -> ?bool {
+        match self.value(node) {
+            case .Target(.Global(id)) => {
+                let kind = self.ask<DeclaredAs>(id)?.kind
+                return .Some(kind.is_type() && kind != GlobalKind.Interface)
+            }
+            default => return .Some(false)
+        }
+    }
+    /// `T.Item` or `T.Of<i32>` in an expression, if `T` is a type and has this member type.
+    private fn member_type_named(self: *Self, scope: Scope, node: u32, list: ?u32) -> ??Type {
+        let (owner, part) = (node + 1, self.part(node, 1))
+        let name = self.text_of(part)
+        let type_ = self.type_named(scope, owner)? ?? return .Some(.None)
+        match *self.shape(type_) {
+            case .Enum(_) if self.has_variant(type_, name)? => return .Some(.None)
+            default => {}
+        }
+        if self.kind(owner) == Kind.SelfTypeValue && self.states_member(name) {
+            return .Some(.Some(self.member_of_self(type_, part, list)?))
+        }
+        // Its type arguments are not written, so they are not known here.
+        if self.unwritten_parameters(type_)?.len() > 0 || !self.has_member_type_named(type_, name)? { return .Some(.None) }
+        return .Some(.Some(self.member_named(type_, name, part, list)?))
+    }
+    /// The enum whose variant `owner.name` names.
+    fn variant_owner(self: *Self, scope: Scope, owner: u32, name: Name) -> ??Type {
+        let type_ = self.type_named(scope, owner)? ?? return .Some(.None)
+        match *self.shape(type_) {
+            case .Enum(_) if self.has_variant(type_, name)? || !self.has_method(type_, name)? => return .Some(.Some(type_))
+            default => return .Some(.None)
+        }
+    }
+    /// The name of an interface, as in `Damageable.damage(&player, 5)`.
+    fn is_interface(self: *Self, node: u32) -> ?bool {
+        if self.kind(node) != Kind.NameValue { return .Some(false) }
+        match self.value(node) {
+            case .Target(.Global(id)) => return .Some(self.ask<DeclaredAs>(id)?.kind == GlobalKind.Interface)
+            default => return .Some(false)
+        }
+    }
+
+    // --- Functions ---
+
+    /// The functions that a declaration stands for: itself, and one more for each default value.
+    fn callees_of(self: *Self, id: DeclarationId) -> ?[]const *const Callee {
+        if let known = self.callees[id] { return .Some(known) }
+        let signature = self.ask<SignatureOf>(id)?
+        var parameters = List<Type>.init(self.a)
+        var target: ?Type = .None
+        if let block = id.around(self.shared) {
+            if signature.is_in_interface {
+                let own = self.self_of(block)
+                parameters.push(own)
+                target = .Some(own)
+            } else { target = .Some(self.ask<HeaderOf>(block)?.target) }
+        }
+        for parameter in signature.type_parameters { parameters.push(self.add(.Parameter(parameter.id))) }
+        let whole = Callee {
+            function: .Declared(id), id, name: id.name, is_private: signature.is_private, parameters: parameters.items()
+            own_count: signature.type_parameters.len() - usize(signature.outer_count), values: self.parameter_types(signature)
+            result: signature.result, has_self: signature.has_self, target, takes_more: signature.linkage == .FromC(true), local: .None
+        }
+        let found = self.with_defaults(whole, signature.parameters, n => .FillsIn(id, n))
+        self.callees.set(id, found)
+        found
+    }
+    /// A function, and the ones that take fewer arguments because the others have default values.
+    fn with_defaults<F: fn(u32) -> FunctionId>(
+        self: *const Self, whole: Callee, parameters: []const model.Parameter, function: F
+    ) -> []const *const Callee {
+        var found = List<*const Callee>.init(self.a)
+        found.push(self.a.create(whole))
+        var count = parameters.len()
+        while count > 0 && parameters[count - 1].has_default {
+            count -= 1
+            var other = whole
+            other.function = function(count as! u32)
+            other.values = whole.values[..count]
+            found.push(self.a.create(other))
+        }
+        found.items()
+    }
+    /// The type of the result, which is inferred from the body if it is not written.
+    fn result_of(self: *Self, callee: *const Callee, at: u32) -> ?Type {
+        if let type_ = callee.result { return .Some(type_) }
+        if let local = callee.local { return self.result_of_local(local, at) }
+        self.inferred_result(callee.id, at)
+    }
+    /// The type arguments of a function, as a `FunctionUse` has them.
+    fn arguments_of(self: *Self, callee: *const Callee, meanings: Meanings) -> ?[]const Type {
+        if callee.local == .None { return self.replace(callee.parameters, meanings) }
+        self.in_places(callee.parameters, meanings)
+    }
+    /// Type arguments for something inside of a declaration. Each one is at the number of its type parameter.
+    fn in_places(self: *Self, parameters: []const Type, meanings: Meanings) -> ?[]const Type {
+        var has_self: usize = 0
+        var count: usize = 0
+        for parameter in parameters {
+            match *self.shape(parameter) {
+                case .Parameter(id) if id.number == model.SELF => { has_self = 1 }
+                case .Parameter(id) => if usize(id.number) + 1 > count { count = usize(id.number) + 1 }
+                default => {}
+            }
+        }
+        let args = self.a.create_slice<Type>(has_self + count, UNIT)
+        for parameter in parameters {
+            let type_ = self.replace(parameter, meanings)?
+            match *self.shape(parameter) {
+                case .Parameter(id) if id.number == model.SELF => { args[0] = type_ }
+                case .Parameter(id) => { args[has_self + usize(id.number)] = type_ }
+                default => {}
+            }
+        }
+        args
+    }
+
+    /// The functions in a block that a name means.
+    fn local_functions(self: *const Self, node: u32) -> ?*const LocalFunctions {
+        let number = self.local_of(node)?
+        self.locals[number].function
+    }
+    /// The functions that a name can mean. The inner `.None` means that it is something else.
+    private fn functions_named(self: *Self, node: u32) -> ??[]const *const Callee {
+        if self.kind(node) != Kind.NameValue { return .Some(.None) }
+        var found = List<*const Callee>.init(self.a)
+        if let local = self.local_functions(node) {
+            for function in local.functions { for callee in function.callees { found.push(callee) } }
+            return .Some(.Some(found.items()))
+        }
+        match self.value(node) {
+            case .Target(.Global(id)) => {
+                let declared = self.ask<DeclaredAs>(id)?
+                if declared.kind != GlobalKind.Function { return .Some(.None) }
+                for other in declared.ids { for callee in self.callees_of(other)? { found.push(callee) } }
+                return .Some(.Some(found.items()))
+            }
+            default => return .Some(.None)
+        }
+    }
+    fn is_function(self: *Self, node: u32) -> ?bool { return .Some(self.functions_named(node)? != .None) }
+    fn named_candidates(self: *Self, node: u32) -> ?[]const Candidate {
+        let name = self.text(self.text_of(node))
+        var all = List<Candidate>.init(self.a)
+        var hidden: ?*const Callee = .None
+        for callee in self.functions_named(node)? ?? return self.fail(node, f"there is no function `{name}`") {
+            if callee.is_private && !can_use_private(self.shared, self.at.owner, callee.id.owner) {
+                hidden = .Some(callee)
+                continue
+            }
+            // A function in a block belongs to the same copy of the function around it as its caller.
+            let bound = match callee.local {
+                case .Some(local) => {
+                    // It is outside of the `const` expression here, and can depend on the type parameters there.
+                    if local.enclosing.len() > 0 && (local.hidden_parameters != self.hidden_parameters || local.hides_self != self.hides_self) {
+                        return self.refuse_dependent(node, name)
+                    }
+                    let around = callee.parameters[..callee.parameters.len() - callee.own_count]
+                    self.meanings(around, around)
+                }
+                case .None => []
+            }
+            all.push(Candidate { callee, given: [], bound, open: [] })
+        }
+        if all.len() == 0 {
+            if let callee = hidden { return self.fail(node, f"`{name}` is private to the module `{self.text(callee.id.owner.path)}`") }
+            // Nothing has declared it without a mistake.
+            return .None
+        }
+        all.items()
+    }
+    /// The functions in core.cat with this name.
+    fn core_candidates(self: *Self, name: string) -> ?[]const Candidate {
+        var all = List<Candidate>.init(self.a)
+        for id in self.ask<DeclaredAs>(self.core(name))?.ids {
+            for callee in self.callees_of(id)? { all.push(Candidate { callee, given: [], bound: [], open: [] }) }
+        }
+        all.items()
+    }
+    fn core_declaration(self: *const Self, name: string) -> DeclarationId {
+        let id = self.core(name)
+        DeclarationId { owner: id.owner, block: self.name(""), block_number: 0, name: id.name, number: 0 }
+    }
+
+    // --- What an expression needs ---
+
+    /// Whether an expression names a function without calling it, or is a closure.
+    fn is_function_value(self: *Self, scope: Scope, given: u32) -> ?bool {
+        let node = self.strip(given)
+        match self.kind(node) {
+            case .Closure => return .Some(true)
+            case .TypeArgumentsValue => {
+                return .Some(self.type_named(scope, node)? == .None && self.is_function_value(scope, node + 1)?)
+            }
+            case .NameValue => return self.is_function(node)
+            case .Access => {
+                let (owner, name) = (node + 1, self.text_of(self.part(node, 1)))
+                if self.is_number_type(owner) || self.variant_owner(scope, owner, name)? != .None { return .Some(false) }
+                if self.type_named(scope, node)? != .None { return .Some(false) }
+                return .Some(self.type_named(scope, owner)? != .None || self.is_interface(owner)?)
+            }
+            default => return .Some(false)
+        }
+    }
+    fn is_number_type(self: *const Self, node: u32) -> bool {
+        match self.value(node) {
+            case .Target(.BuiltIn(name)) if self.kind(node) == Kind.NameValue => {
+                if let type_ = built_in_type(self.text(name)) { self.is_number(type_) } else { false }
+            }
+            default => false
+        }
+    }
+
+    /// Whether the type of an argument can only be found with the help of its parameter.
+    fn needs_context(self: *Self, scope: Scope, given: u32) -> ?bool {
+        let node = self.strip(given)
+        match self.kind(node) {
+            case .Literal if self.kind(node + 1) == Kind.Uninit => return .Some(true)
+            case .Array if self.count(node) == 0 => return .Some(true)
+            case .Call if self.is_built_in(node + 1, "default") && self.count(self.part(node, 1)) == 0 => return .Some(true)
+            default => {}
+        }
+        if let value = self.behind_address(node) {
+            return .Some(self.needs_context(scope, value)? && !self.is_function_value(scope, value)?)
+        }
+        return .Some(self.is_short_variant(node) || self.is_function_value(scope, node)? || self.is_open_call(scope, node)?)
+    }
+
+    /// Whether the type of an expression can depend on its context. A range, an array, or a value of a generic type gets its type from
+    /// its parts, so it depends on the context only if none of them has a type of its own.
+    fn is_flexible(self: *Self, scope: Scope, given: u32) -> ?bool {
+        let node = self.strip(given)
+        match self.kind(node) {
+            case .Tuple => {
+                for part in self.parts(node) { if self.is_flexible(scope, part)? { return .Some(true) } }
+                return .Some(false)
+            }
+            case .Range => {
+                if let (.Some(start), .Some(end)) = self.ends_of(node) {
+                    return .Some(self.leaves_open(scope, start)? && self.leaves_open(scope, end)?)
+                }
+            }
+            case .Array => {
+                for part in self.parts(node) { if !self.leaves_open(scope, part)? { return .Some(false) } }
+                return .Some(true)
+            }
+            default => {}
+        }
+        if self.is_short_variant(node) || self.literal_type(node) != .None { return .Some(true) }
+        if let value = self.behind_address(node) { return self.is_flexible(scope, value) }
+        match self.kind(node) {
+            case .Call if self.kind(node + 1) == Kind.Access => {
+                var values = List<u32>.init(self.a)
+                for part in self.parts(self.part(node, 1)) { values.push(part) }
+                return .Some(self.variant_leaves_open(scope, node + 1, .Values(values.items()))? ?? false)
+            }
+            case .StructValue => {
+                var fields = List<u32>.init(self.a)
+                for part in self.parts(node).skip(1) { if self.kind(part) == Kind.ValueField { fields.push(part) } }
+                if self.kind(node + 1) == Kind.Access {
+                    if let result = self.variant_leaves_open(scope, node + 1, .Fields(fields.items()))? { return .Some(result) }
+                }
+                let type_ = self.type_named(scope, node + 1)? ?? return .Some(false)
+                match *self.shape(type_) {
+                    case .Struct(_) => return self.fields_leave_open(scope, type_, self.field_pairs(self.fields_of(type_)?, fields.items()))
+                    default => return .Some(false)
+                }
+            }
+            default => return .Some(false)
+        }
+    }
+    private fn leaves_open(self: *Self, scope: Scope, node: u32) -> ?bool {
+        if self.is_flexible(scope, node)? { return .Some(true) }
+        return .Some(self.needs_context(scope, node)? && !self.is_function_value(scope, node)?)
+    }
+    /// Whether nothing in these fields decides the type arguments of a value of the type.
+    private fn fields_leave_open(self: *Self, scope: Scope, type_: Type, pairs: []const (Type, u32)) -> ?bool {
+        let parameters = self.unwritten_parameters(type_)?
+        if parameters.len() == 0 { return .Some(false) }
+        for (pattern, value) in pairs {
+            if self.mentions(pattern, parameters) && !self.leaves_open(scope, value)? { return .Some(false) }
+        }
+        return .Some(true)
+    }
+    private fn variant_leaves_open(self: *Self, scope: Scope, access: u32, given: Given) -> ??bool {
+        let name = self.part(access, 1)
+        let type_ = self.variant_owner(scope, access + 1, self.text_of(name))? ?? return .Some(.None)
+        let (_, variant) = self.find_variant(type_, self.text_of(name), self.start_of(name))?
+        return .Some(.Some(self.fields_leave_open(scope, type_, self.variant_pairs(&variant, given))?))
+    }
+
+    /// Whether this is a call without arguments whose type arguments only the context can decide, such as `Vec3.up()`.
+    fn is_open_call(self: *Self, scope: Scope, node: u32) -> ?bool {
+        if self.kind(node) != Kind.Call || self.count(self.part(node, 1)) > 0 { return .Some(false) }
+        let callee = node + 1
+        var is_generic = false
+        match self.kind(callee) {
+            case .NameValue => {
+                for other in self.functions_named(callee)? ?? [] { if other.parameters.len() > 0 { is_generic = true } }
+            }
+            case .Access => {
+                if let type_ = self.type_named(scope, callee + 1)? {
+                    for other in self.methods_of(type_, self.part(callee, 1))? { if other.callee.parameters.len() > 0 { is_generic = true } }
+                }
+            }
+            default => {}
+        }
+        if !is_generic { return .Some(false) }
+        return .Some(!self.works(() => self.infer_argument(scope, node))?)
+    }
+
+    // --- Functions as values ---
+
+    /// The types of the parameters and of the result, if a value of the type can be called.
+    fn signature_of_value(self: *Self, type_: Type) -> ??([]const Type, Type) {
+        match *self.shape(type_) {
+            case .CFunction(types, result) => return .Some(.Some((types, result)))
+            case .Made(made) => return self.signature_of_made(&made)
+            default => {}
+        }
+        let found = self.matches(self.shared.function_interface(), type_)?
+        if found.len() != 1 { return .Some(.None) }
+        let args = found[0].args
+        return .Some(.Some((args[..args.len() - 1], args[args.len() - 1])))
+    }
+    private fn signature_of_made(self: *Self, made: *const MadeType) -> ??([]const Type, Type) {
+        match made.function {
+            case .Declared(id) | .FillsIn(id, _) => {
+                for callee in self.callees_of(id)? {
+                    if callee.function != made.function { continue }
+                    let meanings = self.meanings(callee.parameters, made.args)
+                    let result = self.result_of(callee, 0)?
+                    return .Some(.Some((self.replace(callee.values, meanings)?, self.replace(result, meanings)?)))
+                }
+            }
+            case .Inner(id, number) if made.kind != .Formatted => {
+                if id == self.at && usize(number) < self.made.len() {
+                    let one = self.made[usize(number)]
+                    let meanings = self.meanings_in_places(one.parameters, made.args)
+                    if let callee = one.callee {
+                        let result = self.result_of(callee, 0)?
+                        return .Some(.Some((self.replace(callee.values, meanings)?, self.replace(result, meanings)?)))
+                    }
+                    return .Some(.Some((self.replace(one.values, meanings)?, self.replace(one.result, meanings)?)))
+                }
+                let body = self.ask<BodyOf>(id)?
+                // The declaration has a mistake.
+                if usize(number) >= body.inner.len() { return .Some(.None) }
+                let inner = &body.inner[usize(number)]
+                let own = inner.code.parameters[if inner.captures.len() > 0 { 1 } else { 0 }..]
+                let types = self.a.create_slice_uninit<Type>(own.len())
+                for i in 0..own.len() { types[i] = self.shared.without_const(body.variables[usize(own[i])].type_) }
+                let meanings = self.meanings(self.all_parameters(id)?, made.args)
+                return .Some(.Some((self.replace(types, meanings)?, self.replace(inner.code.result, meanings)?)))
+            }
+            default => {}
+        }
+        return .Some(.None)
+    }
+    /// The reverse of `in_places`.
+    private fn meanings_in_places(self: *const Self, parameters: []const Type, args: []const Type) -> Meanings {
+        var has_self: usize = 0
+        for parameter in parameters { if self.number_of_parameter(parameter) == model.SELF { has_self = 1 } }
+        var pairs = List<(Type, Type)>.init(self.a)
+        for parameter in parameters {
+            let number = self.number_of_parameter(parameter)
+            let place = if number == model.SELF { 0 } else { has_self + usize(number) }
+            if place < args.len() { pairs.push((parameter, args[place])) }
+        }
+        pairs.items()
+    }
+    private fn number_of_parameter(self: *const Self, type_: Type) -> u32 {
+        match *self.shape(type_) {
+            case .Parameter(id) => id.number
+            default => 0
+        }
+    }
+    fn known_types(self: *const Self, types: []const Type) -> []const ?Type {
+        let known = self.a.create_slice_uninit<?Type>(types.len())
+        for i in 0..types.len() { known[i] = .Some(types[i]) }
+        known
+    }
+
+    /// A function as a value. `expected` are the types of the parameters that the context needs, as far as they are known.
+    fn function_value(self: *Self, scope: Scope, node: u32, expected: ?[]const ?Type) -> ?Typed {
+        let at = self.start_of(node)
+        let is_stated = self.kind(node) == Kind.TypeArgumentsValue
+        let callee_node = if is_stated { node + 1 } else { node }
+        let stated = if is_stated { self.path_arguments(self.part(node, 1))? } else { [] }
+        let is_name = self.kind(callee_node) == Kind.NameValue
+        let name_node = if is_name { callee_node } else { self.part(callee_node, 1) }
+        let name = self.text(self.text_of(name_node))
+        let candidates = if is_name { self.named_candidates(callee_node)? } else { self.qualified_candidates(scope, callee_node + 1, name_node)? }
+
+        var fitting = List<(Candidate, Meanings, bool)>.init(self.a)
+        for candidate in candidates {
+            if let (meanings, is_exact) = self.fit(candidate, if is_stated { .Some(stated) } else { .None }, expected)? {
+                fitting.push((candidate, meanings, is_exact))
+            }
+        }
+        // A function with exactly these parameters comes before one that only reads.
+        if fitting.items().iter().any(one => one.2) {
+            var exact = List<(Candidate, Meanings, bool)>.init(self.a)
+            for one in fitting { if one.2 { exact.push(one) } }
+            fitting = exact
+        }
+        if fitting.len() > 1 {
+            var (is_same, first): (bool, ?[]const Type) = (true, .None)
+            for (candidate, meanings, _) in fitting {
+                let types = self.replace(candidate.callee.values, meanings)?
+                if (first ?? types) != types { is_same = false }
+                first = .Some(types)
+            }
+            if is_same {
+                var ids = List<model.ModuleId>.init(self.a)
+                for one in fitting { ids.push(one.0.callee.id.owner) }
+                if let i = self.nearest(ids.items()) {
+                    let one = fitting[i]
+                    fitting.clear()
+                    fitting.push(one)
+                }
+            }
+        }
+        if fitting.len() == 0 {
+            if expected == .None && candidates.len() > 0 {
+                return self.fail(node, f"the type arguments of `{name}` are not known here. Write them, as in `{name}<i32>`")
+            }
+            var types = List<Type>.init(self.a)
+            for type_ in expected ?? [] { types.push(type_ ?? return self.fail(node, f"there is no function `{name}`")) }
+            return self.fail(node, if expected == .None { f"there is no function `{name}`".to_string(self.a) }
+                else { f"there is no function `{name}` with the parameters ({self.list_of(types.items())})".to_string(self.a) })
+        }
+        if fitting.len() > 1 {
+            return self.fail(node, f"several functions `{name}` could be meant here, and the context does not select one")
+        }
+        let (candidate, meanings, _) = fitting[0]
+        let callee = candidate.callee
+        // Something that the checker does not know by heart finds the result by itself, so a mistake in it must be found here.
+        _ = self.result_of(callee, at)?
+        let args = self.arguments_of(callee, meanings)?
+        self.build([], self.add(.Made(MadeType { kind: MadeKind.Function, function: callee.function, args })), at)
+    }
+    /// The type arguments with which a function has the expected parameters, and whether it has exactly these. It can also only read what
+    /// they could change.
+    private fn fit(self: *Self, given: Candidate, stated: ?[]const Type, expected: ?[]const ?Type) -> ??(Meanings, bool) {
+        let c = self.opened(given)
+        let callee = c.callee
+        if let types = stated { if types.len() != callee.own_count { return .Some(.None) } }
+        if let types = expected { if types.len() != callee.values.len() { return .Some(.None) } }
+        let parameters = self.replace(callee.values, c.bound)?
+        let own = self.replace(callee.parameters[callee.parameters.len() - callee.own_count..], c.bound)?
+        var solver = Solver.init(self, c.bound, c.open, if let types = stated { self.meanings(own, types) } else { [] })
+        var conditions = List<Condition>.init(self.a)
+        if let types = expected {
+            for i in 0..types.len() { if let type_ = types[i] { conditions.push(.Expected(parameters[i], type_)) } }
+        }
+        solver.learn(conditions.items())?
+        let all = solver.all()?
+        var is_exact = true
+        if let types = expected {
+            for (i, pattern) in self.replace(callee.values, all)?.iter().enumerate() {
+                let type_ = types[i] ?? continue
+                if type_ == pattern { continue }
+                is_exact = false
+                let only_reads = match (*self.shape(pattern), *self.shape(type_)) {
+                    case (.Pointer(_, true), .Pointer(_, false)) | (.Slice(_, true), .Slice(_, false))
+                        | (.Pointer(_, true), .Slice(_, false)) | (.Slice(_, true), .Pointer(_, false)) => self.converts_to(type_, pattern)?
+                    default => false
+                }
+                if !only_reads { return .Some(.None) }
+            }
+        }
+        if !solver.is_complete() || solver.unmet()? != .None { return .Some(.None) }
+        return .Some(.Some((all, is_exact)))
+    }
+
+    /// Selects between functions that fit equally well. The one of the module that contains the call wins, or of the nearest module
+    /// around it.
+    fn nearest(self: *const Self, owners: []const model.ModuleId) -> ?usize {
+        var path = self.text(self.at.owner.path).bytes()
+        var found: ?usize = .None
+        while found == .None {
+            for (i, owner) in owners.iter().enumerate() {
+                if owner.library != self.at.owner.library || self.text(owner.path).bytes() != path { continue }
+                if found != .None { return .None }
+                found = .Some(i)
+            }
+            if path.len() == 0 { break }
+            var length = path.len() - 1
+            while length > 0 && path[length] != 46 { length -= 1 }
+            path = path[..length]
+        }
+        found
+    }
+}

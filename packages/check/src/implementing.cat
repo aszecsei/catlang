@@ -1,0 +1,827 @@
+// Finds what types implement.
+
+import contents
+import resolving
+import functions
+import solver
+import base.{Name}
+import model
+import bodies
+import model.{Bound, GlobalId, MadeKind, MemberType, MemberValue, NEVER, Named, Signature, SignatureOf, Type, UNKNOWN}
+import queries.{BoundsOf, DeclaredInterface, DeclaredMember, Header, HeaderOf, ImplementationsOf, InterfaceOf, MemberMeaning, RequirementsOf}
+import replacing
+import solver.{Condition, Solver}
+import std.{List}
+import std.iterators
+import std.sorting
+import std.text
+import work.{Checker, Meanings, OpenParameter, Search, find_meaning}
+
+/// A way in which a type implements an interface.
+struct Match {
+    type_: Type
+    /// The type arguments of the interface.
+    args: []const Type
+    /// Type parameters that stand for any type. There are some if a block implements the interface for more than one type argument.
+    open: []const Type
+    reason: Reason
+    /// What says which member types there are.
+    members: Reason
+}
+enum Reason {
+    BuiltIn
+    /// A type parameter requires it.
+    Required(Bound)
+    /// The type is a `dyn`.
+    Dynamic(Bound)
+    /// A closure or a function.
+    Callable
+    /// A block, and what its type parameters mean.
+    Declared(*const Header, Meanings)
+    /// The same as for another type.
+    As(Type)
+}
+
+implement Checker {
+    private fn is_core(self: *const Self, id: GlobalId, names: []const string) -> bool {
+        names.iter().any(name => id == self.core(name))
+    }
+
+    // --- What type parameters require ---
+
+    /// What the program writes after the type parameter or the member type.
+    fn stated_for(self: *Self, type_: Type) -> ?[]const Bound {
+        match *self.shape(type_) {
+            case .Parameter(id) => {
+                if id.number == model.SELF {
+                    let interface_ = self.ask<InterfaceOf>(GlobalId { owner: id.owner.owner, name: id.owner.name })?
+                    let bounds = self.a.create_slice_uninit<Bound>(1)
+                    bounds[0] = Bound { interface_: Named { id: interface_.id, args: interface_.parameters }, members: [] }
+                    return .Some(bounds)
+                }
+                self.ask<BoundsOf>((id.owner, id.number))?.bounds
+            }
+            case .Open(number, _) => {
+                // The ones that only stand for a place in a list require nothing.
+                if usize(number) >= self.opens.len() { return .Some([]) }
+                let open = self.opens[usize(number)]
+                let bounds = self.stated_for(open.like)?
+                let copy = self.a.create_slice_uninit<Bound>(bounds.len())
+                for i in 0..bounds.len() { copy[i] = self.replace(bounds[i], open.meanings)? }
+                copy
+            }
+            case .Member(member) => {
+                let interface_ = self.ask<InterfaceOf>(member.interface_.id)?
+                let declared = self.declared_member(member.interface_.id, member.name)?
+                let meanings = self.member_meanings(interface_, &declared, member.of, member.interface_.args, member.own)
+                let bounds = self.ask<RequirementsOf>(declared.id)?.bounds
+                let copy = self.a.create_slice_uninit<Bound>(bounds.len())
+                for i in 0..bounds.len() { copy[i] = self.replace(bounds[i], meanings)? }
+                copy
+            }
+            default => []
+        }
+    }
+    /// What `Self`, the type parameters of an interface, and those of one of its member types mean.
+    private fn member_meanings(
+        self: *Self, interface_: *const DeclaredInterface, member: *const DeclaredMember, type_: Type, args: []const Type,
+        own: []const Type
+    ) -> Meanings {
+        self.join(self.interface_meanings(interface_, type_, args), self.meanings(member.parameters, own))
+    }
+    fn interface_meanings(self: *Self, interface_: *const DeclaredInterface, type_: Type, args: []const Type) -> Meanings {
+        self.join(self.copy([(interface_.self_type, type_)]), self.meanings(interface_.parameters, args))
+    }
+
+    /// What a type is known to implement because a declaration requires it, with what these interfaces require.
+    fn required_of(self: *Self, type_: Type) -> ?[]const Bound {
+        if let known = self.required[type_] { return .Some(known) }
+        var all = List<Bound>.init(self.a)
+        for bound in self.stated_for(type_)? { self.add_required(type_, bound, [], &all)? }
+        let bounds = self.join_bounds(all.items())
+        self.required.set(type_, bounds)
+        bounds
+    }
+    /// An interface with every interface that it requires, directly or through others, for a type that implements it. The interface
+    /// itself is the first one.
+    fn with_required(self: *Self, type_: Type, bound: Bound) -> ?[]const Bound {
+        var all = List<Bound>.init(self.a)
+        self.add_required(type_, bound, [], &all)?
+        self.join_bounds(all.items())
+    }
+    private fn add_required(self: *Self, type_: Type, bound: Bound, path: []const GlobalId, all: *List<Bound>) -> ?() {
+        all.push(bound)
+        let id = bound.interface_.id
+        if path.iter().any(other => other == id) { return .Some(()) }
+        let interface_ = self.ask<InterfaceOf>(id)?
+        if !interface_.has_requirements { return .Some(()) }
+        let meanings = self.interface_meanings(interface_, type_, bound.interface_.args)
+        let inner = self.join(path, self.copy([id]))
+        for required in self.ask<RequirementsOf>(interface_.declaration)?.bounds {
+            self.add_required(type_, self.replace(required, meanings)?, inner, all)?
+        }
+        return .Some(())
+    }
+    /// Makes one requirement of several that name the same interface with the same type arguments.
+    private fn join_bounds(self: *Self, bounds: []const Bound) -> []const Bound {
+        if bounds.len() < 2 { return bounds }
+        var joined = List<Bound>.init(self.a)
+        for (i, bound) in bounds.iter().enumerate() {
+            if joined.iter().any(other => other.interface_ == bound.interface_) { continue }
+            var members = List<MemberValue>.init(self.a)
+            for other in bounds[i..] {
+                if other.interface_ != bound.interface_ { continue }
+                for member in other.members { if !members.iter().any(known => known == member) { members.push(member) } }
+            }
+            members.items().sort_by(member => self.text(member.name))
+            joined.push(Bound { interface_: bound.interface_, members: members.items() })
+        }
+        joined.items()
+    }
+    /// The meaning of a member type that a requirement states.
+    fn stated_in(self: *const Self, bound: *const Bound, name: Name, own: []const Type) -> ?Type {
+        for member in bound.members { if member.name == name && member.own == own { return .Some(member.type_) } }
+        return .None
+    }
+
+    // --- Copies of type parameters ---
+
+    /// Another type parameter that requires the same, with other types in it.
+    fn open_like(self: *Self, like: Type, name: Name) -> Type {
+        self.opens.push(OpenParameter { like, meanings: [] })
+        self.add(.Open((self.opens.len() - 1) as! u32, name))
+    }
+    /// Copies of type parameters whose requirements mention each other. `known` is the meaning of others.
+    fn copies_of(self: *Self, parameters: []const Type, known: Meanings) -> []const Type {
+        let copies = self.a.create_slice_uninit<Type>(parameters.len())
+        let first = self.opens.len()
+        for i in 0..parameters.len() { copies[i] = self.open_like(parameters[i], self.name_of_parameter(parameters[i])) }
+        let meanings = self.join(known, self.meanings(parameters, copies))
+        for i in 0..parameters.len() { self.opens[first + i].meanings = meanings }
+        copies
+    }
+    private fn name_of_parameter(self: *const Self, type_: Type) -> Name {
+        match *self.shape(type_) {
+            case .Parameter(id) => id.name
+            case .Open(_, name) => name
+            default => self.name("")
+        }
+    }
+    /// The copies that stand for the type parameters of a block while they are not decided. They are always the same ones.
+    fn stand_ins_of(self: *Self, header: *const Header) -> []const Type {
+        if header.parameters.len() == 0 { return [] }
+        let known = self.a.create_slice_uninit<Type>(header.parameters.len())
+        for i in 0..known.len() {
+            known[i] = self.stand_ins[header.parameters[i]] ?? {
+                let copies = self.copies_of(header.parameters, [])
+                for j in 0..copies.len() { self.stand_ins.set(header.parameters[j], copies[j]) }
+                return copies
+            }
+        }
+        known
+    }
+
+    // --- Blocks ---
+
+    /// The type arguments for which a block belongs to a type. The inner `.None` means that there are none. Some can be missing if
+    /// they do not follow from the type.
+    fn applies(self: *Self, header: *const Header, type_: Type) -> ??Meanings {
+        // Most blocks are for another type, which is visible without a search.
+        let is_other = match *self.shape(header.target) {
+            case .Struct(a) => match *self.shape(type_) {
+                case .Struct(b) => a.id != b.id
+                default => true
+            }
+            case .Enum(a) => match *self.shape(type_) {
+                case .Enum(b) => a.id != b.id
+                default => true
+            }
+            default => header.parameters.len() == 0 && header.target != type_
+        }
+        if is_other { return .Some(.None) }
+        if header.parameters.len() == 0 && header.target == type_ { return .Some(.Some([])) }
+        let types = self.copy([type_])
+        if !self.start_search(Search { block: header.id, wanted: .None, types }) { return .Some(.None) }
+        let found = self.applies_inside(header, type_)
+        self.end_search(found?)
+    }
+    private fn applies_inside(self: *Self, header: *const Header, type_: Type) -> ??Meanings {
+        let unknown = self.stand_ins_of(header)
+        let target = self.replace(header.target, self.meanings(header.parameters, unknown))?
+        var solver = Solver.init(self, [], unknown)
+        solver.add([.Same(target, type_)])?
+        if solver.now(target)? != type_ { return .Some(.None) }
+        // The arguments of `List.new()` are still open. The block must leave them open too.
+        let open = self.unwritten_parameters(type_)?
+        if open.len() == 0 {
+            solver.solve()?
+            if solver.unmet()? != .None { return .Some(.None) }
+        } else if solver.found.items().iter().any(pair => !open.iter().any(other => other == pair.1)) { return .Some(.None) }
+        var solved = List<(Type, Type)>.init(self.a)
+        for i in 0..unknown.len() {
+            let meaning = solver.meaning(unknown[i]) ?? continue
+            if !open.iter().any(other => other == meaning) { solved.push((header.parameters[i], meaning)) }
+        }
+        return .Some(.Some(solved.items()))
+    }
+
+    /// The type parameters of a type whose arguments are not written, as in `Pair { first: 1, second: 2 }`. Such a type has its own
+    /// type parameters as arguments.
+    fn unwritten_parameters(self: *Self, type_: Type) -> ?[]const Type {
+        let named = match *self.shape(type_) {
+            case .Struct(named) | .Enum(named) => named
+            default => return .Some([])
+        }
+        if named.args.len() == 0 { return .Some([]) }
+        for (i, arg) in named.args.iter().enumerate() {
+            match *self.shape(arg) {
+                case .Parameter(id) => {
+                    if id.owner.name != named.id.name || id.owner.owner != named.id.owner || usize(id.number) != i {
+                        return .Some([])
+                    }
+                }
+                default => return .Some([])
+            }
+        }
+        named.args
+    }
+
+    /// Gives `false` if the search depends on itself, or if it leads to others without end.
+    private fn start_search(self: *Self, search: Search) -> bool {
+        // The first search has no limit, because the program itself has written its types.
+        if self.searches.len() >= 256 { self.is_endless = true }
+        if self.searches.len() > 0 && search.types.iter().any(type_ => self.is_huge(type_)) { self.is_endless = true }
+        if self.is_endless { return false }
+        for other in self.searches.items() {
+            if other.block == search.block && other.wanted == search.wanted && other.types == search.types { return false }
+        }
+        self.searches.push(search)
+        true
+    }
+    private fn end_search(self: *Self, found: ?Meanings) -> ??Meanings {
+        _ = self.searches.pop()
+        let result = if self.is_endless { .None } else { found }
+        if self.searches.len() == 0 { self.is_endless = false }
+        return .Some(result)
+    }
+
+    /// All type arguments of a block, if `wanted` is what it implements. `args` are the ones that the type decides.
+    private fn arguments_for(self: *Self, header: *const Header, args: Meanings, wanted: Named) -> ??Meanings {
+        if header.parameters.len() == args.len() {
+            let own = self.replace(header.bound!.interface_.args, args)?
+            return .Some(if own == wanted.args { .Some(args) } else { .None })
+        }
+        let stand_ins = self.stand_ins_of(header)
+        var in_use = List<(Type, Type)>.init(self.a)
+        var unknown = List<Type>.init(self.a)
+        var outer = List<(Type, Type)>.init(self.a)
+        for (i, parameter) in header.parameters.iter().enumerate() {
+            match find_meaning(parameter, args) {
+                case .Some(type_) => {
+                    in_use.push((parameter, type_))
+                    // What the stand-ins require mentions the other stand-ins.
+                    outer.push((stand_ins[i], type_))
+                }
+                case .None => {
+                    in_use.push((parameter, stand_ins[i]))
+                    unknown.push(stand_ins[i])
+                }
+            }
+        }
+        var solver = Solver.init(self, outer.items(), unknown.items())
+        let pattern = self.replace(header.bound!.interface_.args, in_use.items())?
+        var conditions = List<Condition>.init(self.a)
+        for i in 0..pattern.len() { conditions.push(.Same(pattern[i], wanted.args[i])) }
+        // The requirements can decide what neither the type nor the interface mentions.
+        solver.learn(conditions.items())?
+        for i in 0..pattern.len() { if solver.now(pattern[i])? != wanted.args[i] { return .Some(.None) } }
+        var all = List<(Type, Type)>.init(self.a)
+        var types = List<Type>.init(self.a)
+        for (parameter, type_) in in_use {
+            let now = solver.now(type_)?
+            if solver.is_open(now) { continue }
+            all.push((parameter, now))
+            types.push(now)
+        }
+        if !self.start_search(Search { block: header.id, wanted, types: types.items() }) { return .Some(.None) }
+        let unmet = solver.unmet()?
+        self.end_search(if unmet == .None { .Some(all.items()) } else { .None })
+    }
+
+    /// A member type of a block, with its own type arguments.
+    private fn declared_member_of(self: *Self, header: *const Header, args: Meanings, name: Name, own: []const Type) -> ??Type {
+        for member in header.members {
+            if member.id.name != name { continue }
+            // A different number is reported at the block.
+            if member.parameters.len() != own.len() { return .Some(.None) }
+            let meaning = *self.ask<MemberMeaning>(member.id)?
+            // Both kinds of type parameters are replaced in one step, because the arguments can contain the ones of the block.
+            return .Some(.Some(self.replace(meaning, self.join(args, self.meanings(member.parameters, own)))?))
+        }
+        return .Some(.None)
+    }
+    /// What a match says about a member type. The inner `.None` means that it says nothing.
+    fn member_in(self: *Self, match_: *const Match, id: GlobalId, name: Name, own: []const Type) -> ??Type {
+        match match_.members {
+            // One that is not stated is known only as `T.Item`.
+            case .Required(bound) => return .Some(.Some(self.stated_in(&bound, name, own) ?? {
+                self.add(.Member(MemberType { of: match_.type_, interface_: bound.interface_, name, own }))
+            }))
+            case .Dynamic(bound) => return .Some(self.stated_in(&bound, name, own))
+            case .Declared(header, args) => return self.declared_member_of(header, args, name, own)
+            case .As(other) => {
+                for source in self.matches(id, other)? { if source.args == match_.args { return self.member_in(&source, id, name, own) } }
+                return .Some(.None)
+            }
+            case .BuiltIn | .Callable => return .Some(.None)
+        }
+    }
+
+    // --- Searching ---
+
+    /// Every way in which a type implements an interface, with any type arguments of the interface.
+    fn matches(self: *Self, id: GlobalId, type_: Type) -> ?[]const Match {
+        var known = List<Match>.init(self.a)
+        self.add_known(id, type_, &known)?
+        let is_parameter = match *self.shape(type_) {
+            case .Parameter(_) | .Open(_, _) | .Member(_) => true
+            default => false
+        }
+        if known.len() > 0 && !is_parameter { return .Some(known.items()) }
+        let count = known.len()
+        for block in *self.ask<ImplementationsOf>(id)? {
+            let header = self.ask<HeaderOf>(block)?
+            let bound = header.bound ?? continue
+            let args = self.applies(header, type_)? ?? continue
+            var all = args
+            var open: []const Type = []
+            if args.len() < header.parameters.len() {
+                let stand_ins = self.stand_ins_of(header)
+                var missing = List<Type>.init(self.a)
+                var pairs = List<(Type, Type)>.init(self.a)
+                for (i, parameter) in header.parameters.iter().enumerate() {
+                    if find_meaning(parameter, args) != .None { continue }
+                    missing.push(stand_ins[i])
+                    pairs.push((parameter, stand_ins[i]))
+                }
+                all = self.join(args, pairs.items())
+                open = missing.items()
+            }
+            let reason: Reason = .Declared(header, all)
+            let found = Match { type_, args: self.replace(bound.interface_.args, all)?, open, reason: .Declared(header, args), members: reason }
+            // A type parameter stands for some type, so a requirement says more than a block for many types. The block still counts for
+            // other type arguments of the interface, as in `T * Vec2<T>` if `T` requires only `T * T`.
+            if known.items()[..count].iter().all(other => open.len() == 0 && found.args != other.args) { known.push(found) }
+        }
+        known.items()
+    }
+    fn implements(self: *Self, name: string, type_: Type) -> ?bool {
+        self.meets(Bound { interface_: Named { id: self.core(name), args: [] }, members: [] }, type_)
+    }
+    private fn all_implement(self: *Self, id: GlobalId, types: []const Type) -> ?bool {
+        for type_ in types { if self.matches(id, self.shared.without_const(type_))?.len() == 0 { return .Some(false) } }
+        return .Some(true)
+    }
+
+    private fn add_known(self: *Self, id: GlobalId, type_: Type, known: *List<Match>) -> ?() {
+        let built_in = Match { type_, args: [], open: [], reason: .BuiltIn, members: .BuiltIn }
+        let function = self.shared.function_interface()
+        let for_parts = ["Equal", "Comparable", "Hash", "Display", "Default"]
+        let has = match *self.shape(type_) {
+            case .Integer(_) | .String | .Unit => self.is_core(id, for_parts[..])
+            case .F32 | .F64 => self.is_core(id, ["Equal", "Comparable", "Display", "Default"])
+            case .Bool => self.is_core(id, ["Equal", "Hash", "Display", "Default"])
+            case .Char => self.is_core(id, ["Equal", "Comparable", "Hash", "Display"])
+            case .Pointer(_, _) | .CFunction(_, _) => self.is_core(id, ["Equal", "Hash"])
+            case .Tuple(types) => if self.is_core(id, ["Free"]) { self.is_any_freed(types)? } else {
+                self.is_core(id, for_parts[..]) && self.all_implement(id, types)?
+            }
+            case .Array(element, _) => {
+                if self.is_core(id, ["Iterable", "IterableRef", "IterableConstRef"]) {
+                    let by_ref = self.is_core(id, ["IterableRef"])
+                    match *self.shape(element) {
+                        case .Const(_) if by_ref => return .Some(())
+                        default => {}
+                    }
+                    let slice = self.shared.slice(self.shared.without_const(element), !by_ref)
+                    for source in self.matches(id, slice)? {
+                        known.push(Match { type_, args: source.args, open: source.open, reason: .BuiltIn, members: .As(slice) })
+                    }
+                    return .Some(())
+                }
+                self.is_core(id, ["Equal", "Hash", "Display", "Default", "Free"]) && self.all_implement(id, [element])?
+            }
+            case .Parameter(_) | .Open(_, _) | .Member(_) => {
+                for bound in self.required_of(type_)? {
+                    if bound.interface_.id != id { continue }
+                    known.push(Match { type_, args: bound.interface_.args, open: [], reason: .Required(bound), members: .Required(bound) })
+                }
+                false
+            }
+            case .Join(types) if id != function => return self.add_join(id, type_, types, known)
+            case .Dyn(bound, is_const) => {
+                if bound.interface_.id == function {
+                    if id == function { known.push(Match { type_, args: bound.interface_.args, open: [], reason: .Dynamic(bound), members: .BuiltIn }) }
+                    return .Some(())
+                }
+                for required in self.with_required(type_, bound)? {
+                    if required.interface_.id != id || !self.is_whole(type_, required, is_const)? { continue }
+                    known.push(Match { type_, args: required.interface_.args, open: [], reason: .Dynamic(required), members: .Dynamic(required) })
+                }
+                false
+            }
+            case .Made(made) => {
+                if id == function {
+                    if let (parameters, result) = self.signature_of_value(type_)? {
+                        let args = self.function_bound(parameters, result).interface_.args
+                        known.push(Match { type_, args, open: [], reason: .Callable, members: .Callable })
+                    }
+                }
+                made.kind == MadeKind.Formatted && self.is_core(id, ["Display"])
+            }
+            case .Struct(named) => self.is_core(id, ["core_AtomicValue"]) && self.is_bits(named.id)?
+            default => false
+        }
+        if has { known.push(built_in) }
+        return .Some(())
+    }
+    /// Whether every function of an interface and of what it requires can be called through a `dyn` value.
+    private fn is_whole(self: *Self, type_: Type, bound: Bound, is_const: bool) -> ?bool {
+        for required in self.with_required(type_, bound)? {
+            if !self.is_whole_dynamic(self.ask<InterfaceOf>(required.interface_.id)?, is_const)? { return .Some(false) }
+        }
+        return .Some(true)
+    }
+    private fn is_any_freed(self: *Self, types: []const Type) -> ?bool {
+        for type_ in types { if self.implements("Free", self.shared.without_const(type_))? { return .Some(true) } }
+        return .Some(false)
+    }
+
+    private fn add_join(self: *Self, id: GlobalId, type_: Type, types: []const Type, known: *List<Match>) -> ?() {
+        if self.is_core(id, ["Equal", "Free"]) {
+            if self.all_implement(id, types)? { known.push(Match { type_, args: [], open: [], reason: .BuiltIn, members: .BuiltIn }) }
+            return .Some(())
+        }
+        let interface_ = self.ask<InterfaceOf>(id)?
+        if !self.is_whole_dynamic(interface_, false)? { return .Some(()) }
+        for first in self.matches(id, types[0])? {
+            let named = Named { id, args: first.args }
+            var fits = true
+            for other in types[1..] {
+                var has_same = false
+                for match_ in self.matches(id, other)? {
+                    if match_.args == first.args && self.has_same_members(interface_, type_, &first, &match_)? { has_same = true }
+                }
+                if !has_same { fits = false }
+            }
+            if !fits { continue }
+            for required in self.with_required(type_, Bound { interface_: named, members: [] })?[1..] {
+                if !self.meets(required, type_)? { fits = false }
+            }
+            if !fits { continue }
+            // What a member type requires can lead back here.
+            if !self.joins.items().iter().any(other => other == (type_, named)) {
+                self.joins.push((type_, named))
+                for part in types { if fits && self.misfit_of(type_, part, named)? != .None { fits = false } }
+                _ = self.joins.pop()
+            }
+            if fits { known.push(Match { type_, args: first.args, open: first.open, reason: .BuiltIn, members: .As(types[0]) }) }
+        }
+        return .Some(())
+    }
+    /// Whether two matches give all member types of an interface the same meaning, for all their type arguments.
+    fn has_same_members(self: *Self, interface_: *const DeclaredInterface, type_: Type, a: *const Match, b: *const Match) -> ?bool {
+        for declared in interface_.members {
+            let any = self.any_arguments_of(type_, Named { id: interface_.id, args: a.args }, &declared)?
+            if self.meaning_in(a, interface_.id, declared.id.name, any)? != self.meaning_in(b, interface_.id, declared.id.name, any)? {
+                return .Some(false)
+            }
+        }
+        return .Some(true)
+    }
+    private fn meaning_in(self: *Self, match_: *const Match, id: GlobalId, name: Name, own: []const Type) -> ?Type {
+        self.member_in(match_, id, name, own)? ?? {
+            self.add(.Member(MemberType { of: match_.type_, interface_: Named { id, args: match_.args }, name, own }))
+        }
+    }
+    /// Type parameters that stand for any type arguments of a member type, with what the interface requires of them. They are always
+    /// the same for one type, so that the meanings in several blocks can be compared.
+    fn any_arguments_of(self: *Self, type_: Type, named: Named, declared: *const DeclaredMember) -> ?[]const Type {
+        if declared.parameters.len() == 0 { return .Some([]) }
+        let key = (type_, self.add(.Struct(named)), declared.id.name)
+        if let known = self.any_arguments[key] { return .Some(known) }
+        let interface_ = self.ask<InterfaceOf>(named.id)?
+        let args = self.copies_of(declared.parameters, self.interface_meanings(interface_, type_, named.args))
+        self.any_arguments.set(key, args)
+        args
+    }
+
+    /// The implementations of an interface with the given arguments that a type has.
+    fn find(self: *Self, wanted: Named, type_: Type) -> ?[]const Match {
+        var found = List<Match>.init(self.a)
+        for match_ in self.matches(wanted.id, type_)? {
+            if match_.open.len() == 0 {
+                if match_.args == wanted.args { found.push(match_) }
+                continue
+            }
+            match match_.reason {
+                case .Declared(header, args) => if let all = self.arguments_for(header, args, wanted)? {
+                    found.push(Match { type_, args: wanted.args, open: [], reason: .Declared(header, all), members: .Declared(header, all) })
+                }
+                default => {}
+            }
+        }
+        found.items()
+    }
+
+    /// There are several if none of them is more specific than the others.
+    fn most_specific(self: *Self, matches: []const Match) -> ?[]const Match {
+        if matches.len() < 2 { return .Some(matches) }
+        var best = List<Match>.init(self.a)
+        for a in matches {
+            var is_best = true
+            for b in matches { if is_best && !self.is_more_specific(&a, &b)? { is_best = false } }
+            if is_best { best.push(a) }
+        }
+        if best.len() == 0 { matches } else { best.items() }
+    }
+    private fn is_more_specific(self: *Self, a: *const Match, b: *const Match) -> ?bool {
+        let first = match a.reason {
+            case .Declared(header, _) => header
+            default => return .Some(true)
+        }
+        let second = match b.reason {
+            case .Declared(header, _) => header
+            default => return .Some(true)
+        }
+        if first.id == second.id { return .Some(true) }
+        self.covers(second, first)
+    }
+    /// Whether a block applies to every type that another one applies to.
+    fn covers(self: *Self, general: *const Header, special: *const Header) -> ?bool {
+        let args = self.applies(general, special.target)? ?? return .Some(false)
+        return .Some(self.arguments_for(general, args, special.bound!.interface_)? != .None)
+    }
+
+    // --- Requirements ---
+
+    /// Whether a type implements what is required.
+    fn meets(self: *Self, bound: Bound, given: Type) -> ?bool {
+        let type_ = self.shared.without_const(given)
+        if type_ == NEVER || type_ == UNKNOWN { return .Some(true) }
+        let id = bound.interface_.id
+        if id == self.shared.function_interface() {
+            for match_ in self.matches(id, type_)? {
+                if self.can_stand_for(bound.interface_.args, match_.args) { return .Some(true) }
+            }
+            return .Some(false)
+        }
+        for match_ in self.most_specific(self.find(bound.interface_, type_)?)? {
+            var fits = true
+            for member in bound.members {
+                if !fits { break }
+                fits = self.member_in(&match_, id, member.name, member.own)? == .Some(member.type_)
+                    && (self.states(type_, bound.interface_, member.name, member.own)?
+                        || self.unmet_argument(type_, bound.interface_, member.name, member.own)? == .None)
+            }
+            if fits { return .Some(true) }
+        }
+        return .Some(false)
+    }
+
+    /// Whether a function with the types `own` can be used where the types `wanted` are needed. The last type is the result. They are
+    /// the same, except where a parameter needs a `Never`, which converts to every type, and where the function only reads through a
+    /// pointer or a slice that could also change something.
+    private fn can_stand_for(self: *const Self, wanted: []const Type, own: []const Type) -> bool {
+        if wanted.len() != own.len() { return false }
+        let last = own.len() - 1
+        for i in 0..last { if !self.accepts_parameter(wanted[i], own[i]) { return false } }
+        // Nothing can call a function if a parameter has no values, so its result does not matter.
+        wanted[last] == own[last] || wanted[..last].iter().any(type_ => self.has_no_value(type_)) && self.accepts(wanted[last], own[last])
+    }
+    private fn accepts_parameter(self: *const Self, wanted: Type, own: Type) -> bool {
+        let (a, b) = (self.shared.without_const(wanted), self.shared.without_const(own))
+        match *self.shape(a) {
+            case .Pointer(inner, false) => match *self.shape(b) {
+                case .Pointer(other, true) => {
+                    return inner == other || self.has_no_value(inner) && self.accepts(inner, other)
+                }
+                default => {}
+            }
+            case .Slice(inner, false) => match *self.shape(b) {
+                case .Slice(other, true) => return inner == other
+                default => {}
+            }
+            default => {}
+        }
+        self.accepts(a, b)
+    }
+    private fn accepts(self: *const Self, wanted: Type, own: Type) -> bool {
+        let (a, b) = (self.shared.without_const(wanted), self.shared.without_const(own))
+        if a == b || a == NEVER { return true }
+        match *self.shape(a) {
+            case .Tuple(types) => match *self.shape(b) {
+                case .Tuple(others) => self.accepts_all(types, others)
+                default => false
+            }
+            case .Enum(named) => match *self.shape(b) {
+                case .Enum(other) => named.id == other.id && self.is_core(named.id, ["Option", "Result"]) && self.accepts_all(named.args, other.args)
+                default => false
+            }
+            // An address stays the same, so what it refers to cannot convert.
+            case .Pointer(inner, is_const) => match *self.shape(b) {
+                case .Pointer(other, other_const) => is_const == other_const && self.has_no_value(inner) && self.accepts(inner, other)
+                default => false
+            }
+            default => false
+        }
+    }
+    private fn accepts_all(self: *const Self, wanted: []const Type, own: []const Type) -> bool {
+        if wanted.len() != own.len() { return false }
+        for i in 0..own.len() { if !self.accepts(wanted[i], own[i]) { return false } }
+        true
+    }
+    private fn has_no_value(self: *const Self, type_: Type) -> bool {
+        match *self.shape(self.shared.without_const(type_)) {
+            case .Never => true
+            case .Tuple(types) => types.iter().any(part => self.has_no_value(part))
+            case .Pointer(inner, _) => self.has_no_value(inner)
+            default => false
+        }
+    }
+
+    /// Whether a type parameter has a requirement that states this member type. The type that it stands for is checked, so the
+    /// arguments of the member type fit.
+    fn states(self: *Self, type_: Type, named: Named, name: Name, own: []const Type) -> ?bool {
+        for bound in self.required_of(type_)? {
+            if bound.interface_ == named && self.stated_in(&bound, name, own) != .None { return .Some(true) }
+        }
+        return .Some(false)
+    }
+    /// A type argument of a member type that does not implement what the interface requires, and this requirement.
+    fn unmet_argument(self: *Self, type_: Type, named: Named, name: Name, own: []const Type) -> ??(Type, Bound) {
+        if own.len() == 0 { return .Some(.None) }
+        let interface_ = self.ask<InterfaceOf>(named.id)?
+        let declared = self.declared_member(named.id, name)?
+        self.unmet_among(declared.parameters, own, self.member_meanings(interface_, &declared, type_, named.args, own))
+    }
+    private fn unmet_among(self: *Self, parameters: []const Type, args: []const Type, meanings: Meanings) -> ??(Type, Bound) {
+        for i in 0..parameters.len() {
+            for stated in self.stated_for(parameters[i])? {
+                let bound = self.replace(stated, meanings)?
+                if !self.meets(bound, args[i])? { return .Some(.Some((args[i], bound))) }
+            }
+        }
+        return .Some(.None)
+    }
+    /// Explains why a type does not meet a requirement that states a member type, if an argument of the member type is the reason.
+    fn unmet_reason(self: *Self, bound: Bound, type_: Type) -> ?string {
+        if bound.interface_.id == self.shared.function_interface() || self.find(bound.interface_, type_)?.len() == 0 { return .Some("") }
+        for member in bound.members {
+            let (arg, required) = self.unmet_argument(type_, bound.interface_, member.name, member.own)? ?? continue
+            let shown = self.shared.show(self.add(.Pack(member.own)))
+            return .Some(f", because `{self.text(member.name)}<{shown}>` needs a type that implements `{self.shared.show(required)}`, but {self.shared.show(arg)} does not".to_string(self.a))
+        }
+        return .Some("")
+    }
+    /// The same as `unmet_argument` for what the implementation requires, which can be less than what the interface does.
+    private fn unmet_by_implementation(self: *Self, type_: Type, named: Named, name: Name, own: []const Type) -> ??(Type, Bound) {
+        let found = self.most_specific(self.find(named, type_)?)?
+        if found.len() > 0 {
+            match found[0].reason {
+                case .Declared(header, args) => {
+                    for member in header.members {
+                        if member.id.name != name || member.parameters.len() != own.len() { continue }
+                        return self.unmet_among(member.parameters, own, self.join(args, self.meanings(member.parameters, own)))
+                    }
+                    return .Some(.None)
+                }
+                default => {}
+            }
+        }
+        match *self.shape(type_) {
+            case .Join(types) => {
+                for part in types { if let unmet = self.unmet_by_implementation(part, named, name, own)? { return .Some(.Some(unmet)) } }
+                return .Some(.None)
+            }
+            default => return self.unmet_argument(type_, named, name, own)
+        }
+    }
+    /// Explains why a type cannot have the member types of another type, which implements the interface. `Self` is another type then, so
+    /// what the interface requires with `Self` can be wrong for it.
+    fn misfit_of(self: *Self, type_: Type, source: Type, named: Named) -> ??string {
+        let interface_ = self.ask<InterfaceOf>(named.id)?
+        for declared in interface_.members {
+            let name = self.text(declared.id.name)
+            let any = self.any_arguments_of(type_, named, &declared)?
+            if let (arg, required) = self.unmet_by_implementation(source, named, declared.id.name, any)? {
+                let (shown, needed) = (self.shared.show(arg), self.shared.show(required))
+                let (from, to) = (self.shared.show(source), self.shared.show(type_))
+                return .Some(.Some(f"`{shown}` of `{name}` must implement `{needed}` for {from}, but not for {to}".to_string(self.a)))
+            }
+            let meaning = self.member_type(source, named, declared.id.name, any)?
+            let meanings = self.member_meanings(interface_, &declared, type_, named.args, any)
+            for stated in self.ask<RequirementsOf>(declared.id)?.bounds {
+                // The other requirements are true for the same type, unless they depend on what the type parameters require.
+                if any.len() == 0 && !self.bound_mentions(&stated, [interface_.self_type]) { continue }
+                let required = self.replace(stated, meanings)?
+                if self.meets(required, meaning)? { continue }
+                let text = f"`{name}` must implement `{self.shared.show(required)}`, but {self.shared.show(meaning)} does not"
+                return .Some(.Some(text.to_string(self.a)))
+            }
+        }
+        return .Some(.None)
+    }
+
+    // --- Member types ---
+
+    /// The member type of a type, which stays a `Member` if the type is a type parameter. For `Never`, it is `Never`, unless a block
+    /// for every type says something else.
+    fn member_type(self: *Self, type_: Type, named: Named, name: Name, own: []const Type) -> ?Type {
+        let unknown = self.add(.Member(MemberType { of: type_, interface_: named, name, own }))
+        if type_ == UNKNOWN { return .Some(UNKNOWN) }
+        // The search has limits of its own, and the member types that it needs do not lead to this one.
+        let (depth, total, has_no_end) = (self.replacing, self.replaced, self.has_no_end)
+        self.replacing = 0
+        let found = self.find(named, type_)?
+        let matches = self.most_specific(found)?
+        self.replacing = depth
+        self.replaced = total
+        self.has_no_end = has_no_end
+        // The meaning of a member type can always lead to another one. The program itself has written the first one.
+        let is_first = depth == 0
+        if is_first {
+            self.replaced = 0
+            self.has_no_end = false
+        }
+        self.replaced += 1
+        if !is_first && (depth >= 64 || self.replaced > 10000 || self.is_huge(type_) || own.iter().any(t => self.is_huge(t))) {
+            self.has_no_end = true
+        }
+        if self.has_no_end { return .Some(unknown) }
+        self.replacing += 1
+        var meaning: ?Type = .None
+        for match_ in matches {
+            meaning = self.member_in(&match_, named.id, name, own)?
+            if meaning != .None { break }
+        }
+        self.replacing -= 1
+        let result = meaning ?? if type_ == NEVER { NEVER } else { unknown }
+        if !self.has_no_end && !self.is_huge(result) { return .Some(result) }
+        self.has_no_end = !is_first
+        unknown
+    }
+
+    // --- Interfaces as values ---
+
+    /// Whether a function of an interface takes or gives another `Self`, or its type parameters require something of `Self`. A member
+    /// type of `Self` does not count.
+    private fn has_other_self(self: *Self, signature: *const Signature, self_type: Type) -> ?bool {
+        for (i, parameter) in signature.parameters.iter().enumerate() {
+            if (i > 0 || !signature.has_self) && self.mentions_self(parameter.type_, self_type) { return .Some(true) }
+        }
+        let result = signature.result ?? self.inferred_result(signature.id, 0)?
+        if self.mentions_self(result, self_type) { return .Some(true) }
+        for parameter in signature.type_parameters[usize(signature.outer_count)..] {
+            for bound in parameter.bounds {
+                var types = List<Type>.init(self.a)
+                replacing.types_of_bound(&bound, &types)
+                for type_ in types { if self.mentions_self(type_, self_type) { return .Some(true) } }
+            }
+        }
+        return .Some(false)
+    }
+    private fn mentions_self(self: *const Self, type_: Type, self_type: Type) -> bool {
+        if type_ == self_type { return true }
+        var inner = List<Type>.init(self.a)
+        replacing.types_in(self.shared, type_, &inner)
+        var skipped: usize = 0
+        match *self.shape(type_) {
+            case .Member(member) if member.of == self_type => { skipped = 1 }
+            default => {}
+        }
+        for part in inner.items()[skipped..] { if self.mentions_self(part, self_type) { return true } }
+        false
+    }
+    /// Whether a function of an interface can be called through a `dyn` value, or a `dyn const` value. `free` cannot, because such a
+    /// value refers to something that something else owns. Another `Self` would have an unknown type.
+    fn is_dynamic(self: *Self, interface_: *const DeclaredInterface, signature: *const Signature, is_const: bool) -> ?bool {
+        if !signature.has_self || self.is_core(interface_.id, ["Free"]) { return .Some(false) }
+        if signature.type_parameters.len() > usize(signature.outer_count) { return .Some(false) }
+        if self.has_other_self(signature, interface_.self_type)? { return .Some(false) }
+        if !is_const { return .Some(true) }
+        match *self.shape(signature.parameters[0].type_) {
+            case .Pointer(_, false) => return .Some(false)
+            default => return .Some(true)
+        }
+    }
+    /// Whether every function can be called through a `dyn` value. One with a body and type parameters is an ordinary function for it.
+    fn is_whole_dynamic(self: *Self, interface_: *const DeclaredInterface, is_const: bool) -> ?bool {
+        for function in interface_.functions {
+            let signature = self.ask<SignatureOf>(function)?
+            let is_ordinary = signature.type_parameters.len() > usize(signature.outer_count) && signature.has_self && signature.has_body
+            if !is_ordinary && !self.is_dynamic(interface_, signature, is_const)? { return .Some(false) }
+        }
+        return .Some(true)
+    }
+}

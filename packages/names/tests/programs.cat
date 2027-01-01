@@ -168,7 +168,8 @@ fn with_program<F: fn(*const Checked)>(files: *const Files, a: dyn Allocator, bo
             folder: shared.name("/program"), file: .None, is_missing: false, imports: .None, shown: shared.name("")
             libraries: [Library { name: shared.name("lib"), folder: shared.name("/lib"), imports: .None, shown: shared.name("") }]
             std_folder: shared.name("/std"), math_folder: shared.name("/math"), core: shared.name("/core.cat"), is_test: false
-            tested: .None, platforms: [shared.name("game"), shared.name("linux")], long_bits: 64, is_release: false
+            tested: .None, platforms: [shared.name("game"), shared.name("linux")], long_bits: 64, address_bits: 64, wide_bits: 64
+            is_release: false, checks_overflow: false, evaluation_steps: 10000000
         })
     }
     body(&Checked { engine: &engine, shared: &shared, a })

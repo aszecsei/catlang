@@ -4,6 +4,6 @@ export import big_int.{BigInt}
 export import encoding.{Decoder, Encoder, seal, unseal}
 export import checksums.{crc32}
 export import fingerprint.{Fingerprint, Fingerprinter, fingerprint_of}
-export import floats.{parse_f32, parse_f64}
+export import floats.{INFINITY_DIGITS, bits_of, float_of, known_f32, known_f64, parse_f32, parse_f64}
 export import ids.{Id, IdIter, IdList}
 export import interner.{Interner, Name}
