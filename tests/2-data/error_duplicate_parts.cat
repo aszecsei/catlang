@@ -1,0 +1,7 @@
+struct Point { x: i32, y: i32, x: i32 }      // error: there are two fields `x`
+enum Pet { Cat, Dog, Cat }                  // error: there are two variants `Cat`
+enum Shape {
+    Circle { radius: f32, radius: f32 }     // error: there are two fields `radius`
+}
+
+fn main() {}

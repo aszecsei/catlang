@@ -1,0 +1,14 @@
+//! What the parts of the compiler tell each other: ids, the values of queries, and the queries themselves. It has only data.
+
+export import files.{FileContents, FileSyntax, FolderContents, FolderEntry, ModulePlace, SourceFile, SyntaxMistake}
+export import ids.{DeclarationId, GlobalId, ModuleId, Shared}
+export import mistakes.{Mistake, Place, Step}
+export import queries.{
+    CurrentRoots, CurrentSession, FileText, FolderEntries, MeaningOf, MemberOf, OutlineOf, ParsedFile, PlaceOfModule, PlainTable
+    ResolutionOf, ResolvedTreeOf, ScopeOf, SourceOf, TableOf, WholeProgram
+}
+export import resolved.{DeclarationSource, Local, LocalKind, Resolution, ResolvedNode, ResolvedTree, Span, Value}
+export import session.{Library, Root, Roots, Session}
+export import tables.{
+    Entry, FileScope, FileTable, Found, GlobalKind, Import, Item, Meaning, Member, ModuleScope, ModuleTable, Program, Target, Use
+}

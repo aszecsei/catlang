@@ -1,0 +1,99 @@
+// A declaration in which every name is replaced by what it means.
+
+import base.{Name}
+import ids.{Shared}
+import mistakes.{Mistake}
+import std.{List}
+import std.iterators
+import syntax.{Kind, SyntaxTree}
+import tables.{Target, Use}
+
+/// A declaration without what is around it in the file.
+struct DeclarationSource {
+    /// Of a block, everything before the braces, with an empty `Members` in their place.
+    tree: SyntaxTree
+    /// The type parameters of the block around it.
+    outer: []const Name
+    /// Whether it is a member of an interface.
+    is_in_interface: bool
+}
+
+enum Value {
+    None
+    /// The text of a literal, or a name that only a type can explain, such as the one of a field.
+    Text(Name)
+    Target(Target)
+}
+implement Equal for Value
+
+/// A part of a declaration. It is directly before the first one inside of it, as in a syntax tree. Names without a meaning, such as
+/// those of fields, are nodes of the kind `Name`.
+struct ResolvedNode {
+    /// The same as in the syntax tree. Only tokens that mean something are there, such as operators and literals.
+    kind: Kind
+    /// The number of nodes: this one, and all that are inside of it at any depth.
+    size: u32
+    value: Value
+}
+implement Equal for ResolvedNode
+
+struct ResolvedTree { nodes: []const ResolvedNode }
+
+/// Bytes after the start of the declaration.
+struct Span { start: u32, end: u32 }
+
+/// Something that a declaration declares inside of itself.
+struct Local { name: Name, start: u32, kind: LocalKind }
+enum LocalKind: u8 { Parameter, Variable, Function }
+implement Equal for LocalKind
+
+struct Resolution {
+    tree: ResolvedTree
+    /// Where each node is. Only messages need this.
+    spans: []const Span
+    locals: []const Local
+    /// The own type parameters. Their numbers come after those of the block around it.
+    parameters: []const Local
+    outer_count: u32
+    uses: []const Use
+    mistakes: []const Mistake
+}
+
+implement ResolvedTree {
+    /// Whether the sizes fit together.
+    fn is_sound(self: *const Self) -> bool {
+        if self.nodes.len() == 0 || usize(self.nodes[0].size) != self.nodes.len() { return false }
+        for i in 0..self.nodes.len() {
+            let end = i + self.nodes[i].size
+            if end > self.nodes.len() { return false }
+            var inner = i + 1
+            while inner < end {
+                if self.nodes[inner].size == 0 { return false }
+                inner += self.nodes[inner].size
+            }
+            if inner != end { return false }
+        }
+        true
+    }
+
+    /// Writes one line for each node, for tests and for looking for a mistake in the compiler.
+    fn write_lines(self: *const Self, shared: *const Shared, out: dyn Writer) {
+        var ends = List<usize>.init()
+        defer ends.free()
+        for (i, node) in self.nodes.iter().enumerate() {
+            while ends.len() > 0 && ends[ends.len() - 1] == i { _ = ends.pop() }
+            for _ in 0..ends.len() { out.write("  ") }
+            node.kind.display(out)
+            match node.value {
+                case .None => {}
+                case .Text(text) => f" {shared.text(text)}".display(out)
+                case .Target(target) => {
+                    out.write(" = ")
+                    target.show(shared, out)
+                }
+            }
+            out.write("\n")
+            ends.push(i + node.size)
+        }
+    }
+}

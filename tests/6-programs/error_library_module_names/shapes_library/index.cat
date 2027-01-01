@@ -1,0 +1,4 @@
+module round {
+    fn area(radius: i32) -> i32 { square(radius) * PI }   // error: there is no function `square`
+    let PI = 3
+}

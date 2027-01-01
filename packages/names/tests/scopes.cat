@@ -1,0 +1,226 @@
+// What a name means inside of a declaration.
+
+import programs.{join, lines, meanings_in, mistakes_in}
+import std.{GrowingArena}
+import std.testing.{equal}
+
+private fn check_meanings(main: []const string, expected: []const string) {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    equal(meanings_in(join(main, &arena), &arena), lines(expected, &arena))
+}
+private fn check_mistakes(main: []const string, expected: []const string) {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    equal(mistakes_in(join(main, &arena), &arena), lines(expected, &arena))
+}
+
+@test
+fn the_last_declaration_of_a_name_counts() {
+    check_meanings([
+        "let x = 1",
+        "fn main() {",
+        "    let y = x",
+        "    let x = x",
+        "    {",
+        "        let x = x",
+        "    }",
+        "    _ = x",
+        "}"
+    ], [
+        "3: x = main.x",
+        "4: x = main.x",
+        "6: x = line 4",
+        "8: x = line 4"
+    ])
+}
+
+@test
+fn a_pattern_declares_names_for_its_arm() {
+    check_meanings([
+        "let LIMIT = 3",
+        "fn main() {",
+        "    match Option.Some(4) {",
+        "        case .Some(LIMIT) => {}",
+        "        case .Some(n) if n > LIMIT => { _ = n }",
+        "        default => {}",
+        "    }",
+        "}"
+    ], [
+        "3: Option = core.cat.Option",
+        "4: LIMIT = main.LIMIT",
+        "5: n = line 5",
+        "5: LIMIT = main.LIMIT",
+        "5: n = line 5"
+    ])
+}
+
+@test
+fn type_parameters_belong_to_their_declaration() {
+    check_meanings([
+        "struct Box<T> { value: T }",
+        "implement<T> Box<T> {",
+        "    fn change<U>(self, other: U) -> Box<U> { Box { value: other } }",
+        "}",
+        "fn main() {}"
+    ], [
+        "1: T = line 1",
+        "2: Box = main.Box",
+        "2: T = line 2",
+        "3: U = line 3",
+        "3: Box = main.Box",
+        "3: U = line 3",
+        "3: Box = main.Box",
+        "3: other = line 3"
+    ])
+}
+
+@test
+fn a_default_value_sees_the_parameters_before_it() {
+    check_meanings([
+        "let width = 7",
+        "fn area(width: i32, height: i32 = width) -> i32 { width * height }",
+        "fn main() {}"
+    ], [
+        "2: width = line 2",
+        "2: width = line 2",
+        "2: height = line 2"
+    ])
+}
+
+@test
+fn a_closure_sees_what_is_around_it_and_a_function_does_not() {
+    check_meanings([
+        "fn main() {",
+        "    var n = 1",
+        "    let add = [&n] x => { n += x }",
+        "}"
+    ], [
+        "3: n = line 2",
+        "3: n = line 2",
+        "3: x = line 3"
+    ])
+    check_mistakes([
+        "fn main() {",
+        "    let n = 1",
+        "    fn inner() -> i32 { n }",
+        "}"
+    ], [
+        "main.cat:3: there is no variable `n`"
+    ])
+}
+
+@test
+fn a_missing_name_is_a_mistake_of_its_statement() {
+    check_mistakes([
+        "fn main() {",
+        "    let a = first + second",
+        "    third()",
+        "    let b: Fourth = a",
+        "    outer: while true { break inner }",
+        "}"
+    ], [
+        "main.cat:2: there is no variable `first`",
+        "main.cat:3: there is no function `third`",
+        "main.cat:4: there is no type `Fourth`",
+        "main.cat:5: there is no enclosing loop with the label `inner`"
+    ])
+}
+
+@test
+fn mistakes_in_signatures_hide_those_in_bodies() {
+    check_mistakes(["fn f(x: Missing) {}\nfn main() { missing() }"], ["main.cat:1: there is no type `Missing`"])
+    check_mistakes(["struct S { x: Missing }\nfn f(x: Lost) {}\nfn main() {}"], ["main.cat:1: there is no type `Missing`"])
+}
+
+@test
+fn names_of_the_language_cannot_be_declared() {
+    check_mistakes([
+        "fn i32() {}",
+        "struct Option {}",
+        "fn twice() {}",
+        "module twice {}",
+        "fn main() {}"
+    ], [
+        "main.cat:1: `i32` is a built-in type",
+        "main.cat:2: `Option` is part of the language and always in scope, so it cannot be declared again",
+        "main.cat:4: `twice` is already declared"
+    ])
+}
+
+@test
+fn two_parameters_cannot_have_the_same_name() {
+    check_mistakes(["fn f(a: i32, b: i32, b: i32, a: i32) {}\nfn main() {}"], ["main.cat:1: there are two parameters `a`"])
+    check_mistakes(["fn f(_: i32, _: i32) {}\nfn main() { _ = (_: i32, _: i32) => 1 }"], [])
+    check_mistakes([
+        "struct Cat {}",
+        "implement Cat {",
+        "    fn feed(self, food: i32, food: i32) {}",
+        "}",
+        "extern \"C\" fn sum(x: i32, x: i32) -> i32",
+        "fn main() {}"
+    ], ["main.cat:3: there are two parameters `food`", "main.cat:5: there are two parameters `x`"])
+    check_mistakes(["interface Pet { fn feed(self, food: i32, food: i32) }\nfn main() {}"], ["main.cat:1: there are two parameters `food`"])
+    check_mistakes([
+        "fn main() {",
+        "    fn inner(a: i32, a: i32) {}",
+        "    let one = (a: i32, a: i32) => 1",
+        "    let two = (a: i32, (b, a): (i32, i32)) => 1",
+        "    let three = ((c, c): (i32, i32)) => 1",
+        "    let four = ((_, a): (i32, i32), (_, b): (i32, i32)) => a + b",
+        "}"
+    ], [
+        "main.cat:2: there are two parameters `a`",
+        "main.cat:3: there are two parameters `a`",
+        "main.cat:4: there are two parameters `a`",
+        "main.cat:5: this pattern declares `c` more than once"
+    ])
+}
+
+@test
+fn a_pattern_declares_a_name_once() {
+    check_mistakes([
+        "struct Point { x: i32, y: (i32, i32) }",
+        "fn main() {",
+        "    let (a, a) = (1, 2)",
+        "    var (b, (c, b)) = (1, (2, 3))",
+        "    let Point { x, y: (x, _) } = Point { x: 1, y: (2, 3) }",
+        "    let (d, ...d) = (1, 2)",
+        "    for (e, e) in [(1, 2)] {}",
+        "    match (1, 2) { case (f, f) => {} }",
+        "    if let .Some((g, g)) = Option.Some((1, 2)) {}",
+        "    let (_, _) = (1, 2)",
+        "    match (1, 2) { case (1, h) | (h, 1) => { _ = h }\n default => {} }",
+        "}"
+    ], [
+        "main.cat:3: this pattern declares `a` more than once",
+        "main.cat:4: this pattern declares `b` more than once",
+        "main.cat:5: this pattern declares `x` more than once",
+        "main.cat:6: this pattern declares `d` more than once",
+        "main.cat:7: this pattern declares `e` more than once",
+        "main.cat:8: this pattern declares `f` more than once",
+        "main.cat:9: this pattern declares `g` more than once"
+    ])
+}
+
+@test
+fn the_parts_of_a_type_have_different_names() {
+    check_mistakes([
+        "struct A { x: i32, x: i32 }",
+        "enum B { One, Two, One }",
+        "enum C { One { x: i32, x: i32 } }",
+        "bits D: u8 { x: bool at 0, x: bool at 1 }",
+        "extern union E { x: i32, x: f32 }",
+        "interface F { type T\n type T }",
+        "implement F for A { type T = i32\n type T = i32 }",
+        "fn main() {}"
+    ], [
+        "main.cat:1: there are two fields `x`",
+        "main.cat:2: there are two variants `One`",
+        "main.cat:3: there are two fields `x`",
+        "main.cat:4: there are two fields `x`",
+        "main.cat:5: there are two fields `x`",
+        "main.cat:7: there are two member types `T`",
+        "main.cat:9: there are two member types `T`"
+    ])
+}

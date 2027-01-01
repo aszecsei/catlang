@@ -1,0 +1,122 @@
+// Inputs that are loaded when a query asks for them.
+
+import base.{Interner}
+import jobs.{JobSystem}
+import query.{Engine}
+import sheets.{
+    Folder, Formula, IDENTITY, Lines, NamesOf, Report, Shared, Sheets, Text, ValueOf, find_formula, find_lines, find_names_of,
+    find_report, find_value, report_of, with_folder
+}
+import std.{GrowingArena, List, Mutex}
+import std.testing.{equal}
+
+/// Counts how often a sheet was loaded.
+private struct Disk { folder: *const Folder, lock: Mutex, loaded: List<u32> }
+implement Disk {
+    fn load(self: *Self, sheet: u32, a: dyn Allocator) -> string {
+        self.lock.lock()
+        defer self.lock.unlock()
+        self.loaded.push(sheet)
+        for (number, text) in self.folder.sheets { if number == sheet { return text.to_string(a) } }
+        ""
+    }
+}
+
+/// Calls `body` with an engine that loads the sheets of the folder itself.
+private fn with_engine<F: fn(*Engine<Shared>, *Disk)>(
+    folder: *const Folder, path: ?string, thread_count: usize, a: dyn Allocator, body: F
+) {
+    let jobs = JobSystem.init(thread_count)
+    defer jobs.free()
+    var shared = Shared { names: Interner.init() }
+    defer shared.names.free()
+    var disk = Disk { folder, lock: Mutex.init(), loaded: List.init(a) }
+    let load = [&disk] (sheet: u32, _: *Shared, a: dyn Allocator) => disk.load(sheet, a)
+    var engine = Engine<Shared>.init(&shared, &jobs)
+    defer engine.free()
+    engine.add_input<Sheets>()
+    engine.add_input_from<Text>(&load)
+    engine.add_query<Lines>(find_lines)
+    engine.add_query<NamesOf>(find_names_of)
+    engine.add_query<Formula>(find_formula)
+    engine.add_query<ValueOf>(find_value)
+    engine.add_query<Report>(find_report)
+    if let p = path { _ = engine.open_store(p, IDENTITY) }
+    {
+        let numbers = a.create_slice_uninit<u32>(folder.sheets.len())
+        for i in 0..numbers.len() { numbers[i] = folder.sheets[i].0 }
+        let edit = engine.edit()
+        defer edit.free()
+        edit.set<Sheets>((), numbers)
+    }
+    body(&engine, &disk)
+    if path != .None { engine.save()! }
+}
+
+private fn example(a: dyn Allocator) -> Folder {
+    var folder = Folder.init(a)
+    folder.write(1, "a = 1 + b")
+    folder.write(2, "b = 2")
+    folder.write(3, "c = 3")
+    folder
+}
+
+@test
+fn an_input_is_loaded_once() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let folder = example(&arena)
+    with_engine(&folder, .None, 1, &arena, [&arena] (engine, disk) => {
+        {
+            let reading = engine.read()
+            defer reading.free()
+            equal(*reading.ask<Text>(2)!, "b = 2")
+            equal(disk.loaded.len(), 1)
+        }
+        equal(report_of(engine, &arena), "a = 3 \nb = 2 \nc = 3 \n")
+        equal(disk.loaded.len(), 3)
+
+        let edit = engine.edit()
+        edit.set<Text>(2, "b = 5")
+        edit.free()
+        equal(report_of(engine, &arena), "a = 6 \nb = 5 \nc = 3 \n")
+        equal(disk.loaded.len(), 3)
+        equal(engine.counts<Lines>().ran, 4)
+    })
+}
+
+@test
+fn a_later_run_notices_a_change() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    with_folder([&arena] path => {
+        var folder = example(&arena)
+        with_engine(&folder, .Some(path), 1, &arena, [&arena] (engine, _) => { _ = report_of(engine, &arena) })
+        with_engine(&folder, .Some(path), 1, &arena, [&arena] (engine, disk) => {
+            equal(report_of(engine, &arena), "a = 3 \nb = 2 \nc = 3 \n")
+            equal(disk.loaded.len(), 3)
+            equal(engine.counts<Lines>().ran, 0)
+        })
+        folder.write(3, "c = 4")
+        with_engine(&folder, .Some(path), 1, &arena, [&arena] (engine, _) => {
+            equal(report_of(engine, &arena), "a = 3 \nb = 2 \nc = 4 \n")
+            equal(engine.counts<ValueOf>().ran, 1)
+        })
+    })
+}
+
+@test
+fn threads_load_an_input_once() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var folder = Folder.init(&arena)
+    for i in u32(0)..200 { folder.write(i, "a = 1") }
+    with_engine(&folder, .None, 8, &arena, [&arena, &folder] (engine, disk) => {
+        let sheets = arena.create_slice_uninit<u32>(1000)
+        for i in 0..sheets.len() { sheets[i] = u32.wrap(i) % 200 }
+        let reading = engine.read()
+        defer reading.free()
+        assert(reading.ask_all<NamesOf>(sheets), "nobody edits")
+        equal(disk.loaded.len(), 200)
+    })
+}

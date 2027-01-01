@@ -3,4 +3,10 @@ module storage {
 }
 fn f(x: storage<i32>.Lists) {}      // error: `storage` is a module, so it has no type arguments
 
+// Each member has its own mistakes.
+implement storage.Shelf {                   // error: has no `Shelf`
+    fn put(self: *Self, x: storage) {}      // error: storage` is a module
+    fn get(self: *Self) -> storage.Boxes {} // error: the module `error_member_type_parameters_modules.storage` has no `Boxes`
+}
+
 fn main() {}

@@ -1,0 +1,2 @@
+export import a.{FLAG}     // error: `FLAG` is only exported in a circle, and no module declares it
+export import a.{inner}    // error: `inner` is only exported in a circle, and no module declares it

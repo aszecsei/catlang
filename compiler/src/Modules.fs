@@ -106,7 +106,10 @@ type private Module =
       Uses: HashSet<string>
       /// The paths of the modules that it exports something from.
       Exports: HashSet<string>
-      mutable Items: Item list }
+      /// Without nested modules, and without the declarations that `@only` leaves out.
+      mutable Items: Item list
+      /// The ones among them without `@only`, which are all that a condition can use.
+      mutable Unconditional: Item list }
 
 and private Found =
     | InModule of Module
@@ -172,6 +175,12 @@ let private declaredNames (item: Item) =
     | Global(_, binding, _, _) -> boundNames binding
     | _ -> []
 
+/// Whether one of these names has a `private` of its own, which only a function in an `extern` block can have.
+let private isPrivateIn (item: Item) (name: Name) =
+    match item.Declaration with
+    | Extern(_, members) -> members |> List.exists (function FunctionMember(_, isPrivate, f) -> isPrivate && f.Name = name | _ -> false)
+    | _ -> false
+
 /// The symbol of one of these names.
 let private declaredSymbol (item: Item) (name: Name) : Symbol option =
     let make kind = Some { symbol kind name with IsGlobal = true }
@@ -207,6 +216,19 @@ let rec namesIn (p: Pattern) =
     | ShortVariantPattern(_, p) | PathPattern(_, p) -> payload p
     | NamePattern(_, name, _) -> [ name.Text ]
 
+/// Why the system does not let the compiler read a file or a folder, in the words of `std.IoError`.
+let private (|Unreadable|_|) (problem: exn) =
+    match problem with
+    | :? FileNotFoundException
+    | :? DirectoryNotFoundException -> Some "the file does not exist"
+    | :? UnauthorizedAccessException -> Some "access to the file was denied"
+    // Windows has its own errors for a file that another program has opened or locked.
+    | :? IOException when OperatingSystem.IsWindows() && List.contains (problem.HResult &&& 0xFFFF) [ 32; 33 ] -> Some "access to the file was denied"
+    | :? IOException -> Some $"the system reported error {problem.HResult &&& 0xFFFF}"
+    | _ -> None
+
+let private isModule (item: Item) = (match item.Declaration with Module _ -> true | _ -> false)
+
 type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>, platform: Platform, program: Root, libraries: Map<string, Root>, importable: Root -> Map<string, Root>, shownFolder: Root -> string, isBundled: Root -> bool, readFile: string -> string, symbols: Recorder) =
     let errors = ResizeArray<Diagnostic>()
     let files = ResizeArray<SourceFile>()
@@ -225,6 +247,12 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
     let leftOutValues = HashSet<string * string>()
     /// The constants whose values are being computed, to notice a circle.
     let computing = HashSet<string * string>()
+    /// The nested modules that `Prepare` has made, by the positions of their names.
+    let prepared = Dictionary<Pos, Module>()
+    /// The modules that have an `@only`, whose condition is true.
+    let conditional = HashSet<string>()
+    /// The folders that nobody can read.
+    let unreadable = HashSet<string>()
     let mutable nextStart = 0
 
     let attempt action =
@@ -233,12 +261,31 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         with Failed d ->
             errors.Add d
 
+    /// Runs `body` while the exports of a name are being followed. `last` is the end of the path of the import that has it.
+    let following (m: Module) (name: string) (last: Name) body =
+        if not (exporting.Add(m.Path, name)) then
+            fail last.Pos $"`{name}` is only exported in a circle, and no module declares it"
+
+        try
+            body ()
+        finally
+            exporting.Remove(m.Path, name) |> ignore
+
     // --- Files ---
+
+    /// What `read` finds in a folder. A folder that nobody can read is a mistake, because something in it could be missing.
+    let inFolder (folder: string) (read: string -> string array) =
+        try
+            read folder
+        with Unreadable problem ->
+            let shown = Path.GetFullPath(folder).Replace(Path.DirectorySeparatorChar, '/')
+            if unreadable.Add shown then errors.Add { Pos = 0; Message = $"the folder `{shown}` cannot be read: {problem}" }
+            [||]
 
     /// The names in a folder, exactly as they are written there. Some file systems ignore upper and lower case.
     let entries (folder: string) =
         if Directory.Exists folder then
-            Directory.GetFileSystemEntries folder |> Array.map (fun path -> Path.GetFileName path) |> set
+            inFolder folder Directory.GetFileSystemEntries |> Array.map (fun path -> Path.GetFileName path) |> set
         else
             Set.empty
 
@@ -279,8 +326,8 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         let isLibrary = libraries.Values |> Seq.exists (fun l -> Path.GetFullPath l.Folder = Path.GetFullPath(Path.Combine(root.Folder, name)))
 
         let rec hasModules folder =
-            not (Seq.isEmpty (Directory.EnumerateFiles(folder, "*.cat")))
-            || Directory.EnumerateDirectories folder |> Seq.exists hasModules
+            not (Array.isEmpty (inFolder folder (fun folder -> Directory.GetFiles(folder, "*.cat"))))
+            || inFolder folder Directory.GetDirectories |> Array.exists hasModules
 
         if isLibrary then File.Exists(Path.Combine(root.Folder, $"{name}.cat"))
         else not (filesOf root.Folder name).IsEmpty || (hasFolder root.Folder name && hasModules (Path.Combine(root.Folder, name)))
@@ -296,18 +343,37 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
               Imports = Dictionary()
               Uses = HashSet()
               Exports = HashSet()
-              Items = [] }
+              Items = []
+              Unconditional = [] }
 
         modules[path] <- Some m
         loaded.Add m
         m
 
-    /// Adds the declarations of a module, and of the modules inside it.
-    member private this.Declare (m: Module) (items: Item list) stop =
-        let isModule (item: Item) = (match item.Declaration with Module _ -> true | _ -> false)
-        // The conditions can use these.
-        m.Items <- items |> List.filter (fun item -> not (isModule item) && not (List.exists isOnly item.Annotations))
+    /// Finds what the conditions can use: everything in a module, and in the modules inside it, that has no condition itself. A condition
+    /// can lead here before the other ones of the module are known.
+    member private this.Prepare (m: Module) (items: Item list) =
+        let unconditional = items |> List.filter (fun item -> not (List.exists isOnly item.Annotations))
+        m.Unconditional <- unconditional |> List.filter (isModule >> not)
+        m.Items <- m.Unconditional
 
+        for item in unconditional do
+            match item.Declaration with
+            | Module(name, contents) ->
+                let path = $"{m.Path}.{name.Text}"
+
+                match modules.TryGetValue path with
+                // `Declare` reports these.
+                | true, Some _ -> ()
+                | _ when this.HasFile m name -> ()
+                | _ ->
+                    let inner = this.New(path, m.Root, Some m)
+                    prepared[name.Pos] <- inner
+                    this.Prepare inner contents
+            | _ -> ()
+
+    /// Adds the declarations of a module, and of the modules inside it, after `Prepare`.
+    member private this.Declare (m: Module) (items: Item list) stop =
         let ends = (items |> List.map _.Pos |> List.skip (min 1 items.Length)) @ [ stop ]
 
         let items, ends =
@@ -348,8 +414,18 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                     let path = $"{m.Path}.{name.Text}"
                     this.CheckNested m name
 
-                    if modules.ContainsKey path then fail name.Pos $"there are two modules `{path}`"
-                    let inner = this.New(path, m.Root, Some m)
+                    let inner =
+                        match prepared.TryGetValue name.Pos, modules.TryGetValue path with
+                        | (true, inner), _ -> inner
+                        | _, (true, Some _) -> fail name.Pos $"there are two modules `{path}`"
+                        // A condition can have looked for the module before it was there.
+                        | _ ->
+                            let inner = this.New(path, m.Root, Some m)
+                            // `Prepare` has made all the others.
+                            conditional.Add path |> ignore
+                            this.Prepare inner contents
+                            inner
+
                     symbols.DeclareModule path (symbol ModuleSymbol name)
                     add name { Found = InModule inner; IsPrivate = item.IsPrivate }
                     spans.Add((item.Pos, stop, path))
@@ -367,7 +443,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                         // Functions can have the same name. The checker finds out which one a call means.
                         if (symbols.Global unique).IsNone then declaredSymbol item name |> Option.iter (symbols.Declare unique)
                         this.AddShape unique item name
-                        add name { Found = Declared unique; IsPrivate = item.IsPrivate }
+                        add name { Found = Declared unique; IsPrivate = item.IsPrivate || isPrivateIn item name }
 
     member private _.AddShape unique (item: Item) (name: Name) =
         let hasArguments (f: Function) = not f.Parameters.IsEmpty
@@ -453,18 +529,30 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
     member private this.Constant (m: Module) (e: Expr) : Module * Item =
         let declares (name: string) (item: Item) = declaredNames item |> List.exists (fun n -> n.Text = name)
 
+        /// A module with a condition is not there for other conditions, even if it is known already.
+        let target (owner: Module) path names =
+            let found = this.Target owner path names
+            let rec isConditional (m: Module) = conditional.Contains m.Path || Option.exists isConditional m.Parent
+
+            if isConditional found then
+                let name = path |> List.map _.Text |> String.concat "."
+                fail (List.last path).Pos $"there is no module `{name}`"
+
+            found
+
         /// `isOwn` is for the module of the condition and the ones around it, whose ordinary imports count too.
         let rec inModule (owner: Module) isOwn (name: Name) =
-            match owner.Items |> List.tryFind (declares name.Text) with
+            match owner.Unconditional |> List.tryFind (declares name.Text) with
             | Some item when item.IsPrivate && not (this.CanUsePrivate m.Path owner.Path) ->
                 fail name.Pos $"`{name.Text}` is private to the module `{owner.Path}`"
             | Some item -> Some(owner, item)
             | None ->
-                owner.Items
+                owner.Unconditional
                 |> List.tryPick (fun item ->
                     match item.Declaration with
                     | Import(path, Some names, isExported) when (isExported || isOwn) && List.exists (fun (n: Name) -> n.Text = name.Text) names ->
-                        inModule (this.Target owner path (Some [ name ])) false name
+                        let target = target owner path (Some [ name ])
+                        following owner name.Text (List.last path) (fun () -> inModule target false name)
                     | _ -> None)
 
         let rec around (owner: Module) name =
@@ -473,12 +561,13 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
             | found -> found
 
         let rec moduleIn (owner: Module) isOwn (name: Name) : Module option =
-            owner.Items
+            owner.Unconditional
             |> List.tryPick (fun item ->
                 match item.Declaration with
-                | Import(path, None, isExported) when (isExported || isOwn) && (List.last path).Text = name.Text -> Some(this.Target owner path None)
+                | Import(path, None, isExported) when (isExported || isOwn) && (List.last path).Text = name.Text -> Some(target owner path None)
                 | Import(path, Some names, isExported) when (isExported || isOwn) && List.exists (fun (n: Name) -> n.Text = name.Text) names ->
-                    moduleIn (this.Target owner path (Some [ name ])) false name
+                    let target = target owner path (Some [ name ])
+                    following owner name.Text (List.last path) (fun () -> moduleIn target false name)
                 | _ -> None)
 
         let used pos (found: Module option) =
@@ -514,13 +603,16 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         | None ->
             fail e.Pos "there is no such constant. The condition of `@only` can use only names whose own declarations and imports have no `@only`"
 
-    /// A nested module must not have the path of a file.
-    member private _.CheckNested (m: Module) (name: Name) =
+    /// Whether a file has the path of a nested module.
+    member private _.HasFile (m: Module) (name: Name) =
         let isLibrary = (m.Root.Library |> Option.toList) @ [ "" ] |> List.contains m.Path
         let names = m.Path.Split '.' |> Array.toList
         let names = if m.Root.Library.IsSome then names.Tail else names
 
-        if not (filesOf (folderOf m.Root (if isLibrary then [] else names)) name.Text).IsEmpty then
+        not (filesOf (folderOf m.Root (if isLibrary then [] else names)) name.Text).IsEmpty
+
+    member private this.CheckNested (m: Module) (name: Name) =
+        if this.HasFile m name then
             fail name.Pos $"there are two modules `{m.Path}.{name.Text}`: this one and a file"
 
     member _.AddFile(path: string, shortPath: string, text: string) =
@@ -543,11 +635,19 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         let modulePath = pathOf root names
 
         let m = this.New(modulePath, root, None)
-        let file, items = this.AddFile(path, shortPath, readFile path)
+        let text, problem =
+            try
+                readFile path, None
+            with Unreadable problem ->
+                "", Some problem
+
+        let file, items = this.AddFile(path, shortPath, text)
+        problem |> Option.iter (fun problem -> errors.Add { Pos = file.Start; Message = $"this file cannot be read: {problem}" })
         symbols.DeclareModule modulePath (symbol ModuleSymbol { Text = modulePath.Substring(modulePath.LastIndexOf '.' + 1); Pos = file.Start })
         if root = program && not (innerPath.Contains '/') then top.Add m |> ignore
         let stop = file.Start + file.Text.Length + 1
         spans.Add((file.Start, stop, modulePath))
+        this.Prepare m items
         this.Declare m items stop
         m
 
@@ -571,10 +671,16 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                     | [] -> filesOf folder "index"
                     | _ -> filesOf folder (List.last names)
 
+                // It can also be nested in the `index.cat` of its library, which is not needed for a module with a file of its own.
+                if files.IsEmpty && names.Length = 1 && root.Library.IsSome then this.Find root [] |> ignore
+
                 match files with
                 | [] ->
-                    modules[path] <- None
-                    None
+                    match modules.TryGetValue path with
+                    | true, found -> found
+                    | _ ->
+                        modules[path] <- None
+                        None
                 | file :: others ->
                     let start = nextStart
                     let m = this.LoadFile root names (Path.Combine(folder, file))
@@ -680,17 +786,10 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                 names |> List.tryFind (fun n -> n.Text = name) |> Option.map (fun n -> path, Some n)
             | _ -> None)
         |> Option.map (fun (path, wanted) ->
-            let last = List.last path
-
-            if not (exporting.Add(m.Path, name)) then
-                fail last.Pos $"`{name}` is only exported in a circle, and no module declares it"
-
-            try
+            following m name (List.last path) (fun () ->
                 match wanted with
                 | None -> InModule(this.Target m path None)
-                | Some wanted -> this.Member m (this.Target m path (Some [ wanted ])) wanted
-            finally
-                exporting.Remove(m.Path, name) |> ignore)
+                | Some wanted -> this.Member m (this.Target m path (Some [ wanted ])) wanted))
 
     member private this.Target (m: Module) (path: Name list) (names: Name list option) : Module =
         let first = path.Head
@@ -883,9 +982,13 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         let rec checkPrivate (inner: Module) =
             match inner.Parent with
             | Some parent ->
-                let entry = parent.Names |> Seq.find (fun e -> match e.Value.Found with InModule other -> other = inner | _ -> false)
-                if entry.Value.IsPrivate && not (this.CanUsePrivate m.Path parent.Path) then
-                    fail last.Pos $"`{entry.Key}` is private to the module `{parent.Path}`"
+                // There is no entry if another declaration has the same name, which is a mistake of its own.
+                parent.Names
+                |> Seq.tryFind (fun e -> match e.Value.Found with InModule other -> other = inner | _ -> false)
+                |> Option.iter (fun entry ->
+                    if entry.Value.IsPrivate && not (this.CanUsePrivate m.Path parent.Path) then
+                        fail last.Pos $"`{entry.Key}` is private to the module `{parent.Path}`")
+
                 checkPrivate parent
             | None -> ()
 
@@ -1052,7 +1155,7 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
             match value with
             | Some value -> name, Some(this.Expr env value)
             // `Bag { items }` can also use a global variable.
-            | None when env.Locals.Contains name.Text || (this.Lookup env.Module name.Text).IsNone -> name, None
+            | None when env.Locals.Contains name.Text || symbols.IsCursor name.Text -> name, None
             | None -> name, Some(this.Expr env { Kind = Name name.Text; Pos = name.Pos }))
 
     member private this.Expr (env: Env) (e: Expr) : Expr =
@@ -1245,8 +1348,11 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
 
         { s with Kind = kind }
 
+    member private _.Inside (env: Env) (typeParams: TypeParam list) =
+        { env with TypeParams = Set.union env.TypeParams (typeParams |> List.map _.Name.Text |> set) }
+
     member private this.TypeParams (env: Env) (typeParams: TypeParam list) =
-        let env = { env with TypeParams = Set.union env.TypeParams (typeParams |> List.map _.Name.Text |> set) }
+        let env = this.Inside env typeParams
         env, typeParams |> List.map (fun p -> ({ p with Requires = List.map (this.Type env) p.Requires }: TypeParam))
 
     member private this.Function (outer: Env) (f: Function) : Function =
@@ -1258,13 +1364,15 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
                 | Parameter(name, _, _, _) | SelfParameter(name, _) -> Some name.Text
                 | Ellipsis -> None)
 
-        let parameters =
-            f.Parameters
-            |> List.map (function
-                | Ellipsis -> Ellipsis
-                | SelfParameter(name, t) -> SelfParameter(name, Option.map (this.Type env) t)
-                | Parameter(name, isParams, t, value) ->
-                    Parameter(name, isParams, this.Type env t, Option.map (this.Expr { env with Locals = Set.empty }) value))
+        // A default value can use the parameters before it. Like the body, it cannot use the variables around a local function.
+        let parameter (locals: Set<string>) p =
+            match p with
+            | Ellipsis -> Ellipsis, locals
+            | SelfParameter(name, t) -> SelfParameter(name, Option.map (this.Type env) t), locals.Add name.Text
+            | Parameter(name, isParams, t, value) ->
+                Parameter(name, isParams, this.Type env t, Option.map (this.Expr { env with Locals = locals }) value), locals.Add name.Text
+
+        let parameters = f.Parameters |> List.mapFold parameter env.Locals |> fst
 
         { f with
             TypeParams = typeParams
@@ -1275,11 +1383,19 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
 
     member private this.Members env members =
         members
-        |> List.map (function
-            | FunctionMember(annotations, isPrivate, f) -> FunctionMember(annotations, isPrivate, this.Function env f)
-            | TypeMember(name, typeParams, required, t) ->
-                let env, typeParams = this.TypeParams env typeParams
-                TypeMember(name, typeParams, List.map (this.Type env) required, Option.map (this.Type env) t))
+        |> List.map (fun m ->
+            // A mistake in one member does not hide the ones in the others.
+            let mutable result = m
+
+            attempt (fun () ->
+                result <-
+                    match m with
+                    | FunctionMember(annotations, isPrivate, f) -> FunctionMember(annotations, isPrivate, this.Function env f)
+                    | TypeMember(name, typeParams, required, t) ->
+                        let env, typeParams = this.TypeParams env typeParams
+                        TypeMember(name, typeParams, List.map (this.Type env) required, Option.map (this.Type env) t))
+
+            result)
 
     member private this.FieldList env (fields: Field list) =
         fields
@@ -1316,17 +1432,18 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
             | TypeAlias(name, typeParams, t) ->
                 let env, typeParams = this.TypeParams env typeParams
                 TypeAlias(unique name, typeParams, this.Type env t)
+            // The members come first, so that a mistake before the braces does not hide the ones inside.
             | Interface(name, typeParams, requires, members) ->
+                let members = this.Members (this.Inside env typeParams) members
                 let env, typeParams = this.TypeParams env typeParams
-                Interface(unique name, typeParams, List.map (this.Type env) requires, this.Members env members)
+                Interface(unique name, typeParams, List.map (this.Type env) requires, members)
             | Implement(typeParams, name, target, body) ->
-                let env, typeParams = this.TypeParams env typeParams
-
                 let body =
                     match body with
-                    | Members members -> Members(this.Members env members)
+                    | Members members -> Members(this.Members (this.Inside env typeParams) members)
                     | _ -> body
 
+                let env, typeParams = this.TypeParams env typeParams
                 Implement(typeParams, Option.map (this.Type env) name, this.Type env target, body)
             | ExternUnion(name, fields) -> ExternUnion(unique name, this.FieldList env fields)
             | Extern(abi, members) ->
@@ -1375,13 +1492,13 @@ type private Loader(coreNames: Set<string>, coreConstants: Map<string, Constant>
         let folder = folderOf root names
         let modulesOf (paths: string seq) = paths |> Seq.choose (moduleName platform) |> Seq.distinct |> Seq.sort
 
-        for name in Directory.GetFiles(folder, "*.cat") |> Seq.map Path.GetFileNameWithoutExtension |> modulesOf do
+        for name in inFolder folder (fun folder -> Directory.GetFiles(folder, "*.cat")) |> Seq.map Path.GetFileNameWithoutExtension |> modulesOf do
             attempt (fun () -> this.Find root (if name = "index" then names else names @ [ name ]) |> ignore)
 
         /// A library can be in a folder of the program, but it is not a part of it.
         let isLibrary path = libraries.Values |> Seq.exists (fun l -> Path.GetFullPath l.Folder = Path.GetFullPath path)
 
-        for name in Directory.GetDirectories folder |> Seq.filter (isLibrary >> not) |> Seq.map Path.GetFileName |> modulesOf do
+        for name in inFolder folder Directory.GetDirectories |> Seq.filter (isLibrary >> not) |> Seq.map Path.GetFileName |> modulesOf do
             this.LoadFolder root (names @ [ name ])
 
     member _.CheckLibraries() =
@@ -1480,7 +1597,11 @@ let private separate (folder: string) (given: Libraries) : Libraries =
     | Some ofProgram ->
         let modules =
             if Directory.Exists folder then
-                Directory.GetFileSystemEntries folder |> Seq.map (fun path -> (Path.GetFileName path).Split('.')[0]) |> set
+                try
+                    Directory.GetFileSystemEntries folder |> Seq.map (fun path -> (Path.GetFileName path).Split('.')[0]) |> set
+                with Unreadable _ ->
+                    // The loader reports it.
+                    Set.empty
             else
                 Set.empty
 

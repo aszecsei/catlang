@@ -36,9 +36,10 @@ implement Tally {
 
 interface AnyKind<S> {
     fn info(self: *const Self) -> QueryInfo
-    fn is_input(self: *const Self) -> bool
     fn tally(self: *Self) -> *Tally
 
+    /// Finds the value of an input that nobody has set. `.None` if only an edit can set it.
+    fn load(self: *Self, node: *Node, shared: *S, memory: *ResultMemory) -> ?Output
     /// Runs the query. `.None` if it gave none, or if it has to stop.
     fn find(self: *Self, node: *Node, context: *Context<S>, memory: *ResultMemory) -> ?Output
     fn find_in_circle(self: *Self, node: *Node, circle: *const Circle, shared: *S, memory: *ResultMemory) -> ?Output
@@ -58,6 +59,7 @@ interface AnyKind<S> {
 
 struct Kind<S, Q: Query<S>> {
     private query: ?dyn fn(*Context<S>, Q.Key) -> ?Q.Value  // `.None` for an input
+    private source: ?dyn fn(Q.Key, *S, dyn Allocator) -> Q.Value  // of an input that nobody has set
     private lock: Mutex
     private entries: HashMap<Q.Key, *Entry<Q.Key>>  // the lock protects this
     private key_memory: ResultMemory                // of the keys that the store had
@@ -68,9 +70,11 @@ struct Kind<S, Q: Query<S>> {
 private struct Entry<K> { node: Node, key: K }
 
 implement<S, Q: Query<S>> Kind<S, Q> {
-    fn create(query: ?dyn fn(*Context<S>, Q.Key) -> ?Q.Value, a: dyn Allocator) -> *Kind<S, Q> {
+    fn create(
+        query: ?dyn fn(*Context<S>, Q.Key) -> ?Q.Value, source: ?dyn fn(Q.Key, *S, dyn Allocator) -> Q.Value, a: dyn Allocator
+    ) -> *Kind<S, Q> {
         a.create(Kind<S, Q> {
-            query, lock: Mutex.init(), entries: HashMap<Q.Key, *Entry<Q.Key>>.init(a)
+            query, source, lock: Mutex.init(), entries: HashMap<Q.Key, *Entry<Q.Key>>.init(a)
             key_memory: ResultMemory.init(a), counted: Tally.init(), allocator: a
         })
     }
@@ -86,6 +90,8 @@ implement<S, Q: Query<S>> Kind<S, Q> {
         &entry.node
     }
 
+    fn has_source(self: *const Self) -> bool { self.source != .None }
+
     private fn output_of(self: *const Self, value: Q.Value, shared: *S, memory: *ResultMemory) -> Output {
         var out = Encoder.init(self.allocator)
         defer out.free()
@@ -96,9 +102,12 @@ implement<S, Q: Query<S>> Kind<S, Q> {
 
 implement<S, Q: Query<S>> AnyKind<S> for Kind<S, Q> {
     fn info(self: *const Self) -> QueryInfo { Q.info() }
-    fn is_input(self: *const Self) -> bool { self.query == .None }
     fn tally(self: *Self) -> *Tally { &self.counted }
 
+    fn load(self: *Self, node: *Node, shared: *S, memory: *ResultMemory) -> ?Output {
+        let source = self.source?
+        self.output_of(source(*(node.key as! *const Q.Key), shared, memory), shared, memory)
+    }
     fn find(self: *Self, node: *Node, context: *Context<S>, memory: *ResultMemory) -> ?Output {
         let query = self.query!
         let value = query(context.with_allocator(memory), *(node.key as! *const Q.Key))?

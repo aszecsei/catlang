@@ -151,6 +151,8 @@ type Recorder(goesOn: bool, hasCursor: bool) =
     member _.Declare unique (symbol: Symbol) = globals[unique] <- symbol
     member _.Global unique = match globals.TryGetValue unique with | true, symbol -> Some symbol | _ -> None
     member _.UseGlobal pos unique = globalUses[pos] <- unique
+    /// The unique name that a name at a position stands for, if a module declares it.
+    member _.GlobalAt pos = match globalUses.TryGetValue pos with | true, unique -> Some unique | _ -> None
 
     member _.DeclareModule path (symbol: Symbol) = modules[path] <- { symbol with Type = lazy path }
 

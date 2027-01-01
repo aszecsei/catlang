@@ -1,0 +1,11 @@
+struct Cat {}
+
+implement Cat {
+    fn feed(self, food: i32, food: i32) {}         // error: there are two parameters `food`
+}
+
+extern "C" fn sum(x: i32, x: i32) -> i32           // error: there are two parameters `x`
+
+fn add(a: i32, _: i32, _: i32, b: i32, a: i32) {}  // error: there are two parameters `a`
+
+fn main() {}

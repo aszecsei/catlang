@@ -1,0 +1,147 @@
+// What the imports of a file mean, and what a name means in a module.
+
+import base.{Name}
+import files
+import imports.{Module}
+import model.{FileScope, Found, Import, Meaning, Member, ModuleId, ModuleScope, Shared, ScopeOf, SourceFile, TableOf}
+import query.{Context}
+import std.{List}
+import std.iterators
+import std.text
+import work.{Work, can_use_private}
+
+fn find_scope(context: *Context<Shared>, file: SourceFile) -> ?FileScope {
+    var work = Work.init(context)
+    let table = work.ask<TableOf>(file)?
+    let modules = work.a.create_slice_uninit<ModuleScope>(table.modules.len())
+    for i in 0..modules.len() {
+        let user = Module { file, all: table, index: i, others: [] }
+        var scope = Scope { user, names: List.init(work.a), uses: List.init(work.a), exports: List.init(work.a) }
+        for &import_ in table.modules[i].imports {
+            if import_.is_exported && import_.is_private {
+                work.report(.Paths, user.place(import_.item), "an import cannot be both private and exported")
+            } else {
+                _ = work.attempt([&work, &scope] () => scope.add_import(&work, import_))
+            }
+            if work.is_stopped { return .None }
+        }
+        modules[i] = ModuleScope { names: scope.names.items(), uses: scope.uses.items(), exports: scope.exports.items() }
+    }
+    FileScope { modules, mistakes: work.mistakes.items(), uses: work.uses.items(), files: work.files.items() }
+}
+
+private struct Scope {
+    user: Module
+    names: List<(Name, Found)>
+    uses: List<ModuleId>
+    exports: List<ModuleId>
+}
+
+private fn add_id(ids: *List<ModuleId>, id: ModuleId) {
+    if !ids.iter().any(other => other == id) { ids.push(id) }
+}
+
+implement Scope {
+    private fn add_import(self: *Self, work: *Work, import_: *const Import) -> ?() {
+        let target = work.target_of(self.user, import_)?
+        work.use_path(self.user, import_, target)?
+        let (last, element) = import_.path[import_.path.len() - 1]
+        let place = self.user.place(element)
+
+        // A private module cannot be imported from outside.
+        var inner = target
+        while let outer = inner.around() {
+            if inner.table().is_private && !can_use_private(work.shared, self.user.id(), outer.id()) {
+                let names = work.names_of(inner.id())
+                let owner = work.text(outer.id().path)
+                return work.fail(place, f"`{names[names.len() - 1]}` is private to the module `{owner}`")
+            }
+            inner = outer
+        }
+        add_id(&self.uses, target.id())
+        if import_.is_exported {
+            add_id(&self.exports, target.id())
+            // Otherwise the same path would mean two modules.
+            if import_.names == .None && self.user.around() == .None {
+                let own = self.user.id()
+                var names = List<string>.init(work.a)
+                for name in work.names_of(own) { if name != "" { names.push(name) } }
+                names.push(work.text(last))
+                if let other = work.open_module(work.module_id(own.library, names.items())) {
+                    if other.id() != target.id() {
+                        return work.fail(place, f"there are two modules `{work.text(own.path)}.{work.text(last)}`: this one and a file")
+                    }
+                }
+            }
+        }
+
+        let names = import_.names ?? {
+            self.add(work, last, element, Found { target: .Module(target.id()), kind: .Module })
+            return .Some(())
+        }
+        for (name, name_element) in names {
+            _ = work.attempt([&work] () => {
+                let name_place = self.user.place(name_element)
+                let found = work.member(self.user.id(), target, name, name_place)?
+                work.use_name(name_place, name, found.target)
+                if let entry = target.entry(name) {
+                    if import_.is_exported && entry.is_private {
+                        return work.fail(name_place, f"`{work.text(name)}` is private, so it cannot be exported")
+                    }
+                }
+                self.add(work, name, name_element, found)
+                return .Some(())
+            })
+            if work.is_stopped { return .None }
+        }
+        return .Some(())
+    }
+
+    private fn add(self: *Self, work: *Work, name: Name, element: u32, found: Found) {
+        let place = self.user.place(element)
+        if self.user.entry(name) != .None {
+            work.report(.Paths, place, f"`{work.text(name)}` is already declared in this module")
+            return
+        }
+        for (other, old) in self.names {
+            if other != name { continue }
+            // Two paths can lead to the same declaration, because modules can export it.
+            if old.target != found.target { work.report(.Paths, place, f"`{work.text(name)}` is already imported") }
+            return
+        }
+        self.names.push((name, found))
+    }
+}
+
+/// What a name means in the code of a module: first the names of the module, and then those of the ones around it.
+fn find_meaning(context: *Context<Shared>, key: (ModuleId, Name)) -> ?Meaning {
+    var work = Work.init(context)
+    let (id, name) = key
+    var meaning = Meaning { found: .None, is_left_out: false, is_left_out_value: false }
+    var user = work.open_module(id) ?? return if work.is_stopped { .None } else { meaning }
+    let scope = work.ask<ScopeOf>(user.file)?
+    var hides_value = false
+    while true {
+        let is_same = (other: Name) => other == name
+        var found: ?Found = .None
+        if let entry = user.entry(name) { found = .Some(user.found(entry, &work)) }
+        if found == .None {
+            for (other, imported) in scope.modules[user.index].names { if other == name { found = .Some(imported) } }
+        }
+        if user.table().left_out.iter().any(is_same) { meaning.is_left_out = true }
+        if !hides_value && user.table().left_out_values.iter().any(is_same) { meaning.is_left_out_value = true }
+        if found != .None {
+            hides_value = true
+            if meaning.found == .None { meaning.found = found }
+        }
+        user = user.around() ?? break
+    }
+    meaning
+}
+
+fn find_member(context: *Context<Shared>, key: (ModuleId, Name)) -> ?Member {
+    var work = Work.init(context)
+    let (id, name) = key
+    let owner = work.open_module(id) ?? return if work.is_stopped { .None } else { .Some(.Missing) }
+    work.find_member(owner, name)
+}

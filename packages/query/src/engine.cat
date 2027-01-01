@@ -78,19 +78,30 @@ implement<S> Engine<S> {
     }
 
     /// The values of this query come from `Edit.set`.
-    fn add_input<Q: Query<S>>(self: *Self) { self.add_kind<Q>(.None) }
+    fn add_input<Q: Query<S>>(self: *Self) { self.add_kind<Q>(.None, .None) }
+
+    /// The values of this query come from `Edit.set` too, but `load` gives those that nobody has set. This happens when a query
+    /// asks for one for the first time, so that nobody has to know before which ones the queries need, such as files. The
+    /// function can run on any thread. Its value counts until the next `Edit.set` with this key.
+    fn add_input_from<Q: Query<S>>(self: *Self, load: dyn fn(Q.Key, *S, dyn Allocator) -> Q.Value) {
+        self.add_kind<Q>(.None, .Some(load))
+    }
 
     /// `find` gives the answers of this query. It can use only its key, what it asks its `Context` for, and what never changes.
     /// It returns `.None` only if `Context.ask` gave it `.None`. The function or the closure has to stay valid.
-    fn add_query<Q: Query<S>>(self: *Self, find: dyn fn(*Context<S>, Q.Key) -> ?Q.Value) { self.add_kind<Q>(.Some(find)) }
+    fn add_query<Q: Query<S>>(self: *Self, find: dyn fn(*Context<S>, Q.Key) -> ?Q.Value) {
+        self.add_kind<Q>(.Some(find), .None)
+    }
 
-    private fn add_kind<Q: Query<S>>(self: *Self, find: ?dyn fn(*Context<S>, Q.Key) -> ?Q.Value) {
+    private fn add_kind<Q: Query<S>>(
+        self: *Self, find: ?dyn fn(*Context<S>, Q.Key) -> ?Q.Value, load: ?dyn fn(Q.Key, *S, dyn Allocator) -> Q.Value
+    ) {
         let info = Q.info()
         while self.kinds.len() <= info.number { self.kinds.push(.None) }
         if let other = self.kinds[info.number] {
             panic(f"the queries `{other.info().name}` and `{info.name}` have the same number")
         }
-        self.kinds[info.number] = .Some(Kind<S, Q>.create(find, self.allocator))
+        self.kinds[info.number] = .Some(Kind<S, Q>.create(find, load, self.allocator))
     }
 
     /// Uses the results that an earlier run has saved in this folder. This comes after the functions that add queries, and before
@@ -182,7 +193,8 @@ implement<S> Engine<S> {
     /// Gives `false` if the query that asked, which is `parent`, has to stop.
     private fn bring(self: *Self, node: *Node, parent: ?*Context<S>, needs_value: bool) -> bool {
         if node.is_input {
-            if needs_value && !node.is_set { panic(f"nothing has set the input {self.name_of(node)}") }
+            if node.value.load(.Acquire) != .None || self.load_input(node) { return true }
+            if needs_value { panic(f"nothing has set the input {self.name_of(node)}") }
             return true
         }
         while true {
@@ -210,6 +222,25 @@ implement<S> Engine<S> {
             }
         }
         false
+    }
+
+    /// Gives `false` if only an edit can set the input. Other threads wait for the node, which is no danger, because loading an
+    /// input asks for nothing else.
+    private fn load_input(self: *Self, node: *Node) -> bool {
+        node.lock.lock()
+        defer node.lock.unlock()
+        if node.value.load(.Relaxed) != .None { return true }
+        let output = self.kind(node.kind).load(node, self.shared, &node.memory) ?? { return false }
+        if !node.has_result || node.fingerprint != output.fingerprint {
+            // Everything that asked for the input was right in an earlier revision for the last time.
+            node.changed_at = self.revision
+            node.fingerprint = output.fingerprint
+            node.has_result = true
+            self.store.is_changed.store(true, .Relaxed)
+        }
+        node.is_set = true
+        node.value.store(output.value, .Release)
+        true
     }
 
     /// Only for the owner of the node.
@@ -600,11 +631,13 @@ owned struct Edit<S> { private engine: *Engine<S> }
 
 implement<S> Edit<S> {
     /// Copies the value. An input that `is_fixed` seldom changes. Results that depend only on such inputs are not checked again
-    /// after a change of others. If the value is the same as before, nothing changes at all.
+    /// after a change of others. If the value is the same as before, nothing changes at all. An input of `add_input_from` cannot
+    /// be fixed, because a later run could load another value.
     fn set<Q: Query<S>>(self: *const Self, key: Q.Key, value: Q.Value, is_fixed: bool = false) {
         let engine = self.engine
         let node = engine.node_of<Q>(key)
         if !node.is_input { panic(f"`{Q.info().name}` is not an input") }
+        if is_fixed && (engine.kind(node.kind) as! *Kind<S, Q>).has_source() { panic(f"`{Q.info().name}` cannot be fixed") }
         var out = Encoder.init(engine.allocator)
         defer out.free()
         value.write(engine.shared, &out)

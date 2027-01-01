@@ -1,0 +1,579 @@
+// How the values of the queries are written. Every type writes its texts, because the number of a `Name` is another one in the next
+// run.
+
+import base.{Decoder, Encoder, Name}
+import files.{FileContents, FileSyntax, FolderContents, FolderEntry, ModulePlace, SourceFile, SyntaxMistake}
+import ids.{DeclarationId, GlobalId, ModuleId, Shared}
+import mistakes.{Mistake, Place, Step}
+import query.{Stored}
+import resolved.{DeclarationSource, Local, LocalKind, Resolution, ResolvedNode, ResolvedTree, Span, Value}
+import session.{Library, Root, Roots, Session}
+import std.text
+import syntax.{Kind, SyntaxTree}
+import tables.{
+    Entry, FileScope, FileTable, Found, GlobalKind, Import, Item, Meaning, Member, ModuleScope, ModuleTable, Program, Target, Use
+}
+
+/// A list, which `[]const T` alone cannot read without its type.
+private fn read_list<T: Stored<Shared>>(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?[]const T {
+    let items = a.create_slice_uninit<T>(from.read_length(1)?)
+    for &item in items { *item = T.read(from, shared, a)? }
+    items
+}
+
+implement Stored<Shared> for Name {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_text(shared.text(*self)) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Name { shared.name(from.read_text()?) }
+}
+
+// --- Ids ---
+
+implement Stored<Shared> for ModuleId {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.library.write(shared, out)
+        self.path.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ModuleId {
+        ModuleId { library: Name.read(from, shared, a)?, path: Name.read(from, shared, a)? }
+    }
+}
+implement Stored<Shared> for GlobalId {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.owner.write(shared, out)
+        self.name.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?GlobalId {
+        GlobalId { owner: ModuleId.read(from, shared, a)?, name: Name.read(from, shared, a)? }
+    }
+}
+implement Stored<Shared> for DeclarationId {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.owner.write(shared, out)
+        self.block.write(shared, out)
+        out.write_u32(self.block_number)
+        self.name.write(shared, out)
+        out.write_u32(self.number)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeclarationId {
+        DeclarationId {
+            owner: ModuleId.read(from, shared, a)?, block: Name.read(from, shared, a)?, block_number: from.read_u32()?
+            name: Name.read(from, shared, a)?, number: from.read_u32()?
+        }
+    }
+}
+
+// --- The session and the files ---
+
+implement Stored<Shared> for Library {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        self.folder.write(shared, out)
+        self.imports.write(shared, out)
+        self.shown.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Library {
+        Library {
+            name: Name.read(from, shared, a)?, folder: Name.read(from, shared, a)?
+            imports: read_imports(from, shared, a)?, shown: Name.read(from, shared, a)?
+        }
+    }
+}
+private fn read_imports(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ??[]const (Name, Name) {
+    if from.read_bool()? { return .Some(.Some(read_list<(Name, Name)>(from, shared, a)?)) }
+    return .Some(.None)
+}
+private fn read_name(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ??Name {
+    if from.read_bool()? { return .Some(.Some(Name.read(from, shared, a)?)) }
+    return .Some(.None)
+}
+implement Stored<Shared> for Session {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.folder.write(shared, out)
+        self.file.write(shared, out)
+        out.write_bool(self.is_missing)
+        self.imports.write(shared, out)
+        self.shown.write(shared, out)
+        self.libraries.write(shared, out)
+        self.std_folder.write(shared, out)
+        self.math_folder.write(shared, out)
+        self.core.write(shared, out)
+        out.write_bool(self.is_test)
+        self.tested.write(shared, out)
+        self.platforms.write(shared, out)
+        out.write_u32(self.long_bits)
+        out.write_bool(self.is_release)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Session {
+        Session {
+            folder: Name.read(from, shared, a)?, file: read_name(from, shared, a)?, is_missing: from.read_bool()?
+            imports: read_imports(from, shared, a)?, shown: Name.read(from, shared, a)?
+            libraries: read_list<Library>(from, shared, a)?
+            std_folder: Name.read(from, shared, a)?, math_folder: Name.read(from, shared, a)?, core: Name.read(from, shared, a)?
+            is_test: from.read_bool()?, tested: read_name(from, shared, a)?
+            platforms: read_list<Name>(from, shared, a)?, long_bits: from.read_u32()?, is_release: from.read_bool()?
+        }
+    }
+}
+implement Stored<Shared> for Root {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        self.folder.write(shared, out)
+        self.imports.write(shared, out)
+        self.shown.write(shared, out)
+        out.write_bool(self.can_be_replaced)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Root {
+        Root {
+            name: Name.read(from, shared, a)?, folder: Name.read(from, shared, a)?
+            imports: read_list<(Name, Name)>(from, shared, a)?, shown: Name.read(from, shared, a)?
+            can_be_replaced: from.read_bool()?
+        }
+    }
+}
+implement Stored<Shared> for Roots {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.all.write(shared, out)
+        self.tested.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Roots {
+        Roots { all: read_list<Root>(from, shared, a)?, tested: read_name(from, shared, a)? }
+    }
+}
+private fn read_problem(from: *Decoder, a: dyn Allocator) -> ??string {
+    if from.read_bool()? { return .Some(.Some(from.read_text()?.to_string(a))) }
+    return .Some(.None)
+}
+implement Stored<Shared> for FileContents {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        out.write_text(self.text)
+        self.problem.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FileContents {
+        FileContents { text: from.read_text()?.to_string(a), problem: read_problem(from, a)? }
+    }
+}
+implement Stored<Shared> for FolderContents {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.entries.write(shared, out)
+        self.problem.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FolderContents {
+        FolderContents { entries: read_list<FolderEntry>(from, shared, a)?, problem: read_problem(from, a)? }
+    }
+}
+implement Stored<Shared> for FolderEntry {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        out.write_bool(self.is_folder)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FolderEntry {
+        FolderEntry { name: Name.read(from, shared, a)?, is_folder: from.read_bool()? }
+    }
+}
+implement Stored<Shared> for SyntaxMistake {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        out.write_u32(self.position)
+        out.write_text(self.message)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?SyntaxMistake {
+        SyntaxMistake { position: from.read_u32()?, message: from.read_text()?.to_string(a) }
+    }
+}
+implement Stored<Shared> for SyntaxTree {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { self.encode(out) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?SyntaxTree {
+        let tree = SyntaxTree.decode(from, a)?
+        SyntaxTree { text: tree.text.to_string(a), elements: tree.elements }
+    }
+}
+implement Stored<Shared> for FileSyntax {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.tree.write(shared, out)
+        self.mistakes.write(shared, out)
+        self.outline.write(shared, out)
+        self.origins.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FileSyntax {
+        FileSyntax {
+            tree: SyntaxTree.read(from, shared, a)?, mistakes: read_list<SyntaxMistake>(from, shared, a)?
+            outline: SyntaxTree.read(from, shared, a)?, origins: read_list<u32>(from, shared, a)?
+        }
+    }
+}
+implement Stored<Shared> for SourceFile {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.path.write(shared, out)
+        self.owner.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?SourceFile {
+        SourceFile { path: Name.read(from, shared, a)?, owner: ModuleId.read(from, shared, a)? }
+    }
+}
+implement Stored<Shared> for ModulePlace {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.file.write(shared, out)
+        out.write_u32(self.index)
+        self.others.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ModulePlace {
+        ModulePlace { file: SourceFile.read(from, shared, a)?, index: from.read_u32()?, others: read_list<Name>(from, shared, a)? }
+    }
+}
+
+// --- Mistakes ---
+
+implement Stored<Shared> for Place {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Program => out.write_u8(0)
+            case .File(file) => {
+                out.write_u8(1)
+                file.write(shared, out)
+            }
+            case .Outline(file, element) => {
+                out.write_u8(2)
+                file.write(shared, out)
+                out.write_u32(element)
+            }
+            case .Declaration(id, offset) => {
+                out.write_u8(3)
+                id.write(shared, out)
+                out.write_u32(offset)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Place {
+        match from.read_u8()? {
+            case 0 => .Some(.Program)
+            case 1 => .Some(.File(Name.read(from, shared, a)?))
+            case 2 => .Some(.Outline(Name.read(from, shared, a)?, from.read_u32()?))
+            case 3 => .Some(.Declaration(DeclarationId.read(from, shared, a)?, from.read_u32()?))
+            default => from.fail()
+        }
+    }
+}
+implement Stored<Shared> for Mistake {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        out.write_u8(u8(self.step))
+        self.place.write(shared, out)
+        out.write_text(self.message)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Mistake {
+        let step = from.read_u8()? as Step ?? return from.fail()
+        Mistake { step, place: Place.read(from, shared, a)?, message: from.read_text()?.to_string(a) }
+    }
+}
+
+// --- Tables ---
+
+implement Stored<Shared> for GlobalKind {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u8(u8(*self)) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?GlobalKind { from.read_u8()? as GlobalKind ?? return from.fail() }
+}
+implement Stored<Shared> for Entry {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        self.kind.write(shared, out)
+        out.write_bool(self.is_private)
+        out.write_u32(self.element)
+        out.write_u32(self.item)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Entry {
+        Entry {
+            name: Name.read(from, shared, a)?, kind: GlobalKind.read(from, shared, a)?, is_private: from.read_bool()?
+            element: from.read_u32()?, item: from.read_u32()?
+        }
+    }
+}
+implement Stored<Shared> for Import {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        out.write_u32(self.item)
+        self.path.write(shared, out)
+        self.names.write(shared, out)
+        out.write_bool(self.is_exported)
+        out.write_bool(self.is_private)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Import {
+        let item = from.read_u32()?
+        let path = read_list<(Name, u32)>(from, shared, a)?
+        var names: ?[]const (Name, u32) = .None
+        if from.read_bool()? { names = .Some(read_list<(Name, u32)>(from, shared, a)?) }
+        Import { item, path, names, is_exported: from.read_bool()?, is_private: from.read_bool()? }
+    }
+}
+implement Stored<Shared> for Item {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.id.write(shared, out)
+        out.write_u32(self.element)
+        out.write_u32(self.block)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Item {
+        Item { id: DeclarationId.read(from, shared, a)?, element: from.read_u32()?, block: from.read_u32()? }
+    }
+}
+implement Stored<Shared> for ModuleTable {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.id.write(shared, out)
+        self.around.write(shared, out)
+        out.write_u32(self.element)
+        out.write_bool(self.is_private)
+        out.write_bool(self.is_conditional)
+        self.entries.write(shared, out)
+        self.imports.write(shared, out)
+        self.items.write(shared, out)
+        self.left_out.write(shared, out)
+        self.left_out_values.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ModuleTable {
+        let id = ModuleId.read(from, shared, a)?
+        var around: ?u32 = .None
+        if from.read_bool()? { around = .Some(from.read_u32()?) }
+        ModuleTable {
+            id, around, element: from.read_u32()?, is_private: from.read_bool()?, is_conditional: from.read_bool()?
+            entries: read_list<Entry>(from, shared, a)?, imports: read_list<Import>(from, shared, a)?, items: read_list<Item>(from, shared, a)?
+            left_out: read_list<Name>(from, shared, a)?, left_out_values: read_list<Name>(from, shared, a)?
+        }
+    }
+}
+implement Stored<Shared> for Target {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Module(id) => {
+                out.write_u8(0)
+                id.write(shared, out)
+            }
+            case .Global(id) => {
+                out.write_u8(1)
+                id.write(shared, out)
+            }
+            case .BuiltIn(name) => {
+                out.write_u8(2)
+                name.write(shared, out)
+            }
+            case .Local(number) => {
+                out.write_u8(3)
+                out.write_u32(number)
+            }
+            case .TypeParameter(number) => {
+                out.write_u8(4)
+                out.write_u32(number)
+            }
+            case .Unknown(name) => {
+                out.write_u8(5)
+                name.write(shared, out)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Target {
+        match from.read_u8()? {
+            case 0 => .Some(.Module(ModuleId.read(from, shared, a)?))
+            case 1 => .Some(.Global(GlobalId.read(from, shared, a)?))
+            case 2 => .Some(.BuiltIn(Name.read(from, shared, a)?))
+            case 3 => .Some(.Local(from.read_u32()?))
+            case 4 => .Some(.TypeParameter(from.read_u32()?))
+            case 5 => .Some(.Unknown(Name.read(from, shared, a)?))
+            default => from.fail()
+        }
+    }
+}
+implement Stored<Shared> for Use {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.place.write(shared, out)
+        self.name.write(shared, out)
+        self.target.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Use {
+        Use { place: Place.read(from, shared, a)?, name: Name.read(from, shared, a)?, target: Target.read(from, shared, a)? }
+    }
+}
+implement Stored<Shared> for FileTable {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.modules.write(shared, out)
+        self.mistakes.write(shared, out)
+        self.uses.write(shared, out)
+        self.files.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FileTable {
+        FileTable {
+            modules: read_list<ModuleTable>(from, shared, a)?, mistakes: read_list<Mistake>(from, shared, a)?
+            uses: read_list<Use>(from, shared, a)?, files: read_list<SourceFile>(from, shared, a)?
+        }
+    }
+}
+implement Stored<Shared> for Found {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.target.write(shared, out)
+        self.kind.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Found {
+        Found { target: Target.read(from, shared, a)?, kind: GlobalKind.read(from, shared, a)? }
+    }
+}
+implement Stored<Shared> for ModuleScope {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.names.write(shared, out)
+        self.uses.write(shared, out)
+        self.exports.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ModuleScope {
+        ModuleScope {
+            names: read_list<(Name, Found)>(from, shared, a)?, uses: read_list<ModuleId>(from, shared, a)?
+            exports: read_list<ModuleId>(from, shared, a)?
+        }
+    }
+}
+implement Stored<Shared> for FileScope {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.modules.write(shared, out)
+        self.mistakes.write(shared, out)
+        self.uses.write(shared, out)
+        self.files.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FileScope {
+        FileScope {
+            modules: read_list<ModuleScope>(from, shared, a)?, mistakes: read_list<Mistake>(from, shared, a)?
+            uses: read_list<Use>(from, shared, a)?, files: read_list<SourceFile>(from, shared, a)?
+        }
+    }
+}
+implement Stored<Shared> for Meaning {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.found.write(shared, out)
+        out.write_bool(self.is_left_out)
+        out.write_bool(self.is_left_out_value)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Meaning {
+        var found: ?Found = .None
+        if from.read_bool()? { found = .Some(Found.read(from, shared, a)?) }
+        Meaning { found, is_left_out: from.read_bool()?, is_left_out_value: from.read_bool()? }
+    }
+}
+implement Stored<Shared> for Member {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Is(found) => {
+                out.write_u8(0)
+                found.write(shared, out)
+            }
+            case .Hidden(found) => {
+                out.write_u8(1)
+                found.write(shared, out)
+            }
+            case .Missing => out.write_u8(2)
+            case .Imported => out.write_u8(3)
+            case .LeftOut => out.write_u8(4)
+            case .Broken(mistake) => {
+                out.write_u8(5)
+                mistake.write(shared, out)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Member {
+        match from.read_u8()? {
+            case 0 => .Some(.Is(Found.read(from, shared, a)?))
+            case 1 => .Some(.Hidden(Found.read(from, shared, a)?))
+            case 2 => .Some(.Missing)
+            case 3 => .Some(.Imported)
+            case 4 => .Some(.LeftOut)
+            case 5 => .Some(.Broken(Mistake.read(from, shared, a)?))
+            default => from.fail()
+        }
+    }
+}
+implement Stored<Shared> for Program {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.files.write(shared, out)
+        self.mistakes.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Program {
+        Program { files: read_list<SourceFile>(from, shared, a)?, mistakes: read_list<Mistake>(from, shared, a)? }
+    }
+}
+
+// --- Resolved declarations ---
+
+implement Stored<Shared> for DeclarationSource {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.tree.write(shared, out)
+        self.outer.write(shared, out)
+        out.write_bool(self.is_in_interface)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeclarationSource {
+        DeclarationSource {
+            tree: SyntaxTree.read(from, shared, a)?, outer: read_list<Name>(from, shared, a)?, is_in_interface: from.read_bool()?
+        }
+    }
+}
+implement Stored<Shared> for ResolvedNode {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        out.write_u8(u8(self.kind))
+        out.write_u32(self.size)
+        match self.value {
+            case .None => out.write_u8(0)
+            case .Text(text) => {
+                out.write_u8(1)
+                text.write(shared, out)
+            }
+            case .Target(target) => {
+                out.write_u8(2)
+                target.write(shared, out)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ResolvedNode {
+        let kind = from.read_u8()? as Kind ?? return from.fail()
+        let size = from.read_u32()?
+        let value: Value = match from.read_u8()? {
+            case 0 => .None
+            case 1 => .Text(Name.read(from, shared, a)?)
+            case 2 => .Target(Target.read(from, shared, a)?)
+            default => return from.fail()
+        }
+        ResolvedNode { kind, size, value }
+    }
+}
+implement Stored<Shared> for ResolvedTree {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { self.nodes.write(shared, out) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ResolvedTree {
+        let tree = ResolvedTree { nodes: read_list<ResolvedNode>(from, shared, a)? }
+        if tree.is_sound() { tree } else { from.fail() }
+    }
+}
+implement Stored<Shared> for Span {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        out.write_u32(self.start)
+        out.write_u32(self.end)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Span { Span { start: from.read_u32()?, end: from.read_u32()? } }
+}
+implement Stored<Shared> for Local {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        out.write_u32(self.start)
+        out.write_u8(u8(self.kind))
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Local {
+        let name = Name.read(from, shared, a)?
+        let start = from.read_u32()?
+        Local { name, start, kind: from.read_u8()? as LocalKind ?? return from.fail() }
+    }
+}
+implement Stored<Shared> for Resolution {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.tree.write(shared, out)
+        self.spans.write(shared, out)
+        self.locals.write(shared, out)
+        self.parameters.write(shared, out)
+        out.write_u32(self.outer_count)
+        self.uses.write(shared, out)
+        self.mistakes.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Resolution {
+        Resolution {
+            tree: ResolvedTree.read(from, shared, a)?, spans: read_list<Span>(from, shared, a)?
+            locals: read_list<Local>(from, shared, a)?, parameters: read_list<Local>(from, shared, a)?
+            outer_count: from.read_u32()?, uses: read_list<Use>(from, shared, a)?
+            mistakes: read_list<Mistake>(from, shared, a)?
+        }
+    }
+}

@@ -1,0 +1,6 @@
+// options: --lib shapes={dir}/shapes_library
+import shapes
+import shapes.round.{lost}   // error: the module `shapes.round` has no `lost`
+import shapes.flat           // error: there is no module `shapes.flat`
+
+fn main() {}

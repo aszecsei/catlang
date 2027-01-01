@@ -1630,6 +1630,8 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
 
     member private _.UseType pos name =
         match typeNames.TryFind name with
+        // While the meaning of an alias is resolved, its type parameters stand for those of the code that uses it.
+        | Some _ when usedAlias.IsSome -> ()
         | Some(Parameter(id, _) | PackOf [ ExpansionOf(Parameter(id, _), _) ]) -> useLocal pos id
         | Some _ -> ()
         | None -> symbols.Global name |> Option.iter (symbols.Use pos)
@@ -4340,7 +4342,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             | Some t -> this.Expect scope t start, this.Expect scope t stop
             | None -> this.RangeEnds scope pos None start stop
 
-        let t = this.NamedType pos "Range" [ start.Type ]
+        let t =
+            match types["Range"] with
+            // The program does not write this name, so no symbol belongs to it.
+            | StructDeclaration(id, _, _) -> NamedStruct { id with Args = [ start.Type ] }
+            | _ -> failwith "`Range` is a struct"
+
         typed (Build(List.indexed [ start; stop; typed (BoolValue inclusive) BoolType pos ])) t pos
 
     /// The value of a local variable. A closure that uses a variable from outside gets a copy of it, or a pointer to it.
@@ -5779,9 +5786,11 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         | _ -> false
 
     /// The name of an interface, as in `Damageable.damage(&player, 5)`.
-    member private _.IsInterface scope (e: Expr) =
+    member private this.IsInterface scope (e: Expr) =
         match e.Kind with
-        | Name name -> interfaces.ContainsKey name && not (hasVariable scope name)
+        | Name name when interfaces.ContainsKey name && not (hasVariable scope name) ->
+            this.UseType e.Pos name
+            true
         | _ -> false
 
     /// The functions that a name can mean. The ones of a block hide the ones outside it.
@@ -5900,16 +5909,16 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             let own = info.Parameters |> List.map (snd >> substitute all)
 
             /// Whether the function has exactly the expected parameters. It can also only read what they could change.
-            let isExact = expected |> Option.forall (List.forall2 (fun p t -> t = None || t = Some p) own)
+            let isExact = isPossible && expected |> Option.forall (List.forall2 (fun p t -> t = None || t = Some p) own)
 
             let matches =
                 isExact
-                || List.forall2 (fun p t ->
+                || isPossible && List.forall2 (fun p t ->
                     match p, t with
                     | (PointerTo(_, true) | SliceOf(_, true)), Some(PointerTo(_, false) | SliceOf(_, false) as t) -> convertsTo t p
                     | _ -> t = None || t = Some p) own (Option.defaultValue [] expected)
 
-            if isPossible && solver.IsComplete && matches && this.MeetsRequirements solver then Some((info, all), isExact) else None
+            if solver.IsComplete && matches && this.MeetsRequirements solver then Some((info, all), isExact) else None
 
         let types () =
             match expected with

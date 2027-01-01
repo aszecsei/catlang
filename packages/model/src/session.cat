@@ -1,0 +1,66 @@
+// What the command line decides.
+
+import base.{Name}
+
+/// A library that a program can use. A folder is a full path with `/` between its parts.
+struct Library {
+    name: Name
+    folder: Name
+    /// The libraries that it can import: the name in an `import`, and the one in `Library.name`. `.None` stands for all of them.
+    imports: ?[]const (Name, Name)
+    /// How a program shows the paths of the files. It is empty for the folder of the program itself.
+    shown: Name
+}
+
+/// The program to compile, and everything besides the files that decides what it means.
+struct Session {
+    /// The folder of the program. Its files are found there also if the program is a single file.
+    folder: Name
+    /// The name of the file, if the program starts with one. Otherwise, all modules in the folder belong to it.
+    file: ?Name
+    /// Whether the folder does not exist, which is right for a package without tests.
+    is_missing: bool
+    /// The same as `Library.imports` and `Library.shown`, for the program.
+    imports: ?[]const (Name, Name)
+    shown: Name
+    libraries: []const Library
+    /// The folders of `std` and `math`, which every program has, and the file core.cat.
+    std_folder: Name
+    math_folder: Name
+    core: Name
+    /// Whether it is a program of tests.
+    is_test: bool
+    /// The library whose tests are a part of the program too.
+    tested: ?Name
+    /// The platform, and the one that it is based on.
+    platforms: []const Name
+    /// The bits of `long` in C, on which the module `std.c` depends.
+    long_bits: u32
+    is_release: bool
+}
+
+/// Where the modules of the program or of a library are, and what they can import.
+struct Root {
+    /// An empty text for the program.
+    name: Name
+    folder: Name
+    /// The name in an `import`, and the one of the root.
+    imports: []const (Name, Name)
+    shown: Name
+    /// Whether it is the `math` that is provided with the compiler, which a module of a program can replace.
+    can_be_replaced: bool
+}
+
+/// The program and its libraries.
+struct Roots {
+    /// The first one is the program.
+    all: []const Root
+    /// What a program asks for besides its own files.
+    tested: ?Name
+}
+implement Roots {
+    fn find(self: *const Self, name: Name) -> ?*const Root {
+        for &root in self.all { if root.name == name { return root } }
+        return .None
+    }
+}

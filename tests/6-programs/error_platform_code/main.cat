@@ -28,6 +28,8 @@ fn g() {}
 fn h() {}
 @only(if: things.SECRET)                      // error: `SECRET` is private
 fn i() {}
+@only(if: things.KEPT)                        // error: there is no such constant
+fn j() {}
 
 fn main() {
     let x = HIDDEN                            // error: there is no `HIDDEN` here. `@only` leaves it out

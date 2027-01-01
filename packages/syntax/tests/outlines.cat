@@ -101,3 +101,21 @@ fn an_outline_outlives_its_file() {
     let is_dropped = outline.tree.elements.iter().any(element => element.kind.is_trivia() || element.kind == Kind.Mistake)
     assert(!is_dropped, "an outline has only what means something")
 }
+
+@test
+fn an_element_knows_where_it_comes_from() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let file = parse_file("// one\nlet A = 1 + 2 // two\n@inline fn f(a: i32, b: i32 = A) { a + b }", &arena)
+    let outline = outline_of(file.tree, &arena)
+    equal(outline.origins.len(), outline.tree.elements.len())
+    for (i, element) in outline.tree.elements.iter().enumerate() {
+        let origin = file.tree.node(outline.origins[i])
+        equal(origin.index_in(&file.tree), usize(outline.origins[i]))
+        if element.kind.is_token() { equal(outline.tree.node(i).text(), origin.text()) }
+        if element.kind != Kind.LeftOut { equal(element.kind, origin.kind()) }
+    }
+    let default_value = outline.tree.root().child(.FunctionItem)!.child(.Parameters)!.children().filter(n => n.kind() == Kind.Parameter)
+        .skip(1).find(n => true)!.child(.LeftOut)!
+    equal(file.tree.node(outline.origins[default_value.index_in(&outline.tree)]).text(), "A")
+}

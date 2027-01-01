@@ -3,14 +3,44 @@
 [[package]]
 name = "base"
 path = "../base"
-used_by = ["syntax"]
+used_by = ["catc", "model", "names", "platforms", "query", "syntax"]
 
 [[package]]
 name = "fast_text"
 path = "../fast_text"
-used_by = ["base", "catc", "syntax"]
+used_by = ["base", "catc", "json", "syntax"]
+
+[[package]]
+name = "jobs"
+path = "../jobs"
+used_by = ["catc", "query"]
+
+[[package]]
+name = "json"
+path = "../json"
+used_by = ["catc"]
+
+[[package]]
+name = "model"
+path = "../model"
+used_by = ["catc", "names"]
+
+[[package]]
+name = "names"
+path = "../names"
+used_by = ["catc"]
+
+[[package]]
+name = "platforms"
+path = "../platforms"
+used_by = ["catc", "model", "names"]
+
+[[package]]
+name = "query"
+path = "../query"
+used_by = ["catc", "model", "names"]
 
 [[package]]
 name = "syntax"
 path = "../syntax"
-used_by = ["catc"]
+used_by = ["catc", "model", "names"]

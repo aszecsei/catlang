@@ -1,6 +1,7 @@
 export import shapes.inner.{hidden, Square}   // error: `hidden` is private to the module `shapes.inner`
 export import shapes.circle.{first}           // error: `first` is only exported in a circle, and no module declares it
 export import other                           // error: there are two modules `shapes.other`: this one and a file
+export import shapes.inner.{hidden_too}       // error: `hidden_too` is private to the module `shapes.inner`
 import shapes.inner.{lost}
 export import shapes.inner.{nothing}          // error: the module `shapes.inner` has no `nothing`
 private export import shapes.inner            // error: an import cannot be both private and exported

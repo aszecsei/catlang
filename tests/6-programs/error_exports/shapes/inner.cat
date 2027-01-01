@@ -1,3 +1,4 @@
 private fn hidden() {}
 struct Square {}
 fn lost() {}
+extern "C" { private fn hidden_too() }

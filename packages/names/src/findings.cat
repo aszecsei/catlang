@@ -1,0 +1,186 @@
+// Collects what the queries have found in the whole program, with places in the files instead of places in declarations.
+
+import base.{Name}
+import model.{
+    DeclarationId, Local, Mistake, ParsedFile, Place, PlaceOfModule, Resolution, ResolutionOf, ScopeOf, Shared, SourceFile
+    Step, TableOf, Target, Use, WholeProgram
+}
+import query.{Reading}
+import std.{HashMap, List}
+import std.sorting
+import syntax.{Kind}
+
+/// A mistake in the file with this index in `Program.files`.
+struct PlacedMistake { file: usize, position: usize, step: Step, message: string }
+/// The same for a name. If it means something inside of its declaration, `local` is the position of that in the file.
+struct PlacedUse { file: usize, position: usize, name: Name, target: Target, local: ?usize }
+
+struct Findings {
+    files: []const SourceFile
+    /// Only those that no others hide, in the order of the files.
+    mistakes: []const PlacedMistake
+    uses: []const PlacedUse
+}
+
+private struct Collector {
+    reading: *const Reading<Shared>
+    a: dyn Allocator
+    files: HashMap<Name, usize>
+    mistakes: List<PlacedMistake>
+    uses: List<PlacedUse>
+}
+
+/// Checks the names in the whole program. `a` should be an arena. `.None` if somebody wants to edit.
+fn find_names(reading: *const Reading<Shared>, a: dyn Allocator) -> ?Findings {
+    let program = reading.ask<WholeProgram>(())?
+    var collector = Collector { reading, a, files: HashMap.init(a), mistakes: List.init(a), uses: List.init(a) }
+    var declarations = List<DeclarationId>.init(a)
+    for (i, file) in program.files.iter().enumerate() {
+        collector.files.set(file.path, i)
+        for module_ in reading.ask<TableOf>(file)?.modules { for item in module_.items { declarations.push(item.id) } }
+    }
+    // All processors can work on this.
+    if !reading.ask_all<ResolutionOf>(declarations.items()) { return .None }
+
+    collector.add_mistakes(program.mistakes)?
+    for (i, file) in program.files.iter().enumerate() { collector.add_file(i, file)? }
+    collector.finish(program.files)
+}
+
+implement Collector {
+    private fn add_file(self: *Self, index: usize, file: SourceFile) -> ?() {
+        for mistake in self.reading.ask<ParsedFile>(file.path)?.mistakes {
+            self.mistakes.push(PlacedMistake {
+                file: index, position: usize(mistake.position), step: .Paths, message: mistake.message
+            })
+        }
+        let table = self.reading.ask<TableOf>(file)?
+        self.add_mistakes(table.mistakes)?
+        self.add_uses(table.uses)?
+        let scope = self.reading.ask<ScopeOf>(file)?
+        self.add_mistakes(scope.mistakes)?
+        self.add_uses(scope.uses)?
+        for module_ in table.modules { for item in module_.items { self.add_declaration(index, item.id)? } }
+        return .Some(())
+    }
+
+    private fn add_declaration(self: *Self, file: usize, id: DeclarationId) -> ?() {
+        let resolution = self.reading.ask<ResolutionOf>(id)?
+        if resolution.uses.len() == 0 && resolution.mistakes.len() == 0 { return .Some(()) }
+        let start = self.start_of(id)?
+        let outer = self.outer_parameters(id, resolution)?
+        for mistake in resolution.mistakes {
+            // An import that is wrong has the mistake, and not the name that needs it.
+            let (at, position) = match mistake.place {
+                case .Declaration(_, offset) => (file, start + offset)
+                default => self.place_of(mistake.place)?
+            }
+            self.mistakes.push(PlacedMistake { file: at, position, step: mistake.step, message: mistake.message })
+        }
+        for use_ in resolution.uses {
+            let local: ?usize = match use_.target {
+                case .Local(number) => start + resolution.locals[number].start
+                case .TypeParameter(number) => {
+                    if number < resolution.outer_count { outer[number] }
+                    else { start + resolution.parameters[number - resolution.outer_count].start }
+                }
+                default => .None
+            }
+            self.uses.push(PlacedUse {
+                file, position: start + offset_in(use_.place), name: use_.name, target: use_.target, local
+            })
+        }
+        return .Some(())
+    }
+
+    /// Where a declaration starts in its file.
+    private fn start_of(self: *Self, id: DeclarationId) -> ?usize {
+        let place = (*self.reading.ask<PlaceOfModule>((id.owner, false))?)!
+        for item in self.reading.ask<TableOf>(place.file)?.modules[place.index].items {
+            if item.id == id { return self.position_of(place.file.path, item.element) }
+        }
+        panic("a declaration is not in the table of its module")
+    }
+    private fn position_of(self: *Self, file: Name, element: u32) -> ?usize {
+        let syntax = self.reading.ask<ParsedFile>(file)?
+        syntax.tree.node(syntax.origins[element]).start
+    }
+    /// The places of the type parameters of the block around a declaration.
+    private fn outer_parameters(self: *Self, id: DeclarationId, resolution: *const Resolution) -> ?[]const usize {
+        if resolution.outer_count == 0 { return .Some([]) }
+        let place = (*self.reading.ask<PlaceOfModule>((id.owner, false))?)!
+        let syntax = self.reading.ask<ParsedFile>(place.file.path)?
+        var found = List<usize>.init(self.a)
+        for item in self.reading.ask<TableOf>(place.file)?.modules[place.index].items {
+            if item.id != id { continue }
+            for child in syntax.tree.node(syntax.origins[item.block]).child(.TypeParameters)!.children() {
+                if child.kind() == Kind.TypeParameter { found.push(child.name()!.start) }
+            }
+        }
+        let places: []const usize = found.items()
+        places
+    }
+
+    private fn add_mistakes(self: *Self, mistakes: []const Mistake) -> ?() {
+        for mistake in mistakes {
+            let (file, position) = self.place_of(mistake.place)?
+            self.mistakes.push(PlacedMistake { file, position, step: mistake.step, message: mistake.message })
+        }
+        return .Some(())
+    }
+    private fn add_uses(self: *Self, uses: []const Use) -> ?() {
+        for use_ in uses {
+            let (file, position) = self.place_of(use_.place)?
+            self.uses.push(PlacedUse { file, position, name: use_.name, target: use_.target, local: .None })
+        }
+        return .Some(())
+    }
+    /// What belongs to the program as a whole is shown at the start of its first file.
+    private fn place_of(self: *Self, place: Place) -> ?(usize, usize) {
+        match place {
+            case .Program => (0, 0)
+            case .File(path) => (self.files[path]!, 0)
+            case .Outline(path, element) => (self.files[path]!, self.position_of(path, element)?)
+            case .Declaration(id, offset) => {
+                let file = (*self.reading.ask<PlaceOfModule>((id.owner, false))?)!.file
+                (self.files[file.path]!, self.start_of(id)? + offset)
+            }
+        }
+    }
+
+    private fn finish(self: *Self, files: []const SourceFile) -> Findings {
+        var first = u8(Step.Program)
+        for mistake in self.mistakes { if u8(mistake.step) < first { first = u8(mistake.step) } }
+        var shown = List<PlacedMistake>.init(self.a)
+        let found = self.mistakes.items()
+        let order = self.a.create_slice_uninit<(usize, usize, usize)>(found.len())
+        for i in 0..found.len() { order[i] = (found[i].file, found[i].position, i) }
+        order.sort()
+        for (_, _, i) in order {
+            let mistake = found[i]
+            if u8(mistake.step) != first { continue }
+            var is_known = false
+            for other in shown {
+                if other.file == mistake.file && other.position == mistake.position && other.message == mistake.message { is_known = true }
+            }
+            if !is_known { shown.push(mistake) }
+        }
+
+        let uses = self.uses.items()
+        uses.sort_by(use_ => (use_.file, use_.position))
+        var count: usize = 0
+        for i in 0..uses.len() {
+            if count > 0 && uses[count - 1].file == uses[i].file && uses[count - 1].position == uses[i].position { continue }
+            uses[count] = uses[i]
+            count += 1
+        }
+        Findings { files, mistakes: shown.items(), uses: uses[..count] }
+    }
+}
+
+private fn offset_in(place: Place) -> usize {
+    match place {
+        case .Declaration(_, offset) => usize(offset)
+        default => 0
+    }
+}

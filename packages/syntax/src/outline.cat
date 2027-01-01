@@ -19,6 +19,9 @@ import tree.{Element, SyntaxTree}
 ///   its places say nothing about the file.
 struct Outline {
     tree: SyntaxTree
+    /// For each element, the index of the one in the tree of the file that it stands for. This changes with every edit before it,
+    /// so it is not a part of the fingerprint.
+    origins: []const u32
     private memory: GrowingArena
 }
 implement Free for Outline {
@@ -61,6 +64,7 @@ fn outline_of(tree: SyntaxTree, a: dyn Allocator = default()) -> Outline {
     var memory = GrowingArena.init(4096, a)
     var elements = List<Element>.init(&memory)
     var text = List<u8>.init(&memory)
+    var origins = List<u32>.init(&memory)
     var open = List<OpenNode>.init(a)
     defer open.free()
 
@@ -81,22 +85,26 @@ fn outline_of(tree: SyntaxTree, a: dyn Allocator = default()) -> Outline {
             position += length
         } else if let short = shortened(all[i..i + size], &parent) {
             elements.push(Element { kind: short, size: 1, length: 0 })
+            origins.push(u32.wrap(i))
             i += size
             position += length
         } else if kind.is_token() {
             if kind == Kind.Let && open.len() > 0 { open[open.len() - 1].is_fixed = true }
             for byte in bytes[position..position + length] { text.push(byte) }
             elements.push(all[i])
+            origins.push(u32.wrap(i))
             i += 1
             position += length
         } else {
             open.push(OpenNode { kind, at: elements.len(), end: i + size, is_fixed: false })
             // Until the node is closed, its length is the place where it starts.
             elements.push(Element { kind, size: 0, length: u32.wrap(text.len()) })
+            origins.push(u32.wrap(i))
             i += 1
         }
     }
-    Outline { tree: SyntaxTree { text: text_from(text.items().ptr(), text.len()), elements: elements.items() }, memory }
+    let tree = SyntaxTree { text: text_from(text.items().ptr(), text.len()), elements: elements.items() }
+    Outline { tree, origins: origins.items(), memory }
 }
 
 /// What stands in the outline for a node that others do not see.

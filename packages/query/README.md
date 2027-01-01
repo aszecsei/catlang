@@ -65,6 +65,7 @@ fn main() {
 | `Stored<S>` | how a key or a value is written as bytes and read again. Numbers, texts, slices, options, and pairs have it |
 | `Engine<S>` | the results, and the functions that find them |
 | `engine.add_input<Q>()`, `engine.add_query<Q>(find)` | connect a declaration to its answers. The function can be in a package that the declaration does not know |
+| `engine.add_input_from<Q>(load)` | an input whose values are loaded when a query asks for them, such as a file |
 | `engine.edit()` | gives an `Edit`, whose `set` changes inputs. It stops everybody who reads, and waits for them |
 | `engine.read()` | gives a `Reading`, whose `ask` gives a pointer to a value. `ask_all` finds many at the same time |
 | `Context<S>` | what a query can use while it runs: `ask`, `shared`, and the `allocator` for its result |
@@ -91,6 +92,8 @@ A change to an input starts a new revision. For each result, the engine knows it
 Nothing happens before somebody asks. The engine then checks the queries that the result depends on, in the order in which they were asked. If none of them has a new fingerprint, the result is still right. Otherwise its query runs again. If its new fingerprint is the old one, nothing that depends on it has to run.
 
 An input can be fixed, such as the source code of a library. Results that depend only on fixed inputs are not checked after a change of others.
+
+An input of `add_input_from` is loaded when a query asks for it for the first time in a run, and also when a result from the disk depends on it. If its fingerprint is not the one of the earlier run, it counts as changed. After that, only an edit changes it.
 
 If queries need each other, each member of the circle gets its answer from `Query.in_circle`. The other results never depend on where the circle was entered, or by which thread. Without this function, a circle stops the program, with a message that names its queries.
 

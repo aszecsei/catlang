@@ -10,6 +10,7 @@ __declspec(dllimport) void __stdcall WakeByAddressSingle(void *);
 __declspec(dllimport) void __stdcall WakeByAddressAll(void *);
 __declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long(__stdcall *)(void *), void *, unsigned long, unsigned long *);
 __declspec(dllimport) int __stdcall CloseHandle(void *);
+__declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
 __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
 __declspec(dllimport) unsigned long __stdcall GetActiveProcessorCount(unsigned short);
 __declspec(dllimport) int __stdcall QueryPerformanceCounter(int64_t *);
@@ -131,11 +132,16 @@ static unsigned long __stdcall cat_run_thread(void *argument) {
     return 0;
 }
 
-static bool cat_start_thread(cat_thread_start *start, size_t stack_size) {
+static bool cat_start_thread(cat_thread_start *start, size_t stack_size, void **handle) {
     /* The size is what the stack can grow to. Without the flag, Windows would reserve this much memory at once. */
-    void *thread = CreateThread(NULL, stack_size, cat_run_thread, start, stack_size ? 0x10000 : 0, NULL);
-    if (thread) CloseHandle(thread);
-    return thread != NULL;
+    *handle = CreateThread(NULL, stack_size, cat_run_thread, start, stack_size ? 0x10000 : 0, NULL);
+    return *handle != NULL;
+}
+
+/* If a program ends while Windows is still removing one of its threads, it can hang in ExitProcess, so `join` waits for that. */
+static void cat_end_thread(void *handle, bool waits) {
+    if (waits) WaitForSingleObject(handle, 0xFFFFFFFF);
+    CloseHandle(handle);
 }
 
 /* The arguments that `main` receives are not UTF-8 on Windows. */
@@ -232,7 +238,8 @@ static void *cat_run_thread(void *argument) {
     return NULL;
 }
 
-static bool cat_start_thread(cat_thread_start *start, size_t stack_size) {
+static bool cat_start_thread(cat_thread_start *start, size_t stack_size, void **handle) {
+    *handle = NULL;
     pthread_attr_t attributes;
     if (pthread_attr_init(&attributes) != 0) return false;
     int error = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
@@ -248,6 +255,12 @@ static bool cat_start_thread(cat_thread_start *start, size_t stack_size) {
     if (!error) error = pthread_create(&thread, &attributes, cat_run_thread, start);
     pthread_attr_destroy(&attributes);
     return error == 0;
+}
+
+/* The thread is detached from the start, and a program can end at any time. */
+static void cat_end_thread(void *handle, bool waits) {
+    (void)handle;
+    (void)waits;
 }
 
 const uint8_t *cat_sys_argument(size_t index) {
@@ -279,14 +292,16 @@ int32_t cat_sys_error_kind(int32_t error) { return error == ENOENT ? 1 : error =
 /* --- Threads --- */
 
 /* A stack size of 0 is the one that the system chooses. */
-bool cat_sys_start_thread(void (*body)(void *), void *data, size_t stack_size) {
+bool cat_sys_start_thread(void (*body)(void *), void *data, size_t stack_size, void **handle) {
     cat_thread_start *start = malloc(sizeof *start);
     if (!start) return false;
     *start = (cat_thread_start){body, data};
-    if (cat_start_thread(start, stack_size)) return true;
+    if (cat_start_thread(start, stack_size, handle)) return true;
     free(start);
     return false;
 }
+/* Every thread that was started needs one call. `waits` is for a thread whose work is done. */
+void cat_sys_end_thread(void *handle, bool waits) { cat_end_thread(handle, waits); }
 
 /* Returns when the number has probably changed. */
 void cat_sys_wait(uint32_t *address, uint32_t old) { cat_wait(address, old); }
@@ -754,7 +769,6 @@ __declspec(dllimport) int __stdcall CreateProcessW(const wchar_t *, wchar_t *, v
 __declspec(dllimport) int __stdcall CreatePipe(void **, void **, void *, unsigned long);
 __declspec(dllimport) int __stdcall SetHandleInformation(void *, unsigned long, unsigned long);
 __declspec(dllimport) int __stdcall ReadFile(void *, void *, unsigned long, unsigned long *, void *);
-__declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
 __declspec(dllimport) int __stdcall GetExitCodeProcess(void *, unsigned long *);
 __declspec(dllimport) void *__stdcall GetConsoleWindow(void);
 

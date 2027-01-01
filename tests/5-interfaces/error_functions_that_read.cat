@@ -10,11 +10,13 @@ fn optional<F: fn(?*i32) -> i32>(f: F) {}
 fn slices<F: fn([]const i32) -> i32>(f: F) {}
 fn returns<F: fn(*i32) -> *const i32>(f: F) {}
 fn tuple<F: fn((*i32, i32)) -> i32>(f: F) {}
+fn two(row: *const i32, more: i32) -> i32 { more }
 fn pair(p: (*const i32, i32)) -> i32 { 1 }
 fn main() {
     let x = 1
     look(&x, write)              // error: there is no function `write` with the parameters (*const i32)
     look(&x, (r: *i32) => 1)     // error: `look` needs a type that implements `fn(*const i32) -> i32`, but a closure does not
+    look(&x, two)                // error: there is no function `two` with the parameters (*const i32)
     nested(deep)                 // error: there is no function `deep` with the parameters (**i32)
     optional(maybe)              // error: there is no function `maybe` with the parameters (?*i32)
     slices(fill)                 // error: there is no function `fill` with the parameters ([]const i32)

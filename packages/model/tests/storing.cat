@@ -1,0 +1,87 @@
+// What a query keeps on disk has to come back as it was, and no number of a name can be in it.
+
+import base.{Decoder, Encoder}
+import model.{
+    DeclarationId, FileContents, FolderContents, FolderEntry, GlobalId, Mistake, ModuleId, Place, ResolvedNode, ResolvedTree, Shared, Target
+}
+import query.{Stored}
+import std.{GrowingArena, StringBuilder}
+import std.testing.{equal}
+import syntax.{Kind}
+
+/// The bytes after a second program has read and written them. Its names have other numbers.
+private fn again<T: Stored<Shared>>(value: T, shared: *Shared, a: dyn Allocator) -> T {
+    var out = Encoder.init(a)
+    value.write(shared, &out)
+    var other = Shared.init(a)
+    _ = other.name("another first name")
+    var from = Decoder.init(out.bytes())
+    let copy = T.read(&from, &other, a)!
+    assert(from.is_complete(), "nothing is left")
+    var second = Encoder.init(a)
+    copy.write(&other, &second)
+    equal(second.bytes(), out.bytes())
+    for length in 0..out.bytes().len() {
+        var part = Decoder.init(out.bytes()[..length])
+        assert(T.read(&part, shared, a) == .None || !part.is_complete(), "something is missing")
+    }
+    var same = Decoder.init(out.bytes())
+    T.read(&same, shared, a)!
+}
+
+@test
+fn a_resolved_tree_comes_back() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var shared = Shared.init(&arena)
+    let owner = ModuleId { library: shared.name("std"), path: shared.name("std.text") }
+    let targets: []const Target = [
+        .Module(owner), .Global(GlobalId { owner, name: shared.name("trim") }), .BuiltIn(shared.name("i32")), .Local(7),
+        .TypeParameter(1), .Unknown(shared.name("missing"))
+    ]
+    let nodes = arena.create_slice_uninit<ResolvedNode>(targets.len() + 2)
+    nodes[0] = ResolvedNode { kind: Kind.Block, size: u32.wrap(nodes.len()), value: .None }
+    nodes[1] = ResolvedNode { kind: Kind.String, size: 1, value: .Text(shared.name("\"a\"")) }
+    for i in 0..targets.len() { nodes[i + 2] = ResolvedNode { kind: Kind.NameValue, size: 1, value: .Target(targets[i]) } }
+    let copy = again(ResolvedTree { nodes }, &shared, &arena)
+    assert(copy.nodes == nodes, "every node is the same")
+
+    var text = StringBuilder.init(&arena)
+    copy.write_lines(&shared, &text)
+    equal(text.text(), "Block\n  String \"a\"\n  NameValue = module std.text\n  NameValue = std.text.trim\n  NameValue = i32\n  NameValue = local 7\n  NameValue = type 1\n  NameValue = unknown missing\n")
+}
+
+@test
+fn a_mistake_comes_back() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var shared = Shared.init(&arena)
+    let empty = shared.name("")
+    let id = DeclarationId {
+        owner: ModuleId { library: empty, path: shared.name("game") }, block: shared.name("implementCat"), block_number: 1
+        name: shared.name("meow"), number: 2
+    }
+    for place in [Place.Program, .File(shared.name("a.cat")), .Outline(shared.name("a.cat"), 3), .Declaration(id, 12)] {
+        let copy = again(Mistake { step: .Bodies, place, message: "nobody is here" }, &shared, &arena)
+        assert(copy.place == place, "the place is the same")
+        equal(copy.message, "nobody is here")
+    }
+    var text = StringBuilder.init(&arena)
+    id.show(&shared, &text)
+    equal(text.text(), "game.(implementCat)#1.meow#2")
+    assert(id.around(&shared)! == DeclarationId { owner: id.owner, block: empty, block_number: 0, name: id.block, number: 1 }, "the block")
+}
+
+@test
+fn a_file_and_a_folder_come_back() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var shared = Shared.init(&arena)
+    equal(again(FileContents { text: "fn main() {}\n", problem: .None }, &shared, &arena).text, "fn main() {}\n")
+    equal(again(FileContents { text: "", problem: .Some("it is locked") }, &shared, &arena).problem, .Some("it is locked"))
+    let entries: []const FolderEntry = [FolderEntry { name: shared.name("a.cat"), is_folder: false }, FolderEntry { name: shared.name("b"), is_folder: true }]
+    let copy = again(FolderContents { entries, problem: .None }, &shared, &arena)
+    equal(copy.entries.len(), 2)
+    assert(copy.entries[1].name == entries[1].name && copy.entries[1].is_folder, "the folder is the same")
+    equal(again(FolderContents { entries: [], problem: .Some("it is locked") }, &shared, &arena).problem, .Some("it is locked"))
+}
