@@ -10,8 +10,8 @@ import declarations.{
 }
 import globals.{find_global}
 import model.{
-    BodyOf, ContentsOf, ImplementationOf, KnownType, MainBody, ProgramCheck, ResultOf, Shared, SignatureOf, SlotsOf, WhyEndless
-    WhyMissing
+    BodyOf, ContentsOf, ImplementationOf, KnownType, MainBody, ProgramCheck, ResultOf, Shared, SignatureOf, SlotsOf, TestBody, TestsOfProgram
+    WhyEndless, WhyMissing
 }
 import ownership.{find_lost}
 import programs.{find_main_body, find_program_check}
@@ -22,6 +22,7 @@ import queries.{
 import query.{Engine}
 import resolving.{find_alias, find_bounds, find_requirements}
 import signatures.{find_header, find_member_meaning, find_signature}
+import tests.{find_test_body, find_tests}
 
 /// Adds everything that this package knows. The engine then needs the queries of `names`, `lower`, `instances`, and `evaluate` too,
 /// because a type can contain a number that has to be computed.
@@ -58,5 +59,7 @@ fn add_queries(engine: *Engine<Shared>) {
     engine.add_query<WhyMissing>(find_why_missing)
     engine.add_query<LostIn>(find_lost)
     engine.add_query<MainBody>(find_main_body)
+    engine.add_query<TestBody>(find_test_body)
+    engine.add_query<TestsOfProgram>(find_tests)
     engine.add_query<ProgramCheck>(find_program_check)
 }

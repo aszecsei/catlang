@@ -1,8 +1,8 @@
 //! What the parts of the compiler tell each other: ids, the values of queries, and the queries themselves. It has only data.
 
 export import checked_queries.{
-    BodyOf, CodeInC, CodeOf, ContentsOf, ImplementationOf, KnownType, LoweredOf, MainBody, PartsOfProgram, ProgramCheck, ResultOf
-    SignatureOf, SizeOfType, SlotsOf, TableFor, ValueOf, WhyEndless, WhyMissing, value_with_name
+    BodyOf, CodeInC, CodeOf, ContentsOf, ImplementationOf, KeptCodeOf, KnownType, LoweredOf, MainBody, PartsOfProgram, ProgramCheck, ResultOf
+    SignatureOf, SizeOfType, SlotsOf, TableFor, TestBody, TestsOfProgram, ValueOf, WhyEndless, WhyMissing, value_with_name
 }
 export import declared.{
     BitsPosition, Contents, FieldContents, Form, GlobalVariable, Linkage, NO_CONTENTS, Parameter, Signature, TypeParameter, VariantContents
@@ -33,5 +33,6 @@ export import types.{
     integer_type, BOOL, CHAR, F32, F64, I32, I64, NEVER, NO_TYPES, STRING, U8, U16, U32, U64, UNIT, UNKNOWN, USIZE
 }
 export import values.{
-    Address, AddressBase, AddressPart, CheckedProgram, Constant, Evaluated, Failure, ProgramParts, Size
+    Address, AddressBase, AddressPart, CheckedProgram, Constant, Evaluated, Failure, ProgramParts, ProgramTest, Size, TestFrame
+    TestFunction
 }

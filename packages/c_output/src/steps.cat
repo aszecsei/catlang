@@ -4,7 +4,7 @@
 import computing
 import emitter.{Emitter, Label}
 import literals.{literal, readable}
-import model.{Action, CodeOf, Compute, FunctionUse, LinesOf, LocalSlot, Lowered, Operand, PlaceOf, StopReason, UNIT}
+import model.{Action, CodeOf, Compute, FunctionUse, KeptCodeOf, LinesOf, LocalSlot, Lowered, Operand, PlaceOf, StopReason, UNIT}
 import places.{Placed}
 import std.iterators
 import std.text
@@ -80,7 +80,9 @@ implement Emitter {
     }
 
     fn write_function(self: *Self, use_: FunctionUse) {
-        let code = self.ask<CodeOf>(use_) ?? return
+        let whole = self.ask<CodeOf>(use_) ?? return
+        let kept = self.ask<KeptCodeOf>(use_) ?? return
+        let code = if let &part = *kept { part } else { whole }
         let steps = code.steps ?? return
         self.start_function(code)
         let has_place = self.location() != "NULL"

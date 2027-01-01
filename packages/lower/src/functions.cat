@@ -5,7 +5,7 @@ import base.{Name}
 import expressions.{Lowering}
 import model.{
     Body, BodyOf, Code, CodeOf, Compute, DeclarationId, FunctionId, FunctionUse, GlobalId, LocalSlot, Lowered, MainBody, NEVER
-    Operand, PlaceOfModule, ResultOf, Shared, SignatureOf, TableOf, Type, UNIT, UNKNOWN, code_with_mistake
+    Operand, PlaceOfModule, ResultOf, Shared, SignatureOf, TableOf, TestBody, Type, UNIT, UNKNOWN, code_with_mistake
 }
 import places
 import query.{Context}
@@ -47,6 +47,13 @@ fn find_lowered(context: *Context<Shared>, function: FunctionId) -> ?Lowered {
             match body.code {
                 case .Some(code) => writer.from_code(body, .None, name, &code)?
                 case .None => code_with_mistake(name, .None, UNIT)
+            }
+        }
+        case .Test(id) => {
+            let body = context.ask<TestBody>(id)?
+            match body.code {
+                case .Some(code) => writer.from_code(body, .None, id.name, &code)?
+                case .None => code_with_mistake(id.name, .None, UNIT)
             }
         }
         case .Through(type_) => writer.through(type_)?

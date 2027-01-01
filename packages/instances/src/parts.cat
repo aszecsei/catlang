@@ -3,9 +3,9 @@
 import base.{Name}
 import measures.{MOST_PARTS, Measures}
 import model.{
-    Action, Address, BodyOf, CodeOf, Compute, Constant, ContentsOf, DeclarationId, FunctionId, FunctionUse, GlobalId, GlobalKind, LinesOf, Lowered
-    LoweredOf, Mistake, NO_TYPES, Operand, Place, PlaceOf, ProgramParts, Shared, SignatureOf, SourceOf, Step, StopReason, TableFor, TableOf
-    Type, UNIT, ValueOf, WholeProgram, WhyEndless, WhyMissing
+    Action, Address, BodyOf, CodeOf, Compute, Constant, ContentsOf, CurrentSession, DeclarationId, FunctionId, FunctionUse, GlobalId, GlobalKind
+    KeptCodeOf, LinesOf, Lowered, LoweredOf, Mistake, NO_TYPES, Operand, Place, PlaceOf, ProgramParts, Shared, SignatureOf, SourceOf, Step, StopReason, TableFor, TableOf
+    TestFunction, TestsOfProgram, Type, UNIT, ValueOf, WholeProgram, WhyEndless, WhyMissing
 }
 import query.{Context, Query}
 import std.{HashMap, HashSet, List}
@@ -56,7 +56,15 @@ fn find_parts(context: *Context<Shared>, key: ()) -> ?ProgramParts {
         waiting: List.init(a), new: List.init(a), now: .None, place: .Program, functions: List.init(a), globals: List.init(a)
         constants: List.init(a), tables: List.init(a), values: HashSet.init(a), known_tables: HashSet.init(a), mistakes: List.init(a)
     }
-    search.need(FunctionUse { function: .Main, args: NO_TYPES })
+    let is_test = context.ask<CurrentSession>(())?.is_test
+    if is_test {
+        for test in *context.ask<TestsOfProgram>(())? {
+            for frame in test.frames {
+                for function in [frame.setup, frame.teardown] { if let known = function { search.need_test(known) } }
+            }
+            search.need_test(test.test)
+        }
+    } else { search.need(FunctionUse { function: .Main, args: NO_TYPES }) }
     search.add_outside()?
     search.follow()?
     search.add_mistakes_of_libraries()?
@@ -87,6 +95,7 @@ implement Search {
         }
         if let user = self.now { self.found[user].uses.push(number) }
     }
+    private fn need_test(self: *Self, test: TestFunction) { self.need(FunctionUse { function: .Test(test.id), args: NO_TYPES }) }
     /// The first function that was needed is the next one. The functions that a function needs come before the others that wait.
     /// If each copy needs two larger ones, making all copies of one size first would take forever before a type is too large.
     private fn wait(self: *Self) {
@@ -103,7 +112,9 @@ implement Search {
                 self.report(self.found[number].place, text)
                 return .Some(())
             }
-            let code = self.ask<CodeOf>(use_)?
+            let whole = self.ask<CodeOf>(use_)?
+            let kept = self.ask<KeptCodeOf>(use_)?
+            let code = if let &part = *kept { part } else { whole }
             self.functions.push(use_)
             self.now = number
             self.add_code(code)?
@@ -441,12 +452,21 @@ implement Search {
     /// can matter to the linker.
     private fn libraries(self: *Self) -> ?[]const Name {
         var names = List<Name>.init(self.a)
+        // A program of tests reads the name of a test with a function of system.c.
+        if self.ask<CurrentSession>(())?.is_test { names.push(self.shared.name("cat_system")) }
         for file in self.ask<WholeProgram>(())?.files {
             for module_ in self.ask<TableOf>(file)?.modules {
                 for item in module_.items {
                     if self.numbers[FunctionUse { function: .Declared(item.id), args: NO_TYPES }] == .None { continue }
-                    for name in self.ask<SignatureOf>(item.id)?.libraries {
-                        if !names.iter().any(other => other == name) { names.push(name) }
+                    for (name, condition) in self.ask<SignatureOf>(item.id)?.libraries {
+                        if names.iter().any(other => other == name) { continue }
+                        if let use_ = condition {
+                            match self.ask<ValueOf>(use_)?.value {
+                                case .Some(.Bool(true)) => {}
+                                default => continue
+                            }
+                        }
+                        names.push(name)
                     }
                 }
             }

@@ -1,0 +1,154 @@
+// Leaves out the code that a known condition excludes, so that a program does not need what only this code uses.
+//
+// A condition is known if it consists only of literals, global variables that cannot change, `const` expressions, and operators. The
+// steps that compute it then run here.
+
+import constants.{constant_of}
+import machine.{Machine}
+import model.{Action, BOOL, CodeOf, Compute, FunctionUse, LocalSlot, Lowered, NO_TYPES, Operand, PlaceOf, Shared, UNIT}
+import query.{Context}
+import std.{GrowingArena, List}
+
+fn find_kept(context: *Context<Shared>, use_: FunctionUse) -> ??Lowered {
+    let code = context.ask<CodeOf>(use_)?
+    let steps = code.steps ?? return .Some(.None)
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var choosing = Choosing { context, scratch: &arena, code, assigned: List.init(&arena), has_changed: false }
+    let kept = choosing.list(steps)?
+    if !choosing.has_changed { return .Some(.None) }
+    var copy = *code
+    copy.steps = .Some(kept)
+    return .Some(.Some(copy))
+}
+
+/// What a slot got last. `.None` stands for a value that is not known.
+private struct Assigned { slot: u32, value: ?Compute }
+
+private struct Choosing {
+    context: *Context<Shared>
+    scratch: dyn Allocator
+    code: *const Lowered
+    /// The steps before the current one, as far back as nothing else can have run in between.
+    assigned: List<Assigned>
+    has_changed: bool
+}
+
+// `.None` means that the query has to stop.
+implement Choosing {
+    fn list(self: *Self, steps: []const Action) -> ?[]const Action {
+        var kept = List<Action>.init(self.context.allocator)
+        self.assigned.clear()
+        self.add(steps, &kept)?
+        self.assigned.clear()
+        kept.items()
+    }
+    private fn add(self: *Self, steps: []const Action, kept: *List<Action>) -> ?() {
+        for step in steps {
+            match step {
+                case .Set(place, value, _) => {
+                    self.note_address(value)
+                    if let .Local(slot) = place.base {
+                        self.assigned.push(Assigned { slot, value: if place.path.len() == 0 { value } else { .None } })
+                    }
+                    kept.push(step)
+                }
+                case .Run(value, _) => {
+                    self.note_address(value)
+                    kept.push(step)
+                }
+                case .If(condition, first, second) => {
+                    if let is_true = self.value_of(condition)? {
+                        self.has_changed = true
+                        self.add(if is_true { first } else { second }, kept)?
+                        continue
+                    }
+                    kept.push(.If(condition, self.list(first)?, self.list(second)?))
+                }
+                case .Block(label, inner) => kept.push(.Block(label, self.list(inner)?))
+                case .Loop(label, inner) => kept.push(.Loop(label, self.list(inner)?))
+                default => kept.push(step)
+            }
+        }
+        return .Some(())
+    }
+    /// A slot can change through its address.
+    private fn note_address(self: *Self, value: Compute) {
+        if let .AddressOf(place) = value { if let .Local(slot) = place.base { self.assigned.push(Assigned { slot, value: .None }) } }
+    }
+
+    /// The inner `.None` means that the condition is not known, or that computing it is a mistake, which is reported somewhere else.
+    private fn value_of(self: *Self, condition: Operand) -> ??bool {
+        let first = match condition {
+            case .Bool(is_true) => return .Some(.Some(is_true))
+            case .Local(slot) => slot
+            default => return .Some(.None)
+        }
+        let needed = self.scratch.create_slice<bool>(self.assigned.len(), false)
+        if !self.is_known(first, self.assigned.len(), needed)? { return .Some(.None) }
+
+        // The slots keep their numbers. The ones that the condition does not need have no size.
+        let slots = self.scratch.create_slice<LocalSlot>(self.code.slots.len(), LocalSlot { name: self.code.name, type_: UNIT })
+        var steps = List<Action>.init(self.scratch)
+        for (i, is_needed) in needed.iter().enumerate() {
+            if !is_needed { continue }
+            let Assigned { slot, value } = self.assigned[i]
+            let type_ = self.code.slots[slot].type_
+            slots[slot].type_ = type_
+            steps.push(.Set(PlaceOf { base: .Local(slot), path: [], type_ }, value!, 0))
+        }
+        steps.push(.Return(condition))
+        var lowered = *self.code
+        lowered.slots = slots
+        lowered.parameter_count = 0
+        lowered.result = BOOL
+        lowered.steps = .Some(steps.items())
+
+        var machine = Machine.init(.InQuery(self.context), self.context.shared, .None, self.scratch)?
+        defer machine.free_memory()
+        machine.run_steps(FunctionUse { function: .Main, args: NO_TYPES }, &lowered)?
+        match machine.outcome {
+            case .Finished(_) => {}
+            case .Failed(_, _) => return .Some(.None)
+            default => return .None
+        }
+        let result = constant_of(&machine, self.scratch, self.scratch) ?? return .Some(.None)
+        match result.0 {
+            case .Bool(is_true) => return .Some(.Some(is_true))
+            default => return .Some(.None)
+        }
+    }
+
+    /// Whether the value that a slot has before a step is known. Marks the steps that compute it.
+    private fn is_known(self: *Self, slot: u32, before: usize, needed: []bool) -> ?bool {
+        var i = before
+        while i > 0 {
+            i -= 1
+            if self.assigned[i].slot != slot { continue }
+            let value = self.assigned[i].value ?? return false
+            let is_known = match value {
+                case .Use(a) | .Not(a) | .Negate(a) | .BitNot(a) | .Convert(a) | .SameBits(a) => self.is_known(a, i, needed)?
+                case .Binary(_, a, b) | .Compare(_, a, b) => self.is_known(a, i, needed)? && self.is_known(b, i, needed)?
+                case .Read(place) if place.path.len() == 0 => match place.base {
+                    case .Fixed(_) => true
+                    case .Global(id) => {
+                        let variable = self.context.ask<CodeOf>(FunctionUse { function: .StartOf(id), args: NO_TYPES })?.variable
+                        if let known = variable { !known.can_change } else { false }
+                    }
+                    default => false
+                }
+                default => false
+            }
+            if is_known { needed[i] = true }
+            return is_known
+        }
+        false
+    }
+    private fn is_known(self: *Self, value: Operand, before: usize, needed: []bool) -> ?bool {
+        match value {
+            case .Local(slot) => self.is_known(slot, before, needed)
+            case .Integer(_, _) | .Float(_, _) | .Bool(_) | .Char(_) | .Text(_) => true
+            default => false
+        }
+    }
+}

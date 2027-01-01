@@ -1,7 +1,8 @@
 // The whole program as one file in C.
 
 import emitter.{Emitter}
-import model.{CodeOf, CurrentSession, FileText, FunctionUse, NO_TYPES, PartsOfProgram, Shared, TableFor}
+import model.{CodeOf, CurrentSession, FileText, FunctionUse, NO_TYPES, PartsOfProgram, Shared, TableFor, TestFrame, TestFunction, TestsOfProgram}
+import literals.{literal}
 import query.{Context}
 import std.{GrowingArena, List, StringBuilder}
 import std.iterators
@@ -42,10 +43,10 @@ fn find_c(context: *Context<Shared>, key: ()) -> ?string {
     for use_ in values { out.find_changing(use_) }
     out.write_values(values.items())
     for use_ in parts.functions { out.write_function(use_) }
-    write_main(&out)
+    if session.is_test { write_tests(&out) } else { write_main(&out) }
 
     let folder = folder_of(shared.text(session.core))
-    let uses_system = session.is_test || parts.libraries.iter().any(name => shared.text(name) == SYSTEM)
+    let uses_system = parts.libraries.iter().any(name => shared.text(name) == SYSTEM)
     var text = StringBuilder.init(context.allocator)
     if !session.is_release { text.write("#define CAT_DEBUG 1\n") }
     if !session.has_system { text.write("#define CAT_NO_SYSTEM 1\n") }
@@ -76,6 +77,13 @@ fn find_c(context: *Context<Shared>, key: ()) -> ?string {
 private fn write_main(out: *Emitter) {
     let start = FunctionUse { function: .Main, args: NO_TYPES }
     let code = out.ask<CodeOf>(start) ?? return
+    begin_main(out)
+    let has_result = out.has_value(code.result)
+    f"    {if has_result { "int result = " } else { "" }}{out.function_name(start)}();\n".display(&out.code)
+    if !out.session.is_release { out.code.write("    cat_report_leaks();\n") }
+    f"    return {if has_result { "result" } else { "0" }};\n}}\n".display(&out.code)
+}
+private fn begin_main(out: *Emitter) {
     out.lines = .None
     let hidden = if out.session.has_lines { "__attribute__((nodebug)) " } else { "" }
     let has_system = out.session.has_system
@@ -85,10 +93,50 @@ private fn write_main(out: *Emitter) {
     out.code.write("\n")
     out.write_line(&out.code, f"{hidden}int main({parameters}) {{")
     f"    cat_start({arguments});\n".display(&out.code)
-    let has_result = out.has_value(code.result)
-    f"    {if has_result { "int result = " } else { "" }}{out.function_name(start)}();\n".display(&out.code)
-    if !out.session.is_release { out.code.write("    cat_report_leaks();\n") }
-    f"    return {if has_result { "result" } else { "0" }};\n}}\n".display(&out.code)
+}
+
+/// The `main` of a program of tests runs the one that its argument names. Without an argument, it writes the names of all.
+private fn write_tests(out: *Emitter) {
+    let tests = out.ask<TestsOfProgram>(()) ?? return
+    begin_main(out)
+    // The arguments of `main` are not UTF-8 on Windows.
+    out.code.write("    const char *wanted = (const char *)cat_sys_argument(1);\n    if (!wanted) {\n")
+    for test in *tests { f"        puts({literal(test.test.name, out.a)});\n".display(&out.code) }
+    out.code.write("        return 0;\n    }\n")
+    for test in *tests {
+        f"    if (strcmp(wanted, {literal(test.test.name, out.a)}) == 0) {{\n        int32_t code = 0;\n".display(&out.code)
+        write_test(out, test.test, test.frames)
+        if !out.session.is_release { out.code.write("        if (cat_report_leaks() && code == 0) code = 1;\n") }
+        out.code.write("        return code;\n    }\n")
+    }
+    out.code.write("    fprintf(stderr, \"there is no test %s\\n\", wanted);\n    return 1;\n}\n")
+}
+/// If a `@setup` fails, neither the test nor the `@teardown` of the same module runs.
+private fn write_test(out: *Emitter, test: TestFunction, frames: []const TestFrame) -> () {
+    if frames.len() == 0 {
+        write_run(out, test, "")
+        return
+    }
+    if let setup = frames[0].setup { write_run(out, setup, " failed, so the test did not run") }
+    out.code.write("        if (code == 0) {\n")
+    write_test(out, test, frames[1..])
+    if let teardown = frames[0].teardown { write_run(out, teardown, " failed") }
+    out.code.write("        }\n")
+}
+private fn write_run(out: *Emitter, function: TestFunction, problem: string) {
+    let use_ = FunctionUse { function: .Test(function.id), args: NO_TYPES }
+    let code = out.ask<CodeOf>(use_) ?? return
+    let call = f"{out.function_name(use_)}()".to_string(out.a)
+    if !out.has_value(code.result) {
+        f"        {call};\n".display(&out.code)
+        return
+    }
+    f"        if ({call} != 0) {{\n            code = 1;\n".display(&out.code)
+    if problem != "" {
+        let text = f"`{function.name}`{problem}\n".to_string(out.a)
+        f"            fputs({literal(text, out.a)}, stderr);\n".display(&out.code)
+    }
+    out.code.write("        }\n")
 }
 
 private fn folder_of(path: string) -> string {

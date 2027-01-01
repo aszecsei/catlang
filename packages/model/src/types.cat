@@ -144,6 +144,8 @@ enum FunctionId {
     Through(Type)
     /// Runs the `main` of the program, and gives the exit code.
     Main
+    /// Runs a function with `@test`, `@setup`, or `@teardown`. If it can fail, it gives 1 for a failure and 0 for anything else.
+    Test(DeclarationId)
     /// Calls a function of an interface that takes the value itself. It takes a pointer to the value, as the tables of `dyn` types need.
     Entry(DeclarationId)
 }

@@ -418,6 +418,21 @@ implement Collecting {
     }
 }
 
+/// What a finished evaluation gives, and the memory that the value needs for itself. `.None` if the evaluation has failed.
+fn constant_of(machine: *Machine, a: dyn Allocator, scratch: dyn Allocator) -> ?(Constant, []const (Type, Constant)) {
+    let place = match machine.outcome {
+        case .Finished(place) => place
+        default => return .None
+    }
+    let frame = machine.frames[0]
+    var collecting = Collecting { machine, a, storage: List<(Type, Constant)>.init(scratch), kept: HashMap.init(scratch) }
+    // A constant operand is before the start of the frame.
+    let value = collecting.take(frame.code.result, frame.block, frame.start +% u64.wrap(i64(place)))?
+    let storage = a.create_slice_uninit<(Type, Constant)>(collecting.storage.len())
+    for i in 0..storage.len() { storage[i] = collecting.storage[i] }
+    (value, storage)
+}
+
 /// The address of something that nobody reads. It is not 0.
 private fn no_memory(layout: *const Layout) -> Address {
     Address { base: .Number(if layout.alignment == 0 { 1 } else { layout.alignment }), path: [] }

@@ -13,7 +13,7 @@ import finishing
 import globals
 import model.{
     Body, BodyOf, CheckedProgram, Code, CurrentSession, DeclarationId, Expression, FunctionUse, GlobalKind, I32, Mistake, NEVER, NO_TYPES, Place
-    ResolutionOf, ResultOf, Shared, SignatureOf, SourceFile, TableOf, Type, UNIT, ValueOf, WholeProgram
+    ResolutionOf, ResultOf, Shared, SignatureOf, SourceFile, TableOf, TestBody, Type, UNIT, ValueOf, WholeProgram
 }
 import numbers
 import queries.{CheckOf, CircleBody, DeclaredAs, LostIn}
@@ -22,6 +22,7 @@ import std.{List}
 import std.iterators
 import std.text
 import syntax.{Kind}
+import tests.{kind_of_test}
 import work.{Checker, Typed}
 
 /// The files that the user has written. The libraries of the compiler have tests of their own.
@@ -88,6 +89,10 @@ fn find_program_check(context: *Context<Shared>, _: ()) -> ?CheckedProgram {
     }
     let main: ?DeclarationId = if mains.len() > 0 { mains[0] } else { .None }
     if let id = main { for mistake in context.ask<model.MainBody>(())?.mistakes { mistakes.push(mistake) } }
+    // Every program checks its tests, also if it does not run them.
+    for id in ids {
+        if kind_of_test(context, id)? != .None { for mistake in context.ask<TestBody>(id)?.mistakes { mistakes.push(mistake) } }
+    }
     // Nothing else is said about code with a mistake in its names.
     var can_go_on = mistakes.len() == 0
     for id in ids { if can_go_on && context.ask<ResolutionOf>(id)?.mistakes.len() > 0 { can_go_on = false } }
@@ -165,8 +170,8 @@ implement Checker {
         count
     }
 
-    /// The call of `main`, whose value is the exit code or `()`.
-    private fn start_of_program(self: *Self) -> ?Typed {
+    /// The call of `main` or of a test, whose value is the exit code or `()`. `what` names it in messages.
+    private fn start(self: *Self, what: dyn const Display) -> ?Typed {
         let at = self.name_start()?
         let use_ = FunctionUse { function: .Declared(self.at), args: NO_TYPES }
         let result = *self.ask<ResultOf>(self.at)?
@@ -175,13 +180,19 @@ implement Checker {
         if let (type_, error) = self.shared.outcome(result) {
             if type_ == UNIT || type_ == NEVER {
                 if !self.implements("Display", error)? {
-                    return self.fail_at(at, f"`main` can fail with {self.shared.show_full(error)}, which does not implement `Display`")
+                    return self.fail_at(at, f"{what} can fail with {self.shared.show_full(error)}, which does not implement `Display`")
                 }
                 let finish = self.core_declaration("core_finish")
                 return self.call(self.shared.use_(.Declared(finish), [type_, error]), [run], I32, at)
             }
         }
-        self.fail_at(at, f"`main` returns {self.shared.show_full(result)}, but it must return nothing or a Result<(), E>")
+        self.fail_at(at, f"{what} returns {self.shared.show_full(result)}, but it must return nothing or a Result<(), E>")
+    }
+    fn start_body(self: *Self, what: dyn const Display) -> ?Body {
+        let value = self.start(what)
+        if self.is_stopped { return .None }
+        let code: ?Code = if let run = value { Code { parameters: [], result: self.type_of(run), value: run } } else { .None }
+        self.finish_body(code)
     }
 }
 
@@ -190,8 +201,5 @@ fn find_main_body(context: *Context<Shared>, _: ()) -> ?Body {
     let mains = mains_of(context)?
     if mains.len() == 0 { return body_with([]) }
     var c = enter_body(context, mains[0])?
-    let value = c.start_of_program()
-    if c.is_stopped { return .None }
-    let code: ?Code = if let run = value { Code { parameters: [], result: c.type_of(run), value: run } } else { .None }
-    c.finish_body(code)
+    c.start_body("`main`")
 }

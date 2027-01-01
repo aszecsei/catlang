@@ -226,6 +226,10 @@ implement Stored<Shared> for FunctionId {
                 type_.write(shared, out)
             }
             case .Main => out.write_u8(7)
+            case .Test(id) => {
+                out.write_u8(10)
+                id.write(shared, out)
+            }
             case .Entry(id) => {
                 out.write_u8(9)
                 id.write(shared, out)
@@ -251,6 +255,7 @@ implement Stored<Shared> for FunctionId {
             case 7 => .Main
             case 8 => .Passed(id()?, Type.read(from, shared, a)?, from.read_u32()?)
             case 9 => .Entry(id()?)
+            case 10 => .Test(id()?)
             default => return .None
         }
         function

@@ -10,7 +10,7 @@ import typed.{
     Arm, Body, Code, DeferKind, Expression, ExpressionKind, InnerFunction, Operation, Operator, Overflow, RangeLoop, SliceParts
     Statement, Variable
 }
-import values.{Address, AddressBase, AddressPart, CheckedProgram, Constant, Evaluated, Failure, ProgramParts, Size}
+import values.{Address, AddressBase, AddressPart, CheckedProgram, Constant, Evaluated, Failure, ProgramParts, ProgramTest, Size, TestFrame, TestFunction}
 import ids.{Shared}
 import query.{Stored}
 import std.{StringBuilder}
@@ -1155,6 +1155,27 @@ implement Stored<Shared> for ProgramParts {
         self.mistakes.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ProgramParts { return .None }
+}
+implement Stored<Shared> for TestFunction {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.id.write(shared, out)
+        out.write_text(self.name)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TestFunction { return .None }
+}
+implement Stored<Shared> for TestFrame {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.setup.write(shared, out)
+        self.teardown.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TestFrame { return .None }
+}
+implement Stored<Shared> for ProgramTest {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.test.write(shared, out)
+        self.frames.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ProgramTest { return .None }
 }
 implement Stored<Shared> for Size {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {

@@ -10,7 +10,7 @@ import memory.{
     text_of, wide_units
 }
 import model.{
-    CodeOf, CurrentSession, DeclarationId, FunctionId, FunctionUse, GlobalId, LinesOf, NO_TYPES, Operator, Place, Shared
+    CodeOf, CurrentSession, DeclarationId, FunctionId, FunctionUse, GlobalId, LinesOf, Lowered, NO_TYPES, Operator, Place, Shared
     TableFor, Type, UNIT, ValueOf
 }
 import natives
@@ -374,6 +374,13 @@ implement Machine {
         let number = self.function_number(use_)
         let no_arguments = const [i32(0)]
         if self.call(number, self.nothing_here(), &no_arguments[0], 0) { self.execute() }
+    }
+    /// Runs steps that are not the ones of `CodeOf`. `.None` if the evaluation has to end.
+    fn run_steps(self: *Self, use_: FunctionUse, lowered: *const Lowered) -> ?() {
+        let code = self.a.create(translate(self, use_, lowered, true)?)
+        self.functions[self.function_number(use_)].code = .Some(code)
+        self.run(use_)
+        return .Some(())
     }
     private fn nothing_here(self: *Self) -> *u8 { self.memory.block(0).data }
 

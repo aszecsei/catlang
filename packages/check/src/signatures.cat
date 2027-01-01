@@ -7,7 +7,7 @@ import contents
 import declarations.{declared_members}
 import implementing
 import model.{
-    Bound, DeclarationId, GlobalId, Linkage, OutlineOf, Parameter, PlaceOfModule, ResolvedNode, ResolvedTreeOf, Shape, Shared, Signature
+    Bound, DeclarationId, FunctionUse, GlobalId, Linkage, NO_TYPES, OutlineOf, Parameter, PlaceOfModule, ResolvedNode, ResolvedTreeOf, Shape, Shared, Signature
     SignatureOf, TableOf, Type, TypeParameter, UNIT, UNKNOWN
 }
 import queries.{BoundsOf, DeclaredAs, Header, OwnParameters, Requirements, StatedType}
@@ -161,15 +161,25 @@ implement Checker {
             signature.linkage = .FromC(self.parts(list).any(part => self.kind(part) == Kind.OpenParameter))
         }
         let nodes = self.ask<ResolvedTreeOf>(block)?.nodes
-        var libraries = List<Name>.init(self.a)
+        var libraries = List<(Name, ?FunctionUse)>.init(self.a)
         for (i, node) in nodes.iter().enumerate() {
             if node.kind != Kind.Annotation || node.value != .Text(self.name("link")) { continue }
-            for inner in nodes[i..i + node.size] {
+            var (name, condition): (?Name, ?FunctionUse) = (.None, .None)
+            var next = i + 1
+            while next < i + node.size {
+                let (part, inner) = (&nodes[next], &nodes[next + 1])
+                if part.kind == Kind.AnnotationCondition {
+                    var id = block
+                    id.part = u32.wrap(next + 1)
+                    condition = FunctionUse { function: .ConstantOf(id, 0), args: NO_TYPES }
+                }
                 match inner.value {
-                    case .Text(text) if inner.kind == .String => libraries.push(self.name(string_value(self.text(text), self.a)))
+                    case .Text(text) if part.kind == Kind.AnnotationName => { name = self.name(string_value(self.text(text), self.a)) }
                     default => {}
                 }
+                next += part.size
             }
+            if let library = name { libraries.push((library, condition)) }
         }
         signature.libraries = libraries.items()
         signature
@@ -200,6 +210,13 @@ implement Checker {
         if self.around == .None { self.step = .Bodies }
         for parameter in self.parameters { self.check_requirements(parameter)? }
         self.step = step
+        if signature.linkage == .OnlyHere || signature.has_body {
+            if let list = self.part_of(0, .Parameters) {
+                if self.parts(list).any(part => self.kind(part) == Kind.OpenParameter) {
+                    return self.fail_at(self.name_start()?, "`...` is only allowed at the end of the parameters in an `extern` block")
+                }
+            }
+        }
         if signature.linkage != .OnlyHere {
             let at = self.name_start()?
             if signature.type_parameters.len() > 0 { return self.fail_at(at, "a C function has no type parameters") }

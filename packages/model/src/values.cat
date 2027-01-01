@@ -82,6 +82,16 @@ struct ProgramParts {
     mistakes: []const Mistake
 }
 
+/// A function with `@test`, `@setup`, or `@teardown`. `FunctionId.Test` runs it.
+struct TestFunction { id: DeclarationId, name: string }
+/// The functions of one module that run before and after each of its tests.
+struct TestFrame { setup: ?TestFunction, teardown: ?TestFunction }
+struct ProgramTest {
+    test: TestFunction
+    /// The ones of the outermost module come first.
+    frames: []const TestFrame
+}
+
 /// In bytes.
 struct Size { size: u64, alignment: u64 }
 

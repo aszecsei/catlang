@@ -1,9 +1,13 @@
-// Connects the query to the function that finds its answer.
+// Connects the queries to the functions that find their answers.
 
-import model.{Shared, ValueOf}
+import choosing.{find_kept}
+import model.{KeptCodeOf, Shared, ValueOf}
 import query.{Engine}
 import values.{find_value}
 
-/// Adds `ValueOf`. It needs `CodeOf`, `ContentsOf`, `SizeOfType`, `TableFor`, and `CurrentSession`, and for a whole program also
+/// Adds `ValueOf` and `KeptCodeOf`. They need `CodeOf`, `ContentsOf`, `SizeOfType`, `TableFor`, and `CurrentSession`, and for a whole program also
 /// `LinesOf`.
-fn add_queries(engine: *Engine<Shared>) { engine.add_query<ValueOf>(find_value) }
+fn add_queries(engine: *Engine<Shared>) {
+    engine.add_query<ValueOf>(find_value)
+    engine.add_query<KeptCodeOf>(find_kept)
+}

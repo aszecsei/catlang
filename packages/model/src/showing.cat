@@ -259,6 +259,10 @@ implement Display for ShownFunction {
             }
             case .Through(type_) => f"call of {shared.show(type_)}".display(out)
             case .Main => out.write("start of the program")
+            case .Test(id) => {
+                out.write("start of ")
+                id.show(shared, out)
+            }
             case .Entry(id) => {
                 out.write("table entry for ")
                 id.show(shared, out)

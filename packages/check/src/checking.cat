@@ -20,8 +20,8 @@ import functions
 import implementing
 import implementing.{Match}
 import model.{
-    Bound, Contents, DeclarationId, FunctionId, GlobalId, GlobalKind, Mistake, Named, NEVER, Shape, Shared, Signature, SignatureOf, Type
-    UNKNOWN
+    Bound, Contents, DeclarationId, FunctionId, GlobalId, GlobalKind, Mistake, Named, NEVER, PlaceOfModule, Shape, Shared, Signature, SignatureOf, TableOf
+    Type,     UNKNOWN
 }
 import queries.{
     BoundsOf, DeclaredAs, DeclaredInterface, DeclaredMember, FittingOf, Header, HeaderOf, ImplementationsOf, InterfaceOf, MemberMeaning
@@ -36,6 +36,7 @@ import std.{List}
 import std.iterators
 import std.text
 import syntax.{Kind}
+import tests.{kind_of_test}
 import using
 import work.{Checker, Meanings}
 
@@ -161,8 +162,21 @@ implement Checker {
             let at = self.name_start()?
             if self.part_of(0, .TypeParameters) != .None { return self.fail_at(at, f"{what} has no type parameters") }
             if self.count(self.part_of(0, .Parameters)!) > 0 { return self.fail_at(at, f"{what} has no parameters") }
+            if kind != "test" && self.is_second(kind)? {
+                let annotation = self.parts(node).find(part => self.kind(part) == Kind.Annotation && self.text(self.text_of(part)) == kind)!
+                return self.fail(annotation, f"this module already has a function with `@{kind}`")
+            }
         }
         return .Some(())
+    }
+    /// Whether an earlier function of the module has the annotation too, which is `@setup` or `@teardown`.
+    private fn is_second(self: *Self, kind: string) -> ?bool {
+        let place = (*self.ask<PlaceOfModule>((self.at.owner, false))?)?
+        for item in self.ask<TableOf>(place.file)?.modules[place.index].items {
+            if item.id == self.at { break }
+            if item.block == 0 && kind_of_test(self.context, item.id)? == kind { return true }
+        }
+        false
     }
     private fn check_annotation(self: *Self, node: u32, name: string, allowed: []const string, earlier: []const string) -> ?() {
         if !is_in(name, ANNOTATIONS[..]) { return self.fail(node, f"there is no annotation `@{name}`") }
@@ -204,7 +218,12 @@ implement Checker {
         let kind: ?Kind = if args.len() == 1 { self.kind(args[0] + 1) } else { .None }
         let text = if args.len() != 1 { "" } else if kind == Kind.String { self.string_text(args[0] + 1) } else { self.text(self.text_of(args[0] + 1)) }
         match name {
-            case "layout" => if text != "c" { return self.fail(node, "the only layout is `@layout(c)`") }
+            case "layout" => {
+                if text != "c" { return self.fail(node, "the only layout is `@layout(c)`") }
+                if options.len() > 0 && self.part_of(0, .TypeParameters) != .None {
+                    return self.fail(options[0], "a packed struct has no type parameters")
+                }
+            }
             case "align" => {
                 let number = if kind == Kind.Int { self.integer_text(args[0] + 1).to_u64() ?? 0 } else { 0 }
                 if number == 0 || number > 65536 || number & (number - 1) != 0 {
@@ -750,6 +769,14 @@ implement Checker {
             case .None => return .Some(())
         }
         if text != "C" { return self.fail(0, f"the only language after `extern` is \"C\", but this is \"{text}\"") }
+        self.step = .Bodies
+        for part in self.parts(0) {
+            if self.kind(part) != Kind.Annotation { continue }
+            if let condition = self.part_of(part, .AnnotationCondition) {
+                _ = self.known_value("condition", self.last_part(condition))
+                if self.is_stopped { return .None }
+            }
+        }
         return .Some(())
     }
 }

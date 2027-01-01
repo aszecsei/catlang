@@ -61,8 +61,8 @@ struct Signature {
     is_inline: ?bool
     is_shared: bool
     section: ?Name
-    /// The libraries in `@link` of the `extern` block around it.
-    libraries: []const Name
+    /// The libraries in `@link` of the `extern` block around it, each with its condition: a `FunctionId.ConstantOf`.
+    libraries: []const (Name, ?FunctionUse)
 }
 
 struct FieldContents {

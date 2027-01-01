@@ -1,11 +1,11 @@
 // Finds the value of a global variable or a `const` expression.
 
 import asking.{Asker}
-import constants.{Collecting}
+import constants.{constant_of}
 import machine.{Machine}
-import model.{Constant, Evaluated, Failure, FunctionUse, Place, Shared, Type}
+import model.{Evaluated, Failure, FunctionUse, Place, Shared}
 import query.{Context}
-import std.{GrowingArena, HashMap, List}
+import std.{GrowingArena}
 import std.text
 
 fn find_value(context: *Context<Shared>, use_: FunctionUse) -> ?Evaluated {
@@ -14,18 +14,8 @@ fn find_value(context: *Context<Shared>, use_: FunctionUse) -> ?Evaluated {
     var machine = Machine.init(.InQuery(context), context.shared, .None, &arena)?
     defer machine.free_memory()
     machine.run(use_)
-    if let .Finished(place) = machine.outcome {
-        let frame = machine.frames[0]
-        var collecting = Collecting {
-            machine: &machine, a: context.allocator, storage: List<(Type, Constant)>.init(&arena), kept: HashMap.init(&arena)
-        }
-        // A constant operand is before the start of the frame.
-        let start = frame.start +% u64.wrap(i64(place))
-        if let value = collecting.take(frame.code.result, frame.block, start) {
-            let storage = context.allocator.create_slice_uninit<(Type, Constant)>(collecting.storage.len())
-            for i in 0..storage.len() { storage[i] = collecting.storage[i] }
-            return Evaluated { value: .Some(value), storage, failure: .None }
-        }
+    if let (value, storage) = constant_of(&machine, context.allocator, &arena) {
+        return Evaluated { value: .Some(value), storage, failure: .None }
     }
     match machine.outcome {
         case .Failed(reason, cause) => {

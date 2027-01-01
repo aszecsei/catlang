@@ -3,7 +3,7 @@
 import arguments.{Arguments, Dump}
 import driver.{Opened, open}
 import model.{
-    BodyOf, CodeOf, LoweredOf, ParsedFile, PartsOfProgram, ResolvedTreeOf, SignatureOf, SourceFile, TableOf, write_steps
+    BodyOf, CodeOf, KeptCodeOf, LoweredOf, ParsedFile, PartsOfProgram, ResolvedTreeOf, SignatureOf, SourceFile, TableOf, write_steps
 }
 import names.{Findings, PlacedMistake, PlacedUse, is_provided, short_path}
 import report.{report}
@@ -144,7 +144,8 @@ implement Output {
         var out = StringBuilder.init(a)
         for use_ in reading.ask<PartsOfProgram>(())!.functions {
             f"{shared.show(use_)}\n".display(&out)
-            write_steps(shared, reading.ask<CodeOf>(use_)!, &out)
+            let kept = reading.ask<KeptCodeOf>(use_)!
+            write_steps(shared, if let &part = *kept { part } else { reading.ask<CodeOf>(use_)! }, &out)
         }
         stdout().write(out.text())
     }
