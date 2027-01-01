@@ -277,7 +277,7 @@ implement Checker {
         if let list = self.part_of(variant, .Fields) {
             for field in self.parts(list) {
                 if self.part_of(field, .Private) != .None { return self.fail(field, "the contents of a variant cannot be `private`") }
-                if self.part_of(field, .Embed) != .None { return self.fail(field, "`embed` is only allowed in a struct") }
+                if self.part_of(field, .Embed) != .None { return self.fail(self.part_of(field, .Name)!, "`embed` is only allowed in a struct") }
             }
             return VariantContents { name, fields: self.read_fields(list, count)?, has_names: true }
         }

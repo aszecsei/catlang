@@ -23,6 +23,7 @@ The query `LoweredOf` in [`model`](../model) gives a `Lowered` for a `FunctionId
 - **An operand never changes.** A value that is read from something that can change is copied first, unless the next step uses it.
 - **`defer` has no form in the steps.** Its code is written once for each way out of the block, and each copy has slots of its own.
 - **Every check is there in all builds.** `Check` is for what the compiler tests, and `Stop` for a `panic` or an `assert` of the program.
+- **Nothing is left out because of a known condition.** `LocalSlot.is_known` marks the conditions that [`evaluate`](../evaluate) can look at later.
 - **A body with a mistake becomes one step that stops.** Only an evaluation at compile time can come to it, because a program with mistakes is never finished.
 
 This package must not know how large a value is, how C writes anything, or which function a type parameter leads to.

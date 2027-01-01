@@ -137,7 +137,7 @@ implement Draft {
         engine.add_query<CurrentSession>((context, _) => .Some(self.session))
         engine.add_query<LinesOf>((context, id) => .Some(SourceLines {
             path: id.owner.path, shown: if self.shared.text(id.owner.path) == "core.cat" { .None } else { .Some(id.owner.path) }
-            first: 1, starts: const [10, 20, 30, 40, 50]
+            short: id.owner.path, first: 1, starts: const [10, 20, 30, 40, 50]
         }))
         add_queries(&engine)
         work(&engine)

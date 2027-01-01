@@ -219,7 +219,10 @@ implement Checker {
         }
         if signature.linkage != .OnlyHere {
             let at = self.name_start()?
-            if signature.type_parameters.len() > 0 { return self.fail_at(at, "a C function has no type parameters") }
+            if signature.type_parameters.len() > 0 {
+                let first = self.part_of(self.part_of(0, .TypeParameters)!, .TypeParameter)!
+                return self.fail(self.part_of(first, .Name) ?? first, "a C function has no type parameters")
+            }
             for parameter in signature.parameters { self.check_for_c(at, parameter.type_)? }
             let result = signature.result ?? {
                 return self.fail_at(at, f"`{self.text(self.at.name)}` can be called from C, so it needs a written return type")

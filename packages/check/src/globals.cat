@@ -15,7 +15,7 @@ import query.{Context}
 import replacing
 import resolving.{enter}
 import signatures
-import std.{List}
+import std.{List, StringBuilder}
 import std.iterators
 import std.text
 import syntax.{Kind}
@@ -36,17 +36,38 @@ implement Checker {
         var i: usize = 1
         while i < nodes.len() {
             if nodes[i].kind.is_type() { has_type = true }
-            if nodes[i].kind == Kind.TupleBinding || nodes[i].kind == Kind.StructBinding { is_pattern = true }
+            if is_apart(nodes[i].kind) { is_pattern = true }
             i += nodes[i].size
         }
         if has_type { return self.ask<GlobalOf>(id)?.type_ }
         let name = self.text(id.name)
         let advice = if is_pattern { "Write the type of the whole value after the pattern".to_string(self.a) }
             else { f"Write it after the name, as in `{name}: i32`".to_string(self.a) }
-        let whole = self.inferred_result(declaration, at, f"the type of `{name}` depends on itself. {advice}".to_string(self.a))?
+        let whole = self.inferred_result(declaration, at, f"the type of `{self.shown_global(id)?}` depends on itself. {advice}".to_string(self.a))?
         if !is_pattern || whole == NEVER { return .Some(whole) }
         if self.inferring.is_circle { return UNKNOWN }
         self.ask<GlobalOf>(id)?.type_
+    }
+
+    /// How a mistake about the whole value names it: `score`, or `(left, right)` for a pattern.
+    fn shown_global(self: *Self, id: GlobalId) -> ?string {
+        let nodes = self.ask<ResolvedTreeOf>(self.ask<DeclaredAs>(id)?.ids[0])?.nodes
+        if !nodes.iter().any(node => is_apart(node.kind)) { return self.text(id.name) }
+        var names = StringBuilder.init(self.a)
+        for node in nodes {
+            if node.kind != Kind.NameBinding { continue }
+            if let .Target(.Global(other)) = node.value { f"{if names.len() > 0 { ", " } else { "" }}{self.text(other.name)}".display(&names) }
+        }
+        return .Some(f"({names.text()})".to_string(self.a))
+    }
+    /// Where the pattern of this declaration names a variable. `.None` if it has no pattern.
+    fn name_in_pattern(self: *const Self, id: GlobalId) -> ?u32 {
+        let binding = self.strip_pattern(self.binding_of())
+        if !is_apart(self.kind(binding)) { return .None }
+        for node in binding..self.after(binding) {
+            if self.kind(node) == Kind.NameBinding && self.value(node) == .Target(.Global(id)) { return self.start_of(node) }
+        }
+        return .None
     }
 
     // --- Declarations of global variables ---
@@ -187,3 +208,6 @@ implement Checker {
         return .None
     }
 }
+
+/// Whether a pattern takes the value apart.
+private fn is_apart(kind: Kind) -> bool { kind == Kind.TupleBinding || kind == Kind.StructBinding }

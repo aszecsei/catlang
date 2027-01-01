@@ -5,9 +5,9 @@ import instances
 import jobs.{JobSystem}
 import model.{
     Action, BOOL, BitsPosition, Body, BodyOf, Contents, ContentsOf, CurrentSession, DeclarationId, Evaluated, F64, FieldContents
-    Form, FunctionId, FunctionUse, GlobalId, I32, I64, ImplementationOf, KnownType, LocalSlot, Lowered, LoweredOf, ModuleId
+    Form, FunctionId, FunctionUse, GlobalId, I32, I64, ImplementationOf, KeptCodeOf, KnownType, LocalSlot, Lowered, LoweredOf, ModuleId
     NO_TYPES, Named, Operand, ParameterId, PartsOfProgram, PlaceOf, Program, STRING, Session, Shared, Signature, SignatureOf
-    SizeOfType, SlotsOf, Type, TypeParameter, U8, UNIT, ValueOf, VariantContents, WholeProgram
+    SizeOfType, SlotsOf, Type, TypeParameter, U8, UNIT, ValueOf, VariantContents, WholeProgram, WhyEndless
 }
 import query.{Context, Engine, Reading}
 import std.{GrowingArena, HashMap, List}
@@ -88,9 +88,11 @@ implement Sample {
 private fn place(slot: u32) -> PlaceOf { PlaceOf { base: .Local(slot), path: [], type_: UNIT } }
 
 private fn find_value(context: *Context<Shared>, key: FunctionUse) -> ?Evaluated { .None }
+private fn find_kept(context: *Context<Shared>, key: FunctionUse) -> ??Lowered { return .Some(.None) }
 private fn find_implementation(context: *Context<Shared>, key: FunctionUse) -> ??FunctionUse { return .Some(.None) }
 private fn find_slots(context: *Context<Shared>, key: Type) -> ?[]const FunctionUse { [] }
 private fn find_known(context: *Context<Shared>, key: Type) -> ?Type { key }
+private fn find_reason(context: *Context<Shared>, key: Type) -> ?string { "" }
 private fn find_body(context: *Context<Shared>, key: DeclarationId) -> ?Body {
     Body { expressions: [], variables: [], code: .None, fills: [], inner: [], constants: [], globals: [], mistakes: [] }
 }
@@ -120,9 +122,11 @@ private fn with_program<P: fn(*Sample), T: fn(*Sample, *const Reading<Shared>)>(
     let contents = [&own] (context: *Context<Shared>, key: Type) => own.find_contents(key)
     engine.add_query<ContentsOf>(&contents)
     engine.add_query<ValueOf>(find_value)
+    engine.add_query<KeptCodeOf>(find_kept)
     engine.add_query<ImplementationOf>(find_implementation)
     engine.add_query<SlotsOf>(find_slots)
     engine.add_query<KnownType>(find_known)
+    engine.add_query<WhyEndless>(find_reason)
     engine.add_query<WholeProgram>(find_program)
     engine.add_query<BodyOf>(find_body)
     instances.add_queries(&engine)

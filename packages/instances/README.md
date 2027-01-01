@@ -11,11 +11,15 @@ Finds what a program consists of: each function once for all type arguments that
 | `SizeOfType` | the size and the alignment, which are the same as in C | `sizes` |
 | `PartsOfProgram` | all functions, variables, constants, tables, and libraries that the program needs | `parts` |
 
-They ask for `LoweredOf`, `SignatureOf`, `ContentsOf`, `ImplementationOf`, `SlotsOf`, `KnownType`, `ValueOf`, and `BodyOf`, which other packages answer.
+They ask for `LoweredOf`, `KeptCodeOf`, `SignatureOf`, `ContentsOf`, `ImplementationOf`, `SlotsOf`, `KnownType`, `ValueOf`, `BodyOf`, and others, which other packages answer.
+
+`PartsOfProgram` also finds the mistakes that only a finished program can have. `systems` finds what needs an operating system on a platform that has none, and `hints` the place where a `const` would help. `fitting` changes the steps of a copy for `Never`, whose member types are `Never` even where the generic code knows another type.
 
 ## Rules
 
 - **The search begins with `main` and with what C can find**: functions for C, and functions and variables in a section. What nothing uses is not in the program.
+- **Code that a known condition excludes is not in the program**, and neither is what only this code needs. [`evaluate`](../evaluate) decides this.
+- **A program of tests begins with its tests**, and not with `main`.
 - **The order depends only on the code.** A function comes directly before the ones that it needs first, so the same program always becomes the same C code.
 - **A join is made again after type arguments have replaced its members.** `T | i32` with `i32` for `T` is `i32`, and two joins with the same members are one type.
 - **A call of a function that `Never` does not have becomes a step that stops the program.** `Never` fits every type parameter, also one that requires an interface. The functions that an interface provides do not count either.

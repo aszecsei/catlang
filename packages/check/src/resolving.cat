@@ -330,7 +330,8 @@ implement Checker {
         let last = if self.count(list) == 0 { list } else { self.last_part(list) }
         for part in self.parts(list) {
             if self.kind(part) == Kind.MemberArgument {
-                return self.fail(list, "`Item = T` is only allowed in what a type parameter requires")
+                // This is the name before the list.
+                return self.fail(list - 1, "`Item = T` is only allowed in what a type parameter requires")
             }
             types.push(self.type_argument(part, part == last)?)
         }

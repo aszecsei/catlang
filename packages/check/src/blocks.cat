@@ -75,6 +75,10 @@ implement Checker {
             let result = self.replace(self.result_of(other)?, meanings)?
             if let written = signature.result {
                 if written != result {
+                    // The block does not say what the result is, which is the mistake to report.
+                    if interface_.members.iter().any(declared => !header.members.iter().any(member => member.id.name == declared.id.name)) {
+                        return .None
+                    }
                     // A missing result of a function without a body is `()`.
                     let node = self.parts(0).find(part => self.kind(part).is_type())
                     let place = match node {

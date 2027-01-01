@@ -4,14 +4,15 @@ import base.{BigInt, Id, Name}
 import jobs.{JobSystem}
 import lower.{add_queries}
 import model.{
-    BOOL, Body, BodyOf, Code, Contents, ContentsOf, DeclarationId, Expression, ExpressionKind, FieldContents, Form, FunctionId
+    BOOL, Body, BodyOf, Code, Contents, ContentsOf, DeclarationId, DeclarationSource, Expression, ExpressionKind, FieldContents, Form, FunctionId
     FunctionUse, I32, ImplementationOf, KnownType, LoweredOf, ModuleId, NO_TYPES, Named, Operation, Operator, Overflow, Parameter
-    ParameterId, SELF, Shared, Signature, SignatureOf, Statement, Type, UNIT, Variable, VariantContents, write_steps
+    ParameterId, SELF, Shared, Signature, SignatureOf, SourceOf, Statement, Type, UNIT, Variable, VariantContents, write_steps
 }
 import query.{Engine}
 import std.{GrowingArena, HashMap, List, StringBuilder}
 import std.testing.{equal}
 import std.text
+import syntax.{Element, SyntaxTree}
 
 /// What the queries of the other packages answer.
 struct Draft {
@@ -102,6 +103,12 @@ implement Draft {
         var engine = Engine<Shared>.init(self.shared, &jobs)
         defer engine.free()
         engine.add_query<SignatureOf>((context, id) => .Some(self.signatures[id]!))
+        // The steps do not depend on the source.
+        let empty = self.a.create_slice_uninit<Element>(1)
+        empty[0] = Element { kind: .File, size: 1, length: 0 }
+        engine.add_query<SourceOf>((context, id) => DeclarationSource {
+            tree: SyntaxTree { text: "", elements: empty }, outer: [], is_in_interface: false
+        })
         engine.add_query<BodyOf>((context, id) => .Some(self.bodies[id]!))
         engine.add_query<ContentsOf>((context, type_) => .Some(self.contents[type_]!))
         engine.add_query<KnownType>((context, type_) => .Some(type_))

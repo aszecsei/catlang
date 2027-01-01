@@ -162,7 +162,8 @@ fn write_bound(shared: *Shared, is_full: bool, bound: Bound, out: dyn Writer) ->
         write_result(shared, is_full, args[args.len() - 1], out)
         return
     }
-    write_name(shared, is_full, bound.interface_.id, shared.text(bound.interface_.id.name), out)
+    // Like an iterator of slices below.
+    write_name(shared, is_full, bound.interface_.id, without_core(shared.text(bound.interface_.id.name)), out)
     if args.len() + bound.members.len() == 0 { return }
     out.write("<")
     write_list(shared, is_full, args, ", ", out)
@@ -177,10 +178,13 @@ fn write_bound(shared: *Shared, is_full: bool, bound: Bound, out: dyn Writer) ->
 
 private fn write_named(shared: *Shared, is_full: bool, named: Named, out: dyn Writer) {
     // The iterators of slices have no name in a program.
-    let bytes = shared.text(named.id.name).bytes()
-    let is_hidden = named.args.len() > 0 && bytes.len() > 5 && bytes[..5] == "core_".bytes()
-    write_name(shared, is_full, named.id, if is_hidden { text_of(bytes[5..]) } else { shared.text(named.id.name) }, out)
+    let name = shared.text(named.id.name)
+    write_name(shared, is_full, named.id, if named.args.len() > 0 { without_core(name) } else { name }, out)
     write_arguments(shared, is_full, named.args, out)
+}
+private fn without_core(name: string) -> string {
+    let bytes = name.bytes()
+    if bytes.len() > 5 && bytes[..5] == "core_".bytes() { text_of(bytes[5..]) } else { name }
 }
 /// `Item`, or `Of<i32>`
 private fn write_with(shared: *Shared, is_full: bool, name: Name, args: []const Type, out: dyn Writer) {

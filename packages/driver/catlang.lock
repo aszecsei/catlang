@@ -68,4 +68,4 @@ used_by = ["c_output", "check", "driver", "evaluate", "instances", "lower", "mod
 [[package]]
 name = "syntax"
 path = "../syntax"
-used_by = ["check", "driver", "model", "names"]
+used_by = ["check", "driver", "instances", "model", "names"]

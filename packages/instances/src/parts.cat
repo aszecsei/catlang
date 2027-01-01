@@ -295,10 +295,10 @@ implement Search {
             case .Declaration(id, offset) => {
                 let lines = self.ask<LinesOf>(id)?
                 let line = lines.line(offset)
-                let path = lines.shown ?? lines.path
+                let path = lines.short
                 let own = match about {
                     case .Some(other) => self.ask<LinesOf>(other)?.path
-                    case .None => path
+                    case .None => lines.path
                 }
                 if own == lines.path { f" (line {line})".to_string(self.a) }
                 else { f" ({self.shared.text(path)}, line {line})".to_string(self.a) }

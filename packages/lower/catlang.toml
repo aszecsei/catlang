@@ -1,3 +1,3 @@
 name = "lower"
 dependencies = [{ path = "../base" }, { path = "../model" }, { path = "../query" }]
-test_dependencies = [{ path = "../jobs" }]
+test_dependencies = [{ path = "../jobs" }, { path = "../syntax" }]

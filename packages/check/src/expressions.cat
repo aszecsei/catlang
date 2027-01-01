@@ -793,7 +793,7 @@ implement Checker {
         if let (_, false) = wanted {
             return self.fail(node, "a change through this pointer would be lost, because the value has no variable. Store it with `var` first")
         }
-        self.moved(self.constant_address(self.temporary(value)), at)
+        self.moved(self.constant_address(self.moved(self.temporary(value), at)), at)
     }
     /// Whether the operand is an element that `lookup` gives, or a part of one.
     private fn is_looked_up(self: *Self, scope: Scope, given: u32) -> ?bool {

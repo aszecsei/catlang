@@ -7,9 +7,9 @@ import jobs.{JobSystem}
 import model.{
     Action, BOOL, Body, BodyOf, CodeInC, Compute, Contents, ContentsOf, CurrentSession, DeclarationId, Evaluated, FieldContents
     FileContents, FileText, FolderContents, FolderEntries, Form, FunctionId, FunctionUse, GlobalId, I32, ImplementationOf
-    KnownType, LinesOf, LocalSlot, Lowered, LoweredOf, ModuleId, NO_TYPES, Named, Operand, Operator, ParameterId, PlaceBase
+    KeptCodeOf, KnownType, LinesOf, LocalSlot, Lowered, LoweredOf, ModuleId, NO_TYPES, Named, Operand, Operator, Parameter, ParameterId, PlaceBase
     PlaceOf, PlacePart, Program, Session, Shared, Signature, SignatureOf, SlotsOf, SourceFile, SourceLines, TableOf, Type
-    TypeParameter, UNIT, ValueOf, VariantContents, WholeProgram
+    TypeParameter, UNIT, ValueOf, VariantContents, WholeProgram, WhyEndless
 }
 import query.{Context, Engine}
 import std.{
@@ -59,6 +59,7 @@ implement Sample {
         self.sign(id, type_parameters, is_in_interface)
         self.functions.set(.Declared(id), self.lowered(name, .Some(id), code, result))
     }
+    /// A function of an interface takes a pointer.
     fn sign(self: *Self, id: DeclarationId, type_parameters: u32, is_in_interface: bool) {
         let parameters = self.a.create_slice_uninit<TypeParameter>(type_parameters)
         for i in 0..parameters.len() {
@@ -66,8 +67,12 @@ implement Sample {
                 id: ParameterId { owner: id, number: u32.wrap(i), name: self.shared.name("T") }, bounds: [], is_maybe_owned: false
             }
         }
+        let own = self.a.create_slice_uninit<Parameter>(if is_in_interface { 1 } else { 0 })
+        for i in 0..own.len() {
+            own[i] = Parameter { name: self.shared.name("self"), type_: self.shared.pointer(UNIT, true), has_default: false }
+        }
         self.signatures.set(id, Signature {
-            id, type_parameters: parameters, outer_count: 0, parameters: [], result: UNIT, has_self: false, is_in_interface
+            id, type_parameters: parameters, outer_count: 0, parameters: own, result: UNIT, has_self: false, is_in_interface
             has_body: true, is_private: false, linkage: .OnlyHere, is_inline: .None, is_shared: false, section: .None, libraries: []
         })
     }
@@ -139,7 +144,9 @@ implement Sample {
         engine.add_query<ImplementationOf>(&implementation)
         let slots = [&sample] (context: *Context<Shared>, key: Type) => sample.find_slots(key)
         engine.add_query<SlotsOf>(&slots)
+        engine.add_query<KeptCodeOf>(find_kept)
         engine.add_query<KnownType>(find_known)
+        engine.add_query<WhyEndless>(find_reason)
         engine.add_query<WholeProgram>(find_program)
         engine.add_query<BodyOf>(find_body)
         engine.add_query<LinesOf>(find_lines)
@@ -247,13 +254,16 @@ implement Sample {
     }
     private fn find_slots(self: *const Self, key: Type) -> ?[]const FunctionUse { self.slots[key] ?? [] }
 }
+private fn find_kept(context: *Context<Shared>, key: FunctionUse) -> ??Lowered { return .Some(.None) }
 private fn find_known(context: *Context<Shared>, key: Type) -> ?Type { key }
+private fn find_reason(context: *Context<Shared>, key: Type) -> ?string { "" }
 private fn find_body(context: *Context<Shared>, key: DeclarationId) -> ?Body {
     Body { expressions: [], variables: [], code: .None, fills: [], inner: [], constants: [], globals: [], mistakes: [] }
 }
 private fn find_program(context: *Context<Shared>, key: ()) -> ?Program { Program { files: [], mistakes: [] } }
 private fn find_lines(context: *Context<Shared>, key: DeclarationId) -> ?SourceLines {
     SourceLines {
-        path: context.shared.name("/program/game.cat"), shown: .Some(context.shared.name("game.cat")), first: 7, starts: const [10, 20]
+        path: context.shared.name("/program/game.cat"), shown: .Some(context.shared.name("game.cat"))
+        short: context.shared.name("game.cat"), first: 7, starts: const [10, 20]
     }
 }

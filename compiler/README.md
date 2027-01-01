@@ -301,6 +301,8 @@ python tools/test_packages.py        the tests of the packages in `packages/`, i
 python tools/test_tools.py           the command line, and install.py in a temporary folder; --all also installs the extension
 python tools/test_syntax.py          the parser in CatLang, against the one in F#; runs only with `--compiler cat`
 python tools/test_names.py           what names mean for the compiler in CatLang, against the one in F#; also only with `--compiler cat`
+python tools/test_messages.py        every message of the compiler in CatLang, against the one in F#; also only with `--compiler cat`
+python tools/test_examples.py        the programs in `examples/`, with the compiler in CatLang; some are played in a terminal
 ```
 
 GitHub runs the quick versions for every pull request, on Windows, Linux, and macOS. It leaves out the colors, which need VS Code, and on macOS also `std.terminal`. The [nightly release](#every-night) runs the rest. If a pull request changes only `docs/`, `website/`, and `compiler/README.md`, GitHub runs only `test --docs`, on Linux.
@@ -327,9 +329,9 @@ A program with mistakes or warnings must have exactly the ones in its comments. 
 
 ### Packages
 
-`packages/` has parts of a new compiler, which is written in CatLang. The compiler in F# still makes every release. Each part is a package for `purr`, with tests and a README of its own. A package imports only from the root of another one, as in `import base.{Interner}`. The language does not hide the other modules, so `test_packages.py` reports imports of them.
+`packages/` has parts of a new compiler, which is written in CatLang. The compiler in F# still makes every release, and `purr` and the editors use it. Each part is a package for `purr`, with tests and a README of its own. A package imports only from the root of another one, as in `import base.{Interner}`. The language does not hide the other modules, so `test_packages.py` reports imports of them.
 
-[`packages/catc`](../packages/catc) is the new compiler. It can compile and run everything in `tests/1-basics` and `tests/2-data`, but not the whole language yet. A program goes through these packages:
+[`packages/catc`](../packages/catc) is the new compiler. It knows the whole language, and passes the same test programs. A rule or a message changes in both compilers at once. The [nightly release](#every-night) has it as `catc-next`, for those who want to try it. A program goes through these packages:
 
 | Package | What it does |
 | --- | --- |
@@ -346,7 +348,7 @@ A program with mistakes or warnings must have exactly the ones in its comments. 
 
 Each suite that starts `catc` can also test this one. `CATLANG_SUITES` in `tools/dev.py` has the ones that it must pass, and `python tools/dev.py --compiler cat test` runs them.
 
-With `--interpret`, `run_tests.py` runs the test programs without compiling them. Only the new compiler can do this, so it is the suite "interpreter" of `--compiler cat`.
+With `--interpret`, `run_tests.py` runs the test programs without compiling them. Only the new compiler can do this, so it is the suite "interpreter" of `--compiler cat`. It leaves out the programs that call functions of C or start threads, and the programs of tests.
 
 `test_syntax.py` lets both compilers read every `.cat` file and every document, and thousands of files with random changes. They have to report the same mistakes, and a tree has to contain the whole text of its file. `--minutes 60` looks for new failures for an hour, and `--debug` uses a debug build, which finds more mistakes. The nightly run does both.
 
@@ -394,5 +396,7 @@ The extension has its own version, in `editors/vscode/package.json`. Raise it wh
 ### Every night
 
 If `main` has changed, GitHub runs all tests, also the long ones and the colors, and replaces the release `nightly`. Its version is the next one with the date, such as `0.2.0-nightly.20270105`. If a test fails, the last nightly release stays. The workflow `Nightly` can also be started by hand.
+
+Only this release also has `catc-next`, the compiler in CatLang, with the folder `core` next to it. `tools/package.py --next` adds them to an archive.
 
 `SHA256SUMS.txt` contains the checksums of a release. `gh attestation verify <file> --repo aszecsei/catlang` checks that GitHub made a file from this repository.

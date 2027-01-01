@@ -121,7 +121,7 @@ private fn check_values(context: *Context<Shared>, id: DeclarationId, mistakes: 
         let at = body.at(code.value).offset
         c.check_value(FunctionUse { function: .StartOf(variable.id), args: NO_TYPES }, at)?
         if !variable.is_thread { continue }
-        if let reason = c.why_not_copied(&variable, is_slice_of_array(body, code.value))? { c.report_at(at, reason) }
+        if let reason = c.why_not_copied(&variable, is_slice_of_array(body, code.value))? { c.report_at(c.name_in_pattern(variable.id) ?? at, reason) }
     }
     for mistake in c.mistakes { mistakes.push(mistake) }
     return .Some(())

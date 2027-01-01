@@ -138,18 +138,18 @@ implement Checker {
             return .Some(())
         }
         let shown = self.shared.show_full(type_)
-        let name = self.text(self.text_of(last))
+        let (name, pack) = (self.text(self.text_of(last)), self.last_name_start(last))
         let types = match *self.shape(type_) {
             case .Tuple(types) => types
-            default => return self.fail(last, f"`...{name}` needs a tuple type that ends with an expansion, but this is {shown}")
+            default => return self.fail_at(pack, f"`...{name}` needs a tuple type that ends with an expansion, but this is {shown}")
         }
         let (element, decider) = match *self.shape(types[types.len() - 1]) {
             case .Expansion(element, decider) => (element, decider)
-            default => return self.fail(last, f"{shown} has a known number of elements, which have positions already. `...{name}` needs a tuple type that ends with an expansion")
+            default => return self.fail_at(pack, f"{shown} has a known number of elements, which have positions already. `...{name}` needs a tuple type that ends with an expansion")
         }
         if types.len() != count + 1 {
             let (elements, names) = (quantity(types.len() - 1, "element", self.a), quantity(count, "name", self.a))
-            return self.fail(last, f"{shown} has {elements} before its expansion, but this has {names} before `...{name}`")
+            return self.fail_at(pack, f"{shown} has {elements} before its expansion, but this has {names} before `...{name}`")
         }
         let whole = self.add_hidden("_", type_, false, at)
         result.push(.Declare(whole, value))

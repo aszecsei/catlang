@@ -20,6 +20,8 @@ The queries in [`model`](../model) are what other packages can ask:
 | `SignatureOf`, `ContentsOf` | what others see of a function, and what a value of a type is made of |
 | `ImplementationOf`, `SlotsOf`, `KnownType` | which function runs for known types, what the table of a `dyn` type has, and what a member type means |
 | `ResultOf`, `MainBody` | a result type that the program leaves out, and the code around `main` |
+| `TestsOfProgram`, `TestBody` | the tests of a program with what runs around them, and the code around one test |
+| `WhyMissing`, `WhyEndless` | the reason why there is no function or no size, for a message |
 
 `queries.cat` has the ones that only this package asks.
 
@@ -34,6 +36,9 @@ The queries in [`model`](../model) are what other packages can ask:
 | `calls`, `solver` | the function of a call, and its type arguments |
 | `patterns`, `matching`, `coverage` | what patterns match, and whether the arms of a `match` cover every value |
 | `globals`, `numbers` | the values that have to be known during compilation |
+| `owning`, `ownership` | which types are owned, and where a function uses such a value after giving it away, or loses it |
+| `endless` | types that contain themselves without an end |
+| `tests` | the functions with `@test`, `@setup`, and `@teardown` |
 | `work` | the `Checker`, which every query starts for itself |
 
 ## Rules
@@ -43,14 +48,6 @@ The queries in [`model`](../model) are what other packages can ask:
 - **Declarations that need each other are no failure of the engine.** Each query that can be in such a circle has an `in_circle`. `check` then goes through the circle in the order of the program, so the message does not depend on which thread came first.
 - **The messages are those of the compiler in F#**, at the same places. `tests/` at the top of the repository has most of them.
 
-## What is missing
-
-The message is "… is not supported by this compiler yet" for packs, `params`, `via`, and `embed`. These have no message at all:
-
-- The rules for owned values. A program that uses one after giving it away is accepted.
-- Warnings.
-- The sizes of types that contain themselves only through their type arguments, and member types without an end.
-
-Other packages cannot compile two things yet, and the C compiler or the interpreter stops with a message about them: a `dyn` value made from another `dyn` value, and some conversions of values whose type contains `Never`.
+- **`ownership` reads the checked code, and not the syntax.** It looks at a generic function once, and not at every copy.
 
 The tests check programs that are only in memory, with the real `core.cat` and `std`.

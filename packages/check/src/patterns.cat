@@ -103,7 +103,7 @@ implement Checker {
                     }
                 }
             }
-            case .PackBinding => return self.fail(node, "`...` is only allowed in a `let` or `var` declaration, as the last part of its outermost tuple")
+            case .PackBinding => return self.fail_at(self.last_name_start(node), "`...` is only allowed in a `let` or `var` declaration, as the last part of its outermost tuple")
             case .VariantPattern | .PathPattern | .StructBinding => {}
             default => return .None
         }
@@ -255,11 +255,12 @@ implement Checker {
             case .Global(id) if count == 0 => {
                 if !self.ask<DeclaredAs>(id)?.kind.is_variable() { return .Some(.None) }
                 let is_bare = self.is_bare(node)
+                let name_at = self.last_name_start(node)
                 let hint = if is_bare { ". Use another name to declare a variable" } else { "" }
                 if self.ask<DeclaredAs>(id)?.kind != GlobalKind.Fixed {
-                    return self.fail(node, f"`{self.text(id.name)}` is a global variable that can change, so it cannot be a pattern{hint}")
+                    return self.fail_at(name_at, f"`{self.text(id.name)}` is a global variable that can change, so it cannot be a pattern{hint}")
                 }
-                return .Some(.Some(self.constant_pattern(type_, self.read_global(id, node)?, self.text(id.name), hint, at)?))
+                return .Some(.Some(self.constant_pattern(type_, self.read_global(id, node)?, self.text(id.name), hint, name_at)?))
             }
             case .BuiltIn(owner) if count == 1 && self.kind(node + 1) == Kind.Name => {
                 let name = self.text(self.text_of(node + 1))

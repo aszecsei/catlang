@@ -337,9 +337,23 @@ implement Checker {
     fn element_parameter(self: *const Self, parameter: Type) -> Type {
         if let (element, _) = self.shared.pack_parts(parameter) { element } else { parameter }
     }
-    /// A message about an annotation points to its name, after the `@`.
-    fn start_of(self: *const Self, node: u32) -> u32 {
+    /// Where a message about a node points to. For something in parentheses, this is the first of them, and for an annotation the name after
+    /// the `@`.
+    fn start_of(self: *const Self, given: u32) -> u32 {
+        var node = given
+        while node > 0 {
+            match self.kind(node - 1) {
+                case .Group | .GroupPattern | .GroupType => { node -= 1 }
+                default => break
+            }
+        }
         self.names.spans[node].start + if self.kind(node) == Kind.Annotation { 1 } else { 0 }
+    }
+    /// Where the last name in a node starts, as in `...xs` and `shop.LIMIT`.
+    fn last_name_start(self: *const Self, node: u32) -> u32 {
+        var name = self.text_of(node)
+        for part in self.parts(node) { if self.kind(part) == Kind.Name { name = self.text_of(part) } }
+        self.names.spans[node].end - u32.wrap(self.text(name).bytes().len())
     }
 
     // --- Mistakes ---

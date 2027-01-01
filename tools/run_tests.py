@@ -18,7 +18,8 @@ for the folder, and `{temp}` for a new folder that is deleted afterwards. If the
 can use them with `@link("native")`.
 
 A program must have exactly the warnings in its comments. One with an `error` comment must have exactly those mistakes. Every other program runs twice: in a debug build and
-in a release build. With `--interpret`, it runs once without being compiled, which only the compiler in CatLang can do.
+in a release build. With `--interpret`, it runs once without being compiled, which only the compiler in CatLang can do. This leaves out
+the programs that the interpreter cannot run: those that call functions of C or of the system, and the programs of tests.
 
 Usage: python tools/run_tests.py [--no-build] [--interpret] [part of a path ...]
 """
@@ -35,6 +36,8 @@ from compilers import command
 
 ROOT = Path(__file__).resolve().parent.parent
 SECONDS = 60
+# What `interpret` says about a program that it cannot run.
+NOT_INTERPRETED = re.compile(r"stopped: the interpreter cannot call the function `\w+`$|^`interpret` cannot run tests$", re.M)
 
 
 def run(*args, given=b""):
@@ -94,7 +97,10 @@ def check_errors(path, options, errors, warnings):
 
 
 def check_run(path, options, given, printed, stops, fails, warnings, leaks=(), word="run"):
+    """The problems of a program, or `None` if the interpreter cannot run it."""
     code, stdout, stderr = run(*command(), word, path, *options, given=given)
+    if word == "interpret" and code and NOT_INTERPRETED.search(stderr):
+        return None
     problems = compare_reports("warning", stderr, warnings)
     # The rest of the output is from the program. A warning also shows its line and a marker.
     stderr = re.sub(r"^.*?:\d+:\d+: warning: .*\r?\n.*\r?\n.*\r?\n", "", stderr, flags=re.M)
@@ -163,7 +169,7 @@ def main():
             print(build.stdout)
             return 1
 
-    failures = 0
+    failures = left_out = 0
     filters = [part for part in sys.argv[1:] if part not in ("--no-build", "--interpret")]
 
     # Every sample must parse. check_docs.py does the same for the documentation.
@@ -179,13 +185,14 @@ def main():
              if not filters or any(f in p.relative_to(ROOT).as_posix() for f in filters)]
     with ThreadPoolExecutor(max(2, (os.cpu_count() or 2) // 2)) as pool:
         for path, problems in zip(tests, pool.map(test, tests)):
+            left_out += problems is None
             if problems:
                 failures += 1
                 print(f"FAIL {path.relative_to(ROOT).as_posix()}")
                 for problem in problems:
                     print("  " + problem.replace("\n", "\n    "))
 
-    print(f"{len(tests)} test programs, {failures} failures")
+    print(f"{len(tests) - left_out} test programs, {failures} failures" + (f", {left_out} not interpreted" if left_out else ""))
     return 1 if failures or not tests else 0
 
 

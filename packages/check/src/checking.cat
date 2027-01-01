@@ -20,8 +20,8 @@ import functions
 import implementing
 import implementing.{Match}
 import model.{
-    Bound, Contents, DeclarationId, FunctionId, GlobalId, GlobalKind, Mistake, Named, NEVER, PlaceOfModule, Shape, Shared, Signature, SignatureOf, TableOf
-    Type,     UNKNOWN
+    Bound, Contents, DeclarationId, FunctionId, GlobalId, GlobalKind, Mistake, Named, NEVER, PlaceOfModule, ResolutionOf, ResolvedNode, Shape
+    Shared, Signature, SignatureOf, TableOf, Type, UNKNOWN, readable
 }
 import queries.{
     BoundsOf, DeclaredAs, DeclaredInterface, DeclaredMember, FittingOf, Header, HeaderOf, ImplementationsOf, InterfaceOf, MemberMeaning
@@ -111,9 +111,10 @@ implement Checker {
         let list = self.part_of(0, .TypeParameters) ?? return .Some(())
         for (i, part) in self.parts(list).enumerate() {
             if self.part_of(part, .Ellipsis) == .None { continue }
-            if what != "a type" { return self.fail(part, f"{what} cannot have a pack") }
+            let at = self.names.spans[self.part_of(part, .Ellipsis)!].end
+            if what != "a type" { return self.fail_at(at, f"{what} cannot have a pack") }
             if i + 1 != self.count(list) {
-                return self.fail(part, f"{what} can have only one pack, as its last type parameter, because its type arguments are written in a single list")
+                return self.fail_at(at, f"{what} can have only one pack, as its last type parameter, because its type arguments are written in a single list")
             }
         }
         return .Some(())
@@ -142,6 +143,9 @@ implement Checker {
         if self.kind(node) != Kind.FunctionItem || earlier.len() == 0 { return .Some(()) }
         let has_body = self.part_of(node, .Block) != .None
         let first = self.part_of(node, .Annotation)!
+        // The annotation that does not go with the one before it.
+        var later = self.parts(node).filter(part => self.kind(part) == Kind.Annotation).skip(1)
+        let second = later.next() ?? first
         var others = List<string>.init(self.a)
         var tests: usize = 0
         for name in earlier {
@@ -154,8 +158,8 @@ implement Checker {
             }
         }
         if others.len() > 0 && !has_body { return self.fail(first, f"`@{others[0]}` needs a function with a body") }
-        if others.len() > 1 { return self.fail(first, "a function has only one of `@inline`, `@noinline`, and `@shared`") }
-        if tests > 1 { return self.fail(first, "a function has only one of `@test`, `@setup`, and `@teardown`") }
+        if others.len() > 1 { return self.fail(second, "a function has only one of `@inline`, `@noinline`, and `@shared`") }
+        if tests > 1 { return self.fail(second, "a function has only one of `@test`, `@setup`, and `@teardown`") }
         if tests == 1 {
             let kind = earlier.items().iter().find(name => is_in(name, ["test", "setup", "teardown"]))!
             let what = if kind == "test" { "a test".to_string(self.a) } else { f"a function with `@{kind}`".to_string(self.a) }
@@ -202,10 +206,10 @@ implement Checker {
             }
         }
         if conditions.len() > 0 && name != "link" {
-            return self.fail(conditions[0], f"only `@link` can have a condition, not `@{name}`")
+            return self.fail(conditions[0] + 1, f"only `@link` can have a condition, not `@{name}`")
         }
         if conditions.len() > 1 {
-            return self.fail(conditions[1], "an annotation has only one `if:`. Join the conditions with `&&` or `||`")
+            return self.fail(conditions[1] + 1, "an annotation has only one `if:`. Join the conditions with `&&` or `||`")
         }
         if options.len() > 0 {
             let option = self.text(self.text_of(options[0] + 1))
@@ -336,9 +340,9 @@ implement Checker {
         let list = self.part_of(0, .Requirements)
         let id = GlobalId { owner: self.at.owner, name: self.at.name }
         let bounds = self.resolve_requirements(list)?.bounds
-        for bound in bounds {
+        for (i, bound) in bounds.iter().enumerate() {
             if bound.interface_.id == self.shared.function_interface() {
-                return self.fail(list!, "an interface cannot require a function type, because only functions and closures implement one")
+                return self.fail(self.part(list!, i), "an interface cannot require a function type, because only functions and closures implement one")
             }
         }
         var seen = List<GlobalId>.init(self.a)
@@ -436,7 +440,12 @@ implement Checker {
         for required in self.required_of(member)? {
             if self.meets(required, type_)? { continue }
             let (shown, needed) = (self.shared.show_full(type_), self.shared.show_full(required))
-            return self.fail_at(self.name_start()?, f"`{self.text(declared.id.name)}` must implement `{needed}`, but {shown} does not")
+            // The mistake is about the whole block, which is another declaration.
+            let block = self.at.around(self.shared)!
+            let names = self.ask<ResolutionOf>(block)?
+            let message = readable(f"`{self.text(declared.id.name)}` must implement `{needed}`, but {shown} does not".to_string(self.a), self.a)
+            self.mistakes.push(Mistake { step: self.step, place: .Declaration(block, names.spans[target_in(names.tree.nodes)].start), message })
+            return .None
         }
         return .Some(())
     }
@@ -788,4 +797,14 @@ fn find_mistakes(context: *Context<Shared>, id: DeclarationId) -> ?[]const Mista
     _ = c.check_declaration()
     if c.is_stopped { return .None }
     c.mistakes.items()
+}
+
+/// The type that a block is for. The interface comes before it.
+private fn target_in(nodes: []const ResolvedNode) -> usize {
+    var (found, next): (usize, usize) = (0, 1)
+    while next < nodes.len() {
+        if nodes[next].kind.is_type() { found = next }
+        next += nodes[next].size
+    }
+    found
 }

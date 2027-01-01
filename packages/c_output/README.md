@@ -4,7 +4,7 @@ Writes a program as one file in C. `add_queries(&engine)` connects the query `Co
 
 | Module | What it writes |
 | --- | --- |
-| `program` | the parts of the file in their order, with `runtime.c` and `system.c` |
+| `program` | the parts of the file in their order, with `runtime.c` and `system.c`, and the `main` of C, which also runs tests |
 | `types` | types, and a check in C that each has the size from `SizeOfType` |
 | `values` | constants, global variables, and tables of functions |
 | `steps` | functions, and the steps that are not calculations |
@@ -18,6 +18,6 @@ Writes a program as one file in C. `add_queries(&engine)` connects the query `Co
 - `system.c` is a part of the file only if the program uses `cat_system`.
 - `runtime.c` and `system.c` are next to `core.cat`, and both compilers use the same ones.
 
-Something that this package cannot write stops the compiler with a message. Programs of tests are not supported yet.
+With `-g`, every part of a function has a `#line` directive, as in the output of the compiler in F#. The names and the order are different, so the two outputs cannot be compared.
 
 The tests write the steps of small programs by hand. Clang has to be there, because each program is compiled and run as a debug build, with lines for a debugger, and as a release build.
