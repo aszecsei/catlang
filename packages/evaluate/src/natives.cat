@@ -1,0 +1,245 @@
+// The functions without code: the ones of core.cat that a finished program has in C, and functions of C.
+
+import code.{Code, Native}
+import layout.{Layout}
+import machine.{Machine, STOPPED, Output, load, read_u64, store, write_bool, write_u64}
+import memory.{IS_DEAD, NOWHERE, Owner, address_in, block_of, copy, fill, start_of}
+import model.{Linkage, Lowered, UNIT}
+import std.{List, Random, StringBuilder}
+
+private let NAMES: []const (string, Native) = [
+    ("core_address", .Address), ("core_heap_alloc", .HeapAlloc), ("core_heap_free", .HeapFree), ("core_write", Native.Write),
+    ("core_begin_message", .BeginMessage), ("core_end_message", .EndMessage), ("core_begin_panic", .BeginPanic),
+    ("core_end_panic", .EndPanic), ("core_count_ones", .CountOnes), ("core_leading_zeros", .LeadingZeros),
+    ("core_trailing_zeros", .TrailingZeros), ("core_swap_bytes", .SwapBytes), ("core_char", .Char),
+    ("core_text_signed", .TextSigned), ("core_text_unsigned", .TextUnsigned), ("core_text_f32", .TextF32),
+    ("core_text_f64", .TextF64), ("core_text_decimals", .TextDecimals), ("core_text_char", .TextChar),
+    ("core_atomic_load", .AtomicLoad), ("core_atomic_store", .AtomicStore), ("core_atomic_swap", .AtomicSwap),
+    ("core_atomic_compare_swap", .AtomicCompareSwap), ("core_atomic_add", .AtomicAdd), ("core_atomic_sub", .AtomicSub),
+    ("core_volatile_read", .VolatileRead), ("core_volatile_write", .VolatileWrite), ("cat_sys_random", .Random)
+]
+
+/// The most that a program can allocate at once.
+private let MOST_MEMORY: u64 = 0x40000000
+/// More than any number needs as text, except for one with many decimals.
+private let MOST_TEXT: usize = 72
+
+implement Machine {
+    fn set_native(self: *Self, code: *Code, lowered: *const Lowered) {
+        var native = Native.Unknown
+        for (name, other) in NAMES { if name == code.name { native = other } }
+        code.native = .Some(native)
+        code.refusal = match native {
+            case .CountOnes | .LeadingZeros | .TrailingZeros | .SwapBytes | .Char | .TextSigned | .TextUnsigned | .TextF32
+                | .TextF64 | .TextDecimals | .TextChar | .BeginPanic | .EndPanic => .None
+            case .Address | .HeapAlloc | .HeapFree => .Some("it uses the heap")
+            case .Write => .Some("it prints")
+            case .AtomicLoad | .AtomicStore | .AtomicSwap | .AtomicCompareSwap | .AtomicAdd | .AtomicSub => {
+                .Some("it uses an atomic operation")
+            }
+            case .VolatileRead | .VolatileWrite => .Some("it uses the hardware")
+            default => {
+                let kind = if lowered.linkage == .OnlyHere { "" } else { "the C function " }
+                Option.Some(self.keep(f"it calls {kind}`{code.name}`"))
+            }
+        }
+    }
+
+    /// Runs a function without code. `args` is the same as for a call, and `result` the place for the result. Gives `false` if
+    /// the evaluation ends.
+    fn run_native(self: *Self, native: Native, code: *const Code, memory: *u8, args: *const i32, result: *u8) -> bool {
+        let arg = (number: i32) => memory.offset(*args.offset(1 + 3 * number))
+        let number = (index: i32) => read_u64(arg(index))
+        match native {
+            case .Address => write_u64(result, number(0))
+            case .HeapAlloc => write_u64(result, self.allocate(number(0)))
+            case .HeapFree => return self.free_block(number(0), number(1))
+            case .Write => {
+                let text = self.text_at(number(0), read_u64(arg(0).offset(8))) ?? return false
+                if let message = self.message { message.write(text) }
+                else if let output = self.output { (if *arg(1) != 0 { output.errors } else { output.text }).write(text) }
+            }
+            case .BeginMessage | .EndMessage => {}
+            case .BeginPanic => {
+                if self.message == .None { self.begin_panic(self.panic_site) } else { self.panics += 1 }
+                write_bool(result, self.panics <= 2)
+            }
+            case .EndPanic => {
+                if let message = self.message {
+                    self.outcome = .Failed(self.keep(f"it stops with \"{message.text()}\""), self.panic_cause)
+                } else {
+                    self.output!.errors.write("\n")
+                    self.outcome = .Ended(STOPPED)
+                }
+                return false
+            }
+            case .CountOnes => { *(result as! *u32) = number(0).count_ones() }
+            case .LeadingZeros => { *(result as! *u32) = number(0).leading_zeros() }
+            case .TrailingZeros => { *(result as! *u32) = number(0).trailing_zeros() }
+            case .SwapBytes => write_u64(result, number(0).swap_bytes())
+            case .Char => copy(result, arg(0), 4)
+            case .TextSigned | .TextUnsigned => {
+                let base = u32.wrap(*(arg(1) as! *const i32))
+                let value = number(0)
+                let is_negative = native == .TextSigned && i64.wrap(value) < 0
+                var text: [MOST_TEXT]u8 = uninit
+                var start = text.len()
+                var rest = if is_negative { 0 -% value } else { value }
+                while true {
+                    start -= 1
+                    let digit = u8.wrap(rest % base)
+                    text[start] = digit + (if digit < 10 { 48 } else { 87 })
+                    rest /= base
+                    if rest == 0 { break }
+                }
+                if is_negative {
+                    start -= 1
+                    text[start] = 45
+                }
+                return self.give_text(text[start..], number(2), result)
+            }
+            case .TextF32 => {
+                let value = *(arg(0) as! *const f32)
+                return self.give_text(f"{value}", number(1), result)
+            }
+            case .TextF64 => {
+                let value = *(arg(0) as! *const f64)
+                return self.give_text(f"{value}", number(1), result)
+            }
+            case .TextDecimals => {
+                let decimals = *(arg(1) as! *const i32)
+                let buffer = self.a.create_slice_uninit<u8>(decimals as! usize + 400)
+                defer self.a.free_slice(buffer)
+                let text = core_text_decimals(*(arg(0) as! *const f64), decimals, buffer.ptr())
+                return self.give_text(text.bytes(), number(2), result)
+            }
+            case .TextChar => {
+                let value = *(arg(0) as! *const u32) as! char
+                return self.give_text(f"{value}", number(1), result)
+            }
+            case .AtomicLoad | .VolatileRead => {
+                let size = code.result.size
+                copy(result, self.reach(number(0), size, false) ?? return false, size)
+            }
+            case .AtomicStore | .VolatileWrite => {
+                let size = code.slots[1].1.size
+                copy(self.reach(number(0), size, true) ?? return false, arg(1), size)
+            }
+            case .AtomicSwap => {
+                let size = code.result.size
+                let place = self.reach(number(0), size, true) ?? return false
+                // The result can be at the place of the argument.
+                var old: u64 = 0
+                copy(&old as! *u8, place, size)
+                copy(place, arg(1), size)
+                copy(result, &old as! *const u8, size)
+            }
+            case .AtomicCompareSwap => {
+                let layout = code.slots[1].1
+                let place = self.reach(number(0), layout.size, true) ?? return false
+                let kind = size_kind(layout)
+                let is_same = load(place, kind) == load(arg(1), kind)
+                if is_same { copy(place, arg(2), layout.size) }
+                write_bool(result, is_same)
+            }
+            case .AtomicAdd | .AtomicSub => {
+                let layout = code.result
+                let place = self.reach(number(0), layout.size, true) ?? return false
+                let kind = size_kind(layout)
+                let (old, amount) = (load(place, kind), load(arg(1), kind))
+                store(place, kind, if native == .AtomicAdd { old +% amount } else { old -% amount })
+                store(result, kind, old)
+            }
+            case .Random => {
+                var random = Random.from_system()
+                write_u64(result, random.next_bits())
+            }
+            case .Unknown => {
+                self.stop_with(f"the interpreter cannot call the function `{code.name}`")
+                return false
+            }
+        }
+        true
+    }
+
+    /// Writes a text to the buffer of the program, and gives it as the result.
+    private fn give_text(self: *Self, text: dyn const Display, buffer: u64, result: *u8) -> bool {
+        var builder = StringBuilder.init()
+        defer builder.free()
+        text.display(&builder)
+        self.give_text(builder.text().bytes(), buffer, result)
+    }
+    private fn give_text(self: *Self, text: []const u8, buffer: u64, result: *u8) -> bool {
+        let place = self.reach(buffer, text.len(), true) ?? return false
+        copy(place, text.ptr(), text.len())
+        if self.is_compiling { self.memory.mark(block_of(buffer), start_of(buffer), text.len(), false) }
+        write_u64(result, buffer)
+        write_u64(result.offset(8), text.len())
+        true
+    }
+
+    private fn allocate(self: *Self, size: u64) -> u64 {
+        if size > MOST_MEMORY { return 0 }
+        let number = self.memory.add(size, .Heap, UNIT)
+        let block = self.memory.block(number)
+        // A pattern makes it easier to notice memory without a defined value.
+        fill(block.data, size, 0xAA)
+        block.allocated = self.site()
+        address_in(number, 0)
+    }
+    private fn free_block(self: *Self, address: u64, size: u64) -> bool {
+        let number = block_of(address)
+        let is_heap = number > 0 && number < self.memory.blocks.len() && match self.memory.block(number).owner {
+            case .Heap => true
+            default => false
+        }
+        if !is_heap {
+            self.stop_with("this memory does not come from the heap")
+            return false
+        }
+        let block = self.memory.block(number)
+        if start_of(address) != 0 { self.stop_for_memory("this is not the start of an allocation", number) }
+        else if block.flags & IS_DEAD != 0 { self.stop_for_memory("this memory was already freed", number) }
+        else if block.size != size {
+            self.stop_for_memory(f"{size} bytes are freed, but the allocation has {block.size}", number)
+        } else {
+            self.memory.end(number)
+            self.memory.block(number).freed = self.site()
+            return true
+        }
+        false
+    }
+
+    /// Writes where the program allocated what it never freed.
+    fn report_leaks(self: *Self) {
+        var places = List<(string, u64, u64)>.init(self.a)
+        var others: u64 = 0
+        for &block in self.memory.blocks.items() {
+            match block.owner {
+                case .Heap => if block.flags & IS_DEAD != 0 { continue }
+                default => continue
+            }
+            var text = StringBuilder.init(self.a)
+            self.write_site(block.allocated, &text)
+            var is_known = false
+            for &place in places.items() {
+                if place.0 != text.text() { continue }
+                place.1 += 1
+                place.2 += block.size
+                is_known = true
+            }
+            if is_known { continue }
+            if places.len() == 20 { others += 1 } else { places.push((text.text(), 1, block.size)) }
+        }
+        let errors = self.output!.errors
+        for (place, count, size) in places {
+            errors.write(place)
+            if place != "" { errors.write(": ") }
+            f"leaked: {count} {if count == 1 { "allocation" } else { "allocations" }}, {size} bytes in total\n".display(errors)
+        }
+        if others > 0 { f"leaked: {others} allocations in other places\n".display(errors) }
+    }
+}
+
+/// The unsigned integer with the size of a value.
+private fn size_kind(layout: *const Layout) -> u8 { 4 + u8.wrap(layout.size.trailing_zeros()) }

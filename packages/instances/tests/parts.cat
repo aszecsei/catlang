@@ -1,0 +1,250 @@
+// The parts of small programs whose steps are written by hand, and the sizes of types.
+
+import base.{BigInt, Name}
+import instances
+import jobs.{JobSystem}
+import model.{
+    Action, BOOL, BitsPosition, Body, BodyOf, Contents, ContentsOf, CurrentSession, DeclarationId, Evaluated, F64, FieldContents
+    Form, FunctionId, FunctionUse, GlobalId, I32, I64, ImplementationOf, KnownType, LocalSlot, Lowered, LoweredOf, ModuleId
+    NO_TYPES, Named, Operand, ParameterId, PartsOfProgram, PlaceOf, Program, STRING, Session, Shared, Signature, SignatureOf
+    SizeOfType, SlotsOf, Type, TypeParameter, U8, UNIT, ValueOf, VariantContents, WholeProgram
+}
+import query.{Context, Engine, Reading}
+import std.{GrowingArena, HashMap, List}
+import std.iterators
+import std.testing.{equal}
+import std.text
+
+struct Sample {
+    shared: *Shared
+    a: dyn Allocator
+    functions: HashMap<FunctionId, Lowered>
+    signatures: HashMap<DeclarationId, Signature>
+    contents: HashMap<Type, Contents>
+}
+
+implement Sample {
+    fn id(self: *const Self, name: string) -> DeclarationId {
+        let empty = self.shared.name("")
+        let owner = ModuleId { library: empty, path: self.shared.name("game") }
+        DeclarationId { owner, block: empty, block_number: 0, name: self.shared.name(name), number: 0 }
+    }
+    fn use_(self: *const Self, name: string, args: []const Type = []) -> FunctionUse {
+        self.shared.use_(.Declared(self.id(name)), args)
+    }
+    fn parameter(self: *const Self, name: string) -> Type {
+        self.shared.add(.Parameter(ParameterId { owner: self.id(name), number: 0, name: self.shared.name("T") }))
+    }
+    /// A function that only calls others. With `is_generic`, it has one type parameter.
+    fn add(self: *Self, name: string, calls: []const FunctionUse, is_generic: bool = false) {
+        let id = self.id(name)
+        let parameters = self.a.create_slice_uninit<TypeParameter>(if is_generic { 1 } else { 0 })
+        for i in 0..parameters.len() {
+            parameters[i] = TypeParameter {
+                id: ParameterId { owner: id, number: u32.wrap(i), name: self.shared.name("T") }, bounds: [], is_maybe_owned: false
+            }
+        }
+        self.signatures.set(id, Signature {
+            id, type_parameters: parameters, outer_count: 0, parameters: [], result: UNIT, has_self: false, is_in_interface: false
+            has_body: true, is_private: false, linkage: .OnlyHere, is_inline: .None, is_shared: false, section: .None, libraries: []
+        })
+        self.functions.set(.Declared(id), self.calling(name, .Some(id), calls))
+    }
+    fn calling(self: *const Self, name: string, source: ?DeclarationId, calls: []const FunctionUse) -> Lowered {
+        var steps = List<Action>.init(self.a)
+        var slots = List<LocalSlot>.init(self.a)
+        for (i, use_) in calls.iter().enumerate() {
+            slots.push(LocalSlot { name: self.shared.name(""), type_: UNIT })
+            steps.push(.Set(place(u32.wrap(i)), .Call(use_, []), 0))
+        }
+        Lowered {
+            name: self.shared.name(name), source, slots: slots.items(), parameter_count: 0, result: UNIT, steps: .Some(steps.items())
+            linkage: .OnlyHere, is_inline: .None, section: .None, variable: .None
+        }
+    }
+    fn structure(self: *Self, name: string, form: Form, variants: []const []const Type) -> Type {
+        let empty = self.id(name)
+        let named = Named { id: GlobalId { owner: empty.owner, name: empty.name }, args: [] }
+        let type_ = self.shared.add(.Struct(named))
+        self.describe(type_, form, variants)
+        type_
+    }
+    fn describe(self: *Self, type_: Type, form: Form, variants: []const []const Type) {
+        let all = self.a.create_slice_uninit<VariantContents>(variants.len())
+        for (i, types) in variants.iter().enumerate() {
+            let fields = self.a.create_slice_uninit<FieldContents>(types.len())
+            for j in 0..types.len() {
+                fields[j] = FieldContents { name: self.shared.name("x"), type_: types[j], is_private: false, default_: .None }
+            }
+            all[i] = VariantContents { name: self.shared.name("V"), fields, has_names: false }
+        }
+        self.contents.set(type_, Contents { form, variants: all, alignment: .None, pack: .None, is_owned: false })
+    }
+
+    fn find_lowered(self: *const Self, key: FunctionId) -> ?Lowered { self.functions[key] ?? panic(self.shared.show(key)) }
+    fn find_signature(self: *const Self, key: DeclarationId) -> ?Signature { self.signatures[key]! }
+    fn find_contents(self: *const Self, key: Type) -> ?Contents { self.contents[key] ?? panic(self.shared.show(key)) }
+}
+private fn place(slot: u32) -> PlaceOf { PlaceOf { base: .Local(slot), path: [], type_: UNIT } }
+
+private fn find_value(context: *Context<Shared>, key: FunctionUse) -> ?Evaluated { .None }
+private fn find_implementation(context: *Context<Shared>, key: FunctionUse) -> ??FunctionUse { return .Some(.None) }
+private fn find_slots(context: *Context<Shared>, key: Type) -> ?[]const FunctionUse { [] }
+private fn find_known(context: *Context<Shared>, key: Type) -> ?Type { key }
+private fn find_body(context: *Context<Shared>, key: DeclarationId) -> ?Body {
+    Body { expressions: [], variables: [], code: .None, fills: [], inner: [], constants: [], globals: [], mistakes: [] }
+}
+private fn find_program(context: *Context<Shared>, key: ()) -> ?Program { Program { files: [], mistakes: [] } }
+
+/// Calls `prepare` to make a program, and then `test` to ask for its parts.
+private fn with_program<P: fn(*Sample), T: fn(*Sample, *const Reading<Shared>)>(prepare: P, test: T, address_bits: u32 = 64) {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var shared = Shared.init()
+    defer shared.free()
+    let a: dyn Allocator = &arena
+    var sample = Sample {
+        shared: &shared, a, functions: HashMap.init(a), signatures: HashMap.init(a), contents: HashMap.init(a)
+    }
+    prepare(&sample)
+    let jobs = JobSystem.init(2, default(), 16 * 1024 * 1024)
+    defer jobs.free()
+    var engine = Engine<Shared>.init(&shared, &jobs)
+    defer engine.free()
+    let own: *const Sample = &sample
+    engine.add_input<CurrentSession>()
+    let lowered = [&own] (context: *Context<Shared>, key: FunctionId) => own.find_lowered(key)
+    engine.add_query<LoweredOf>(&lowered)
+    let signature = [&own] (context: *Context<Shared>, key: DeclarationId) => own.find_signature(key)
+    engine.add_query<SignatureOf>(&signature)
+    let contents = [&own] (context: *Context<Shared>, key: Type) => own.find_contents(key)
+    engine.add_query<ContentsOf>(&contents)
+    engine.add_query<ValueOf>(find_value)
+    engine.add_query<ImplementationOf>(find_implementation)
+    engine.add_query<SlotsOf>(find_slots)
+    engine.add_query<KnownType>(find_known)
+    engine.add_query<WholeProgram>(find_program)
+    engine.add_query<BodyOf>(find_body)
+    instances.add_queries(&engine)
+    {
+        let edit = engine.edit()
+        defer edit.free()
+        let empty = shared.name("")
+        edit.set<CurrentSession>((), Session {
+            folder: empty, file: .None, is_missing: false, imports: .None, shown: empty, libraries: [], std_folder: empty
+            math_folder: empty, core: shared.name("core.cat"), is_test: false, tested: .None, platforms: []
+            long_bits: 32, address_bits, wide_bits: 64, is_release: false, checks_overflow: false, evaluation_steps: 1000
+        })
+    }
+    let reading = engine.read()
+    defer reading.free()
+    test(&sample, &reading)
+}
+
+@test
+fn each_copy_is_there_once_and_in_order() {
+    with_program(sample => {
+        sample.functions.set(.Main, sample.calling("main", .None, [sample.use_("first", [I32]), sample.use_("second"), sample.use_("first", [I32])]))
+        sample.add("first", [sample.use_("last", [sample.parameter("first")])], true)
+        sample.add("second", [sample.use_("last", [U8]), sample.use_("last", [I32]), sample.use_("second")])
+        sample.add("last", [], true)
+        sample.add("unused", [])
+    }, (sample, reading) => {
+        let parts = reading.ask<PartsOfProgram>(())!
+        let wanted = [
+            sample.shared.use_(.Main, []), sample.use_("first", [I32]), sample.use_("last", [I32]), sample.use_("second"), sample.use_("last", [U8])
+        ]
+        equal(parts.mistakes.len(), 0)
+        assert(parts.functions.len() == wanted.len(), f"{parts.functions.len()} functions")
+        for i in 0..wanted.len() { assert(parts.functions[i] == wanted[i], f"{i}: {sample.shared.show(parts.functions[i])}") }
+    })
+}
+
+@test
+fn types_that_grow_without_end() {
+    with_program(sample => {
+        sample.functions.set(.Main, sample.calling("main", .None, [sample.use_("grow", [I32])]))
+        let larger = sample.shared.pointer(sample.parameter("grow"), true)
+        sample.add("grow", [sample.use_("grow", [larger])], true)
+    }, (sample, reading) => {
+        let mistakes = reading.ask<PartsOfProgram>(())!.mistakes
+        equal(mistakes.len(), 1)
+        equal(mistakes[0].message, "`grow` calls itself with ever larger type arguments, so it would need copies without end")
+    })
+}
+
+@test
+fn joins_of_type_arguments() {
+    with_program(sample => {
+        let t = sample.parameter("either")
+        let either = sample.shared.join([t, I32])
+        sample.functions.set(.Main, sample.calling("main", .None, [
+            sample.use_("either", [I32]), sample.use_("either", [U8]), sample.use_("either", [sample.shared.join([U8, I32])])
+        ]))
+        sample.add("either", [sample.use_("last", [either])], true)
+        sample.add("last", [], true)
+    }, (sample, reading) => {
+        // The last two are the same join.
+        let wanted = [sample.use_("last", [I32]), sample.use_("last", [sample.shared.join([I32, U8])])]
+        var count: usize = 0
+        for use_ in reading.ask<PartsOfProgram>(())!.functions {
+            if use_.function != wanted[0].function { continue }
+            assert(use_ == wanted[count], sample.shared.show(use_))
+            count += 1
+        }
+        equal(count, 2)
+    })
+}
+
+@test
+fn sizes() {
+    for address_bits in [u32(64), 32] {
+        with_program(sample => {}, (sample, reading) => {
+            let shared = sample.shared
+            let address = u64(address_bits / 8)
+            let check = [&reading, &shared] (type_: Type, size: u64, alignment: u64) => {
+                let found = reading.ask<SizeOfType>(type_)!
+                assert(found.size == size && found.alignment == alignment, f"{shared.show(type_)}: {found.size}, {found.alignment}")
+            }
+            check(UNIT, 0, 0)
+            check(BOOL, 1, 1)
+            check(I64, 8, 8)
+            check(F64, 8, 8)
+            check(STRING, 2 * address, address)
+            check(shared.pointer(I64, true), address, address)
+            check(shared.add(.Array(I32, 3)), 12, 4)
+            check(shared.add(.Array(I32, 0)), 4, 4)
+            check(shared.add(.Array(UNIT, 3)), 1, 1)
+        }, address_bits)
+    }
+}
+
+@test
+fn sizes_of_declared_types() {
+    with_program(sample => {
+        _ = sample.structure("Empty", .Struct, [[]])
+        _ = sample.structure("Mixed", .Struct, [[U8, I64, UNIT, U8]])
+        _ = sample.structure("Both", .Union, [[U8, I64]])
+        _ = sample.structure("Flags", .Bits(.U16, const [BitsPosition { start: 0, count: 4 }, BitsPosition { start: 4, count: 12 }]), [[U8, U8]])
+        _ = sample.structure("Plain", .Enum, [[], [UNIT]])
+        _ = sample.structure("Large", .Enum, [[U8], [I32, U8], []])
+        sample.describe(sample.shared.option(I32), .Enum, [[I32], []])
+    }, (sample, reading) => {
+        let check = [&reading, &sample] (name: string, size: u64, alignment: u64) => {
+            let id = sample.id(name)
+            let type_ = sample.shared.add(.Struct(Named { id: GlobalId { owner: id.owner, name: id.name }, args: [] }))
+            let found = reading.ask<SizeOfType>(type_)!
+            assert(found.size == size && found.alignment == alignment, f"{name}: {found.size}, {found.alignment}")
+        }
+        check("Empty", 1, 1)
+        check("Mixed", 24, 8)
+        check("Both", 8, 8)
+        check("Flags", 2, 2)
+        check("Plain", 1, 1)
+        check("Large", 12, 4)
+        // A missing pointer is the address 0.
+        let pointer = sample.shared.option(sample.shared.pointer(I32, true))
+        equal(reading.ask<SizeOfType>(pointer)!.size, 8)
+        equal(reading.ask<SizeOfType>(sample.shared.option(I32))!.size, 8)
+    })
+}

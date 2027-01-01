@@ -33,10 +33,9 @@ private struct Collector {
 /// Checks the names in the whole program. `a` should be an arena. `.None` if somebody wants to edit.
 fn find_names(reading: *const Reading<Shared>, a: dyn Allocator) -> ?Findings {
     let program = reading.ask<WholeProgram>(())?
-    var collector = Collector { reading, a, files: HashMap.init(a), mistakes: List.init(a), uses: List.init(a) }
+    var collector = Collector.init(reading, program.files, a)
     var declarations = List<DeclarationId>.init(a)
-    for (i, file) in program.files.iter().enumerate() {
-        collector.files.set(file.path, i)
+    for file in program.files {
         for module_ in reading.ask<TableOf>(file)?.modules { for item in module_.items { declarations.push(item.id) } }
     }
     // All processors can work on this.
@@ -47,7 +46,24 @@ fn find_names(reading: *const Reading<Shared>, a: dyn Allocator) -> ?Findings {
     collector.finish(program.files)
 }
 
+/// Adds mistakes that other packages have found to the ones in `Findings`, which then are again only those that no others hide.
+fn place_mistakes(
+    reading: *const Reading<Shared>, known: []const PlacedMistake, mistakes: []const Mistake, a: dyn Allocator
+) -> ?[]const PlacedMistake {
+    let files = reading.ask<WholeProgram>(())?.files
+    var collector = Collector.init(reading, files, a)
+    for mistake in known { collector.mistakes.push(mistake) }
+    collector.add_mistakes(mistakes)?
+    collector.finish(files).mistakes
+}
+
 implement Collector {
+    private fn init(reading: *const Reading<Shared>, files: []const SourceFile, a: dyn Allocator) -> Collector {
+        var collector = Collector { reading, a, files: HashMap.init(a), mistakes: List.init(a), uses: List.init(a) }
+        for (i, file) in files.iter().enumerate() { collector.files.set(file.path, i) }
+        collector
+    }
+
     private fn add_file(self: *Self, index: usize, file: SourceFile) -> ?() {
         for mistake in self.reading.ask<ParsedFile>(file.path)?.mistakes {
             self.mistakes.push(PlacedMistake {
@@ -135,7 +151,7 @@ implement Collector {
         }
         return .Some(())
     }
-    /// What belongs to the program as a whole is shown at the start of its first file.
+    /// What belongs to the program as a whole, or to core.cat, is shown at the start of its first file.
     private fn place_of(self: *Self, place: Place) -> ?(usize, usize) {
         match place {
             case .Program => (0, 0)
@@ -143,7 +159,9 @@ implement Collector {
             case .Outline(path, element) => (self.files[path]!, self.position_of(path, element)?)
             case .Declaration(id, offset) => {
                 let file = (*self.reading.ask<PlaceOfModule>((id.owner, false))?)!.file
-                (self.files[file.path]!, self.start_of(id)? + offset)
+                // core.cat is not one of the files.
+                let index = self.files[file.path] ?? return .Some((0, 0))
+                (index, self.start_of(id)? + offset)
             }
         }
     }

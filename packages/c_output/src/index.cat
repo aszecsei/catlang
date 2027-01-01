@@ -1,0 +1,3 @@
+//! Writes a program in C. Every question about the language is answered before this.
+
+export import answers.{add_queries}

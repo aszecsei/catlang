@@ -36,7 +36,18 @@ struct Session {
     platforms: []const Name
     /// The bits of `long` in C, on which the module `std.c` depends.
     long_bits: u32
+    /// The bits of an address, and the alignment of a number with 64 bits.
+    address_bits: u32
+    wide_bits: u32
     is_release: bool
+    /// Whether an operation with integers stops the program if the result does not fit.
+    checks_overflow: bool
+    /// How many steps one value can take at compile time.
+    evaluation_steps: u64
+    /// Whether the platform has an operating system, with a standard library of C.
+    has_system: bool = true
+    /// Whether the C code says which line of the program each part of it belongs to.
+    has_lines: bool = false
 }
 
 /// Where the modules of the program or of a library are, and what they can import.

@@ -1,0 +1,62 @@
+// How large types are, to notice types that would grow without end.
+
+import model.{Bound, Shape, Shared, Type}
+import std.{HashMap}
+
+struct Measure {
+    /// How many types are inside each other.
+    depth: u32
+    /// The number of all parts. It does not go beyond `MOST_PARTS`.
+    count: u32
+    /// The number of elements of the longest list of types.
+    longest: u32
+    /// Whether the checker should have replaced a part, such as a type parameter.
+    is_unknown: bool
+}
+let MOST_PARTS: u32 = 10000
+
+struct Measures { shared: *Shared, known: HashMap<Type, Measure> }
+
+implement Measures {
+    fn init(shared: *Shared, a: dyn Allocator) -> Measures { Measures { shared, known: HashMap.init(a) } }
+
+    fn of(self: *Self, type_: Type) -> Measure {
+        if let known = self.known[type_] { return known }
+        var result = Measure { depth: 0, count: 1, longest: 0, is_unknown: false }
+        match *self.shared.shape(type_) {
+            case .Parameter(_) | .Open(_, _) | .Unknown => { result.is_unknown = true }
+            case .Member(member) => {
+                result.is_unknown = true
+                self.add(&result, member.of)
+            }
+            case .Tuple(types) | .Join(types) => self.add(&result, types)
+            case .Pack(types) => {
+                result.longest = types.len() as! u32
+                self.add(&result, types)
+            }
+            case .Struct(named) | .Enum(named) => self.add(&result, named.args)
+            case .Made(made) => self.add(&result, made.args)
+            case .Pointer(inner, _) | .Slice(inner, _) | .Array(inner, _) | .Const(inner) => self.add(&result, inner)
+            case .CFunction(types, end) => {
+                self.add(&result, types)
+                self.add(&result, end)
+            }
+            case .Dyn(bound, _) => {
+                self.add(&result, bound.interface_.args)
+                for member in bound.members { self.add(&result, member.type_) }
+            }
+            default => {}
+        }
+        self.known.set(type_, result)
+        result
+    }
+    private fn add(self: *Self, result: *Measure, type_: Type) -> () {
+        let inner = self.of(type_)
+        if inner.depth >= result.depth { result.depth = inner.depth + 1 }
+        if inner.longest > result.longest { result.longest = inner.longest }
+        result.count += inner.count
+        if result.count > MOST_PARTS { result.count = MOST_PARTS }
+        result.is_unknown = result.is_unknown || inner.is_unknown
+    }
+    private fn add(self: *Self, result: *Measure, types: []const Type) -> () { for type_ in types { self.add(result, type_) } }
+}

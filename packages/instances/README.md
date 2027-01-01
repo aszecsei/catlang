@@ -1,0 +1,25 @@
+# instances
+
+Finds what a program consists of: each function once for all type arguments that it gets, and the size of every type. This package does not know C, source code, or how a type argument was found.
+
+`add_queries(&engine)` connects these queries of [`model`](../model):
+
+| Query | Its answer | Module |
+| --- | --- | --- |
+| `CodeOf` | the steps of a function with known types. Every call names the function that runs, or a place in a table | `calls`, `replacing` |
+| `TableFor` | the functions in the table of a type for a `dyn` type | `calls` |
+| `SizeOfType` | the size and the alignment, which are the same as in C | `sizes` |
+| `PartsOfProgram` | all functions, variables, constants, tables, and libraries that the program needs | `parts` |
+
+They ask for `LoweredOf`, `SignatureOf`, `ContentsOf`, `ImplementationOf`, `SlotsOf`, `KnownType`, `ValueOf`, and `BodyOf`, which other packages answer.
+
+## Rules
+
+- **The search begins with `main` and with what C can find**: functions for C, and functions and variables in a section. What nothing uses is not in the program.
+- **The order depends only on the code.** A function comes directly before the ones that it needs first, so the same program always becomes the same C code.
+- **A join is made again after type arguments have replaced its members.** `T | i32` with `i32` for `T` is `i32`, and two joins with the same members are one type.
+- **A function whose type arguments grow with each call is a mistake**, because it would need copies without end. `measures` has the sizes of types for this.
+- **The mistakes in a function of a library count only if the program uses it.** `PartsOfProgram` has them, from `BodyOf`.
+- A type that is still unknown here is a mistake in the compiler, and `PartsOfProgram` says so. No C code is written then.
+
+The tests make the steps of small programs by hand. Those of [`c_output`](../c_output) use this package as well, and run the result.

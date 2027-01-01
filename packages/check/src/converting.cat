@@ -1,0 +1,300 @@
+// Which values convert to another type without being asked to, and the code that does it.
+
+import contents
+import functions
+import base.{BigInt, parse_f32, parse_f64}
+import building
+import implementing
+import model.{
+    BOOL, Bound, CHAR, F32, F64, I32, IntKind, MadeKind, NEVER, Shape, Type, U16, U32, U64, U8, UNIT, UNKNOWN, integer_type
+}
+import replacing
+import std.{List}
+import std.iterators
+import std.text
+import work.{Checker, Typed}
+
+/// Whether every value of an integer type is also a value of the other one. `isize` and `usize` have at least 32 bits, and a program must
+/// not depend on more.
+fn integer_fits(from: IntKind, target: IntKind) -> bool {
+    if from == target { return true }
+    match (from, target) {
+        case (.U8 | .U16 | .U32, .USize) => true
+        case (.I8 | .I16 | .I32 | .U8 | .U16, .ISize) => true
+        case (.USize, .U64) | (.ISize, .I64) => true
+        case (.ISize | .USize, _) | (_, .ISize | .USize) => false
+        default => {
+            if from.is_signed() { target.is_signed() && from.bits(64) <= target.bits(64) }
+            else if target.is_signed() { from.bits(64) < target.bits(64) }
+            else { from.bits(64) <= target.bits(64) }
+        }
+    }
+}
+
+implement Checker {
+    fn smallest(self: *const Self, kind: IntKind) -> BigInt { self.numbers_in(kind.is_signed(), kind.bits(self.session.address_bits)).0 }
+    fn largest(self: *const Self, kind: IntKind) -> BigInt { self.numbers_in(kind.is_signed(), kind.bits(self.session.address_bits)).1 }
+    /// The smallest and the largest number in some bits.
+    fn numbers_in(self: *const Self, is_signed: bool, count: u32) -> (BigInt, BigInt) {
+        let one = BigInt.from_u64(1)
+        let end = BigInt.power_of_two(usize(if is_signed { count - 1 } else { count }), self.a)
+        (if is_signed { end.negate(self.a) } else { BigInt.zero() }, end.subtract(&one, self.a))
+    }
+    fn fits_in(self: *const Self, value: *const BigInt, kind: IntKind) -> bool {
+        let (low, high) = (self.smallest(kind), self.largest(kind))
+        *value >= low && *value <= high
+    }
+
+    /// The type inside the options and results that a value can convert to. A literal takes this type.
+    fn innermost(self: *const Self, type_: Type) -> Type {
+        match *self.shape(type_) {
+            case .Const(inner) => return self.innermost(inner)
+            case .Enum(named) if named.id == self.core("Option") || named.id == self.core("Result") => return self.innermost(named.args[0])
+            default => type_
+        }
+    }
+    fn integer_of(self: *const Self, type_: Type) -> ?IntKind {
+        match *self.shape(type_) {
+            case .Integer(kind) => kind
+            default => return .None
+        }
+    }
+    fn is_number(self: *const Self, type_: Type) -> bool { type_ == F32 || type_ == F64 || self.integer_of(type_) != .None }
+
+    /// Whether a value converts without being asked to, because nothing can be lost.
+    fn converts_to(self: *Self, from: Type, target: Type) -> ?bool {
+        let target = self.shared.without_const(target)
+        if from == target || from == NEVER || from == UNKNOWN || target == UNKNOWN { return .Some(true) }
+        let source = *self.shape(from)
+        match *self.shape(target) {
+            case .Integer(b) => match source {
+                case .Integer(a) => return .Some(integer_fits(a, b))
+                default => return .Some(false)
+            }
+            case .F32 | .F64 => match source {
+                case .Integer(a) => {
+                    return .Some(a != .ISize && a != .USize && a.bits(64) <= (if target == F32 { 16 } else { 32 }))
+                }
+                case .F32 => return .Some(true)
+                default => return .Some(false)
+            }
+            // Giving up the right to change something is always possible.
+            case .Pointer(b, true) => match source {
+                case .Pointer(a, _) => return .Some(a == b)
+                default => return .Some(false)
+            }
+            case .Slice(b, true) => match source {
+                case .Slice(a, _) => return .Some(a == b)
+                default => return .Some(false)
+            }
+            case .Dyn(bound, is_const) => match source {
+                case .Pointer(inner, is_fixed) => return .Some((is_const || !is_fixed) && self.meets(bound, inner)?)
+                case .Dyn(a, _) => return .Some(is_const && a == bound)
+                default => return .Some(false)
+            }
+            // A C function pointer is only an address, so there is no place for captures.
+            case .CFunction(parameters, result) => match source {
+                case .Made(made) if made.kind != .Formatted => {
+                    if self.captures_of(from).len() > 0 { return .Some(false) }
+                    let (own, own_result) = self.signature_of_value(from)? ?? return .Some(false)
+                    return .Some(own == parameters && own_result == result)
+                }
+                default => return .Some(false)
+            }
+            case .Join(types) => return .Some(self.members_of(from).iter().all(part => types.iter().any(other => other == part)))
+            default => {}
+        }
+        if let (inner, error) = self.shared.outcome(target) {
+            if let (own, own_error) = self.shared.outcome(from) {
+                if own == inner && self.is_join(error) && self.converts_to(own_error, error)? { return .Some(true) }
+            }
+            // A value becomes the contents of `.Ok`.
+            return self.converts_to(from, inner)
+        }
+        let inner = self.shared.optional(target) ?? return .Some(false)
+        if let own = self.shared.optional(from) { if self.loses_only_const(own, inner) { return .Some(true) } }
+        self.converts_to(from, inner)
+    }
+    /// From a pointer or a slice to one that cannot change anything.
+    private fn loses_only_const(self: *const Self, from: Type, target: Type) -> bool {
+        match (*self.shape(from), *self.shape(target)) {
+            case (.Pointer(a, _), .Pointer(b, true)) => a == b
+            case (.Slice(a, _), .Slice(b, true)) => a == b
+            default => false
+        }
+    }
+    /// The types that a value of a type can hold.
+    fn members_of(self: *const Self, type_: Type) -> []const Type {
+        match *self.shape(type_) {
+            case .Join(types) => types
+            default => self.copy([type_])
+        }
+    }
+
+    /// Whether an argument or a starting value of a type converts. Only there does a value become a `dyn const`, which refers to a copy
+    /// of it.
+    fn starts_as(self: *Self, from: Type, target: Type) -> ?bool {
+        if self.converts_to(from, target)? { return .Some(true) }
+        match *self.shape(self.innermost(target)) {
+            case .Dyn(bound, true) => self.meets(bound, from)
+            default => .Some(false)
+        }
+    }
+    /// The one of two types to which both convert. The inner `.None` means that there is none.
+    fn common_type(self: *Self, a: Type, b: Type) -> ??Type {
+        return .Some(if self.converts_to(a, b)? { .Some(b) } else if self.converts_to(b, a)? { .Some(a) } else { .None })
+    }
+    /// Whether a type is a `dyn const`, or an option or a result with one.
+    fn is_fixed_dynamic(self: *const Self, type_: Type) -> bool {
+        match *self.shape(self.innermost(type_)) {
+            case .Dyn(_, true) => true
+            default => false
+        }
+    }
+    /// The parameters and the result of the function type that a function or a closure converts to.
+    fn function_target(self: *const Self, type_: Type) -> ?([]const Type, Type) {
+        match *self.shape(self.innermost(type_)) {
+            case .Dyn(bound, _) if bound.interface_.id == self.shared.function_interface() => {
+                let args = bound.interface_.args
+                (args[..args.len() - 1], args[args.len() - 1])
+            }
+            case .CFunction(types, result) => (types, result)
+            default => return .None
+        }
+    }
+
+    // --- The code of a conversion ---
+
+    fn convert(self: *Self, e: Typed, to: Type) -> ?Typed {
+        let target = self.shared.without_const(to)
+        let from = self.type_of(e)
+        if from == target { return .Some(e) }
+        if !self.converts_to(from, target)? { return self.refuse_conversion(e, target) }
+        let offset = self.offset_of(e)
+        if from == NEVER || from == UNKNOWN || target == UNKNOWN { return .Some(self.make(.Convert(e), target, offset)) }
+        match *self.shape(target) {
+            case .Join(_) => return .Some(self.make(.IntoJoin(e), target, offset))
+            case .Dyn(_, _) => match *self.shape(from) {
+                case .Pointer(_, _) => return .Some(self.make(.IntoDyn(e), target, offset))
+                default => return .Some(self.make(.Convert(e), target, offset))
+            }
+            case .CFunction(_, _) => match *self.shape(from) {
+                case .Made(made) => {
+                    let use_ = self.shared.use_(made.function, made.args)
+                    return .Some(self.make(.FunctionPointer(use_), target, offset))
+                }
+                default => {}
+            }
+            default => {}
+        }
+        if let (inner, new_error) = self.shared.outcome(target) {
+            if let (own, error) = self.shared.outcome(from) {
+                if own == inner {
+                    let (declare, read) = self.hold("result", e)
+                    let failed = self.make(.HoldsVariant(read, 1), BOOL, offset)
+                    let old = self.make(.VariantPart(read, 1, 0), error, offset)
+                    let failure = self.build_variant(1, [self.convert(old, new_error)?], target, offset)
+                    let value = self.make(.VariantPart(read, 0, 0), inner, offset)
+                    let success = self.build_variant(0, [value], target, offset)
+                    return .Some(self.sequence([declare], self.make(.Choose(failed, failure, success), target, offset)))
+                }
+            }
+            return .Some(self.build_variant(0, [self.convert(e, inner)?], target, offset))
+        }
+        if let inner = self.shared.optional(target) {
+            if let own = self.shared.optional(from) {
+                if self.loses_only_const(own, inner) && !self.converts_to(from, inner)? { return .Some(self.make(.Convert(e), target, offset)) }
+            }
+            return .Some(self.build_variant(0, [self.convert(e, inner)?], target, offset))
+        }
+        self.make(.Convert(e), target, offset)
+    }
+
+    private fn refuse_conversion(self: *Self, e: Typed, target: Type) -> ?Typed {
+        let hint = self.conversion_hint(self.type_of(e), target)?
+        self.fail_at(self.offset_of(e), f"expected {self.shared.show(target)}, but this is {self.shared.show(self.type_of(e))}{hint}")
+    }
+    private fn conversion_hint(self: *Self, from: Type, target: Type) -> ?string {
+        let shared = self.shared
+        let (source, wanted) = (*self.shape(from), *self.shape(target))
+        if self.is_number(from) {
+            if target == F32 || target == F64 { return .Some(f". Write `{shared.show(target)}(...)` to round it".to_string(self.a)) }
+            if self.integer_of(target) != .None { return .Some(f". Write `as! {shared.show(target)}` if it always fits".to_string(self.a)) }
+        }
+        match (source, wanted) {
+            case (.Array(a, _), .Slice(b, _)) if a == b => return .Some(". Add `[..]` to take a slice of the array")
+            default => {}
+        }
+        if let inner = shared.optional(from) {
+            if self.converts_to(inner, target)? { return .Some(". Handle the missing value with `if let`, `??`, `!`, or `?`") }
+        }
+        if let (inner, _) = shared.outcome(from) {
+            if self.converts_to(inner, target)? { return .Some(". Handle the failure with `match`, `if let`, `??`, `!`, or `?`") }
+        }
+        match source {
+            case .Join(types) if types.iter().any(part => part == target) => {
+                return .Some(f". Write `as! {shared.show(target)}` if it always holds one".to_string(self.a))
+            }
+            case .Pointer(a, _) if a == target => return .Some(". Add `*` before it to read the value")
+            default => {}
+        }
+        match wanted {
+            case .Pointer(b, _) if b == from => return .Some(". Add `&` before it to take its address")
+            case .CFunction(_, _) => match source {
+                case .Made(_) if self.captures_of(from).len() > 0 => {
+                    return .Some(". It captures variables, and a C function pointer has no place for them")
+                }
+                default => {}
+            }
+            case .Dyn(bound, _) => match source {
+                case .Dyn(_, _) => return .Some("")
+                case .Pointer(inner, _) => {
+                    if !self.meets(bound, inner)? { return .Some(f", which does not implement `{shared.show(bound)}`".to_string(self.a)) }
+                    return .Some(". The pointer cannot change the value, so this needs a `dyn const`")
+                }
+                default => {
+                    if self.meets(bound, from)? { return .Some(". Store the value in a variable, and add `&` before the name") }
+                    return .Some(f", which does not implement `{shared.show(bound)}`".to_string(self.a))
+                }
+            }
+            default => {}
+        }
+        return .Some("")
+    }
+
+    // --- Literals ---
+
+    fn integer_literal(self: *Self, offset: u32, value: BigInt, target: Type) -> ?Typed {
+        let shown = self.shared.show(target)
+        match *self.shape(target) {
+            case .Integer(kind) if self.fits_in(&value, kind) => self.make(.Integer(value), target, offset)
+            case .F32 | .F64 => {
+                // The literal must have an exact value in the type.
+                if is_exact(&value, if target == F32 { 24 } else { 53 }, if target == F32 { 128 } else { 1024 }) {
+                    self.make(.Float(self.name(f"{value}.0".to_string(self.a))), target, offset)
+                } else { self.fail_at(offset, f"{value} cannot be represented exactly as {shown}") }
+            }
+            default => self.fail_at(offset, f"{value} does not fit in {shown}")
+        }
+    }
+    fn float_literal(self: *Self, offset: u32, text: string, target: Type) -> ?Typed {
+        let digits = self.a.create_slice_uninit<u8>(text.bytes().len())
+        var count: usize = 0
+        for byte in text.bytes() {
+            if byte == 95 { continue }
+            digits[count] = byte
+            count += 1
+        }
+        let plain = string.from_utf8(digits[..count])!
+        // They give nothing if the number is too large.
+        let is_finite = if target == F32 { parse_f32(plain) != .None } else { parse_f64(plain) != .None }
+        if !is_finite { return self.fail_at(offset, f"{text} does not fit in {self.shared.show(target)}") }
+        self.make(.Float(self.name(plain)), target, offset)
+    }
+}
+
+/// Whether a floating-point type with so many bits for its digits has the number.
+private fn is_exact(value: *const BigInt, digits: usize, most: usize) -> bool {
+    let length = value.bit_length()
+    length <= most && (length <= digits || !value.has_low_bits(length - digits))
+}

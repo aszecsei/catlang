@@ -1,0 +1,104 @@
+// A program that questions can be asked about.
+
+import c_output
+import check
+import evaluate
+import instances
+import jobs.{JobSystem}
+import loading.{describe, load_folder, load_text}
+import lower
+import model.{CodeInC, CurrentSession, Mistake, PartsOfProgram, ProgramCheck, Session, Shared, SourceFile}
+import names
+import names.{Findings, PlacedMistake, find_names, path_inside, place_mistakes}
+import options.{Options}
+import query.{Engine, Reading}
+import std.{GrowingArena, List, cpu_count, folder_exists, join_paths, parent_folder}
+
+/// The queries go through the tree of a declaration, whose depth has a limit.
+private let STACK_SIZE: usize = 64 * 1024 * 1024
+
+struct Opened {
+    reading: *const Reading<Shared>
+    shared: *Shared
+    session: *const Session
+    options: *const Options
+    a: dyn Allocator
+    /// The folder of the program as the user has written it.
+    given: string
+}
+
+/// Calls `body` with the program at a path, and gives its result. `.None` if there is no such program, after a message.
+fn open<T, F: fn(*const Opened) -> T>(path: string, options: *const Options, body: F) -> ?T {
+    var shared = Shared.init()
+    defer shared.free()
+    let jobs = JobSystem.init(cpu_count(), default(), STACK_SIZE)
+    defer jobs.free()
+    var engine = Engine<Shared>.init(&shared, &jobs)
+    defer engine.free()
+    connect(&engine)
+
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let session = describe(path, options, &shared, &arena)?
+    {
+        let edit = engine.edit()
+        defer edit.free()
+        edit.set<CurrentSession>((), session)
+    }
+    let reading = engine.read()
+    defer reading.free()
+    body(&Opened {
+        reading: &reading, shared: &shared, session: &session, options, a: &arena
+        given: if folder_exists(path) { path } else { parent_folder(path) }
+    })
+}
+
+/// Every query, with the package that answers it.
+private fn connect(engine: *Engine<Shared>) {
+    names.add_queries(engine, load_text, load_folder)
+    check.add_queries(engine)
+    lower.add_queries(engine)
+    evaluate.add_queries(engine)
+    instances.add_queries(engine)
+    c_output.add_queries(engine)
+}
+
+// Nobody edits a program that is open, so every question has an answer.
+implement Opened {
+    /// What the names mean, and the mistakes in them.
+    fn names(self: *const Self) -> Findings { find_names(self.reading, self.a)! }
+
+    /// All mistakes in the program, from the ones in the names.
+    fn mistakes(self: *const Self, names: []const PlacedMistake) -> []const PlacedMistake {
+        // Nothing is known about a declaration that the parser has not understood.
+        if names.len() > 0 && names[0].step == .Paths { return names }
+        let found = self.reading.ask<ProgramCheck>(())!.mistakes
+        let all = place_mistakes(self.reading, names, found, self.a)!
+        if all.len() > 0 { return all }
+        place_mistakes(self.reading, [], self.reading.ask<PartsOfProgram>(())!.mistakes, self.a)!
+    }
+
+    // The program has to be without mistakes for what follows.
+
+    /// Runs the program without compiling it, and gives its exit code.
+    fn interpret(self: *const Self, text: dyn Writer, errors: dyn Writer) -> i32 {
+        evaluate.run_program(self.reading, self.shared, text, errors)!
+    }
+
+    fn code(self: *const Self) -> string { *self.reading.ask<CodeInC>(())! }
+
+    /// The libraries in `@link`.
+    fn libraries(self: *const Self) -> []const string {
+        var found = List<string>.init(self.a)
+        for name in self.reading.ask<PartsOfProgram>(())!.libraries { found.push(self.shared.text(name)) }
+        let all: []const string = found.items()
+        all
+    }
+
+    /// The path of a file in the program starts as the user has written it.
+    fn shown_path(self: *const Self, file: SourceFile) -> string {
+        let path = self.shared.text(file.path)
+        let inner = path_inside(path, self.shared.text(self.session.folder)) ?? return path
+        if self.given == "" { inner } else { join_paths(self.given, inner, self.a) }
+    }
+}

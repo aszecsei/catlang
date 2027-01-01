@@ -1,0 +1,44 @@
+// Puts a type in the place of `Self`.
+
+import model.{Bound, MadeType, MemberType, MemberValue, Named, SELF, Shared, Type}
+import std.iterators
+
+struct Replacing { shared: *Shared, with: Type, a: dyn Allocator }
+
+implement Replacing {
+    fn replace(self: *const Self, type_: Type) -> Type {
+        let shared = self.shared
+        match *shared.shape(type_) {
+            case .Parameter(id) => if id.number == SELF { self.with } else { type_ }
+            case .Tuple(types) => shared.add(.Tuple(self.all(types)))
+            case .Pointer(inner, is_const) => shared.pointer(self.replace(inner), is_const)
+            case .Slice(inner, is_const) => shared.slice(self.replace(inner), is_const)
+            case .Array(inner, length) => shared.add(.Array(self.replace(inner), length))
+            case .Struct(named) => shared.add(.Struct(self.named(named)))
+            case .Enum(named) => shared.add(.Enum(self.named(named)))
+            case .Join(types) => shared.join(self.all(types))
+            case .Member(m) => {
+                let interface_ = self.named(m.interface_)
+                shared.add(.Member(MemberType { of: self.replace(m.of), interface_, name: m.name, own: self.all(m.own) }))
+            }
+            case .Dyn(bound, is_const) => {
+                let members = self.a.create_slice_uninit<MemberValue>(bound.members.len())
+                for (i, member) in bound.members.iter().enumerate() {
+                    members[i] = MemberValue { name: member.name, own: self.all(member.own), type_: self.replace(member.type_) }
+                }
+                shared.add(.Dyn(Bound { interface_: self.named(bound.interface_), members }, is_const))
+            }
+            case .CFunction(types, result) => shared.add(.CFunction(self.all(types), self.replace(result)))
+            case .Const(inner) => shared.add(.Const(self.replace(inner)))
+            case .Made(MadeType { kind, function, args }) => shared.add(.Made(MadeType { kind, function, args: self.all(args) }))
+            case .Pack(types) => shared.pack(self.all(types))
+            default => type_
+        }
+    }
+    private fn named(self: *const Self, named: Named) -> Named { Named { id: named.id, args: self.all(named.args) } }
+    private fn all(self: *const Self, types: []const Type) -> []const Type {
+        let result = self.a.create_slice_uninit<Type>(types.len())
+        for i in 0..types.len() { result[i] = self.replace(types[i]) }
+        result
+    }
+}

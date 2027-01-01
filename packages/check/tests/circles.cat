@@ -1,0 +1,55 @@
+// Declarations that need each other. The messages must not depend on which question comes first, which is a matter of luck with
+// several threads.
+
+import programs.{lines, mistakes_in}
+import std.{GrowingArena}
+import std.testing.{equal}
+
+private fn always_has_mistakes(main: []const string, expected: []const string) {
+    for _ in 0..10 {
+        var arena = GrowingArena.init()
+        defer arena.free_all()
+        equal(mistakes_in(lines(main, &arena), &arena), lines(expected, &arena))
+    }
+}
+
+@test
+fn types_that_contain_each_other() {
+    always_has_mistakes([
+        "struct Outer { inner: Inner }",
+        "struct Inner { outers: [2]Outer }",
+        "struct Right { next: ?*Right }",
+        "fn main() {}"
+    ], [
+        "1:8: `Outer` contains itself, so it would have no fixed size. Store a pointer to it instead",
+        "2:8: `Inner` contains itself, so it would have no fixed size. Store a pointer to it instead"
+    ])
+}
+
+@test
+fn variables_that_need_each_other() {
+    always_has_mistakes([
+        "let FIRST = SECOND + 1",
+        "let SECOND = THIRD * 2",
+        "let THIRD = FIRST",
+        "fn main() {}"
+    ], ["3:13: the type of `FIRST` depends on itself. Write it after the name, as in `FIRST: i32`"])
+}
+
+@test
+fn values_that_need_each_other() {
+    always_has_mistakes([
+        "let FIRST: i32 = second()",
+        "fn second() -> i32 { FIRST + 1 }",
+        "fn main() {}"
+    ], ["1:18: this value cannot be computed during compilation: the starting value of `FIRST` depends on itself (line 1)"])
+}
+
+@test
+fn functions_can_call_each_other() {
+    always_has_mistakes([
+        "fn is_even(n: u32) -> bool { if n == 0 { true } else { is_odd(n - 1) } }",
+        "fn is_odd(n: u32) -> bool { if n == 0 { false } else { is_even(n - 1) } }",
+        "fn main() { assert(is_even(10), \"ten\") }"
+    ], [])
+}

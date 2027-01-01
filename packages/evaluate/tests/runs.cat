@@ -1,0 +1,136 @@
+// Whole programs, and what stops them.
+
+import drafts.{Draft, at, integer, set, slot, with_draft}
+import model.{Action, BOOL, Bound, FunctionUse, I32, I64, NEVER, NO_TYPES, Named, STRING, Type, U8, U64, UNIT, USIZE}
+import std.testing.{equal}
+
+private let MAIN = FunctionUse { function: .Main, args: NO_TYPES }
+
+/// The type `dyn const Display`, whose table for an `i32` has a function that writes `<5>`, and `core_panic`.
+private fn define_display(draft: *Draft) -> Type {
+    let shared = draft.shared
+    let display = shared.add(.Dyn(Bound { interface_: Named { id: shared.core("Display"), args: [] }, members: [] }, true))
+    let write = draft.define_core("core_write", [STRING, BOOL], UNIT)
+    let digits = draft.define_core("core_text_signed", [I64, I32, shared.pointer(U8, false)], STRING)
+    let show = draft.function("show")
+    let buffer = shared.add(.Array(U8, 72))
+    draft.define(show, [shared.pointer(I32, true), display, buffer, I32, I64, shared.pointer(U8, false), STRING], 2, UNIT, [
+        .Run(.Call(write, draft.args([.Text(shared.name("<")), .Bool(true)])), 0), set(2, buffer, .Use(.Uninit(buffer))),
+        set(3, I32, .Read(at(.Target(.Local(0)), I32))), set(4, I64, .Convert(.Local(3))),
+        set(5, shared.pointer(U8, false), .AddressOf(slot(2, U8, draft.path([.Element(integer(0, USIZE))])))),
+        set(6, STRING, .Call(digits, draft.args([.Local(4), integer(10), .Local(5)]))),
+        .Run(.Call(write, draft.args([.Local(6), .Bool(true)])), 0),
+        .Run(.Call(write, draft.args([.Text(shared.name(">")), .Bool(true)])), 0), .Return(.Unit)
+    ])
+    let functions = draft.a.create_slice<FunctionUse>(1, show)
+    draft.tables.set(shared.table_key(I32, display), functions)
+    let begin = draft.define_core("core_begin_panic", [], BOOL)
+    let end = draft.define_core("core_end_panic", [], NEVER)
+    draft.define(shared.core_function("core_panic"), [display, BOOL], 1, NEVER, [
+        set(1, BOOL, .Call(begin, [])),
+        .If(.Local(1), draft.all([.Run(.CallTable(0, draft.args([.Local(0), .Local(0)])), 0)]), draft.all([
+            .Run(.Call(write, draft.args([.Text(shared.name("the message could not be displayed")), .Bool(true)])), 0)
+        ])),
+        .Run(.Call(end, []), 0), .Unreachable
+    ])
+    display
+}
+
+/// Steps that display the `i32` in slot 0 and stop the program. They need the slots 1 and 2.
+private fn panic_steps(draft: *Draft, display: Type) -> []const Action {
+    let pointer = draft.shared.pointer(I32, true)
+    draft.all([
+        set(0, I32, .Use(integer(-5))), set(1, pointer, .AddressOf(slot(0, I32))), set(2, display, .IntoDyn(.Local(1))),
+        .Stop(.Value(.Local(2)), 25)
+    ])
+}
+
+@test
+fn displays_why_it_stops() {
+    with_draft(draft => {
+        let display = define_display(draft)
+        let slots = [I32, draft.shared.pointer(I32, true), display]
+        draft.define_global("A", false, slots[..], I32, panic_steps(draft, display))
+        equal(draft.value("A"), "it stops with \"<-5>\" (in A at 25)")
+        let work = draft.function("work")
+        draft.define(work, slots[..], 0, UNIT, panic_steps(draft, display))
+        draft.define(MAIN, [], 0, UNIT, [.Run(.Call(work, []), 0), .Return(.Unit)])
+        equal(draft.run(), "main:3: stopped: <-5>\nexit code 2")
+        draft.session.is_release = true
+        equal(draft.run(), "stopped: <-5>\nexit code 2")
+    })
+}
+
+@test
+fn displays_a_message_that_stops() {
+    with_draft(draft => {
+        let display = define_display(draft)
+        let pointer = draft.shared.pointer(I32, true)
+        let slots = [I32, pointer, display]
+        let show = draft.function("show")
+        let refuses = (steps: []const Action, slots_of_show: []const Type, expected: string, running: string) => {
+            draft.define(show, slots_of_show, 2, UNIT, steps)
+            draft.define_global("A", false, slots[..], I32, panic_steps(draft, display))
+            equal(draft.value("A"), expected)
+            draft.define(MAIN, slots[..], 0, UNIT, panic_steps(draft, display))
+            equal(draft.run(), running)
+        }
+        refuses([.Stop(.Message(draft.shared.name("no")), 12)], [pointer, display],
+            "it stops with a message that cannot be displayed during compilation, because it stops with \"no\" (in A at 25)",
+            "stopped: \nmain:2: stopped: no\nexit code 2")
+        refuses([set(2, BOOL, .Use(.Bool(false))), .Check(.Local(2), .Message(draft.shared.name("integer overflow")), true, 12)],
+            [pointer, display, BOOL],
+            "it stops with a message that cannot be displayed during compilation, because an integer overflows (in A at 25)",
+            "stopped: \nmain:2: stopped: integer overflow\nexit code 2")
+        // Displaying the message of the message stops too.
+        let inner = [
+            set(2, pointer, .Use(.Local(0))), set(3, display, .IntoDyn(.Local(2))), .Stop(.Value(.Local(3)), 12)
+        ]
+        refuses(inner[..], [pointer, display, pointer, display],
+            "it stops with a message that cannot be displayed during compilation, because it stops while it displays a message (in A at 25)",
+            "stopped: \nmain:2: stopped: \nmain:2: stopped: the message could not be displayed\nexit code 2")
+    })
+}
+
+@test
+fn gives_an_exit_code() {
+    with_draft(draft => {
+        let write = draft.define_core("core_write", [STRING, BOOL], UNIT)
+        let count = at(.Global(draft.global_id("count")), I32)
+        draft.define_global("count", true, [], I32, [.Return(integer(40))])
+        draft.define(MAIN, [I32], 0, I32, [
+            .Run(.Call(write, draft.args([.Text(draft.shared.name("hello\n")), .Bool(false)])), 0), set(0, I32, .Read(count)),
+            .Set(count, .Binary(.Add, .Local(0), integer(2)), 0), set(0, I32, .Read(count)), .Return(.Local(0))
+        ])
+        equal(draft.run(), "hello\nexit code 42")
+    })
+}
+
+@test
+fn watches_the_heap() {
+    with_draft(draft => {
+        let shared = draft.shared
+        let bytes = shared.pointer(U8, false)
+        let numbers = shared.pointer(U64, false)
+        let allocate = draft.define_core("core_heap_alloc", [USIZE, USIZE], draft.option(bytes))
+        let free = draft.define_core("core_heap_free", [bytes, USIZE], UNIT)
+        let begin = draft.all([
+            set(0, draft.option(bytes), .Call(allocate, draft.args([integer(8, USIZE), integer(8, USIZE)])), 15),
+            set(1, bytes, .Read(slot(0, bytes, [.VariantField(0, 0)]))), set(2, numbers, .CastAddress(.Local(1))),
+            .Set(at(.Target(.Local(2)), U64), .Use(integer(7, U64)), 16), set(3, U64, .Read(at(.Target(.Local(2)), U64)), 16)
+        ])
+        let free_it = Action.Run(.Call(free, draft.args([.Local(1), integer(8, USIZE)])), 25)
+        let run = (steps: []const Action, expected: string) => {
+            let work = draft.function("work")
+            draft.define(work, [draft.option(bytes), bytes, numbers, U64], 0, UNIT, steps)
+            draft.define(MAIN, [], 0, UNIT, [.Run(.Call(work, []), 0), .Return(.Unit)])
+            equal(draft.run(), expected)
+        }
+        run([begin[0], begin[1], begin[2], begin[3], begin[4], free_it, .Return(.Unit)], "exit code 0")
+        run([begin[0], .Return(.Unit)], "main:2: leaked: 1 allocation, 8 bytes in total\nexit code 0")
+        run([begin[0], begin[1], begin[2], free_it, begin[4], .Return(.Unit)],
+            "main:2: stopped: this memory was used after it was freed; it was allocated at main:2 and freed at main:3\nexit code 2")
+        run([begin[0], begin[1], free_it, free_it, .Return(.Unit)],
+            "main:3: stopped: this memory was already freed; it was allocated at main:2 and freed at main:3\nexit code 2")
+    })
+}

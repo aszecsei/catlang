@@ -1,5 +1,4 @@
 name = "catc"
 dependencies = [
-    { path = "../base" }, { path = "../fast_text" }, { path = "../jobs" }, { path = "../json" }, { path = "../model" }, { path = "../names" },
-    { path = "../platforms" }, { path = "../query" }, { path = "../syntax" }
+    { path = "../driver" }, { path = "../fast_text" }, { path = "../model" }, { path = "../names" }, { path = "../platforms" }, { path = "../syntax" }
 ]

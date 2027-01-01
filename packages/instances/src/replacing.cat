@@ -1,0 +1,203 @@
+// Replaces the type parameters of a function with its type arguments, in types and in code.
+
+import model.{
+    Bound, Compute, FunctionUse, KnownType, LocalSlot, MadeType, MemberType, MemberValue, Named, Operand, PlaceBase, PlaceOf, PlacePart
+    SELF, Shape, Shared, SignatureOf, StopReason, Type
+}
+import query.{Context}
+import std.{HashMap}
+
+// `.None` always means that the query has to stop.
+struct Replacer {
+    context: *Context<Shared>
+    shared: *Shared
+    a: dyn Allocator
+    /// The type parameters of the function, without `Self`.
+    parameters: []const Type
+    args: []const Type
+    /// The index of the type argument for the first type parameter.
+    first: usize
+    known: HashMap<Type, Type>
+}
+
+implement Replacer {
+    fn init(context: *Context<Shared>, use_: FunctionUse) -> ?Replacer {
+        let shared = context.shared
+        var replacer = Replacer {
+            context, shared, a: context.allocator, parameters: [], args: shared.types_in(use_.args), first: 0
+            known: HashMap.init(context.allocator)
+        }
+        if replacer.args.len() == 0 { return replacer }
+        match use_.function {
+            case .Declared(id) | .FillsIn(id, _) | .Inner(id, _) | .ConstantOf(id, _) => {
+                let signature = context.ask<SignatureOf>(id)?
+                let parameters = replacer.a.create_slice_uninit<Type>(signature.type_parameters.len())
+                for i in 0..parameters.len() { parameters[i] = shared.add(.Parameter(signature.type_parameters[i].id)) }
+                replacer.parameters = parameters
+                if signature.is_in_interface { replacer.first = 1 }
+            }
+            default => {}
+        }
+        replacer
+    }
+
+    // --- Types ---
+
+    fn type_(self: *Self, type_: Type) -> ?Type {
+        if let known = self.known[type_] { return known }
+        let result = self.replace(type_)?
+        self.known.set(type_, result)
+        result
+    }
+
+    private fn replace(self: *Self, type_: Type) -> ?Type {
+        let shared = self.shared
+        match *shared.shape(type_) {
+            case .Parameter(id) => {
+                if id.number == SELF { return if self.args.len() > 0 { self.args[0] } else { type_ } }
+                for i in 0..self.parameters.len() {
+                    if self.parameters[i] == type_ && self.first + i < self.args.len() { return self.args[self.first + i] }
+                }
+                // The own type parameter of a function in a body comes after the ones of the declaration.
+                let index = self.first + id.number
+                if index < self.args.len() { self.args[index] } else { type_ }
+            }
+            case .Member(member) => {
+                let new = shared.add(.Member(MemberType {
+                    of: self.type_(member.of)?, interface_: self.named(member.interface_)?, name: member.name
+                    own: self.types(member.own)?
+                }))
+                *self.context.ask<KnownType>(new)?
+            }
+            case .Tuple(types) => shared.add(.Tuple(self.types(types)?))
+            case .Pointer(inner, is_const) => shared.pointer(self.type_(inner)?, is_const)
+            case .Slice(inner, is_const) => shared.slice(self.type_(inner)?, is_const)
+            case .Array(inner, length) => shared.add(.Array(self.type_(inner)?, length))
+            case .Struct(named) => shared.add(.Struct(self.named(named)?))
+            case .Enum(named) => shared.add(.Enum(self.named(named)?))
+            case .Join(types) => shared.join(self.types(types)?)
+            case .Dyn(bound, is_const) => shared.add(.Dyn(self.bound(bound)?, is_const))
+            case .CFunction(types, result) => shared.add(.CFunction(self.types(types)?, self.type_(result)?))
+            case .Const(inner) => shared.add(.Const(shared.without_const(self.type_(inner)?)))
+            case .Made(made) => {
+                shared.add(.Made(MadeType { kind: made.kind, function: made.function, args: self.types(made.args)? }))
+            }
+            case .Pack(types) => shared.pack(self.types(types)?)
+            default => type_
+        }
+    }
+    fn types(self: *Self, types: []const Type) -> ?[]const Type {
+        let copy = self.a.create_slice_uninit<Type>(types.len())
+        for i in 0..types.len() { copy[i] = self.type_(types[i])? }
+        copy
+    }
+    private fn named(self: *Self, named: Named) -> ?Named { Named { id: named.id, args: self.types(named.args)? } }
+    private fn bound(self: *Self, bound: Bound) -> ?Bound {
+        let members = self.a.create_slice_uninit<MemberValue>(bound.members.len())
+        for i in 0..members.len() {
+            let member = bound.members[i]
+            members[i] = MemberValue { name: member.name, own: self.types(member.own)?, type_: self.type_(member.type_)? }
+        }
+        Bound { interface_: self.named(bound.interface_)?, members }
+    }
+
+    fn use_(self: *Self, use_: FunctionUse) -> ?FunctionUse {
+        FunctionUse { function: use_.function, args: self.type_(use_.args)? }
+    }
+
+    // --- Code ---
+
+    fn slots(self: *Self, slots: []const LocalSlot) -> ?[]const LocalSlot {
+        let copy = self.a.create_slice_uninit<LocalSlot>(slots.len())
+        for i in 0..slots.len() { copy[i] = LocalSlot { name: slots[i].name, type_: self.type_(slots[i].type_)? } }
+        copy
+    }
+    fn operand(self: *Self, operand: Operand) -> ?Operand {
+        match operand {
+            case .Integer(value, type_) => .Integer(value, self.type_(type_)?)
+            case .Float(digits, type_) => .Float(digits, self.type_(type_)?)
+            case .Uninit(type_) => .Uninit(self.type_(type_)?)
+            default => operand
+        }
+    }
+    fn operands(self: *Self, operands: []const Operand) -> ?[]const Operand {
+        let copy = self.a.create_slice_uninit<Operand>(operands.len())
+        for i in 0..operands.len() { copy[i] = self.operand(operands[i])? }
+        copy
+    }
+    private fn fields(self: *Self, fields: []const (u32, Operand)) -> ?[]const (u32, Operand) {
+        let copy = self.a.create_slice_uninit<(u32, Operand)>(fields.len())
+        for i in 0..fields.len() { copy[i] = (fields[i].0, self.operand(fields[i].1)?) }
+        copy
+    }
+    fn place(self: *Self, place: PlaceOf) -> ?PlaceOf {
+        let path = self.a.create_slice_uninit<PlacePart>(place.path.len())
+        for i in 0..path.len() {
+            path[i] = match place.path[i] {
+                case .Element(index) => .Element(self.operand(index)?)
+                case .Joined(type_) => .Joined(self.type_(type_)?)
+                default => place.path[i]
+            }
+        }
+        let base: PlaceBase = match place.base {
+            case .Fixed(use_) => .Fixed(self.use_(use_)?)
+            case .Target(pointer) => .Target(self.operand(pointer)?)
+            case .Element(slice, index) => .Element(self.operand(slice)?, self.operand(index)?)
+            default => place.base
+        }
+        PlaceOf { base, path, type_: self.type_(place.type_)? }
+    }
+    fn reason(self: *Self, reason: StopReason) -> ?StopReason {
+        match reason {
+            case .Message(_) | .Mistake => reason
+            case .Value(value) => .Value(self.operand(value)?)
+            case .Index(index, length) => .Index(self.operand(index)?, self.operand(length)?)
+            case .Range(start, end, length, includes_end) => {
+                .Range(self.operand(start)?, self.operand(end)?, self.operand(length)?, includes_end)
+            }
+        }
+    }
+
+    /// The same computation with the new types. A call still has the function that the code names.
+    fn compute(self: *Self, compute: Compute) -> ?Compute {
+        match compute {
+            case .Use(a) => .Use(self.operand(a)?)
+            case .Read(place) => .Read(self.place(place)?)
+            case .AddressOf(place) => .AddressOf(self.place(place)?)
+            case .Negate(a) => .Negate(self.operand(a)?)
+            case .Not(a) => .Not(self.operand(a)?)
+            case .BitNot(a) => .BitNot(self.operand(a)?)
+            case .Binary(operator, a, b) => .Binary(operator, self.operand(a)?, self.operand(b)?)
+            case .Fits(operator, a, b) => .Fits(operator, self.operand(a)?, self.operand(b)?)
+            case .Compare(operator, a, b) => .Compare(operator, self.operand(a)?, self.operand(b)?)
+            case .Convert(a) => .Convert(self.operand(a)?)
+            case .HasValueIn(a, type_) => .HasValueIn(self.operand(a)?, self.type_(type_)?)
+            case .CastAddress(a) => .CastAddress(self.operand(a)?)
+            case .PointsTo(a, type_) => .PointsTo(self.operand(a)?, self.type_(type_)?)
+            case .Offset(a, b) => .Offset(self.operand(a)?, self.operand(b)?)
+            case .BuildSlice(a, b) => .BuildSlice(self.operand(a)?, self.operand(b)?)
+            case .EmptySlice => .EmptySlice
+            case .BytesOf(a) => .BytesOf(self.operand(a)?)
+            case .Length(a) => .Length(self.operand(a)?)
+            case .FirstElement(a) => .FirstElement(self.operand(a)?)
+            case .SizeOf(type_) => .SizeOf(self.type_(type_)?)
+            case .AlignmentOf(type_) => .AlignmentOf(self.type_(type_)?)
+            case .SameBits(a) => .SameBits(self.operand(a)?)
+            case .Build(fields) => .Build(self.fields(fields)?)
+            case .BuildArray(all) => .BuildArray(self.operands(all)?)
+            case .BuildVariant(variant, fields) => .BuildVariant(variant, self.fields(fields)?)
+            case .VariantNumber(place) => .VariantNumber(self.place(place)?)
+            case .HoldsVariant(place, variant) => .HoldsVariant(self.place(place)?, variant)
+            case .IntoJoin(a) => .IntoJoin(self.operand(a)?)
+            case .HoldsType(place, type_) => .HoldsType(self.place(place)?, self.type_(type_)?)
+            case .Call(use_, all) => .Call(self.use_(use_)?, self.operands(all)?)
+            case .CallPointer(a, all) => .CallPointer(self.operand(a)?, self.operands(all)?)
+            case .CallValue(a, all) => .CallValue(self.operand(a)?, self.operands(all)?)
+            case .FunctionPointer(use_) => .FunctionPointer(self.use_(use_)?)
+            case .IntoDyn(a) => .IntoDyn(self.operand(a)?)
+            case .RefersTo(a, type_) => .RefersTo(self.operand(a)?, self.type_(type_)?)
+            case .FromDyn(a) => .FromDyn(self.operand(a)?)
+            case .CallTable(number, all) => .CallTable(number, self.operands(all)?)
+        }
+    }
+}

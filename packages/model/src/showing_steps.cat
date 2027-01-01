@@ -1,0 +1,267 @@
+// Writes lowered code as text, for tests and for people who look for a mistake in the compiler.
+
+import ids.{Shared}
+import lowered.{Action, Compute, Lowered, Operand, PlaceOf, StopReason}
+import showing
+import std.iterators
+import typed.{Operator}
+import types.{FunctionUse, Type}
+
+private struct StepWriter { shared: *Shared, lowered: *const Lowered, out: dyn Writer }
+
+/// Writes a function as its parameters, its slots, and one line for each step.
+fn write_steps(shared: *Shared, lowered: *const Lowered, out: dyn Writer) {
+    let writer = StepWriter { shared, lowered, out }
+    f"fn {shared.text(lowered.name)}(".display(out)
+    for (i, slot) in lowered.slots.iter().enumerate() {
+        if i == lowered.parameter_count { f") -> {shared.show(lowered.result)}".display(out) }
+        let starts_line = i >= lowered.parameter_count && (i - lowered.parameter_count) % 4 == 0
+        out.write(if starts_line { "\n    " } else if i == 0 { "" } else { ", " })
+        writer.slot(u32.wrap(i))
+        f": {shared.show(slot.type_)}".display(out)
+    }
+    if lowered.parameter_count == lowered.slots.len() { f") -> {shared.show(lowered.result)}".display(out) }
+    out.write("\n")
+    match lowered.steps {
+        case .Some(steps) => writer.steps(steps, 1)
+        case .None => out.write("    defined in C\n")
+    }
+}
+
+implement StepWriter {
+    fn slot(self: *const Self, slot: u32) {
+        f"{self.shared.text(self.lowered.slots[slot].name)}{"$"}{slot}".display(self.out)
+    }
+    private fn steps(self: *const Self, steps: []const Action, depth: usize) -> () {
+        for step in steps { self.step(step, depth) }
+    }
+    private fn start(self: *const Self, depth: usize) { for _ in 0..depth { self.out.write("    ") } }
+
+    private fn step(self: *const Self, step: Action, depth: usize) {
+        let out = self.out
+        self.start(depth)
+        match step {
+            case .Set(place, value, _) => {
+                self.place(place)
+                out.write(" = ")
+                self.compute(value)
+            }
+            case .Run(value, _) => self.compute(value)
+            case .If(condition, then, otherwise) => {
+                out.write("if ")
+                self.operand(condition)
+                out.write("\n")
+                self.steps(then, depth + 1)
+                if otherwise.len() > 0 {
+                    self.start(depth)
+                    out.write("else\n")
+                    self.steps(otherwise, depth + 1)
+                }
+                return
+            }
+            case .Block(label, inner) => {
+                f"block {label}\n".display(out)
+                return self.steps(inner, depth + 1)
+            }
+            case .Loop(label, inner) => {
+                f"loop {label}\n".display(out)
+                return self.steps(inner, depth + 1)
+            }
+            case .Leave(label) => f"leave {label}".display(out)
+            case .Return(value) => {
+                out.write("return ")
+                self.operand(value)
+            }
+            case .Check(condition, reason, _, _) => {
+                out.write("check ")
+                self.operand(condition)
+                out.write(": ")
+                self.reason(reason)
+            }
+            case .Stop(reason, _) => {
+                out.write("stop: ")
+                self.reason(reason)
+            }
+            case .Unreachable => out.write("unreachable")
+        }
+        out.write("\n")
+    }
+
+    private fn operand(self: *const Self, operand: Operand) {
+        let out = self.out
+        match operand {
+            case .Local(slot) => self.slot(slot)
+            case .Integer(value, _) => value.display(out)
+            case .Float(digits, _) => out.write(self.shared.text(digits))
+            case .Bool(value) => value.display(out)
+            case .Char(value) => f"'\\u{{{value:x}}}'".display(out)
+            case .Text(text) => f"\"{self.shared.text(text)}\"".display(out)
+            case .CText(text) => f"c\"{self.shared.text(text)}\"".display(out)
+            case .WideText(text) => f"w\"{self.shared.text(text)}\"".display(out)
+            case .Unit => out.write("()")
+            case .Uninit(_) => out.write("uninit")
+        }
+    }
+    private fn place(self: *const Self, place: PlaceOf) {
+        let (out, shared) = (self.out, self.shared)
+        match place.base {
+            case .Local(slot) => self.slot(slot)
+            case .Global(id) => out.write(shared.text(id.name))
+            case .Fixed(use_) => shared.show(use_).display(out)
+            case .Target(pointer) => {
+                out.write("*")
+                self.operand(pointer)
+            }
+            case .Element(slice, index) => {
+                self.operand(slice)
+                out.write("[")
+                self.operand(index)
+                out.write("]")
+            }
+        }
+        for part in place.path {
+            match part {
+                case .Field(field) => f".{field}".display(out)
+                case .VariantField(variant, field) => f".{variant}.{field}".display(out)
+                case .Joined(type_) => f".({shared.show(type_)})".display(out)
+                case .Element(index) => {
+                    out.write("[")
+                    self.operand(index)
+                    out.write("]")
+                }
+            }
+        }
+    }
+    private fn reason(self: *const Self, reason: StopReason) {
+        let out = self.out
+        match reason {
+            case .Message(text) => out.write(self.shared.text(text))
+            case .Value(value) => self.operand(value)
+            case .Index(index, length) => self.call("index", [index, length])
+            case .Range(start, end, length, includes_end) => {
+                self.call(if includes_end { "range with end" } else { "range" }, [start, end, length])
+            }
+            case .Mistake => out.write("a mistake in the source")
+        }
+    }
+    private fn call(self: *const Self, name: string, args: []const Operand) {
+        f"{name}(".display(self.out)
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 { self.out.write(", ") }
+            self.operand(arg)
+        }
+        self.out.write(")")
+    }
+    private fn call(self: *const Self, use_: FunctionUse, args: []const Operand) {
+        self.shared.show(use_).display(self.out)
+        self.call("", args)
+    }
+    /// A step that takes a place, and something else.
+    private fn about(self: *const Self, name: string, place: PlaceOf, what: dyn const Display) {
+        f"{name}(".display(self.out)
+        self.place(place)
+        f"{what})".display(self.out)
+    }
+    private fn two(self: *const Self, operator: string, a: Operand, b: Operand) {
+        self.operand(a)
+        f" {operator} ".display(self.out)
+        self.operand(b)
+    }
+    private fn typed(self: *const Self, name: string, value: Operand, type_: Type) {
+        self.call(name, [value])
+        f" {self.shared.show(type_)}".display(self.out)
+    }
+    private fn parts(self: *const Self, parts: []const (u32, Operand)) {
+        for (i, (field, value)) in parts.iter().enumerate() {
+            f"{if i > 0 { ", " } else { "" }}{field}: ".display(self.out)
+            self.operand(value)
+        }
+        self.out.write(" }")
+    }
+
+    private fn compute(self: *const Self, value: Compute) {
+        let (out, shared) = (self.out, self.shared)
+        match value {
+            case .Use(a) => self.operand(a)
+            case .Read(place) => self.place(place)
+            case .AddressOf(place) => {
+                out.write("&")
+                self.place(place)
+            }
+            case .Negate(a) => self.call("-", [a])
+            case .Not(a) => self.call("!", [a])
+            case .BitNot(a) => self.call("~", [a])
+            case .Binary(operator, a, b) => self.two(name_of(operator), a, b)
+            case .Fits(operator, a, b) => {
+                out.write("fits ")
+                self.two(name_of(operator), a, b)
+            }
+            case .Compare(operator, a, b) => self.two(name_of(operator), a, b)
+            case .Convert(a) => self.call("convert", [a])
+            case .HasValueIn(a, type_) => self.typed("has value in", a, type_)
+            case .CastAddress(a) => self.call("cast address", [a])
+            case .PointsTo(a, type_) => self.typed("points to", a, type_)
+            case .Offset(a, b) => self.call("offset", [a, b])
+            case .BuildSlice(a, b) => self.call("slice", [a, b])
+            case .EmptySlice => out.write("empty slice")
+            case .BytesOf(a) => self.call("bytes", [a])
+            case .Length(a) => self.call("length", [a])
+            case .FirstElement(a) => self.call("first", [a])
+            case .SizeOf(type_) => f"size of {shared.show(type_)}".display(out)
+            case .AlignmentOf(type_) => f"alignment of {shared.show(type_)}".display(out)
+            case .SameBits(a) => self.call("same bits", [a])
+            case .Build(parts) => {
+                out.write("{ ")
+                self.parts(parts)
+            }
+            case .BuildArray(all) => self.call("array", all)
+            case .BuildVariant(variant, parts) => {
+                f"variant {variant} {{ ".display(out)
+                self.parts(parts)
+            }
+            case .VariantNumber(place) => self.about("number", place, "")
+            case .HoldsVariant(place, variant) => self.about("holds", place, f", {variant}")
+            case .IntoJoin(a) => self.call("join", [a])
+            case .HoldsType(place, type_) => self.about("holds", place, f", {shared.show(type_)}")
+            case .Call(use_, args) => self.call(use_, args)
+            case .CallPointer(callee, args) => {
+                out.write("pointer ")
+                self.operand(callee)
+                self.call("", args)
+            }
+            case .CallValue(callee, args) => {
+                self.operand(callee)
+                self.call("", args)
+            }
+            case .FunctionPointer(use_) => f"pointer to {shared.show(use_)}".display(out)
+            case .IntoDyn(a) => self.call("dyn", [a])
+            case .RefersTo(a, type_) => self.typed("refers to", a, type_)
+            case .FromDyn(a) => self.call("from dyn", [a])
+            case .CallTable(slot, args) => {
+                f"table {slot} ".display(out)
+                self.call("", args)
+            }
+        }
+    }
+}
+
+private fn name_of(operator: Operator) -> string {
+    match operator {
+        case .Add => "+"
+        case .Subtract => "-"
+        case .Multiply => "*"
+        case .Divide => "/"
+        case .Remainder => "%"
+        case .And => "&"
+        case .Or => "|"
+        case .Xor => "^"
+        case .ShiftLeft => "<<"
+        case .ShiftRight => ">>"
+        case .Equal => "=="
+        case .NotEqual => "!="
+        case .Less => "<"
+        case .LessEqual => "<="
+        case .Greater => ">"
+        case .GreaterEqual => ">="
+    }
+}

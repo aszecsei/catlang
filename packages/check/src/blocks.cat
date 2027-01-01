@@ -1,0 +1,206 @@
+// How the functions of `implement` blocks fit the interfaces, and which of them runs.
+
+import base.{Name}
+import contents
+import implementing.{Match}
+import bodies
+import model.{
+    Bound, DeclarationId, FunctionId, FunctionUse, GlobalId, NEVER, Named, Parameter, Shape, Shared, Signature, SignatureOf, Type
+    TypeParameter, UNKNOWN
+}
+import queries.{DeclaredInterface, Fitting, FittingOf, Header, HeaderOf, InterfaceOf, MembersOf}
+import query.{Context}
+import replacing
+import resolving.{enter, quantity}
+import solver.{Condition, Solver}
+import std.{List}
+import std.iterators
+import std.text
+import work.{Checker, Meanings, find_meaning, start_checker}
+
+implement Checker {
+    // --- Functions of interfaces ---
+
+    /// The type parameters that a function declares itself.
+    fn own_parameters(self: *const Self, signature: *const Signature) -> []const Type {
+        let own = signature.type_parameters[usize(signature.outer_count)..]
+        let types = self.a.create_slice_uninit<Type>(own.len())
+        for i in 0..own.len() { types[i] = self.add(.Parameter(own[i].id)) }
+        types
+    }
+    fn result_of(self: *Self, signature: *const Signature) -> ?Type { signature.result ?? self.inferred_result(signature.id, 0)? }
+    fn parameter_types(self: *const Self, signature: *const Signature) -> []const Type {
+        let types = self.a.create_slice_uninit<Type>(signature.parameters.len())
+        for i in 0..types.len() { types[i] = signature.parameters[i].type_ }
+        types
+    }
+
+    /// The function of the interface that this function of a block is for. Reports why there is none.
+    fn fitting(self: *Self) -> ?Fitting {
+        let header = self.block!
+        let bound = header.bound ?? return .None
+        if bound.interface_.id == self.shared.function_interface() { return .None }
+        let interface_ = self.ask<InterfaceOf>(bound.interface_.id)?
+        let signature = self.ask<SignatureOf>(self.at)?
+        let name = self.text(self.at.name)
+        let interface_name = self.text(interface_.id.name)
+        let at = self.name_start()?
+        if signature.parameters.iter().any(parameter => parameter.has_default) {
+            return self.fail_at(at, "a default value belongs in the interface, not in the implementation")
+        }
+        let outer = self.interface_meanings(interface_, header.target, bound.interface_.args)
+        let own = self.own_parameters(signature)
+        let types = self.parameter_types(signature)
+        var first: ?*const Signature = .None
+        for id in interface_.functions {
+            if id.name != self.at.name { continue }
+            let other = self.ask<SignatureOf>(id)?
+            if first == .None { first = other }
+            let others = self.own_parameters(other)
+            if others.len() != own.len() || other.has_self != signature.has_self { continue }
+            let meanings = self.join(outer, self.meanings(others, own))
+            if self.replace(self.parameter_types(other), meanings)? != types { continue }
+            if other.has_body && own.len() > 0 {
+                return self.fail_at(at, f"`{name}` has type parameters and a body in `{interface_name}`, so it cannot be replaced")
+            }
+            let result = self.replace(self.result_of(other)?, meanings)?
+            if let written = signature.result {
+                if written != result {
+                    // A missing result of a function without a body is `()`.
+                    let node = self.parts(0).find(part => self.kind(part).is_type())
+                    let place = match node {
+                        case .Some(part) => self.start_of(part)
+                        case .None => at
+                    }
+                    return self.fail_at(place, f"`{name}` returns {self.shared.show(result)} in `{interface_name}`, but {self.shared.show(written)} here")
+                }
+            }
+            if self.is_thorough { self.check_own_requirements(at, interface_name, own, self.copies_of(others, outer))? }
+            return Fitting { function: id, result }
+        }
+        let declared = first ?? return self.fail_at(at, f"`{interface_name}` has no function `{name}`")
+        let others = self.own_parameters(declared)
+        if others.len() != own.len() {
+            return self.fail_at(at, f"`{name}` has {quantity(others.len(), "type parameter", self.a)} in `{interface_name}`")
+        }
+        let wanted = self.replace(self.parameter_types(declared), self.join(outer, self.meanings(others, own)))?
+        let hint = if declared.has_self { ", and the first one is `self`" } else { "" }
+        self.fail_at(at, f"the parameters of `{name}` must have the types ({self.list_of(wanted)}), as in `{interface_name}`{hint}")
+    }
+    /// Types with a comma between them.
+    fn list_of(self: *const Self, types: []const Type) -> string { f"{self.shared.show(self.add(.Pack(types)))}".to_string(self.a) }
+    /// The implementation cannot require more than the interface says.
+    private fn check_own_requirements(self: *Self, at: u32, interface_: string, own: []const Type, copies: []const Type) -> ?() {
+        let meanings = self.meanings(own, copies)
+        for (i, parameter) in own.iter().enumerate() {
+            for bound in self.required_of(parameter)? {
+                if self.meets(self.replace(bound, meanings)?, copies[i])? { continue }
+                return self.fail_at(at, f"`{self.shared.show(parameter)}` requires `{self.shared.show(bound)}` here, but not in `{interface_}`")
+            }
+        }
+        return .Some(())
+    }
+
+    // --- The function that runs ---
+
+    /// The one that runs for a function of an interface and types without type parameters. The inner `.None` means that the call goes
+    /// through a table, or that there is none.
+    fn implementation_of(self: *Self, use_: FunctionUse) -> ??FunctionUse {
+        let id = match use_.function {
+            case .Declared(id) => id
+            // With a default value, it calls the whole function of the interface.
+            default => return .Some(.Some(use_))
+        }
+        let block = id.around(self.shared) ?? return .Some(.Some(use_))
+        let signature = self.ask<SignatureOf>(id)?
+        if !signature.is_in_interface { return .Some(.Some(use_)) }
+        let interface_ = self.ask<InterfaceOf>(GlobalId { owner: block.owner, name: block.name })?
+        let args = self.shared.types_in(use_.args)
+        let type_ = args[0]
+        let count = interface_.parameters.len()
+        let own = args[1 + count..]
+        match *self.shape(type_) {
+            case .Dyn(bound, is_const) if bound.interface_.id != self.shared.function_interface() => {
+                for required in self.with_required(type_, bound)? {
+                    if required.interface_.id != interface_.id { continue }
+                    if self.is_dynamic(interface_, signature, false)? { return .Some(.None) }
+                    if signature.has_body { return .Some(.Some(use_)) }
+                }
+            }
+            default => {}
+        }
+        let found = self.most_specific(self.find(Named { id: interface_.id, args: args[1..1 + count] }, type_)?)?
+        if found.len() != 1 { return .Some(.None) }
+        match found[0].reason {
+            case .Declared(header, meanings) => {
+                if header.is_automatic {
+                    return .Some(.Some(if signature.has_body { use_ } else { self.automatic(id, args) }))
+                }
+                for function in header.functions {
+                    let fitting = *self.ask<FittingOf>(function)? ?? continue
+                    if fitting.function != id { continue }
+                    let outer = self.a.create_slice_uninit<Type>(header.parameters.len())
+                    for i in 0..outer.len() { outer[i] = find_meaning(header.parameters[i], meanings) ?? UNKNOWN }
+                    return .Some(.Some(self.shared.use_(.Declared(function), self.join(outer, own))))
+                }
+                return .Some(if signature.has_body { .Some(use_) } else { .None })
+            }
+            case .BuiltIn => {
+                // The comparison of a single number needs no function of the interface.
+                return .Some(.Some(if signature.has_body && own.len() > 0 { use_ } else if self.writes(type_, signature) { self.automatic(id, args) } else { use_ }))
+            }
+            default => return .Some(.None)
+        }
+    }
+    private fn automatic(self: *const Self, id: DeclarationId, args: []const Type) -> FunctionUse {
+        self.shared.use_(.Automatic(id, args[0]), if args.len() > 1 { args } else { [] })
+    }
+    /// Whether the compiler writes a function for a built-in type, a tuple, an array, or a join.
+    private fn writes(self: *const Self, type_: Type, signature: *const Signature) -> bool {
+        match *self.shape(type_) {
+            // Each type of a join has its own function, also if the interface provides one.
+            case .Join(_) => true
+            default => !signature.has_body
+        }
+    }
+
+    /// The functions in the table of a `dyn` type.
+    fn slots_of(self: *Self, type_: Type) -> ?[]const FunctionUse {
+        let bound = match *self.shape(self.shared.without_const(type_)) {
+            case .Dyn(bound, _) if bound.interface_.id != self.shared.function_interface() => bound
+            default => return .Some([])
+        }
+        var slots = List<FunctionUse>.init(self.a)
+        for required in self.with_required(type_, bound)? {
+            let interface_ = self.ask<InterfaceOf>(required.interface_.id)?
+            let args = self.join(self.copy([type_]), required.interface_.args)
+            for function in interface_.functions {
+                if self.is_dynamic(interface_, self.ask<SignatureOf>(function)?, false)? {
+                    slots.push(self.shared.use_(.Declared(function), args))
+                }
+            }
+        }
+        slots.items()
+    }
+}
+
+fn find_fitting(context: *Context<Shared>, id: DeclarationId) -> ??Fitting {
+    var c = enter(context, id)?
+    if c.block == .None { return .Some(.None) }
+    let found = c.fitting()
+    if c.is_stopped { return .None }
+    return .Some(found)
+}
+fn find_implementation(context: *Context<Shared>, use_: FunctionUse) -> ??FunctionUse {
+    var c = start_checker(context, contents.declaration_of(context.shared, UNKNOWN))?
+    c.implementation_of(use_)
+}
+fn find_slots(context: *Context<Shared>, type_: Type) -> ?[]const FunctionUse {
+    var c = start_checker(context, contents.declaration_of(context.shared, UNKNOWN))?
+    c.slots_of(type_)
+}
+fn find_known_type(context: *Context<Shared>, type_: Type) -> ?Type {
+    var c = start_checker(context, contents.declaration_of(context.shared, UNKNOWN))?
+    c.finds_members = true
+    c.replace(type_, [])
+}

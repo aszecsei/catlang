@@ -13,6 +13,8 @@ for mistake in findings.mistakes { print(mistake.message) }
 | --- | --- |
 | `add_queries(engine, read_text, read_folder)` | connects the queries of [`model`](../model) to the functions of this package. The two functions give the contents of files and folders, or why nobody can read them, so that tests need no disk |
 | `find_names(reading, a)` | gives the `Findings` in the whole program: its files, its mistakes, and what each name means, with positions in the files |
+| `place_mistakes(reading, known, mistakes, a)` | adds the mistakes of another package to the ones in `Findings`, with their positions in the files. Only those that no others hide are left |
+| `short_path`, `is_provided`, `path_inside` | how messages write the path of a file, and whether it belongs to the compiler |
 
 ## The steps
 
@@ -25,6 +27,7 @@ for mistake in findings.mistakes { print(mistake.message) }
 | `imports`, `scopes` | what an import leads to, and what a name means in a module |
 | `sources`, `resolver` | one declaration cut out of its file, and what the names inside of it mean |
 | `findings` | all of this for the whole program |
+| `lines` | the file of a declaration and its lines, for the messages of a program that stops |
 
 - **Everything before `sources` reads only outlines.** A change in a body therefore computes nothing again but this one declaration.
 - **The imports are found for each file, and each name only when somebody asks for it.** An `export import` can lead back to the same module, and that is only a mistake if a name goes around in the circle. A list of everything that a module gives could not be made without such a circle.

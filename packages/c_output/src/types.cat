@@ -1,0 +1,292 @@
+// Types in C.
+
+import emitter.{Emitter}
+import literals.{integer_name, readable}
+import model.{
+    BitsPosition, Contents, ContentsOf, FieldContents, Form, IntKind, Named, Shape, SizeOfType, Type, UNIT, VariantContents
+}
+import std.{StringBuilder}
+import std.iterators
+import std.text
+
+enum Kind {
+    /// Its values take no memory, and C does not see them.
+    Nothing
+    Integer(IntKind)
+    F32
+    F64
+    Bool
+    Char
+    /// A pointer, and the type of what is there.
+    Pointer(Type)
+    Function
+    /// An `Option` with one of these. Every pointer has an address, so 0 stands for a missing one.
+    Optional(Type)
+    Text
+    Dyn
+    Slice(Type)
+    Array(Type, u64)
+    /// The integer of a `bits` type.
+    Bits(IntKind, []const BitsPosition)
+    Parts
+    Union
+    Enum
+    Numbered(IntKind)
+    Join([]const Type)
+}
+
+struct CType {
+    type_: Type
+    kind: Kind
+    name: string
+    contents: ?*const Contents
+    /// Whether C knows what is inside.
+    is_defined: bool
+}
+implement CType {
+    fn has_value(self: *const Self) -> bool {
+        match self.kind {
+            case .Nothing => false
+            default => true
+        }
+    }
+    /// Whether it is a struct in C, so that `{0}` is a value and a conversion is impossible.
+    fn is_struct(self: *const Self) -> bool {
+        match self.kind {
+            case .Text | .Dyn | .Slice(_) | .Array(_, _) | .Parts | .Union | .Enum | .Numbered(_) | .Join(_) => true
+            default => false
+        }
+    }
+    fn variants(self: *const Self) -> []const VariantContents {
+        match self.contents {
+            case .Some(contents) => contents.variants
+            case .None => []
+        }
+    }
+    /// The fields of a struct, or of a variant.
+    fn fields(self: *const Self, variant: u32) -> []const FieldContents {
+        let variants = self.variants()
+        if variant < variants.len() { variants[variant].fields } else { [] }
+    }
+}
+
+implement Emitter {
+    fn plain(self: *Self, type_: Type) -> Type {
+        if let known = self.plains[type_] { return known }
+        let shared = self.shared
+        let result = match *shared.shape(type_) {
+            case .Const(inner) => self.plain(inner)
+            case .Pointer(inner, _) => shared.pointer(self.plain(inner), false)
+            case .Slice(inner, _) => shared.slice(self.plain(inner), false)
+            case .Array(inner, length) => shared.add(.Array(self.plain(inner), length))
+            case .Tuple(types) => shared.add(.Tuple(self.plain_list(types)))
+            case .Join(types) => shared.join(self.plain_list(types))
+            case .Struct(named) => shared.add(.Struct(Named { id: named.id, args: self.plain_list(named.args) }))
+            case .Enum(named) => shared.add(.Enum(Named { id: named.id, args: self.plain_list(named.args) }))
+            case .CFunction(types, end) => shared.add(.CFunction(self.plain_list(types), self.plain(end)))
+            case .Dyn(bound, _) => shared.add(.Dyn(bound, false))
+            case .Never => UNIT
+            default => type_
+        }
+        self.plains.set(type_, result)
+        result
+    }
+    private fn plain_list(self: *Self, types: []const Type) -> []const Type {
+        let copy = self.a.create_slice_uninit<Type>(types.len())
+        for i in 0..copy.len() { copy[i] = self.plain(types[i]) }
+        copy
+    }
+
+    /// The type in C. It might never be defined: a pointer in a struct can lead to a larger version of the struct, and so on without
+    /// end.
+    fn type_(self: *Self, type_: Type) -> *CType {
+        let plain = self.plain(type_)
+        if let known = self.types[plain] { return known }
+        let (kind, contents) = self.kind_of(plain)
+        let result = self.a.create(CType { type_: plain, kind, name: "char", contents, is_defined: false })
+        self.types.set(plain, result)
+        result.name = self.name_of(result)
+        result
+    }
+    private fn kind_of(self: *Self, type_: Type) -> (Kind, ?*const Contents) {
+        let shared = self.shared
+        let kind: Kind = match *shared.shape(type_) {
+            case .Integer(kind) => .Integer(kind)
+            case .F32 => .F32
+            case .F64 => .F64
+            case .Bool => .Bool
+            case .Char => .Char
+            case .String => .Text
+            case .Unit | .Never => .Nothing
+            case .Pointer(inner, _) => .Pointer(inner)
+            case .CFunction(_, _) => .Function
+            case .Slice(inner, _) => .Slice(inner)
+            case .Array(inner, length) => .Array(inner, length)
+            case .Dyn(_, _) => .Dyn
+            case .Tuple(_) | .Struct(_) | .Enum(_) | .Join(_) | .Made(_) => {
+                if let inner = shared.optional(type_) {
+                    match *shared.shape(inner) {
+                        case .Pointer(_, _) | .CFunction(_, _) => return (.Optional(inner), self.ask<ContentsOf>(type_))
+                        default => {}
+                    }
+                }
+                let contents = self.ask<ContentsOf>(type_) ?? return (.Nothing, .None)
+                let kind: Kind = match contents.form {
+                    case .Struct => .Parts
+                    case .Union => .Union
+                    case .Bits(kind, positions) => .Bits(kind, positions)
+                    case .Enum => .Enum
+                    case .NumberedEnum(kind, _) => .Numbered(kind)
+                    case .Join => match *shared.shape(type_) {
+                        case .Join(types) => .Join(types)
+                        default => .Nothing
+                    }
+                }
+                return (kind, .Some(contents))
+            }
+            case .Parameter(_) | .Open(_, _) | .Member(_) | .Const(_) | .Pack(_) | .Unknown => {
+                panic(f"the type `{shared.show(type_)}` has no form in C")
+            }
+        }
+        (kind, .None)
+    }
+
+    private fn name_of(self: *Self, type_: *const CType) -> string {
+        let named = (start: string) => {
+            let name = self.keep(f"{start}_{self.type_hash(type_.type_)}")
+            f"typedef struct {name} {name};\n".display(&self.declarations)
+            name
+        }
+        match type_.kind {
+            case .Nothing => "char"
+            case .Integer(kind) | .Bits(kind, _) => integer_name(kind)
+            case .F32 => "float"
+            case .F64 => "double"
+            case .Bool => "bool"
+            case .Char => "uint32_t"
+            case .Text => "cat_string"
+            case .Dyn => "cat_dyn"
+            case .Pointer(inner) => self.keep(f"{self.type_(inner).name} *")
+            case .Optional(inner) => self.type_(inner).name
+            case .Function => self.function_type(type_.type_)
+            case .Slice(_) => named("slice")
+            case .Array(_, _) => named("array")
+            case .Join(_) => named("join")
+            case .Parts | .Union | .Enum | .Numbered(_) => match *self.shared.shape(type_.type_) {
+                case .Struct(id) | .Enum(id) => {
+                    let name = readable(self.shared.text(id.id.name), self.a)
+                    named(if name == "" { "type" } else { name })
+                }
+                case .Tuple(_) => named("tuple")
+                default => named("closure")
+            }
+        }
+    }
+    private fn function_type(self: *Self, type_: Type) -> string {
+        match *self.shared.shape(type_) {
+            case .CFunction(parameters, result) => {
+                let name = self.keep(f"function_{self.type_hash(type_)}")
+                var text = StringBuilder.init(self.a)
+                for (i, parameter) in parameters.iter().enumerate() {
+                    f"{if i > 0 { ", " } else { "" }}{self.type_(parameter).name}".display(&text)
+                }
+                let inner = self.type_(result)
+                let end = if inner.has_value() { inner.name } else { "void" }
+                f"typedef {end} (*{name})({if parameters.len() == 0 { "void" } else { text.text() }});\n".display(&self.declarations)
+                name
+            }
+            default => panic("only the type of a C function has this form")
+        }
+    }
+
+    /// The name of a type that C has to know completely.
+    fn c_type(self: *Self, type_: Type) -> string {
+        let found = self.type_(type_)
+        if !found.has_value() { return "void" }
+        self.define(found)
+        found.name
+    }
+
+    fn define(self: *Self, type_: *CType) -> () {
+        if type_.is_defined { return }
+        type_.is_defined = true
+        var text = StringBuilder.init(self.a)
+        match type_.kind {
+            case .Slice(inner) => f"{self.type_(inner).name} *ptr; size_t len;".display(&text)
+            case .Array(inner, length) => {
+                if self.type_(inner).has_value() { f"{self.c_type(inner)} e[{if length == 0 { 1 } else { length }}];".display(&text) }
+                else { text.write("char empty;") }
+            }
+            case .Parts => self.write_fields(type_.fields(0), &text)
+            case .Union => {
+                text.write("union { ")
+                self.write_fields(type_.fields(0), &text)
+                text.write(" };")
+            }
+            case .Enum | .Numbered(_) | .Join(_) => {
+                f"{self.tag_type(type_)} tag;".display(&text)
+                var has_contents = false
+                for (i, variant) in type_.variants().iter().enumerate() {
+                    if !variant.fields.iter().any(field => self.type_(field.type_).has_value()) { continue }
+                    text.write(if has_contents { " struct { " } else { " union { struct { " })
+                    has_contents = true
+                    self.write_fields(variant.fields, &text)
+                    f" }} v{i};".display(&text)
+                }
+                if has_contents { text.write(" } as;") }
+            }
+            default => return
+        }
+        let contents = type_.contents
+        let alignment = match contents {
+            case .Some(contents) => contents.alignment
+            case .None => .None
+        }
+        let pack = match contents {
+            case .Some(contents) => contents.pack
+            case .None => .None
+        }
+        if let pack = pack { f"#pragma pack(push, {pack})\n".display(&self.definitions) }
+        f"struct {type_.name} {{ {text.text()} }}".display(&self.definitions)
+        if let alignment = alignment { f" __attribute__((aligned({alignment})))".display(&self.definitions) }
+        self.definitions.write(";\n")
+        if pack != .None { self.definitions.write("#pragma pack(pop)\n") }
+    }
+    private fn write_fields(self: *Self, fields: []const FieldContents, out: *StringBuilder) -> () {
+        var is_empty = true
+        for (i, field) in fields.iter().enumerate() {
+            if !self.type_(field.type_).has_value() { continue }
+            f"{if is_empty { "" } else { " " }}{self.c_type(field.type_)} f{i};".display(out)
+            is_empty = false
+        }
+        // An empty struct is not allowed in C.
+        if is_empty { out.write("char empty;") }
+    }
+
+    fn has_value(self: *Self, type_: Type) -> bool { self.type_(type_).has_value() }
+
+    fn tag_type(self: *const Self, type_: *const CType) -> string {
+        match type_.kind {
+            case .Numbered(kind) => integer_name(kind)
+            default => if type_.variants().len() <= 256 { "uint8_t" } else { "uint32_t" }
+        }
+    }
+    /// The value of a type that C would also give a global variable.
+    fn zero(self: *Self, type_: Type) -> string {
+        let found = self.type_(type_)
+        if found.is_struct() { self.keep(f"(({self.c_type(type_)}){{0}})") } else { "0" }
+    }
+
+    /// The size and the alignment that the compiler uses. C checks them.
+    fn size(self: *Self, type_: Type) -> (u64, u64) {
+        let plain = self.plain(type_)
+        let size = self.ask<SizeOfType>(plain) ?? return (0, 1)
+        if size.alignment == 0 { return (0, 1) }
+        if !self.sized.contains(plain) {
+            self.sized.add(plain)
+            let name = self.c_type(plain)
+            f"_Static_assert(sizeof({name}) == {size.size} && _Alignof({name}) == {size.alignment}, \"size\");\n".display(&self.definitions)
+        }
+        (size.size, size.alignment)
+    }
+}

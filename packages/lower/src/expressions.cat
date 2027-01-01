@@ -1,0 +1,783 @@
+// Writes the code of a declaration as steps.
+//
+// The value of an expression is an operand. It stays the same whatever runs after it, so it is a copy if it is read from
+// something that can change. Only an operand that the next step uses at once can be the variable itself, which saves
+// most of the copies.
+
+import base.{BigInt, Id}
+import model.{
+    Arm, BOOL, Body, Code, Compute, ContentsOf, DeclarationId, DeferKind, Expression, FunctionUse, IntKind, NEVER, NO_TYPES
+    Operand, Operation, Operator, Overflow, ParameterId, PlaceOf, RangeLoop, SELF, Shared, SignatureOf, SliceParts, Statement
+    StopReason, Type, UNIT, USIZE, integer_type
+}
+import places.{whole_number}
+import query.{Context}
+import std.{List}
+import std.iterators
+import std.text
+import steps.{Piece, Steps}
+
+/// The slot of a variable that has none yet.
+private let NO_SLOT: u32 = 0xFFFFFFFF
+private let NOTHING: Piece = Piece { actions: [], is_over: false }
+
+private struct Loop {
+    number: u32
+    end: u32
+    next: u32
+    /// How many sequences were open before it.
+    depth: usize
+}
+private type Waiting = (Id<Expression>, DeferKind)
+
+struct Lowering {
+    context: *Context<Shared>
+    shared: *Shared
+    steps: Steps
+    body: *const Body
+    /// `.None` for the code that starts the program.
+    id: ?DeclarationId
+    private variables: []u32
+    /// What is deferred in each open sequence.
+    private waiting: List<List<Waiting>>
+    private loops: List<Loop>
+    /// Whether a query has stopped. The steps then mean nothing.
+    is_stopped: bool
+}
+
+implement Lowering {
+    fn init(context: *Context<Shared>, scratch: dyn Allocator, body: *const Body, id: ?DeclarationId) -> Lowering {
+        Lowering {
+            context, shared: context.shared, steps: Steps.init(context.shared, context.allocator, scratch), body, id
+            variables: scratch.create_slice(body.variables.len(), NO_SLOT), waiting: List.init(scratch), loops: List.init(scratch)
+            is_stopped: false
+        }
+    }
+
+    /// Writes a function. The parameters get the first slots.
+    fn run(self: *Self, code: *const Code) {
+        for number in code.parameters { _ = self.declare(number) }
+        let value = self.now(code.value)
+        self.steps.add(.Return(value))
+    }
+
+    private fn type_of(self: *const Self, e: Id<Expression>) -> Type { self.shared.without_const(self.body.at(e).type_) }
+    private fn declare(self: *Self, number: u32) -> u32 {
+        if self.variables[number] == NO_SLOT {
+            let variable = &self.body.variables[number]
+            self.variables[number] = self.steps.add_slot(variable.name, variable.type_)
+        }
+        self.variables[number]
+    }
+    private fn is_join(self: *const Self, type_: Type) -> bool {
+        match *self.shared.shape(type_) {
+            case .Join(_) => true
+            default => false
+        }
+    }
+    private fn text(self: *const Self, text: dyn const Display) -> StopReason {
+        .Message(self.shared.name(text.to_string(self.steps.scratch)))
+    }
+
+    // --- Values ---
+
+    private fn literal(self: *const Self, e: Id<Expression>) -> ?Operand {
+        let type_ = self.type_of(e)
+        let value: Operand = match self.body.at(e).kind {
+            case .Integer(value) => .Integer(value.copy_to(self.steps.a), type_)
+            case .Float(digits) => .Float(digits, type_)
+            case .Bool(value) => .Bool(value)
+            case .Text(text) => .Text(text)
+            case .CText(text) => .CText(text)
+            case .WideText(text) => .WideText(text)
+            case .Char(value) => .Char(value)
+            case .Uninit => .Uninit(type_)
+            case .Unit if type_ != NEVER => .Unit
+            default => return .None
+        }
+        value
+    }
+    /// Whether the evaluation of this changes nothing.
+    private fn is_simple(self: *const Self, e: Id<Expression>) -> bool {
+        if self.literal(e) != .None { return true }
+        match self.body.at(e).kind {
+            case .Local(_) => true
+            default => false
+        }
+    }
+    private fn has_no_value(self: *const Self, e: Id<Expression>) -> bool {
+        let type_ = self.type_of(e)
+        type_ == UNIT || type_ == NEVER
+    }
+
+    /// The value, which stays the same.
+    private fn value(self: *Self, e: Id<Expression>) -> Operand {
+        if let literal = self.literal(e) { return literal }
+        if self.has_no_value(e) {
+            self.effect(e)
+            return .Unit
+        }
+        let x = self.body.at(e)
+        if let .Local(number) = x.kind {
+            let slot = self.variables[number]
+            if !self.body.variables[number].can_change && slot != NO_SLOT { return .Local(slot) }
+        }
+        if let .Sequence(statements, last) = x.kind {
+            if !has_deferred(statements) {
+                self.start_sequence(statements)
+                return self.value(last)
+            }
+        }
+        match self.compute(e) {
+            case .Use(operand) => operand
+            case value => self.steps.keep(x.type_, value, x.offset)
+        }
+    }
+    /// The value for the step that follows directly.
+    private fn now(self: *Self, e: Id<Expression>) -> Operand {
+        if let .Local(number) = self.body.at(e).kind {
+            if self.variables[number] != NO_SLOT && !self.has_no_value(e) { return .Local(self.variables[number]) }
+        }
+        if let .Sequence(statements, last) = self.body.at(e).kind {
+            if !has_deferred(statements) && !self.has_no_value(e) {
+                self.start_sequence(statements)
+                return self.now(last)
+            }
+        }
+        self.value(e)
+    }
+    /// The values for the step that follows directly.
+    private fn values(self: *Self, all: []const Id<Expression>) -> []const Operand {
+        let values = self.steps.a.create_slice_uninit<Operand>(all.len())
+        for i in 0..all.len() {
+            values[i] = if all[i + 1..].iter().all(e => self.is_simple(e)) { self.now(all[i]) } else { self.value(all[i]) }
+        }
+        values
+    }
+    private fn pair(self: *Self, left: Id<Expression>, right: Id<Expression>) -> (Operand, Operand) {
+        let first = if self.is_simple(right) { self.now(left) } else { self.value(left) }
+        (first, self.now(right))
+    }
+    private fn parts(self: *Self, all: []const (u32, Id<Expression>)) -> []const (u32, Operand) {
+        let list = self.steps.scratch.create_slice_uninit<Id<Expression>>(all.len())
+        for i in 0..all.len() { list[i] = all[i].1 }
+        let values = self.values(list)
+        let parts = self.steps.a.create_slice_uninit<(u32, Operand)>(all.len())
+        for i in 0..all.len() { parts[i] = (all[i].0, values[i]) }
+        parts
+    }
+    /// An index or a length, which can be written as any integer type.
+    private fn index(self: *Self, e: Id<Expression>) -> Operand {
+        if self.type_of(e) == USIZE { return self.value(e) }
+        match self.now(e) {
+            case .Integer(number, _) => .Integer(number, USIZE)
+            case value => self.steps.keep(USIZE, .Convert(value), self.body.at(e).offset)
+        }
+    }
+
+    /// Writes the value to a slot that the expression does not use.
+    private fn into(self: *Self, e: Id<Expression>, slot: u32) -> () {
+        let x = self.body.at(e)
+        if self.has_no_value(e) { return self.effect(e) }
+        match x.kind {
+            case .Sequence(statements, value) => self.sequence(statements, value, .Some(slot))
+            case .Choose(condition, first, second) => self.choose(condition, first, second, .Some(slot))
+            case .Select(arms) => self.select(arms, .Some(slot))
+            case .ShortCircuit(is_and, left, right) => {
+                self.into(left, slot)
+                self.steps.begin()
+                self.into(right, slot)
+                let rest = self.steps.end()
+                self.steps.add_if(.Local(slot), if is_and { rest } else { NOTHING }, if is_and { NOTHING } else { rest })
+            }
+            default => {
+                let value = self.compute(e)
+                self.steps.set(slot, value, x.offset)
+            }
+        }
+    }
+    private fn finish(self: *Self, e: Id<Expression>, slot: ?u32) {
+        if let place = slot { self.into(e, place) } else { self.effect(e) }
+    }
+
+    /// Runs an expression whose value nobody needs.
+    private fn effect(self: *Self, e: Id<Expression>) -> () {
+        let x = self.body.at(e)
+        match x.kind {
+            // The checker puts this in the place of code with a mistake.
+            case .Unit if self.type_of(e) == NEVER => self.steps.add(.Stop(.Mistake, x.offset))
+            case .Sequence(statements, value) => self.sequence(statements, value, .None)
+            case .Choose(condition, first, second) => self.choose(condition, first, second, .None)
+            case .Select(arms) => self.select(arms, .None)
+            case .While(number, condition, body) => self.while_loop(number, condition, body)
+            case .ForRange(loop) => self.range_loop(&loop, x.offset)
+            case .Return(value) => self.return_value(value)
+            case .Break(number) => {
+                let loop = self.loop_with(number)
+                self.run_deferred(loop.depth, .None)
+                self.steps.add(.Leave(loop.end))
+            }
+            case .Continue(number) => {
+                let loop = self.loop_with(number)
+                self.run_deferred(loop.depth, .None)
+                self.steps.add(.Leave(loop.next))
+            }
+            case .Panic(message) => {
+                let text = self.now(message)
+                let reason: StopReason = match text {
+                    case .Text(known) => .Message(known)
+                    default => .Value(text)
+                }
+                self.steps.add(.Stop(reason, x.offset))
+            }
+            case .DisplayPanic(message) => {
+                let value = self.now(message)
+                self.steps.add(.Stop(.Value(value), x.offset))
+            }
+            default => if self.literal(e) == .None {
+                let value = self.compute(e)
+                match value {
+                    case .Call(_, _) | .CallValue(_, _) | .CallPointer(_, _) => self.steps.add(.Run(value, x.offset))
+                    // An evaluation at compile time may not read every global variable.
+                    case .Read(place) if is_global(&place) => self.steps.add(.Run(value, x.offset))
+                    default => {}
+                }
+            }
+        }
+        if self.type_of(e) == NEVER { self.steps.add(.Unreachable) }
+    }
+
+    /// The last step of an expression, which has to follow directly.
+    private fn compute(self: *Self, e: Id<Expression>) -> Compute {
+        if let literal = self.literal(e) { return .Use(literal) }
+        let x = self.body.at(e)
+        let type_ = self.type_of(e)
+        match x.kind {
+            case .FromJoin(inner) if self.is_join(type_) => {
+                if self.type_of(inner) == type_ { .Read(self.place(inner, true)) } else { .IntoJoin(self.now(inner)) }
+            }
+            case .Local(_) | .Global(_) | .Fixed(_) | .Part(_, _) | .VariantPart(_, _, _) | .FromJoin(_) | .Follow(_)
+                | .Constant(_) | .Element(_, _, _) => .Read(self.place(e, true))
+            case .Temporary(inner) => self.compute(inner)
+            case .AddressOf(place) => .AddressOf(self.place(place, true))
+            case .HoldsVariant(value, variant) => .HoldsVariant(self.place(value, true), variant)
+            case .VariantNumber(value) => .VariantNumber(self.place(value, true))
+            case .IntoJoin(value) => {
+                let operand = self.now(value)
+                if self.type_of(value) == type_ { .Use(operand) } else { .IntoJoin(operand) }
+            }
+            case .HoldsType(value, wanted) => {
+                if self.is_join(self.type_of(value)) { return .HoldsType(self.place(value, true), wanted) }
+                _ = self.now(value)
+                Compute.Use(.Bool(true))
+            }
+            case .TakeSlice(parts) => self.take_slice(&parts, x.offset)
+            case .Length(slice) => .Length(self.now(slice))
+            case .FirstElement(slice) => .FirstElement(self.now(slice))
+            case .BytesOf(text) => .BytesOf(self.now(text))
+            case .FunctionPointer(use_) => .FunctionPointer(use_)
+            case .CallPointer(callee, args) => {
+                let (function, values) = self.callee(callee, args)
+                Compute.CallPointer(function, values)
+            }
+            case .CallValue(callee, args) => {
+                let (function, values) = self.callee(callee, args)
+                Compute.CallValue(function, values)
+            }
+            case .Call(use_, args) => .Call(use_, self.values(args))
+            case .BuildArray(all) => .BuildArray(self.values(all))
+            case .Build(all) => .Build(self.parts(all))
+            case .BuildVariant(variant, all) => .BuildVariant(variant, self.parts(all))
+            case .Negate(value, overflow) => {
+                let operand = self.now(value)
+                if overflow == Overflow.Stops {
+                    let zero: Operand = .Integer(BigInt.zero(), type_)
+                    let fits = self.steps.keep(BOOL, .Fits(.Subtract, zero, operand), x.offset)
+                    self.steps.check(fits, self.text("integer overflow"), x.offset)
+                }
+                Compute.Negate(operand)
+            }
+            case .Not(value) => .Not(self.now(value))
+            case .BitNot(value) => .BitNot(self.now(value))
+            case .Arithmetic(operation) => self.arithmetic(&operation, x.offset)
+            case .Compare(operator, left, right) => {
+                let (a, b) = self.pair(left, right)
+                Compute.Compare(operator, a, b)
+            }
+            case .Sequence(_, _) | .Choose(_, _, _) | .Select(_) | .ShortCircuit(_, _, _) => {
+                let slot = self.steps.add_slot(type_)
+                self.into(e, slot)
+                Compute.Use(.Local(slot))
+            }
+            case .Convert(value) => {
+                let operand = self.now(value)
+                if self.type_of(value) == type_ || self.type_of(value) == NEVER { .Use(operand) } else { .Convert(operand) }
+            }
+            case .Wrap(value) => .Convert(self.now(value))
+            case .Fits(value, wanted) => .HasValueIn(self.now(value), wanted)
+            case .CheckedCast(value, is_checked) => {
+                let operand = self.now(value)
+                if is_checked {
+                    let fits = self.steps.keep(BOOL, .HasValueIn(operand, type_), x.offset)
+                    self.steps.check(fits, self.misfit(self.type_of(value), type_), x.offset)
+                }
+                Compute.Convert(operand)
+            }
+            case .CastAddress(value) => .CastAddress(self.now(value))
+            case .PointsTo(value, wanted) => .PointsTo(self.now(value), wanted)
+            case .Offset(pointer, count) => {
+                let (a, b) = self.pair(pointer, count)
+                Compute.Offset(a, b)
+            }
+            case .SliceFrom(pointer, count) => {
+                let address = self.value(pointer)
+                let length = self.index(count)
+                // This tells the evaluation at compile time that the program works with an address.
+                Compute.BuildSlice(self.steps.keep(self.type_of(pointer), .CastAddress(address), x.offset), length)
+            }
+            case .SizeOf(wanted) => .SizeOf(wanted)
+            case .AlignmentOf(wanted) => .AlignmentOf(wanted)
+            case .SameBits(value) => .SameBits(self.now(value))
+            case .IntoField(value, bits, field) => {
+                let operand = self.now(value)
+                self.check_field(operand, self.type_of(value), bits, field, x.offset)
+                Compute.Use(operand)
+            }
+            case .IntoDyn(pointer) => .IntoDyn(self.now(pointer))
+            case .RefersTo(value, wanted) => .RefersTo(self.now(value), wanted)
+            case .FromDyn(value) => .FromDyn(self.now(value))
+            case .While(_, _, _) | .ForRange(_) | .Return(_) | .Break(_) | .Continue(_) | .Panic(_)
+                | .DisplayPanic(_) | .Unit => {
+                self.effect(e)
+                Compute.Use(.Unit)
+            }
+            case .Integer(_) | .Float(_) | .Bool(_) | .Text(_) | .CText(_) | .WideText(_) | .Char(_) | .Uninit => {
+                panic("`literal` gives these")
+            }
+        }
+    }
+
+    private fn callee(self: *Self, callee: Id<Expression>, args: []const Id<Expression>) -> (Operand, []const Operand) {
+        let function = if args.iter().all(e => self.is_simple(e)) { self.now(callee) } else { self.value(callee) }
+        (function, self.values(args))
+    }
+
+    private fn arithmetic(self: *Self, x: *const Operation, offset: u32) -> Compute {
+        let (a, b) = self.pair(x.left, x.right)
+        let type_ = self.type_of(x.left)
+        let is_integer = match *self.shared.shape(type_) {
+            case .Integer(_) => true
+            default => false
+        }
+        let is_division = x.operator == Operator.Divide || x.operator == Operator.Remainder
+        if is_integer && is_division && x.is_checked {
+            let holds = match b {
+                case .Integer(number, _) => Operand.Bool(!number.is_zero())
+                default => self.steps.compare(.NotEqual, b, .Integer(BigInt.zero(), type_), offset)
+            }
+            self.steps.check(holds, self.text("integer division by zero"), offset)
+        }
+        if is_integer && x.overflow == Overflow.Stops {
+            let checked: ?Operator = match x.operator {
+                case .Add | .Subtract | .Multiply | .Divide => x.operator
+                // The processor divides, and the quotient does not fit.
+                case .Remainder => .Divide
+                default => .None
+            }
+            if let operator = checked {
+                let fits = self.steps.keep(BOOL, .Fits(operator, a, b), offset)
+                self.steps.check(fits, self.text("integer overflow"), offset)
+            }
+        }
+        Compute.Binary(x.operator, a, b)
+    }
+
+    /// Why a value has none in another type.
+    private fn misfit(self: *const Self, from: Type, into: Type) -> StopReason {
+        let name = self.shared.show(into)
+        match (*self.shared.shape(from), *self.shared.shape(into)) {
+            case (_, .Char) => self.text("the value is not a valid character")
+            case (.Char, _) => self.text(f"the character does not fit in {name}")
+            case (_, .Enum(_)) => self.text(f"{name} has no variant with this number")
+            default => self.text(f"the value does not fit in {name}")
+        }
+    }
+
+    /// The integer type of a `bits` type, and how many bits a field has.
+    private fn bits_of(self: *Self, type_: Type, field: usize) -> ?(IntKind, u32, string) {
+        let contents = self.context.ask<ContentsOf>(type_) ?? {
+            self.is_stopped = true
+            return .None
+        }
+        match contents.form {
+            case .Bits(kind, positions) => {
+                if positions.len() == 0 { return .Some((kind, 0, "")) }
+                (kind, positions[field].count, self.shared.text(contents.variants[0].fields[field].name))
+            }
+            default => return .None
+        }
+    }
+    /// Whether a value fits in the bits of a field. If its type is a `bits` type too, this is a question about its integer.
+    private fn check_field(self: *Self, value: Operand, type_: Type, bits: Type, field: u32, offset: u32) {
+        let (_, count, name) = self.bits_of(bits, field) ?? return
+        var (number, kind) = (value, IntKind.U8)
+        match *self.shared.shape(type_) {
+            case .Integer(own) => { kind = own }
+            case .Struct(_) => {
+                let (own, _, _) = self.bits_of(type_, 0) ?? return
+                kind = own
+                number = self.steps.keep(integer_type(own), .SameBits(value), offset)
+            }
+            // The checker makes sure that all values of any other type fit.
+            default => return
+        }
+        if count >= kind.bits(64) { return }
+        let size = if count == 1 { "bit".to_string(self.steps.scratch) } else { f"{count} bits".to_string(self.steps.scratch) }
+        let reason = self.text(f"the value does not fit in the {size} of `{name}`")
+        let integer = integer_type(kind)
+        if kind.is_signed() {
+            let limit = i64(1) << (count - 1)
+            let above = self.steps.compare(.GreaterEqual, number, .Integer(BigInt.from_i64(-limit), integer), offset)
+            self.steps.check(above, reason, offset)
+            let below = self.steps.compare(.Less, number, .Integer(BigInt.from_i64(limit), integer), offset)
+            self.steps.check(below, reason, offset)
+        } else {
+            let most = BigInt.from_u64((u64(1) << count) - 1)
+            self.steps.check(self.steps.compare(.LessEqual, number, .Integer(most, integer), offset), reason, offset)
+        }
+    }
+
+    // --- Places ---
+
+    /// The place that an expression names, or a new one with its value. `is_now` says whether the
+    /// step that uses it follows directly.
+    private fn place(self: *Self, e: Id<Expression>, is_now: bool) -> PlaceOf {
+        let x = self.body.at(e)
+        let type_ = self.type_of(e)
+        match x.kind {
+            case .Local(number) => {
+                if self.variables[number] == NO_SLOT {
+                    self.steps.add(.Stop(.Mistake, x.offset))
+                    return self.steps.place_of(self.declare(number))
+                }
+                self.steps.place_of(self.variables[number])
+            }
+            case .Global(id) => PlaceOf { base: .Global(id), path: [], type_ }
+            case .Fixed(number) => {
+                let id = self.id ?? panic("only a declaration has `const` expressions")
+                let use_ = FunctionUse { function: .ConstantOf(id, number), args: self.own_arguments(id) }
+                PlaceOf { base: .Fixed(use_), path: [], type_ }
+            }
+            case .Part(inner, field) => self.steps.part(self.place(inner, is_now), .Field(field), type_)
+            case .VariantPart(inner, variant, field) => {
+                self.steps.part(self.place(inner, is_now), .VariantField(variant, field), type_)
+            }
+            case .FromJoin(inner) if !self.is_join(type_) => {
+                let place = self.place(inner, is_now)
+                if self.is_join(self.type_of(inner)) { self.steps.part(place, .Joined(type_), type_) } else { place }
+            }
+            case .Constant(inner) => self.place(inner, is_now)
+            case .Follow(pointer) => self.steps.target(if is_now { self.now(pointer) } else { self.value(pointer) }, type_)
+            case .Element(whole, index, is_checked) => self.element(whole, index, is_checked, x.offset, type_)
+            case .Temporary(inner) => self.fresh(inner)
+            default => self.fresh(e)
+        }
+    }
+    private fn fresh(self: *Self, e: Id<Expression>) -> PlaceOf {
+        let slot = self.steps.add_slot(self.type_of(e))
+        self.into(e, slot)
+        self.steps.place_of(slot)
+    }
+
+    private fn element(
+        self: *Self, whole: Id<Expression>, index: Id<Expression>, is_checked: bool, offset: u32, type_: Type
+    ) -> PlaceOf {
+        if let .Array(_, length) = *self.shared.shape(self.type_of(whole)) {
+            let place = self.place(whole, self.is_simple(index))
+            let at = self.index(index)
+            if is_checked { self.check_index(at, whole_number(length), offset) }
+            return self.steps.part(place, .Element(at), type_)
+        }
+        let slice = self.value(whole)
+        let at = self.index(index)
+        if is_checked { self.check_index(at, self.steps.keep(USIZE, .Length(slice), offset), offset) }
+        PlaceOf { base: .Element(slice, at), path: [], type_ }
+    }
+    private fn check_index(self: *Self, index: Operand, length: Operand, offset: u32) {
+        let fits = self.steps.compare(.Less, index, length, offset)
+        self.steps.check(fits, .Index(index, length), offset)
+    }
+
+    private fn take_slice(self: *Self, x: *const SliceParts, offset: u32) -> Compute {
+        let whole_type = self.type_of(x.whole)
+        let inner = self.steps.inner_type(whole_type)
+        let is_whole = x.start == .None && x.end == .None
+        if let .Temporary(array) = self.body.at(x.whole).kind {
+            if let .BuildArray(all) = self.body.at(array).kind { if all.len() == 0 && is_whole { return .EmptySlice } }
+        }
+        var array: ?PlaceOf = .None
+        var slice: Operand = .Unit
+        var length: Operand = .Unit
+        if let .Array(_, count) = *self.shared.shape(whole_type) {
+            array = .Some(self.place(x.whole, is_whole))
+            length = whole_number(count)
+        } else {
+            slice = self.value(x.whole)
+            if is_whole { return .Use(slice) }
+            length = self.steps.keep(USIZE, .Length(slice), offset)
+        }
+        let start = match x.start {
+            case .Some(e) => self.index(e)
+            case .None => whole_number(0)
+        }
+        var (end, includes_end) = (length, false)
+        if let e = x.end {
+            end = self.index(e)
+            includes_end = x.includes_end
+        }
+        let reason: StopReason = .Range(start, end, length, includes_end)
+        if x.is_checked && x.end != .None {
+            let fits = self.steps.compare(if includes_end { .Less } else { .LessEqual }, end, length, offset)
+            self.steps.check(fits, reason, offset)
+        }
+        if includes_end { end = self.steps.keep(USIZE, .Binary(.Add, end, whole_number(1)), offset) }
+        if x.is_checked && x.start != .None {
+            self.steps.check(self.steps.compare(.LessEqual, start, end, offset), reason, offset)
+        }
+        let place = match array {
+            case .Some(place) => self.steps.part(place, .Element(start), inner)
+            case .None => PlaceOf { base: .Element(slice, start), path: [], type_: self.shared.without_const(inner) }
+        }
+        let pointer = self.steps.keep(self.shared.pointer(inner, false), .AddressOf(place), offset)
+        if x.start != .None { end = self.steps.keep(USIZE, .Binary(.Subtract, end, start), offset) }
+        Compute.BuildSlice(pointer, end)
+    }
+
+    /// The type parameters of the declaration, as they are in a `FunctionUse`.
+    private fn own_arguments(self: *Self, id: DeclarationId) -> Type {
+        if self.body.code == .None { return NO_TYPES }
+        let signature = self.context.ask<SignatureOf>(id) ?? {
+            self.is_stopped = true
+            return NO_TYPES
+        }
+        var types = List<Type>.init(self.steps.scratch)
+        if signature.is_in_interface {
+            let owner = id.around(self.shared) ?? panic("a function in an interface has a block around it")
+            types.push(self.shared.add(.Parameter(ParameterId { owner, number: SELF, name: self.shared.name("Self") })))
+        }
+        for parameter in signature.type_parameters { types.push(self.shared.add(.Parameter(parameter.id))) }
+        self.shared.pack(types.items())
+    }
+
+    // --- Control ---
+
+    private fn statement(self: *Self, statement: Statement) {
+        match statement {
+            case .Declare(number, start) => {
+                let slot = self.declare(number)
+                self.into(start, slot)
+            }
+            case .Store(target, value) => {
+                let place = self.place(target, self.is_simple(value))
+                if self.has_no_value(value) { self.effect(value) } else {
+                    let new_value = self.compute(value)
+                    self.steps.set(place, new_value, self.body.at(target).offset)
+                }
+            }
+            case .Evaluate(e) => self.effect(e)
+            case .Deferred(e, kind) => self.waiting[self.waiting.len() - 1].push((e, kind))
+        }
+    }
+
+    /// Runs the statements of a sequence that defers nothing.
+    private fn start_sequence(self: *Self, statements: []const Statement) -> () {
+        for statement in statements { self.statement(statement) }
+    }
+    private fn sequence(self: *Self, statements: []const Statement, last: Id<Expression>, slot: ?u32) {
+        if !has_deferred(statements) {
+            self.start_sequence(statements)
+            return self.finish(last, slot)
+        }
+        self.waiting.push(List.init(self.steps.scratch))
+        for statement in statements { self.statement(statement) }
+        // The value is computed before the deferred statements run.
+        self.finish(last, slot)
+        let deferred = self.waiting.pop()!
+        var failure: ?Operand = .None
+        if let place = slot {
+            if deferred.iter().any(waiting => waiting.1 == DeferKind.OnFailureOrValue) {
+                failure = self.is_failure(.Local(place), self.type_of(last))
+            }
+        }
+        var i = deferred.len()
+        while i > 0 {
+            i -= 1
+            let (e, kind) = deferred[i]
+            self.run_one(e, kind, if kind == DeferKind.OnFailure { .None } else { failure })
+        }
+    }
+
+    /// Whether a returned value is a failure. `.None` if it never is one.
+    private fn is_failure(self: *Self, value: Operand, type_: Type) -> ?Operand {
+        _ = self.shared.outcome(type_)?
+        let slot = match value {
+            case .Local(slot) => slot
+            default => {
+                let slot = self.steps.add_slot(type_)
+                self.steps.set(slot, .Use(value), 0)
+                slot
+            }
+        }
+        self.steps.keep(BOOL, .HoldsVariant(self.steps.place_of(slot), 1), 0)
+    }
+
+    private fn run_one(self: *Self, e: Id<Expression>, kind: DeferKind, failure: ?Operand) {
+        if kind == DeferKind.Always { return self.effect(e) }
+        let condition = failure ?? return
+        self.steps.begin()
+        self.effect(e)
+        self.steps.add_if(condition, self.steps.end(), NOTHING)
+    }
+
+    /// Runs what is deferred in every open sequence, except for the outermost ones. Each is closed while its statements run.
+    private fn run_deferred(self: *Self, remaining: usize, failure: ?Operand) {
+        let closed = self.steps.scratch.create_slice_uninit<List<Waiting>>(self.waiting.len() - remaining)
+        for i in 0..closed.len() { closed[i] = self.waiting[remaining + i] }
+        while self.waiting.len() > remaining {
+            let deferred = self.waiting.pop()!
+            var i = deferred.len()
+            while i > 0 {
+                i -= 1
+                self.run_one(deferred[i].0, deferred[i].1, failure)
+            }
+        }
+        for deferred in closed { self.waiting.push(deferred) }
+    }
+
+    private fn return_value(self: *Self, e: Id<Expression>) {
+        var (has_any, has_conditional) = (false, false)
+        for deferred in self.waiting {
+            for (_, kind) in deferred {
+                has_any = true
+                if kind != DeferKind.Always { has_conditional = true }
+            }
+        }
+        let value = if has_any { self.value(e) } else { self.now(e) }
+        if has_any { self.run_deferred(0, if has_conditional { self.is_failure(value, self.type_of(e)) } else { .None }) }
+        self.steps.add(.Return(value))
+    }
+
+    private fn choose(self: *Self, condition: Id<Expression>, first: Id<Expression>, second: Id<Expression>, slot: ?u32) {
+        let holds = self.now(condition)
+        self.steps.begin()
+        self.finish(first, slot)
+        let then = self.steps.end()
+        self.steps.begin()
+        self.finish(second, slot)
+        self.steps.add_if(holds, then, self.steps.end())
+    }
+
+    private fn select(self: *Self, arms: []const Arm, slot: ?u32) {
+        let label = self.steps.new_label()
+        self.steps.begin()
+        for &arm in arms {
+            if let test = arm.test {
+                let holds = self.now(test)
+                self.steps.begin()
+                self.arm(arm, label, slot)
+                self.steps.add_if(holds, self.steps.end(), NOTHING)
+            } else { self.arm(arm, label, slot) }
+        }
+        // Some arm always matches.
+        self.steps.add(.Unreachable)
+        self.steps.add_block(label, self.steps.end())
+    }
+    private fn arm(self: *Self, arm: *const Arm, label: u32, slot: ?u32) {
+        for (number, value) in arm.bindings {
+            let variable = self.declare(number)
+            self.into(value, variable)
+        }
+        if let guard = arm.guard {
+            let holds = self.now(guard)
+            self.steps.begin()
+            self.finish(arm.body, slot)
+            self.steps.add(.Leave(label))
+            self.steps.add_if(holds, self.steps.end(), NOTHING)
+        } else {
+            self.finish(arm.body, slot)
+            self.steps.add(.Leave(label))
+        }
+    }
+
+    private fn start_loop(self: *Self, number: u32) -> Loop {
+        let loop = Loop { number, end: self.steps.new_label(), next: self.steps.new_label(), depth: self.waiting.len() }
+        self.loops.push(loop)
+        loop
+    }
+    private fn loop_with(self: *const Self, number: u32) -> Loop {
+        var i = self.loops.len()
+        while i > 0 {
+            i -= 1
+            if self.loops[i].number == number { return self.loops[i] }
+        }
+        panic("there is no loop with this number here")
+    }
+    private fn loop_body(self: *Self, loop: *const Loop, body: Id<Expression>) {
+        self.steps.begin()
+        self.effect(body)
+        self.steps.add_block(loop.next, self.steps.end())
+    }
+    private fn leave_unless(self: *Self, condition: Operand, label: u32) {
+        self.steps.begin()
+        self.steps.add(.Leave(label))
+        self.steps.add_if(condition, NOTHING, self.steps.end())
+    }
+
+    private fn while_loop(self: *Self, number: u32, condition: Id<Expression>, body: Id<Expression>) {
+        let loop = self.start_loop(number)
+        self.steps.begin()
+        match self.now(condition) {
+            case .Bool(always) => if !always { self.steps.add(.Leave(loop.end)) }
+            case holds => self.leave_unless(holds, loop.end)
+        }
+        self.loop_body(&loop, body)
+        self.steps.add_loop(loop.end, self.steps.end())
+        _ = self.loops.pop()
+    }
+
+    /// The last number of a range can be the largest one of its type, so the counter never goes past it.
+    private fn range_loop(self: *Self, x: *const RangeLoop, offset: u32) {
+        let type_ = self.type_of(x.start)
+        let counter = self.steps.add_slot(type_)
+        self.into(x.start, counter)
+        let last = self.value(x.end)
+        let has_any = self.steps.compare(if x.includes_end { .LessEqual } else { .Less }, .Local(counter), last, offset)
+        let loop = self.start_loop(x.number)
+        self.steps.begin()
+        self.steps.begin()
+        let variable = self.declare(x.variable)
+        self.steps.set(variable, .Use(.Local(counter)), offset)
+        self.loop_body(&loop, x.body)
+        let next: Compute = .Binary(.Add, .Local(counter), .Integer(BigInt.from_u64(1), type_))
+        if !x.includes_end { self.steps.set(counter, next, offset) }
+        let goes_on = self.steps.compare(.NotEqual, .Local(counter), last, offset)
+        self.leave_unless(goes_on, loop.end)
+        if x.includes_end { self.steps.set(counter, next, offset) }
+        self.steps.add_loop(loop.end, self.steps.end())
+        _ = self.loops.pop()
+        self.steps.add_if(has_any, self.steps.end(), NOTHING)
+    }
+}
+
+private fn has_deferred(statements: []const Statement) -> bool {
+    statements.iter().any(statement => match statement {
+        case .Deferred(_, _) => true
+        default => false
+    })
+}
+private fn is_global(place: *const PlaceOf) -> bool {
+    match place.base {
+        case .Global(_) | .Fixed(_) => true
+        default => false
+    }
+}

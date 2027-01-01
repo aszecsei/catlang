@@ -1,0 +1,70 @@
+// What has to be checked again after an edit.
+
+import model.{BodyOf}
+import programs.{lines, with_program}
+import std.{GrowingArena}
+import std.testing.{equal}
+
+private let MAIN: []const string = [
+        "fn main() { let a = price(); _ = helper(a) }",
+        "fn helper(x: i32) -> i32 { x + 1 }",
+        "fn price() -> i32 { 3 }"
+    ]
+
+/// Checks the program, changes its text, and gives the number of bodies that were checked because of that.
+private fn bodies_after(text: []const string) -> usize {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var count: usize = 0
+    with_program(lines(MAIN, &arena), &arena, [&count, &text, &arena] program => {
+        equal(program.mistakes(), "")
+        let before = program.engine.counts<BodyOf>().ran
+        program.change(lines(text, &arena))
+        equal(program.mistakes(), "")
+        count = program.engine.counts<BodyOf>().ran - before
+    })
+    count
+}
+
+@test
+fn comments_between_declarations_change_nothing() {
+    equal(bodies_after([
+        "// New.",
+        "fn main() { let a = price(); _ = helper(a) }",
+        "",
+        "// Here.",
+        "fn helper(x: i32) -> i32 { x + 1 }",
+        "fn price() -> i32 { 3 }"
+    ]), 0)
+}
+
+@test
+fn comments_in_a_body_move_only_its_places() {
+    equal(bodies_after([
+        "fn main() {",
+        "    // Here.",
+        "    let a = price()",
+        "    _ = helper(a)",
+        "}",
+        "fn helper(x: i32) -> i32 { x + 1 }",
+        "fn price() -> i32 { 3 }"
+    ]), 1)
+}
+
+@test
+fn a_change_in_a_body_touches_only_its_declaration() {
+    equal(bodies_after([
+        "fn main() { let a = price(); _ = helper(a) }",
+        "fn helper(x: i32) -> i32 { x + 2 }",
+        "fn price() -> i32 { 3 }"
+    ]), 1)
+}
+
+@test
+fn a_new_signature_touches_those_who_call_it() {
+    equal(bodies_after([
+        "fn main() { let a = price(); _ = helper(a) }",
+        "fn helper(x: i32) -> i64 { 1 }",
+        "fn price() -> i32 { 3 }"
+    ]), 2)
+}

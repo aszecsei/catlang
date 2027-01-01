@@ -1,215 +1,88 @@
-// `catc check`
+// `catc check`, and what all commands for a program begin with.
 
-import arguments.{Arguments}
-import base.{Name}
-import jobs.{JobSystem}
+import arguments.{Arguments, Dump}
+import driver.{Opened, open}
 import model.{
-    CurrentSession, FileContents, FolderContents, FolderEntry, Library, ParsedFile, ResolvedTreeOf, Session, Shared, SourceFile, TableOf
+    BodyOf, CodeOf, LoweredOf, ParsedFile, PartsOfProgram, ResolvedTreeOf, SignatureOf, SourceFile, TableOf, write_steps
 }
-import names.{Findings, PlacedMistake, PlacedUse, add_queries, find_names}
-import query.{Engine, Reading}
+import names.{Findings, PlacedMistake, PlacedUse, is_provided, short_path}
 import report.{report}
-import std.{
-    GrowingArena, List, StringBuilder, cpu_count, file_name, folder_exists, full_path, join_paths, parent_folder, print_error
-    program_path, read_file, read_folder, stdout
-}
-import std.build.{is_platform}
+import std.{List, StringBuilder, stdout}
 import std.iterators
 import std.text
-import syntax.{Mistake, SyntaxTree, read_source}
-
-private let WINDOWS = is_platform("windows")
-/// The queries go through the tree of a declaration, whose depth has a limit.
-private let STACK_SIZE: usize = 64 * 1024 * 1024
+import syntax.{Mistake, SyntaxTree}
 
 /// Checks the program at a path, and gives the exit code.
 fn check(path: string, arguments: *const Arguments) -> i32 {
-    var shared = Shared.init()
-    let jobs = JobSystem.init(cpu_count(), default(), STACK_SIZE)
-    defer jobs.free()
-    defer shared.free()
-    var engine = Engine<Shared>.init(&shared, &jobs)
-    defer engine.free()
-    add_queries(&engine, load_text, load_folder)
-
-    var arena = GrowingArena.init()
-    defer arena.free_all()
-    let session = describe(path, arguments, &shared, &arena) ?? return 1
-    {
-        let edit = engine.edit()
-        defer edit.free()
-        edit.set<CurrentSession>((), session)
-    }
-    let reading = engine.read()
-    defer reading.free()
-    let output = Output {
-        reading: &reading, shared: &shared, session: &session, a: &arena
-        given: if folder_exists(path) { path } else { parent_folder(path) }
-    }
-    let findings = find_names(&reading, &arena)!
-    if findings.mistakes.len() > 0 {
-        output.show_mistakes(&findings)
-        return 1
-    }
-    match arguments.dump {
-        case .Some(.Names) => output.write_names(&findings, false)
-        case .Some(.AllNames) => output.write_names(&findings, true)
-        case .Some(.Resolved) => output.write_trees(&findings)
-        case .None => {}
-    }
-    0
-}
-
-private fn load_text(path: Name, shared: *Shared, a: dyn Allocator) -> FileContents {
-    match read_file(shared.text(path)) {
-        case .Ok(bytes) => {
-            let owner: dyn Allocator = default()
-            defer owner.free_slice(bytes)
-            FileContents { text: read_source(bytes, a), problem: .None }
+    checked(path, arguments, (program, findings) => {
+        let output = Output { program }
+        match arguments.dump {
+            case .Some(.Names) => output.write_names(findings, false)
+            case .Some(.AllNames) => output.write_names(findings, true)
+            case .Some(.Resolved) => output.write_trees(findings)
+            case .Some(.Lowered) => output.write_lowered(findings)
+            case .Some(.Instances) => output.write_instances()
+            case .None => {}
         }
-        case .Err(error) => FileContents { text: "", problem: .Some(error.to_string(a)) }
-    }
+        0
+    })
 }
-private fn load_folder(path: Name, shared: *Shared, a: dyn Allocator) -> FolderContents {
-    let folder = shared.text(path)
-    match read_folder(folder) {
-        case .Ok(found) => {
-            defer found.free()
-            let entries = a.create_slice_uninit<FolderEntry>(found.items().len())
-            for (i, entry) in found.items().iter().enumerate() {
-                entries[i] = FolderEntry { name: shared.name(entry.name), is_folder: entry.is_folder }
-            }
-            FolderContents { entries, problem: .None }
+
+/// Calls `body` with a program that has no mistakes. Otherwise it shows the mistakes. Gives the exit code.
+fn checked<F: fn(*const Opened, *const Findings) -> i32>(path: string, arguments: *const Arguments, body: F) -> i32 {
+    open(path, &arguments.options, program => {
+        let output = Output { program }
+        let findings = program.names()
+        // What names mean does not depend on types, so nobody has to wait for them.
+        let needs_types = match arguments.dump {
+            case .Some(.Names) | .Some(.AllNames) | .Some(.Resolved) => false
+            default => true
         }
-        case .Err(error) => FolderContents { entries: [], problem: if folder_exists(folder) { .Some(error.to_string(a)) } else { .None } }
-    }
-}
-
-/// The full path with `/` between its parts. `.None` and a message if the system does not give one.
-private fn full_name(path: string, shared: *Shared, a: dyn Allocator) -> ?Name {
-    match full_path(path, a) {
-        case .Ok(full) => shared.name(with_slashes(full, a))
-        case .Err(error) => {
-            print_error(f"{path}: {error}")
-            return .None
+        let mistakes = if needs_types { program.mistakes(findings.mistakes) } else { findings.mistakes }
+        if mistakes.len() > 0 {
+            output.show_mistakes(&findings, mistakes)
+            return 1
         }
-    }
-}
-private fn with_slashes(path: string, a: dyn Allocator) -> string {
-    let bytes = path.bytes()
-    let copy = a.create_slice_uninit<u8>(bytes.len())
-    for i in 0..bytes.len() { copy[i] = if WINDOWS && bytes[i] == 92 { 47 } else { bytes[i] } }
-    // A folder does not end with a `/`, because the name of a file comes after it.
-    let length = if copy.len() > 0 && copy[copy.len() - 1] == 47 { copy.len() - 1 } else { copy.len() }
-    string.from_utf8(copy[..length])!
-}
-
-private fn names_in(imports: ?[]const (string, string), shared: *Shared, a: dyn Allocator) -> ?[]const (Name, Name) {
-    let given = imports?
-    let names = a.create_slice_uninit<(Name, Name)>(given.len())
-    for i in 0..given.len() { names[i] = (shared.name(given[i].0), shared.name(given[i].1)) }
-    names
-}
-
-private fn describe(path: string, arguments: *const Arguments, shared: *Shared, a: dyn Allocator) -> ?Session {
-    let full = full_name(path, shared, a)?
-    let is_folder = folder_exists(path)
-
-    let given = arguments.libraries.all.items()
-    let libraries = a.create_slice_uninit<Library>(given.len())
-    for i in 0..given.len() {
-        libraries[i] = Library {
-            name: shared.name(given[i].name), folder: full_name(given[i].folder, shared, a)?
-            imports: names_in(given[i].imports, shared, a), shown: shared.name(given[i].shown)
-        }
-    }
-    // These are next to the compiler.
-    let own = shared.text(full_name(parent_folder(program_path()), shared, a)?)
-    let provided = (name: string) => shared.name(f"{own}/{name}".to_string(a))
-    var platforms = List<Name>.init(a)
-    platforms.push(shared.name(arguments.platform.name))
-    if let base = arguments.platform.base { platforms.push(shared.name(base)) }
-    Session {
-        folder: if !is_folder { shared.name(parent_folder(shared.text(full))) } else { full }
-        file: if !is_folder { .Some(shared.name(file_name(shared.text(full)))) } else { .None }
-        is_missing: false, imports: names_in(arguments.libraries.of_program, shared, a), shown: shared.name(arguments.libraries.shown)
-        libraries, std_folder: provided("std"), math_folder: provided("math"), core: provided("core/core.cat")
-        is_test: arguments.has_tests, tested: arguments.tested.map(name => shared.name(name)), platforms: platforms.items()
-        long_bits: arguments.platform.sizes().long, is_release: arguments.is_release
-    }
+        body(program, &findings)
+    }) ?? 1
 }
 
 /// Shows what the check has found to a person or to another program.
-private struct Output {
-    reading: *const Reading<Shared>
-    shared: *const Shared
-    session: *const Session
-    a: dyn Allocator
-    /// The folder of the program as the command line has it.
-    given: string
-}
+private struct Output { program: *const Opened }
 
 implement Output {
-    private fn show_mistakes(self: *const Self, findings: *const Findings) {
+    private fn show_mistakes(self: *const Self, findings: *const Findings, found: []const PlacedMistake) {
         var first: usize = 0
-        while first < findings.mistakes.len() {
-            let file = findings.mistakes[first].file
-            var mistakes = List<Mistake>.init(self.a)
-            while first < findings.mistakes.len() && findings.mistakes[first].file == file {
-                let PlacedMistake { position, message } = findings.mistakes[first]
+        while first < found.len() {
+            let file = found[first].file
+            var mistakes = List<Mistake>.init(self.program.a)
+            while first < found.len() && found[first].file == file {
+                let PlacedMistake { position, message } = found[first]
                 mistakes.push(Mistake { position, message })
                 first += 1
             }
-            report(self.shown_path(findings.files[file]), self.tree(findings.files[file]).text, mistakes.items())
+            report(self.program.shown_path(findings.files[file]), self.tree(findings.files[file]).text, mistakes.items())
         }
     }
-    private fn tree(self: *const Self, file: SourceFile) -> *const SyntaxTree { &self.reading.ask<ParsedFile>(file.path)!.tree }
+    private fn tree(self: *const Self, file: SourceFile) -> *const SyntaxTree { &self.program.reading.ask<ParsedFile>(file.path)!.tree }
 
-    /// The path of a file in the program starts as the user has written it.
-    private fn shown_path(self: *const Self, file: SourceFile) -> string {
-        let path = self.shared.text(file.path)
-        let inner = path_inside(path, self.shared.text(self.session.folder)) ?? return path
-        if self.given == "" { inner } else { join_paths(self.given, inner, self.a) }
-    }
-
-    /// The path that does not depend on where the program and its libraries are.
     private fn short_path(self: *const Self, file: SourceFile) -> string {
-        let path = self.shared.text(file.path)
-        let library = file.owner.library
-        if path_inside(path, self.shared.text(self.session.std_folder)) != .None { return self.below(path, self.session.std_folder, "std") }
-        for given in self.session.libraries {
-            let shown = self.shared.text(given.shown)
-            if path_inside(path, self.shared.text(given.folder)) == .None || self.shared.text(library) == "" { continue }
-            return self.below(path, given.folder, if shown == "" { self.shared.text(library) } else { shown })
-        }
-        if path_inside(path, self.shared.text(self.session.math_folder)) != .None {
-            return self.below(path, self.session.math_folder, "math")
-        }
-        self.below(path, self.session.folder, self.shared.text(self.session.shown))
+        short_path(self.program.session, self.program.shared, file.path, file.owner.library, self.program.a)
     }
-    private fn below(self: *const Self, path: string, folder: Name, shown: string) -> string {
-        let inner = path_inside(path, self.shared.text(folder)) ?? path
-        if shown == "" { inner } else { f"{shown}/{inner}".to_string(self.a) }
-    }
-    /// Whether a file belongs to `std` or to the `math` of the compiler.
-    private fn is_provided(self: *const Self, file: SourceFile) -> bool {
-        let path = self.shared.text(file.path)
-        path_inside(path, self.shared.text(self.session.std_folder)) != .None
-            || path_inside(path, self.shared.text(self.session.math_folder)) != .None
-    }
+    private fn is_provided(self: *const Self, file: SourceFile) -> bool { is_provided(self.program.session, self.program.shared, file.path) }
 
     private fn write_names(self: *const Self, findings: *const Findings, has_all: bool) {
-        var out = StringBuilder.init(self.a)
+        var out = StringBuilder.init(self.program.a)
         var next: usize = 0
         for (i, file) in findings.files.iter().enumerate() {
             let first = next
             while next < findings.uses.len() && findings.uses[next].file == i { next += 1 }
             if self.is_provided(file) && !has_all { continue }
             let text = self.tree(file).text
-            let lines = Lines.init(text, self.a)
+            let lines = Lines.init(text, self.program.a)
             let path = self.short_path(file)
             for use_ in findings.uses[first..next] {
-                let name = self.shared.text(use_.name)
+                let name = self.program.shared.text(use_.name)
                 if name == "self" { continue }
                 f"{path}:{lines.at(use_.position)}: {name} = ".display(&out)
                 self.write_meaning(use_, &lines, &out)
@@ -221,37 +94,59 @@ implement Output {
     private fn write_meaning(self: *const Self, use_: PlacedUse, lines: *const Lines, out: dyn Writer) {
         if let position = use_.local { return lines.at(position).display(out) }
         match use_.target {
-            case .Module(id) => f"module {self.shared.text(id.path)}".display(out)
+            case .Module(id) => f"module {self.program.shared.text(id.path)}".display(out)
             case .Global(id) => {
-                if self.shared.text(id.owner.path) == "core.cat" { return f"core {self.shared.text(id.name)}".display(out) }
-                f"{self.shared.text(id.owner.path)}.{self.shared.text(id.name)}".display(out)
+                if self.program.shared.text(id.owner.path) == "core.cat" { return f"core {self.program.shared.text(id.name)}".display(out) }
+                f"{self.program.shared.text(id.owner.path)}.{self.program.shared.text(id.name)}".display(out)
             }
-            case .BuiltIn(name) => f"core {self.shared.text(name)}".display(out)
-            default => use_.target.show(self.shared, out)
+            case .BuiltIn(name) => f"core {self.program.shared.text(name)}".display(out)
+            default => use_.target.show(self.program.shared, out)
         }
     }
 
     private fn write_trees(self: *const Self, findings: *const Findings) {
-        var out = StringBuilder.init(self.a)
+        var out = StringBuilder.init(self.program.a)
         for file in findings.files {
             if self.is_provided(file) { continue }
-            for module_ in self.reading.ask<TableOf>(file)!.modules {
+            for module_ in self.program.reading.ask<TableOf>(file)!.modules {
                 for item in module_.items {
-                    item.id.show(self.shared, &out)
+                    item.id.show(self.program.shared, &out)
                     out.write("\n")
-                    self.reading.ask<ResolvedTreeOf>(item.id)!.write_lines(self.shared, &out)
+                    self.program.reading.ask<ResolvedTreeOf>(item.id)!.write_lines(self.program.shared, &out)
                 }
             }
         }
         stdout().write(out.text())
     }
-}
 
-/// The part of a path below a folder. `.None` if it is somewhere else.
-private fn path_inside(path: string, folder: string) -> ?string {
-    let (all, first) = (path.bytes(), folder.bytes())
-    if all.len() <= first.len() || all[..first.len()] != first || all[first.len()] != 47 { return .None }
-    string.from_utf8(all[first.len() + 1..])
+    /// The functions with a body in the program itself, and those inside of them.
+    private fn write_lowered(self: *const Self, findings: *const Findings) {
+        let Opened { shared, reading, a } = *self.program
+        var out = StringBuilder.init(a)
+        for file in findings.files {
+            if self.is_provided(file) { continue }
+            for module_ in reading.ask<TableOf>(file)!.modules {
+                for item in module_.items {
+                    let signature = reading.ask<SignatureOf>(item.id)!
+                    if !signature.has_body { continue }
+                    write_steps(shared, reading.ask<LoweredOf>(.Declared(item.id))!, &out)
+                    for i in 0..reading.ask<BodyOf>(item.id)!.inner.len() {
+                        write_steps(shared, reading.ask<LoweredOf>(.Inner(item.id, u32.wrap(i)))!, &out)
+                    }
+                }
+            }
+        }
+        stdout().write(out.text())
+    }
+    private fn write_instances(self: *const Self) {
+        let Opened { shared, reading, a } = *self.program
+        var out = StringBuilder.init(a)
+        for use_ in reading.ask<PartsOfProgram>(())!.functions {
+            f"{shared.show(use_)}\n".display(&out)
+            write_steps(shared, reading.ask<CodeOf>(use_)!, &out)
+        }
+        stdout().write(out.text())
+    }
 }
 
 /// Where the lines of a text start.

@@ -6,6 +6,9 @@ import fast_text.{to_double}
 import std.{GrowingArena}
 
 private extern union DoubleBits { value: f64, bits: u64 }
+/// The bits of a number as IEEE 754 arranges them, and the reverse.
+fn bits_of(value: f64) -> u64 { DoubleBits { value }.bits }
+fn float_of(bits: u64) -> f64 { DoubleBits { bits }.value }
 private extern union SingleBits { value: f32, bits: u32 }
 
 /// A floating-point type. `lowest` is the exponent of the last bit of its smallest number.

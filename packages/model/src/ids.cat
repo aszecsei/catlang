@@ -2,16 +2,23 @@
 // something else changes. Two runs of the compiler give the same thing the same id.
 
 import base.{Interner, Name}
+import types.{Types}
 
-/// What all queries of the compiler share. An id has only `Name`s in it, and only this knows their texts.
-struct Shared { names: Interner }
+/// What all queries of the compiler share. An id has only `Name`s in it, and only this knows their texts. In the same way, only this
+/// knows what a `Type` is.
+struct Shared { names: Interner, types: Types }
 
 implement Shared {
-    fn init(a: dyn Allocator = default()) -> Shared { Shared { names: Interner.init(a) } }
+    fn init(a: dyn Allocator = default()) -> Shared { Shared { names: Interner.init(a), types: Types.init(a) } }
     fn name(self: *Self, text: string) -> Name { self.names.intern(text) }
     fn text(self: *const Self, name: Name) -> string { self.names.text(name) }
 }
-implement Free for Shared { fn free(self) { self.names.free() } }
+implement Free for Shared {
+    fn free(self) {
+        self.types.free()
+        self.names.free()
+    }
+}
 
 /// A module, also one inside of another one.
 struct ModuleId {
@@ -43,6 +50,9 @@ struct DeclarationId {
     name: Name
     /// Which one of the declarations with this name in the module or the block. The first one has the number 0.
     number: u32
+    /// The node of an expression in the resolved tree that the types of the declaration need, such as the length of an array. It is
+    /// like a declaration of its own, because its value has to be known before the rest can be checked. Otherwise this is 0.
+    part: u32 = 0
 }
 implement Equal for DeclarationId
 implement Hash for DeclarationId
@@ -54,6 +64,11 @@ implement ModuleId {
     }
 }
 implement DeclarationId {
+    /// The declaration that a part belongs to. Places in both start at the same one.
+    fn whole(self) -> DeclarationId {
+        let DeclarationId { owner, block, block_number, name, number } = self
+        DeclarationId { owner, block, block_number, name, number }
+    }
     /// The id of the block around a member.
     fn around(self: *const Self, shared: *Shared) -> ?DeclarationId {
         if shared.text(self.block) == "" { return .None }
@@ -69,5 +84,6 @@ implement DeclarationId {
         }
         f".{shared.text(self.name)}".display(out)
         if self.number > 0 { f"#{self.number}".display(out) }
+        if self.part > 0 { f" part {self.part}".display(out) }
     }
 }

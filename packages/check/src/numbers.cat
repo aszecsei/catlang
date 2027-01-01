@@ -1,0 +1,168 @@
+// Numbers that types need, such as the length of an array.
+//
+// Each one is a part of its declaration with a body of its own. Otherwise the body of a function could not be checked before its value
+// is known, and the value not before the body is checked.
+
+import resolving
+import expressions
+import base.{BigInt, Id}
+import bodies
+import bodies.{body_with}
+import building
+import converting
+import declaring
+import finishing
+import model.{
+    BOOL, Body, BodyOf, Code, Constant, DeclarationId, Failure, FunctionUse, IntKind, LinesOf, NO_TYPES, Place, ResolutionOf, Shape, Type, USIZE
+    ValueOf, integer_type, value_with_name
+}
+import queries.{DeclaredAs}
+import std.text
+import syntax.{Kind}
+import work.{Checker, Typed}
+
+implement Checker {
+    /// An integer that the compiler needs. `what` names it.
+    fn known_number(self: *Self, what: string, kind: IntKind, node: u32) -> ?BigInt {
+        // Most of them are only written there.
+        if self.kind(node) == Kind.Literal && self.kind(node + 1) == Kind.Int {
+            let value = self.integer_text(node + 1)
+            if self.fits_in(&value, kind) { return value }
+        }
+        match self.known_value(what, node)? {
+            case .Integer(number) => number
+            default => panic("this is not a number")
+        }
+    }
+    /// The value of a part of the declaration.
+    fn known_value(self: *Self, what: string, node: u32) -> ?Constant {
+        let id = self.part_id(node)
+        let body = self.ask<BodyOf>(id)?
+        for mistake in body.mistakes {
+            match mistake.place {
+                case .Declaration(_, offset) => self.report_at(offset, mistake.message)
+                default => {}
+            }
+        }
+        if body.mistakes.len() > 0 || body.constants.len() == 0 && body.circle.len() == 0 { return .None }
+        let use_ = FunctionUse { function: .ConstantOf(id, 0), args: NO_TYPES }
+        let found = self.ask<ValueOf>(use_)?
+        if let value = found.value { return value }
+        let reason = self.reason_of(use_, &found.failure!, self.start_of(node))? ?? return .None
+        self.fail(node, f"this {what} cannot be computed during compilation: {reason}")
+    }
+    /// Why a value is not known, and the line. The inner `.None` means that the mistake has been reported somewhere else.
+    fn reason_of(self: *Self, use_: FunctionUse, failure: *const Failure, own: u32) -> ??string {
+        if failure.reason == "" { return .Some(.None) }
+        var cause = failure.cause
+        if failure.circle.len() > 0 {
+            match value_with_name(use_, failure.circle).function {
+                case .StartOf(id) => {
+                    let declaration = self.ask<DeclaredAs>(id)?.ids[0]
+                    let names = self.ask<ResolutionOf>(declaration)?
+                    // The starting value is the last part of the declaration.
+                    var (last, next): (usize, usize) = (0, 1)
+                    while next < names.tree.nodes.len() {
+                        last = next
+                        next += names.tree.nodes[next].size
+                    }
+                    cause = .Declaration(declaration, names.spans[last].start)
+                }
+                default => {}
+            }
+        }
+        return .Some(.Some(f"{failure.reason}{self.line_of(cause, own)?}".to_string(self.a)))
+    }
+    fn part_id(self: *const Self, node: u32) -> DeclarationId {
+        var id = self.at
+        id.part = node
+        id
+    }
+
+    /// Where something happened, as ` (line 3)`, and with the file if that is another one.
+    fn line_of(self: *Self, cause: Place, own: u32) -> ?string {
+        match cause {
+            case .Declaration(id, offset) => {
+                let lines = self.ask<LinesOf>(id)?
+                let line = lines.line(offset)
+                if self.ask<LinesOf>(self.at)?.path == lines.path { return .Some(f" (line {line})".to_string(self.a)) }
+                return .Some(f" ({self.text(lines.shown ?? lines.path)}, line {line})".to_string(self.a))
+            }
+            // The value itself.
+            default => .Some(f" (line {self.ask<LinesOf>(self.at)?.line(own)})".to_string(self.a))
+        }
+    }
+
+    /// The number in an `Int` token.
+    fn integer_text(self: *const Self, node: u32) -> BigInt {
+        let text = self.text(self.text_of(node))
+        let bytes = text.bytes()
+        let base: u32 = if bytes.len() > 2 && bytes[0] == 48 {
+            match bytes[1] {
+                case 120 | 88 => 16
+                case 98 | 66 => 2
+                case 111 | 79 => 8
+                default => 10
+            }
+        } else { 10 }
+        let digits = if base == 10 { bytes } else { bytes[2..] }
+        // After `0x`, a `_` can come first.
+        var first: usize = 0
+        while first < digits.len() && digits[first] == 95 { first += 1 }
+        BigInt.parse(string.from_utf8(digits[first..])!, base, self.a) ?? BigInt.zero()
+    }
+
+    private fn node_around(self: *const Self, node: u32) -> u32 {
+        var (around, inner): (u32, u32) = (0, 0)
+        while inner != node {
+            around = inner
+            for part in self.parts(around) { if part <= node && node < self.after(part) { inner = part } }
+        }
+        around
+    }
+    /// The type that a part has to have, or `.None` if it can also be a range.
+    private fn type_of_part(self: *Self, node: u32) -> ??Type {
+        let around = self.node_around(node)
+        match self.kind(around) {
+            case .ArrayType => return .Some(.Some(USIZE))
+            case .Variant => return .Some(.Some(self.resolve(1)?))
+            case .Annotation | .AnnotationCondition => return .Some(.Some(BOOL))
+            default => return .Some(.None)
+        }
+    }
+    /// Where a field of a `bits` type is.
+    private fn position(self: *Self, node: u32) -> ?Typed {
+        let value = self.infer(self.new_scope(), .None, node)?
+        let type_ = self.type_of(value)
+        match *self.shape(type_) {
+            case .Integer(_) | .Unknown | .Never => return .Some(value)
+            case .Struct(named) if named.id == self.core("Range") && self.integer_of(named.args[0]) != .None => return .Some(value)
+            default => self.fail(node, f"a position is an integer or a range of integers, but this is {self.shared.show(type_)}")
+        }
+    }
+    /// The body of a part, whose value is the first of the `const` expressions.
+    fn find_part(self: *Self, node: u32) -> ?Body {
+        // It has nothing to do with the type parameters around it.
+        self.hidden_parameters = 0xFFFFFFFF
+        self.self_type = .None
+        self.block = .None
+        self.constants.push(Code { parameters: [], result: USIZE, value: Id.from_number(0) })
+        self.constant_keys.push((node, .None, false))
+        self.kept_constants = 1
+        let wanted = self.type_of_part(node)
+        if self.is_stopped { return .None }
+        if let expected = wanted {
+            if let value = self.outside(c => match expected {
+                case .Some(type_) => c.expect(c.new_scope(), type_, node)
+                case .None => c.position(node)
+            }) { self.constants[0] = Code { parameters: [], result: self.type_of(value), value } }
+            else if self.mistakes.len() == 0 {
+                // The names in it have a mistake.
+                return body_with([])
+            }
+        }
+        if self.is_stopped { return .None }
+        self.finish_functions()?
+        self.finish_body(.None)
+    }
+}

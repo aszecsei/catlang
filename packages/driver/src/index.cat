@@ -1,0 +1,6 @@
+//! Connects the questions about a program to the packages that answer them, and makes programs with Clang.
+
+export import libraries.{Imports, Libraries, LibraryFolder, read_libraries}
+export import linking.{Linking, libraries_line, libraries_of, link, linked_libraries}
+export import options.{Options}
+export import program.{Opened, open}

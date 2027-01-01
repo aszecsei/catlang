@@ -1,0 +1,281 @@
+// The one type of several values, such as the branches of an `if` and the elements of an array.
+
+import functions
+import matching
+import model
+import bodies
+import building
+import converting
+import expressions
+import model.{Arm, NEVER, Shape, Type, UNIT}
+import opening
+import patterns
+import std.{List}
+import std.iterators
+import std.text
+import statements.{Begun}
+import syntax.{Kind}
+import work.{Checker, Scope, Typed}
+
+/// A branch or an element. One that leaves its type to the context waits until the others have decided it.
+enum Part { Settled(Typed), Waiting(Waiting) }
+struct Waiting {
+    scope: Scope
+    node: u32
+    /// The block around the expression, which is its last one.
+    block: ?Begun
+    expected: ?Type
+}
+
+implement Checker {
+    /// Converts all values to one type. `what` names one of them.
+    fn join_values(self: *Self, what: string, expected: ?Type, values: []const Typed) -> ?([]const Typed, Type) {
+        let target = self.joined_type(what, expected, values)?
+        let all = self.a.create_slice_uninit<Typed>(values.len())
+        for i in 0..values.len() { all[i] = self.convert(values[i], target)? }
+        (all, target)
+    }
+    private fn joined_type(self: *Self, what: string, expected: ?Type, values: []const Typed) -> ?Type {
+        // If every branch leaves, so does the whole expression.
+        if values.iter().all(value => self.type_of(value) == NEVER) { return NEVER }
+        if let type_ = expected { if self.all_convert(values, type_)? { return type_ } }
+        var common = NEVER
+        for value in values {
+            common = self.common_type(common, self.type_of(value))? ?? {
+                let (shown, other) = (self.shared.show(self.type_of(value)), self.shared.show(common))
+                return self.fail_at(self.offset_of(value), f"this {what} is {shown}, but another one is {other}")
+            }
+        }
+        common
+    }
+    private fn all_convert(self: *Self, values: []const Typed, type_: Type) -> ?bool {
+        for value in values { if !self.converts_to(self.type_of(value), type_)? { return .Some(false) } }
+        return .Some(true)
+    }
+
+    /// Whether an expression leaves its type to the context, at least in a part of a tuple. An expression with several values does so if
+    /// none of them has a type of its own.
+    fn is_open(self: *Self, scope: Scope, given: u32) -> ?bool {
+        let node = self.strip(given)
+        match self.kind(node) {
+            case .Tuple => {
+                for part in self.parts(node) { if self.is_open(scope, part)? { return .Some(true) } }
+                return .Some(false)
+            }
+            case .Array => {
+                for part in self.parts(node) { if !self.is_open(scope, part)? { return .Some(false) } }
+                return .Some(true)
+            }
+            case .Block => return self.are_open(scope, [self.last_value(node)])
+            case .UncheckedBlock => return self.are_open(scope, [self.last_value(node + 1)])
+            case .IfValue if self.count(node) > 2 => {
+                return self.are_open(scope, [self.last_value(self.part(node, 1)), .Some(self.part(node, 2))])
+            }
+            case .MatchValue => {
+                var bodies = List<?u32>.init(self.a)
+                for arm in self.parts(node).skip(1) { bodies.push(.Some(self.last_part(arm))) }
+                return self.are_open(scope, bodies.items())
+            }
+            default => {}
+        }
+        if self.is_flexible(scope, node)? { return .Some(true) }
+        return .Some(self.needs_context(scope, node)? && !self.is_function_value(scope, node)?)
+    }
+    private fn are_open(self: *Self, scope: Scope, branches: []const ?u32) -> ?bool {
+        var is_any = false
+        for branch in branches {
+            let node = branch ?? return .Some(false)
+            if self.leaves(node) { continue }
+            is_any = true
+            if !self.is_open(scope, node)? { return .Some(false) }
+        }
+        return .Some(is_any)
+    }
+    /// The expression at the end of a block.
+    fn last_value(self: *const Self, block: u32) -> ?u32 {
+        var last: ?u32 = .None
+        for part in self.parts(block) { last = .Some(part) }
+        let node = last ?? return .None
+        if self.kind(node).is_expression() { node } else { return .None }
+    }
+    private fn leaves(self: *const Self, given: u32) -> bool {
+        let node = self.strip(given)
+        match self.kind(node) {
+            case .ReturnValue | .BreakValue | .ContinueValue => true
+            case .Call => self.is_built_in(self.part(node, 0), "panic")
+            case .Block => if let last = self.last_value(node) { self.leaves(last) } else { false }
+            case .UncheckedBlock => if let last = self.last_value(node + 1) { self.leaves(last) } else { false }
+            default => false
+        }
+    }
+
+    // --- Waiting for others ---
+
+    /// Checks a branch or an element, unless the others can still decide its type. They can also do so if a `dyn const` is expected,
+    /// because that does not decide the type of the value that it refers to.
+    fn branch(self: *Self, scope: Scope, expected: ?Type, given: u32) -> ?Part {
+        let node = self.strip(given)
+        if let type_ = expected { if !self.is_fixed_dynamic(type_) { return Part.Settled(self.infer(scope, expected, node)?) } }
+        match self.kind(node) {
+            case .Block => return self.block_branch(scope, expected, node)
+            case .UncheckedBlock => {
+                var inner = scope
+                inner.is_unchecked = true
+                return self.block_branch(inner, expected, node + 1)
+            }
+            default => {}
+        }
+        // A mistake that this finds is reported when the expression is checked.
+        if self.succeeds(() => self.is_open(scope, node))? { return Part.Waiting(Waiting { scope, node, block: .None, expected }) }
+        Part.Settled(self.infer_branch(scope, expected, node)?)
+    }
+    fn block_branch(self: *Self, scope: Scope, expected: ?Type, block: u32) -> ?Part {
+        if let type_ = expected { if !self.is_fixed_dynamic(type_) { return Part.Settled(self.block(scope, expected, block)?) } }
+        let begun = self.statements_before(scope, block)?
+        let node = begun.last ?? return Part.Settled(self.finish_block(begun, self.unit(begun.end))?)
+        let waiting = Waiting { scope: begun.scope, node, block: .Some(begun), expected }
+        if self.succeeds(() => self.is_open(begun.scope, node))? { return Part.Waiting(waiting) }
+        Part.Settled(self.finish_waiting(waiting, self.infer_branch(begun.scope, expected, node))?)
+    }
+    /// Puts the block around a value that waited.
+    private fn finish_waiting(self: *Self, waiting: Waiting, found: ?Typed) -> ?Typed {
+        if self.is_stopped { return .None }
+        let begun = waiting.block ?? return found
+        var value = found
+        // A result is converted here, so that `errdefer` can see whether it is a failure.
+        if let (.Some(result), .Some(type_)) = (found, waiting.expected) {
+            if self.shared.outcome(self.type_of(result)) != .None && self.converts_to(self.type_of(result), type_)? {
+                value = self.convert(result, type_)
+            }
+        }
+        self.finish_block(begun, value)
+    }
+    /// Checks a branch or an element that has a type of its own. A `dyn const` decides a type argument of a call only if nothing else
+    /// does. Otherwise the call could return a reference to one of its arguments, which the branch does not keep.
+    private fn infer_branch(self: *Self, scope: Scope, expected: ?Type, node: u32) -> ?Typed {
+        if self.kind(node) == Kind.Call {
+            if let type_ = expected {
+                if self.is_fixed_dynamic(type_) {
+                    if let value = self.attempt(() => self.infer(scope, .None, node))? { return .Some(value) }
+                }
+            }
+        }
+        self.infer(scope, expected, node)
+    }
+
+    /// The type that tuples decide together, each position by itself.
+    private fn type_of_tuples(self: *Self, waiting: []const Waiting) -> ??Type {
+        var size: ?usize = .None
+        var count: usize = 0
+        for one in waiting {
+            if self.kind(one.node) != Kind.Tuple { continue }
+            count += 1
+            let own = self.count(one.node)
+            if (size ?? own) != own { return .Some(.None) }
+            size = .Some(own)
+        }
+        if count < 2 { return .Some(.None) }
+        let types = self.a.create_slice_uninit<Type>(size!)
+        for i in 0..types.len() {
+            var column = List<Waiting>.init(self.a)
+            for one in waiting {
+                if self.kind(one.node) != Kind.Tuple { continue }
+                column.push(Waiting { scope: one.scope, node: self.strip(self.part(one.node, i)), block: .None, expected: .None })
+            }
+            types[i] = self.type_of_column(column.items())?
+        }
+        return .Some(.Some(self.add(.Tuple(types))))
+    }
+    /// The type of the parts at one position of several tuples.
+    private fn type_of_column(self: *Self, parts: []const Waiting) -> ?Type {
+        var own = List<Typed>.init(self.a)
+        var waiting = List<Waiting>.init(self.a)
+        for part in parts { if self.is_open(part.scope, part.node)? { waiting.push(part) } else { own.push(self.infer_part(part)?) } }
+        if own.items().iter().any(value => self.type_of(value) != NEVER) { return .Some(self.join_values("part", .None, own.items())?.1) }
+        if let type_ = self.type_of_tuples(waiting.items())? { return .Some(type_) }
+        for part in waiting { own.push(self.infer_part(part)?) }
+        return .Some(self.join_values("part", .None, own.items())?.1)
+    }
+    private fn infer_part(self: *Self, part: Waiting) -> ?Typed {
+        let count = self.mistakes.len()
+        let value = self.infer(part.scope, .None, part.node)?
+        // A mistake must be reported again if this attempt is given up.
+        if self.mistakes.len() == count { self.remember(part.scope, part.node, value) }
+        value
+    }
+
+    /// Checks the branches or elements that waited, and converts all of them to one type. The ones with a type of their own decide what the
+    /// others are checked against.
+    fn combined(self: *Self, what: string, expected: ?Type, parts: []const Part) -> ?([]const Typed, Type) {
+        var own = List<Typed>.init(self.a)
+        var waiting = List<Waiting>.init(self.a)
+        for part in parts {
+            match part {
+                case .Settled(value) => own.push(value)
+                case .Waiting(one) => waiting.push(one)
+            }
+        }
+        let is_decided = own.items().iter().any(value => self.type_of(value) != NEVER)
+        var target: ?Type = .None
+        if waiting.len() > 0 {
+            if is_decided {
+                // The others can have different types if each of them converts to the expected one.
+                let (_, type_) = self.join_values(what, expected, own.items())?
+                target = .Some(type_)
+                if target == expected { target = self.common_of(own.items())? ?? expected }
+            } else { target = self.type_of_tuples(waiting.items())? ?? expected }
+        }
+        // The short form of a variant means one of the expected type, such as `.None`, if the others convert to that.
+        let accepts = match expected {
+            case .Some(type_) => is_decided && self.all_convert(own.items(), type_)?
+            case .None => false
+        }
+        let values = self.a.create_slice_uninit<Typed>(parts.len())
+        for (i, part) in parts.iter().enumerate() {
+            values[i] = match part {
+                case .Settled(value) => value
+                case .Waiting(one) => {
+                    let wanted = if accepts && self.is_short_variant(one.node) { expected } else { target }
+                    self.finish_waiting(one, self.infer(one.scope, wanted, one.node))?
+                }
+            }
+        }
+        self.join_values(what, expected, values)
+    }
+    private fn common_of(self: *Self, values: []const Typed) -> ??Type {
+        var common = NEVER
+        for value in values { common = self.common_type(common, self.type_of(value))? ?? return .Some(.None) }
+        return .Some(.Some(common))
+    }
+
+    // --- Conditions ---
+
+    fn if_value(self: *Self, scope: Scope, expected: ?Type, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        let (condition, body) = (self.part(node, 0), self.part(node, 1))
+        let otherwise: ?u32 = if self.count(node) > 2 { self.part(node, 2) } else { .None }
+        if self.kind(condition) != Kind.LetCondition {
+            let test = self.expect(scope, model.BOOL, condition)?
+            let (values, type_) = self.both(scope, scope, expected, at, body, otherwise)?
+            return .Some(self.make(.Choose(test, values[0], values[1]), type_, at))
+        }
+        let matching = self.start_matching(scope, condition)?
+        let (arm, inner) = self.failing_arm(scope, &matching, condition + 1, "if")?
+        let (values, type_) = self.both(scope, inner, expected, at, body, otherwise)?
+        let arms = [
+            Arm { test: arm.test, bindings: arm.bindings, guard: .None, body: values[0] },
+            Arm { test: .None, bindings: [], guard: .None, body: values[1] }
+        ]
+        self.finish_matching(&matching, self.make(.Select(self.copy(arms[..])), type_, at))
+    }
+    private fn both(
+        self: *Self, scope: Scope, inner: Scope, expected: ?Type, at: u32, body: u32, otherwise: ?u32
+    ) -> ?([]const Typed, Type) {
+        let first: Part = if otherwise == .None { .Settled(self.unit_block(inner, body)?) } else { self.block_branch(inner, expected, body)? }
+        let second: Part = match otherwise {
+            case .Some(node) => self.branch(scope, expected, node)?
+            case .None => .Settled(self.unit(at))
+        }
+        self.combined("branch", expected, [first, second])
+    }
+}

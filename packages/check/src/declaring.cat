@@ -1,0 +1,209 @@
+// Functions in blocks, and patterns that declare several variables.
+
+import contents
+import matching
+import coverage
+import checking
+import resolving
+import blocks
+import replacing
+import model
+import base.{Name}
+import bodies
+import building
+import closures
+import converting
+import expressions
+import functions
+import model.{DeclarationId, FunctionId, LocalKind, Parameter, Type, UNIT, UNKNOWN}
+import patterns
+import signatures
+import statements
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+import work.{Callee, Checker, Inference, LocalFunction, LocalFunctions, LocalMeaning, MadeValue, Scope, Typed}
+
+implement Checker {
+    // --- Patterns ---
+
+    /// Takes a value apart. Gives each variable that the pattern declares, with the part of the value that it starts with.
+    fn divide(self: *Self, scope: *Scope, can_change: bool, binding: u32, whole: u32, offset: u32) -> ?[]const (u32, Typed) {
+        let value = self.read(whole, offset)
+        let found = self.pattern(value, binding)?
+        let type_ = self.type_of(value)
+        if type_ != model.NEVER && type_ != UNKNOWN && self.uncovered(type_, [found.cover])? != .None {
+            return self.fail(binding, "this pattern does not match every value. Use `if let` or `match`")
+        }
+        for one in found.bindings { self.variables[usize(one.variable)].can_change = can_change }
+        self.bind_all(scope, found.bindings)
+    }
+
+    // --- Functions in blocks ---
+
+    /// The functions of a block are visible in all of it.
+    fn declare_functions(self: *Self, scope: *Scope, block: u32) -> ?() {
+        var nodes = List<u32>.init(self.a)
+        for statement in self.parts(block) { if self.kind(statement) == Kind.FunctionItem { nodes.push(statement) } }
+        if nodes.len() == 0 { return .Some(()) }
+        self.renew(scope)
+        var all = List<*LocalFunction>.init(self.a)
+        for node in nodes {
+            if let function = self.local_function(node) { all.push(function) }
+            if self.is_stopped { return .None }
+        }
+        for (i, node) in nodes.iter().enumerate() {
+            let name = self.text_of(node)
+            // All functions with one name have the same meaning.
+            if (0..i).iter().any(j => self.text_of(nodes[j]) == name) { continue }
+            var same = List<*LocalFunction>.init(self.a)
+            for function in all { if self.text_of(function.node) == name { same.push(function) } }
+            let functions: *const LocalFunctions = self.a.create(LocalFunctions { functions: same.items() })
+            for other in nodes {
+                if self.text_of(other) != name { continue }
+                if let own = self.local_of(other) {
+                    self.locals[own] = LocalMeaning { variable: .None, depth: 0, is_reference: false, function: .Some(functions) }
+                }
+            }
+            var signatures = List<*const Callee>.init(self.a)
+            for function in same { for callee in function.callees { signatures.push(callee) } }
+            self.require_distinct(signatures.items())?
+        }
+        return .Some(())
+    }
+
+    /// Reports two functions with the same name and the same parameters.
+    fn require_distinct(self: *Self, callees: []const *const Callee) -> ?() {
+        for (i, callee) in callees.iter().enumerate() {
+            let types = self.comparable(callee)?
+            for other in callees[..i] {
+                if other.name != callee.name || other.values.len() != callee.values.len() { continue }
+                // Methods that different modules add are not duplicates. If both are in scope, a call is ambiguous.
+                if callee.target != .None && other.id.owner != callee.id.owner { continue }
+                if self.comparable(other)? != types { continue }
+                let message = f"there are two functions `{self.text(callee.name)}({self.parameter_list(callee.values)})`"
+                let at = if let local = callee.local { self.name_of_function(local.node) } else if callee.id == self.at { self.name_start()? } else { continue }
+                self.report_at(at, message)
+                break
+            }
+        }
+        return .Some(())
+    }
+    /// The types without a comma after the last one, as they are in the parentheses of a function.
+    private fn parameter_list(self: *const Self, types: []const Type) -> string { self.list_of(types) }
+    /// The types of the parameters, where the names of type parameters make no difference.
+    private fn comparable(self: *Self, callee: *const Callee) -> ?[]const Type {
+        let places = self.a.create_slice_uninit<Type>(callee.parameters.len())
+        let nobody = self.name("")
+        for i in 0..places.len() { places[i] = self.add(.Open(0xFFFFFFFF - (i as! u32), nobody)) }
+        let meanings = self.meanings(callee.parameters, places)
+        let values = self.replace(callee.values, meanings)?
+        let target = callee.target ?? return .Some(values)
+        self.join(self.copy([self.replace(target, meanings)?]), values)
+    }
+    private fn name_of_function(self: *const Self, node: u32) -> u32 {
+        match self.local_of(node) {
+            case .Some(number) => self.names.locals[number].start
+            case .None => self.start_of(node)
+        }
+    }
+
+    private fn local_function(self: *Self, node: u32) -> ?*LocalFunction {
+        if let known = self.local_functions[node] { return .Some(known) }
+        let name = self.text_of(node)
+        var own = List<Type>.init(self.a)
+        if let list = self.part_of(node, .TypeParameters) {
+            for part in self.parts(list) {
+                match self.value(part) {
+                    case .Target(.TypeParameter(number)) => own.push(self.parameters[number])
+                    default => {}
+                }
+                if let required = self.part_of(part, .Requirements) { _ = self.resolve_requirements(.Some(required))? }
+            }
+        }
+        self.check_annotations(node)?
+        let (parameters, result, _) = self.parameters_of(node)?
+        let values = self.a.create_slice_uninit<Type>(parameters.len())
+        for i in 0..values.len() { values[i] = parameters[i].type_ }
+        let state: *Inference = self.a.create(Inference {
+            name, gives_nothing: self.gives_nothing(self.part_of(node, .Block)?), is_running: false, assumed_at: .None, result
+            has_mistakes: false
+        })
+        let enclosing = self.join(self.enclosing, own.items())
+        let function: *LocalFunction = self.a.create(LocalFunction {
+            node, enclosing, parameters, callees: [], state, hides_self: self.hides_self, hidden_parameters: self.hidden_parameters
+        })
+        let offset = self.name_of_function(node)
+        let made = MadeValue { node, types: [], locals: [], parameters: enclosing, values: [], result: UNIT, callee: .None }
+        let whole = Callee {
+            function: .Inner(self.at, self.add_inner(name, offset, made)), id: self.at, name, is_private: false, parameters: enclosing
+            own_count: own.len(), values, result, has_self: false, target: .None, takes_more: false, local: .Some(function)
+        }
+        function.callees = self.with_defaults(whole, parameters, count => .Inner(self.at, self.add_inner(name, offset, made)))
+        for callee in function.callees {
+            match callee.function {
+                case .Inner(_, number) => { self.made[usize(number)].callee = .Some(callee) }
+                default => {}
+            }
+        }
+        self.local_functions.set(node, function)
+        self.unfinished.push(function)
+        function
+    }
+
+    /// The result of a function in a block. What is wrong in it belongs to the function, and not to the code that needs the result.
+    fn result_of_local(self: *Self, local: *const LocalFunction, at: u32) -> ?Type {
+        let name = self.text(local.state.name)
+        self.result_in_circle(local.state, at, self.endless_function(name), () => {
+            // The function can be in the middle of being checked, and its names have other meanings there.
+            let before = self.locals
+            let copy = self.a.create_slice_uninit<LocalMeaning>(before.len())
+            for i in 0..copy.len() { copy[i] = before[i] }
+            self.locals = copy
+            let found = self.check_local(local, .None)
+            self.locals = before
+            let checked = found?
+            self.inferred_type(f"`{name}`".to_string(self.a), checked.value, checked.returned)
+        })
+    }
+    private fn check_local(self: *Self, local: *const LocalFunction, result: ?Type) -> ?bodies.CheckedFunction {
+        let (hides_self, hidden) = (self.hides_self, self.hidden_parameters)
+        self.hides_self = local.hides_self
+        self.hidden_parameters = local.hidden_parameters
+        let found = self.check_function(local.node, local.parameters, local.enclosing, result)
+        self.hides_self = hides_self
+        self.hidden_parameters = hidden
+        found
+    }
+    /// Checks the bodies of the functions in blocks. They can have more functions in them.
+    fn finish_functions(self: *Self) -> ?() {
+        while let local = self.unfinished.pop() {
+            self.finish_function(local)
+            if self.is_stopped { return .None }
+        }
+        return .Some(())
+    }
+    private fn finish_function(self: *Self, local: *const LocalFunction) -> () {
+        let result = self.result_of_local(local, self.name_of_function(local.node)) ?? return
+        if local.state.has_mistakes { return }
+        if let checked = self.check_local(local, .Some(result)) {
+            if let code = self.code_of(&checked, result) { self.inner[usize(number_of(local.callees[0].function))].code = code }
+        }
+        for (i, callee) in local.callees.iter().enumerate() {
+            if i == 0 || self.is_stopped { continue }
+            let next = local.callees[i - 1]
+            let args = self.in_places(next.parameters, []) ?? return
+            let use_ = self.shared.use_(next.function, args)
+            if let code = self.fill(local.node, local.parameters, callee.values.len(), use_, local.enclosing, result) {
+                self.inner[usize(number_of(callee.function))].code = code
+            }
+        }
+    }
+}
+private fn number_of(function: FunctionId) -> u32 {
+    match function {
+        case .Inner(_, number) => number
+        default => 0
+    }
+}

@@ -1,0 +1,518 @@
+// Operators and casts.
+
+import globals
+import contents
+import functions
+import numbers
+import methods
+import implementing
+import replacing
+import base.{BigInt, Name}
+import building
+import calling
+import calls.{Candidate}
+import converting
+import expressions
+import model.{
+    BOOL, Bound, CHAR, DeclarationId, F32, F64, GlobalId, I32, IntKind, NEVER, Named, Operation, Operator, Overflow, STRING, Shape, Type
+    UNIT, UNKNOWN, USIZE, integer_type
+}
+import opening
+import queries.{InterfaceOf}
+import resolving.{quantity}
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+import work.{Checker, Scope, Typed, find_meaning}
+
+/// The left operand: an expression, or the place of an assignment such as `x += 1`.
+enum Left { Node(u32), Place(Typed) }
+
+private fn operator_for(kind: Kind) -> Operator {
+    match kind {
+        case .Plus | .WrapPlus => .Add
+        case .Minus | .WrapMinus => .Subtract
+        case .Star | .WrapStar => .Multiply
+        case .Slash => .Divide
+        case .Percent => .Remainder
+        case .Ampersand => .And
+        case .Bar => .Or
+        case .Caret => .Xor
+        case .ShiftLeft => .ShiftLeft
+        case .ShiftRight => .ShiftRight
+        case .Equals => .Equal
+        case .NotEquals => .NotEqual
+        case .Less => .Less
+        case .LessEquals => .LessEqual
+        case .Greater => .Greater
+        case .GreaterEquals => .GreaterEqual
+        default => panic("this is not an operator")
+    }
+}
+/// The interface for an operator, and its function.
+private fn interface_for(kind: Kind) -> ?(string, string) {
+    match kind {
+        case .Plus => ("Add", "add")
+        case .Minus => ("Sub", "sub")
+        case .Star => ("Mul", "mul")
+        case .Slash => ("Div", "div")
+        case .Percent => ("Rem", "rem")
+        default => return .None
+    }
+}
+
+implement Checker {
+    /// The token of a binary operator. `>>` is two tokens, because `>` also ends type arguments. It is `ShiftRight` here.
+    fn operator_of(self: *const Self, node: u32) -> Kind {
+        let token = self.part(node, 1)
+        if self.kind(token) == Kind.Greater && self.kind(token + 1) == Kind.Greater { .ShiftRight } else { self.kind(token) }
+    }
+    fn right_of(self: *const Self, node: u32) -> u32 { self.part(node, self.count(node) - 1) }
+
+    private fn overflow(self: *const Self, scope: Scope, kind: Kind) -> Overflow {
+        match kind {
+            case .WrapPlus | .WrapMinus | .WrapStar => .Wraps
+            default => if self.session.checks_overflow && !scope.is_unchecked { .Stops } else { .Wraps }
+        }
+    }
+    private fn arithmetic(self: *Self, kind: Kind, left: Typed, right: Typed, overflow: Overflow, is_checked: bool, at: u32) -> Typed {
+        self.make(.Arithmetic(Operation { operator: operator_for(kind), left, right, overflow, is_checked }), self.type_of(left), at)
+    }
+
+    fn unary(self: *Self, scope: Scope, expected: ?Type, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        let token = self.kind(node + 1)
+        let operand = self.strip(node + 2)
+        match token {
+            // The smallest value of a type is written as the negation of a number that does not fit.
+            case .Minus if self.literal_kind(operand) == .Some(Kind.Int) => {
+                let value = self.integer_text(operand + 1).negate(self.a)
+                return self.integer_literal(at, value, match expected {
+                    case .Some(type_) if self.is_number(type_) => type_
+                    default => I32
+                })
+            }
+            case .Star => {
+                let pointer = self.infer(scope, .None, operand)?
+                match self.shape_of(pointer) {
+                    case .Pointer(inner, _) => return .Some(self.make(.Follow(pointer), inner, at))
+                    case .Never | .Unknown => return .Some(pointer)
+                    default => return self.fail(node, f"`*` needs a pointer, but this is {self.shared.show(self.type_of(pointer))}")
+                }
+            }
+            case .Ampersand => return self.take_address(scope, false, expected, node)
+            case .Const => {
+                let wanted: ?Type = if let type_ = expected { self.independent(type_) } else { .None }
+                // The value is kept until the program ends, so a slice or a `dyn const` can refer to it everywhere.
+                var is_start = false
+                if let type_ = wanted {
+                    match *self.shape(self.innermost(type_)) {
+                        case .Slice(_, _) => { is_start = self.kind(operand) == Kind.Array }
+                        case .Dyn(_, true) => { is_start = true }
+                        default => {}
+                    }
+                }
+                return self.constant(scope, wanted, is_start, at, operand)
+            }
+            default => {}
+        }
+        let value = self.infer(scope, if token == .Bang { .Some(BOOL) } else { expected }, operand)?
+        let type_ = self.type_of(value)
+        let shown = self.shared.show(type_)
+        if type_ == NEVER || type_ == UNKNOWN { return .Some(value) }
+        if token == .Bang {
+            if type_ != BOOL { return self.fail(node, f"`!` needs a bool, but this is {shown}") }
+            return .Some(self.make(.Not(value), BOOL, at))
+        }
+        if token == .Tilde {
+            if self.integer_of(type_) != .None { return .Some(self.make(.BitNot(value), type_, at)) }
+            if self.bits_integer(type_)? == .None { return self.fail(node, f"`~` needs an integer, but this is {shown}") }
+            let number = self.flags_of(at, "~", value)?
+            return .Some(self.make(.SameBits(self.make(.BitNot(number), self.type_of(number), at)), type_, at))
+        }
+        if let kind = self.integer_of(type_) {
+            if !kind.is_signed() { return self.fail(node, f"{shown} has no negative values, so `-` does not apply to it") }
+            return .Some(self.make(.Negate(value, self.overflow(scope, .Minus)), type_, at))
+        }
+        if type_ == F32 || type_ == F64 { return .Some(self.make(.Negate(value, .Wraps), type_, at)) }
+        let candidates = self.candidates_in("Neg", type_, "neg")?
+        if candidates.len() == 0 { return self.fail(node, f"`-` does not apply to {shown}, because it does not implement `Neg`") }
+        self.call_overloaded(scope, expected, at, "-", self.with_first(candidates, value), [], [])
+    }
+    /// A type parameter in the error of a result says nothing about the value.
+    private fn independent(self: *const Self, type_: Type) -> Type {
+        if !self.is_generic(type_) { return type_ }
+        if let inner = self.shared.optional(type_) { return self.independent(inner) }
+        if let (inner, _) = self.shared.outcome(type_) { return self.independent(inner) }
+        type_
+    }
+    private fn with_first(self: *const Self, candidates: []const Candidate, first: Typed) -> []const Candidate {
+        let copy = self.a.create_slice_uninit<Candidate>(candidates.len())
+        for i in 0..copy.len() {
+            copy[i] = candidates[i]
+            copy[i].given = self.copy([first])
+        }
+        copy
+    }
+
+    /// Checks two operands. A literal takes the type of the other one.
+    fn operand_values(self: *Self, scope: Scope, expected: ?Type, first: Left, right: u32) -> ?(Typed, Typed) {
+        let left = match first {
+            case .Node(node) => node
+            case .Place(place) => return (place, self.infer(scope, .Some(self.type_of(place)), right)?)
+        }
+        let (a, b) = (self.literal_type(left), self.literal_type(right))
+        if let (.Some(x), .Some(y)) = (a, b) {
+            let own = if x == F32 || y == F32 { F32 } else { I32 }
+            let target = match expected {
+                case .Some(type_) if type_ == F32 || type_ == F64 || own == I32 && self.integer_of(type_) != .None => type_
+                default => own
+            }
+            return (self.infer(scope, .Some(target), left)?, self.infer(scope, .Some(target), right)?)
+        }
+        if a != .None || b == .None && self.is_short_variant(left) && !self.is_short_variant(right) {
+            let second = self.infer(scope, .None, right)?
+            return (self.infer(scope, .Some(self.type_of(second)), left)?, second)
+        }
+        let value = self.infer(scope, .None, left)?
+        (value, self.infer(scope, .Some(self.type_of(value)), right)?)
+    }
+    /// Converts two operands to one type.
+    fn combine(self: *Self, at: u32, operator: Kind, left: Typed, right: Typed) -> ?(Typed, Typed) {
+        let (a, b) = (self.type_of(left), self.type_of(right))
+        let type_ = self.common_type(a, b)? ?? {
+            return self.fail_at(at, f"`{operator.text()}` cannot combine {self.shared.show(a)} and {self.shared.show(b)}")
+        }
+        (self.convert(left, type_)?, self.convert(right, type_)?)
+    }
+
+    fn binary(self: *Self, scope: Scope, expected: ?Type, at: u32, operator: Kind, left: Left, right: u32) -> ?Typed {
+        match operator {
+            case .AndAnd | .OrOr => {
+                let first = match left {
+                    case .Node(node) => self.expect(scope, BOOL, node)?
+                    case .Place(place) => place
+                }
+                let second = self.expect(scope, BOOL, right)?
+                self.make(.ShortCircuit(operator == .AndAnd, first, second), BOOL, at)
+            }
+            case .Equals | .NotEquals | .Less | .LessEquals | .Greater | .GreaterEquals => self.comparison(scope, at, operator, left, right)
+            case .ShiftLeft | .ShiftRight => {
+                let first = match left {
+                    case .Node(node) => self.infer(scope, expected, node)?
+                    case .Place(place) => place
+                }
+                let second = self.infer(scope, .None, right)?
+                if self.integer_of(self.type_of(first)) == .None || self.integer_of(self.type_of(second)) == .None {
+                    let (a, b) = (self.shared.show(self.type_of(first)), self.shared.show(self.type_of(second)))
+                    return self.fail_at(at, f"`{operator.text()}` needs integers, but these are {a} and {b}")
+                }
+                self.arithmetic(operator, first, second, .Wraps, false, at)
+            }
+            default => self.calculation(scope, expected, at, operator, left, right)
+        }
+    }
+
+    private fn comparison(self: *Self, scope: Scope, at: u32, operator: Kind, left: Left, right: u32) -> ?Typed {
+        let (a, b) = self.operand_values(scope, .None, left, right)?
+        let (first, second) = self.combine(at, operator, a, b)?
+        let type_ = self.type_of(first)
+        if type_ == NEVER || type_ == UNKNOWN { return .Some(first) }
+        let is_equality = operator == .Equals || operator == .NotEquals
+        // `.None`, which is equal only to itself.
+        if is_equality && (self.is_none(first) || self.is_none(second)) {
+            let value = if self.is_none(second) { first } else { second }
+            let test = self.make(.HoldsVariant(self.as_place(value)?, 1), BOOL, at)
+            return .Some(if operator == .Equals { test } else { self.make(.Not(test), BOOL, at) })
+        }
+        let is_simple = match *self.shape(type_) {
+            case .Integer(_) | .F32 | .F64 | .Char => true
+            case .Bool | .String | .Pointer(_, _) | .CFunction(_, _) => is_equality
+            default => false
+        }
+        if is_simple { return .Some(self.make(.Compare(operator_for(operator), first, second), BOOL, at)) }
+        let shown = self.shared.show(type_)
+        if is_equality {
+            if !self.implements("Equal", type_)? {
+                return self.fail_at(at, f"values of type {shown} cannot be compared, because it does not implement `Equal`")
+            }
+            let call = self.compare_call("Equal", "equal", BOOL, first, second, at)?
+            return .Some(if operator == .Equals { call } else { self.make(.Not(call), BOOL, at) })
+        }
+        if !self.implements("Comparable", type_)? {
+            return self.fail_at(at, f"values of type {shown} have no order, because it does not implement `Comparable`")
+        }
+        let ordering = self.add(.Enum(Named { id: self.core("Ordering"), args: [] }))
+        let order = self.compare_call("Comparable", "compare", ordering, first, second, at)?
+        // The variants are `Less`, `Equal`, and `Greater`.
+        let wanted: u32 = if operator == .Less || operator == .GreaterEquals { 0 } else { 2 }
+        let test = self.make(.HoldsVariant(order, wanted), BOOL, at)
+        return .Some(if operator == .Less || operator == .Greater { test } else { self.make(.Not(test), BOOL, at) })
+    }
+    private fn is_none(self: *const Self, e: Typed) -> bool {
+        match self.kind_of(e) {
+            case .BuildVariant(1, _) => self.shared.optional(self.type_of(e)) != .None
+            default => false
+        }
+    }
+    private fn compare_call(self: *Self, interface_: string, function: string, result: Type, left: Typed, right: Typed, at: u32) -> ?Typed {
+        // The right side must not change the left one after its address was taken.
+        let first = if self.changes_nothing(right) { self.as_place(left)? } else { self.temporary(left) }
+        let args = [self.constant_address(first), self.constant_address(self.as_place(right)?)]
+        let use_ = self.shared.use_(.Declared(self.function_in(interface_, function)?), [self.type_of(left)])
+        self.call(use_, args[..], result, at)
+    }
+    /// The only function with a name in an interface of core.cat.
+    fn function_in(self: *Self, interface_: string, function: string) -> ?DeclarationId {
+        let name = self.name(function)
+        for id in self.ask<InterfaceOf>(self.core(interface_))?.functions { if id.name == name { return .Some(id) } }
+        panic(f"`{interface_}` has no function `{function}`")
+    }
+
+    private fn is_plain(self: *const Self, type_: Type) -> bool { self.is_number(type_) || type_ == NEVER || type_ == UNKNOWN }
+    /// The implementations of an operator for the left operand.
+    private fn implementations(self: *Self, name: string, function: string, first: Typed) -> ?[]const Candidate {
+        let type_ = self.type_of(first)
+        let all = self.candidates_in(name, type_, function)?
+        if !self.is_plain(type_) { return .Some(all) }
+        // Two numbers never need the implementation in core.cat, which would only make the message less clear.
+        let other = self.ask<InterfaceOf>(self.core(name))?.parameters[0]
+        var rest = List<Candidate>.init(self.a)
+        for candidate in all { if find_meaning(other, candidate.bound) != .Some(type_) { rest.push(candidate) } }
+        rest.items()
+    }
+
+    private fn calculation(self: *Self, scope: Scope, expected: ?Type, at: u32, operator: Kind, left: Left, right: u32) -> ?Typed {
+        let shown = operator.text()
+        let interface_ = interface_for(operator)
+        // The left operand and its implementations, if only they can decide the type of the right one, as in
+        // `rotation * Vec3.up()`.
+        if let (name, function) = interface_ {
+            let is_left_open = match left {
+                case .Node(node) => self.is_open_call(scope, node)?
+                case .Place(_) => false
+            }
+            if self.is_open_call(scope, right)? && !is_left_open {
+                let first = match left {
+                    case .Node(node) => self.infer(scope, .None, node)?
+                    case .Place(place) => place
+                }
+                let type_ = self.type_of(first)
+                if type_ != NEVER && !self.works(() => self.infer(scope, .Some(type_), right))? {
+                    let candidates = self.implementations(name, function, first)?
+                    if candidates.len() > 0 {
+                        return self.call_overloaded(scope, expected, at, shown, self.with_first(candidates, first), [], [right])
+                    }
+                }
+            }
+        }
+        let (a, second) = self.operand_values(scope, expected, left, right)?
+        let first = self.usual_operand(scope, a, second, left, interface_)?
+        let (first_type, second_type) = (self.type_of(first), self.type_of(second))
+        if let (name, function) = interface_ {
+            if !self.is_plain(first_type) || !self.is_plain(second_type) {
+                if first_type == NEVER || first_type == UNKNOWN { return .Some(first) }
+                if second_type == NEVER || second_type == UNKNOWN { return .Some(second) }
+                let candidates = self.implementations(name, function, first)?
+                if candidates.len() == 0 {
+                    let (x, y) = (self.shared.show(first_type), self.shared.show(second_type))
+                    if self.is_plain(first_type) { return self.fail_at(at, f"`{shown}` cannot combine {x} and {y}") }
+                    return self.fail_at(at, f"`{shown}` does not apply to {x}, because it does not implement `{name}`")
+                }
+                if !self.is_flexible(scope, right)? && !self.needs_context(scope, right)? { self.remember(scope, right, second) }
+                return self.call_overloaded(scope, expected, at, shown, self.with_first(candidates, first), [], [right])
+            }
+        }
+        let (x, y) = self.combine(at, operator, first, second)?
+        let type_ = self.type_of(x)
+        if type_ == NEVER || type_ == UNKNOWN { return .Some(x) }
+        let is_float = type_ == F32 || type_ == F64
+        if self.integer_of(type_) != .None || is_float && interface_ != .None {
+            return .Some(self.arithmetic(operator, x, y, self.overflow(scope, operator), !scope.is_unchecked, at))
+        }
+        match operator {
+            case .Ampersand | .Bar | .Caret if self.bits_integer(type_)? != .None => {
+                let (c, d) = (self.flags_of(at, shown, x)?, self.flags_of(at, shown, y)?)
+                return .Some(self.make(.SameBits(self.arithmetic(operator, c, d, .Wraps, false, at)), type_, at))
+            }
+            default => self.fail_at(at, f"`{shown}` does not apply to {self.shared.show(type_)}")
+        }
+    }
+    /// A literal on the left takes its usual type if that implements the operator, and otherwise the only type that does.
+    private fn usual_operand(
+        self: *Self, scope: Scope, first: Typed, second: Typed, left: Left, interface_: ?(string, string)
+    ) -> ?Typed {
+        let node = match left {
+            case .Node(node) => node
+            case .Place(_) => return .Some(first)
+        }
+        let usual = self.literal_type(node) ?? return .Some(first)
+        let (name, _) = interface_ ?? return .Some(first)
+        let other = self.type_of(second)
+        if self.is_plain(other) { return .Some(first) }
+        let bound = Bound { interface_: Named { id: self.core(name), args: self.copy([other]) }, members: [] }
+        if self.meets(bound, usual)? { return .Some(first) }
+        var found: ?Type = .None
+        for number in 0..u32(12) {
+            let type_ = match number {
+                case 10 => F32
+                case 11 => F64
+                default => integer_type(number as! u8 as! IntKind)
+            }
+            if type_ == usual || usual == F32 && type_ != F64 || !self.meets(bound, type_)? { continue }
+            if found != .None { return .Some(first) }
+            found = .Some(type_)
+        }
+        self.infer(scope, .Some(found ?? return .Some(first)), node)
+    }
+    /// Whether an expression has no mistake.
+    fn works<F: fn() -> ?Typed>(self: *Self, check: F) -> ?bool { return .Some(self.attempt(check)? != .None) }
+
+    // --- Numbers of other types ---
+
+    /// The number of a variant, if the enum declares numbers, or the integer of a `bits` type. Any other value stays as it is.
+    fn number_of(self: *Self, value: Typed) -> ?Typed {
+        let type_ = self.type_of(value)
+        let at = self.offset_of(value)
+        if let (kind, _) = self.numbers_of(type_)? { return .Some(self.make(.VariantNumber(self.as_place(value)?), integer_type(kind), at)) }
+        if let kind = self.bits_integer(type_)? { return .Some(self.make(.SameBits(value), integer_type(kind), at)) }
+        value
+    }
+    /// The integer of a `bits` type, for an operator that needs a type with only flags.
+    private fn flags_of(self: *Self, at: u32, operator: string, value: Typed) -> ?Typed {
+        let number = self.number_of(value)?
+        for field in self.fields_of(self.type_of(value))? {
+            let type_ = self.shared.without_const(field.type_)
+            if type_ == BOOL { continue }
+            let name = self.name_of_struct(self.type_of(value))
+            return self.fail_at(at, f"`{operator}` does not apply to `{name}`, because `{self.text(field.name)}` is {self.shared.show(type_)} and not a bool. Use the integer, as in `{self.shared.show(self.type_of(number))}(x)`")
+        }
+        number
+    }
+    /// `T(x)` for a `bits` type, where `x` must fit in the integer for every value of its type.
+    fn convert_to_bits(self: *Self, scope: Scope, at: u32, target: Type, arg: u32) -> ?Typed {
+        let integer = integer_type(self.bits_integer(target)?!)
+        let value = self.infer(scope, if self.literal_type(arg) == .Some(I32) { .Some(integer) } else { .None }, arg)?
+        let from = self.type_of(value)
+        let (shown, wanted) = (self.shared.show(from), self.shared.show(target))
+        if from == NEVER || from == UNKNOWN { return self.convert(value, target) }
+        if self.integer_of(from) != .None {
+            if self.converts_to(from, integer)? { return .Some(self.make(.SameBits(self.convert(value, integer)?), target, at)) }
+            return self.fail_at(at, f"{shown} might not fit in {self.shared.show(integer)}. Write `x as! {wanted}` to stop the program if it does not")
+        }
+        let number = self.type_of(self.number_of(value)?)
+        if number == from { return self.fail_at(at, f"{shown} cannot be converted to {wanted}") }
+        self.fail_at(at, f"{shown} cannot be converted to {wanted}. Convert its integer, as in `{wanted}({self.shared.show(number)}(x))`")
+    }
+    /// The numbers that a field of a `bits` type can hold.
+    fn numbers_in_field(self: *Self, type_: Type, count: u32) -> ?(BigInt, BigInt) {
+        let is_signed = if let kind = self.integer_of(type_) { kind.is_signed() }
+            else if let (kind, _) = self.numbers_of(type_)? { kind.is_signed() } else { false }
+        self.numbers_in(is_signed, count)
+    }
+    /// Checks a new value for a field of a `bits` type. The bits that do not fit in unchecked code are dropped later.
+    fn into_field(self: *Self, scope: Scope, owner: Type, field: u32, node: u32, value: Typed) -> ?Typed {
+        let type_ = self.shared.without_const(self.fields_of(owner)?[field].type_)
+        let count = self.bits_positions(owner)?[field].count
+        let (low, high) = self.numbers_in_field(type_, count)?
+        match self.kind_of(value) {
+            case .Integer(number) if self.is_number_literal(node) => {
+                if number >= low && number <= high { return .Some(value) }
+                return self.fail(node, f"{number} does not fit in {quantity(usize(count), "bit", self.a)}")
+            }
+            default => {}
+        }
+        let needs_check = if let kind = self.integer_of(type_) { self.smallest(kind) < low || self.largest(kind) > high }
+            else if let kind = self.bits_integer(type_)? { self.largest(kind) > high } else { false }
+        if !needs_check || scope.is_unchecked { return .Some(value) }
+        self.make(.IntoField(value, owner, field), self.type_of(value), self.offset_of(value))
+    }
+    private fn is_number_literal(self: *const Self, given: u32) -> bool {
+        let node = self.strip(given)
+        if self.literal_kind(node) == .Some(Kind.Int) { return true }
+        self.kind(node) == Kind.Unary && self.kind(node + 1) == Kind.Minus && self.literal_kind(self.strip(node + 2)) == .Some(Kind.Int)
+    }
+
+    // --- Casts ---
+
+    fn cast(self: *Self, scope: Scope, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        let is_checked = self.part_of(node, .AsExact) != .None
+        let target = self.resolve_variable(self.last_part(node))?
+        var given = self.infer(scope, .None, self.part(node, 0))?
+        if self.integer_of(target) != .None { given = self.number_of(given)? }
+        let from = self.type_of(given)
+        let (shown, wanted) = (self.shared.show(from), self.shared.show(target))
+        if from == NEVER || from == UNKNOWN {
+            return .Some(self.convert(given, if is_checked { target } else { self.shared.option(target) })?)
+        }
+        let (declare, read) = self.hold("value", given)
+        let to_number = self.integer_of(target)
+        let from_number = self.integer_of(from) != .None
+        // Whether the cast is possible, if that has to be checked, and the value after it.
+        var (condition, result, message): (?Typed, ?Typed, string) = (.None, .None, "")
+        let plain = self.make(.CheckedCast(read, false), target, at)
+        if (self.is_number(from) && self.is_number(target)) || from == CHAR && to_number != .None || from_number && target == CHAR
+            || from_number && self.numbers_of(target)? != .None {
+            condition = .Some(self.make(.Fits(read, target), BOOL, at))
+            result = .Some(plain)
+            message = if target == CHAR { "the value is not a valid character" }
+                else if from == CHAR { f"the character does not fit in {wanted}".to_string(self.a) }
+                else if self.is_number(target) { f"the value does not fit in {wanted}".to_string(self.a) }
+                else { f"{wanted} has no variant with this number".to_string(self.a) }
+        } else if let kind = self.bits_integer(target)? {
+            let integer = integer_type(kind)
+            if from_number {
+                condition = .Some(self.make(.Fits(read, integer), BOOL, at))
+                result = .Some(self.make(.SameBits(self.make(.CheckedCast(read, false), integer, at)), target, at))
+                message = f"the value does not fit in {self.shared.show(integer)}".to_string(self.a)
+            } else if let own = self.bits_integer(from)? {
+                if from != target {
+                    return self.fail(node, f"{shown} cannot be cast to {wanted}. Cast its integer, as in `{self.shared.show(integer_type(own))}(x) as {wanted}`")
+                }
+            }
+        }
+        if result == .None { match (*self.shape(from), *self.shape(target)) {
+            case (.Join(types), _) if self.members_of(target).iter().all(part => types.iter().any(other => other == part)) => {
+                condition = .Some(self.make(.HoldsType(read, target), BOOL, at))
+                result = .Some(self.make(.FromJoin(read), target, at))
+                message = f"the value does not hold a {wanted}".to_string(self.a)
+            }
+            case (.Dyn(bound, is_fixed), .Pointer(inner, is_const)) => {
+                let name = self.shared.show(inner)
+                if is_fixed && !is_const { return self.fail(node, f"a dyn const value cannot be changed, so it can be cast only to *const {name}") }
+                if !self.meets(bound, inner)? {
+                    return self.fail(node, f"{shown} never refers to a {name}, which does not implement `{self.shared.show(bound)}`")
+                }
+                condition = .Some(self.make(.RefersTo(read, inner), BOOL, at))
+                result = .Some(self.make(.FromDyn(read), target, at))
+                message = f"the value is not a {name}".to_string(self.a)
+            }
+            case (.Pointer(a, true), .Pointer(b, false)) => {
+                if a != b { return self.fail(node, f"this cast would also remove `const`. Cast to *const {self.shared.show(b)} first") }
+                result = .Some(self.make(.CastAddress(read), target, at))
+            }
+            case (.Pointer(_, _) | .Integer(.USize), .Pointer(inner, _)) => {
+                let what = if from == USIZE { "address is 0 or" } else { "address" }
+                condition = .Some(self.make(.PointsTo(read, inner), BOOL, at))
+                result = .Some(self.make(.CastAddress(read), target, at))
+                message = f"the {what} is not aligned for a {self.shared.show(inner)}".to_string(self.a)
+            }
+            case _ if self.converts_to(from, target)? => { result = .Some(self.convert(read, target)?) }
+            // A program cannot write through a function pointer, so `const` makes no difference.
+            case (.Pointer(unit, _), .CFunction(_, _)) | (.CFunction(_, _), .Pointer(unit, _)) if unit == UNIT => {
+                result = .Some(self.make(.CastAddress(read), target, at))
+            }
+            default => return self.fail(node, f"{shown} cannot be cast to {wanted}")
+        } }
+        let value = result!
+        if let test = condition {
+            if is_checked { return .Some(self.sequence([declare], self.check_at_run(scope, at, test, message, value)?)) }
+            let type_ = self.shared.option(target)
+            let (some, none) = (self.build_variant(0, [value], type_, at), self.build_variant(1, [], type_, at))
+            return .Some(self.sequence([declare], self.make(.Choose(test, some, none), type_, at)))
+        }
+        self.sequence([declare], if is_checked { value } else { self.convert(value, self.shared.option(target))? })
+    }
+}

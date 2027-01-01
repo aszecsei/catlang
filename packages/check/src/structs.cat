@@ -1,0 +1,122 @@
+// Values of structs, and their fields.
+
+import base.{Name}
+import building
+import calls
+import contents
+import declarations.{can_use_private}
+import expressions
+import functions
+import implementing
+import model
+import model.{FieldContents, Shape, Type}
+import operators
+import replacing
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+import using
+import variants
+import work.{Checker, Scope, Typed}
+
+implement Checker {
+    fn struct_value(self: *Self, scope: Scope, is_start: bool, expected: ?Type, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        let owner = node + 1
+        var list = List<u32>.init(self.a)
+        for part in self.parts(node).skip(1) { if self.kind(part) == Kind.ValueField { list.push(part) } }
+        let fields = list.items()
+        match self.kind(owner) {
+            case .VariantValue => return self.short_variant(scope, expected, owner, .Fields(fields))
+            case .Access => {
+                let name = self.part(owner, 1)
+                if let type_ = self.variant_owner(scope, owner + 1, self.text_of(name))? {
+                    return self.variant_value(scope, node, type_, expected, name, .Fields(fields))
+                }
+            }
+            default => {}
+        }
+        var type_ = self.type_named(scope, owner)? ?? {
+            match self.value(owner) {
+                case .Target(.Unknown(_)) => return .None
+                case .Target(_) if self.kind(owner) == Kind.NameValue => {
+                    return self.fail(node, f"there is no struct `{self.text(self.text_of(owner))}`")
+                }
+                default => return self.fail(node, "this is not a struct")
+            }
+        }
+        let id = match *self.shape(type_) {
+            case .Struct(named) => named.id
+            case .Enum(named) => return self.fail(node, f"`{self.text(named.id.name)}` is an enum, so a value needs the name of a variant")
+            default => {
+                if self.kind(owner) != Kind.NameValue { return self.fail(node, "this is not a struct") }
+                return self.fail(node, f"there is no struct `{self.text(self.text_of(owner))}`")
+            }
+        }
+        let name = self.text(id.name)
+        let parameters = self.unwritten_parameters(type_)?
+        if parameters.len() > 0 {
+            let pairs = self.field_pairs(self.fields_of(type_)?, fields)
+            type_ = self.replace(type_, self.solve(scope, at, [], parameters, [], pairs, .Some(type_), expected, name)?)?
+        }
+        let layout = self.fields_of(type_)?
+        match self.contents(type_)?.form {
+            case .Union => {
+                if fields.len() != 1 { return self.fail(node, "a value of a union has exactly one field") }
+                let (i, value) = self.written_fields(.None, name, layout, fields)?[0]
+                let parts = [(i, self.expect(scope, layout[i].type_, value)?)]
+                self.make(.Build(self.copy(parts[..])), type_, at)
+            }
+            case .Bits(_, _) => {
+                // A field that is left out has only bits that are 0.
+                let written = self.written_fields(.Some(id), name, layout, fields)?
+                let parts = self.a.create_slice_uninit<(u32, Typed)>(written.len())
+                for (n, (i, node)) in written.iter().enumerate() {
+                    let value = self.expect(scope, layout[i].type_, node)?
+                    parts[n] = (i, self.into_field(scope, type_, i, node, value)?)
+                }
+                self.make(.Build(parts), type_, at)
+            }
+            default => self.make(.Build(self.field_values(scope, is_start, node, .Some(id), name, layout, fields)?), type_, at)
+        }
+    }
+
+    /// Reports a field that is private to another module.
+    fn check_field(self: *Self, id: model.GlobalId, field: *const FieldContents, at: u32) -> ?() {
+        if !field.is_private || can_use_private(self.shared, self.at.owner, id.owner) { return .Some(()) }
+        let owner = self.text(id.owner.path)
+        let place = if owner == "core.cat" { "the language, so use the functions of the type" } else { f"the module `{owner}`".to_string(self.a) }
+        self.fail_at(at, f"`{self.text(field.name)}` is private to {place}")
+    }
+
+    /// `value.name`, where the value can be a pointer.
+    fn field(self: *Self, given: Typed, name_node: u32, at: u32) -> ?Typed {
+        let value = self.through_pointer(given)
+        let type_ = self.type_of(value)
+        let name = self.text_of(name_node)
+        let text = self.text(name)
+        match *self.shape(type_) {
+            case .Never | .Unknown => return .Some(value)
+            case .Struct(named) => {
+                for (i, field) in self.fields_of(type_)?.iter().enumerate() {
+                    if field.name != name { continue }
+                    self.check_field(named.id, &field, self.start_of(name_node))?
+                    return .Some(self.place(.Part(value, i as! u32), field.type_, at))
+                }
+                if self.has_method(type_, name)? {
+                    return self.fail(name_node, f"`{text}` is a method. Call it, or write `{self.shared.show(type_)}.{text}` to use it as a value")
+                }
+                self.fail(name_node, f"`{self.text(named.id.name)}` has no field `{text}`{self.variant_hint(name)}")
+            }
+            default => self.fail(name_node, f"{self.shared.show(type_)} has no field `{text}`{self.variant_hint(name)}")
+        }
+    }
+    /// Explains a mistake that is easy to make: a block that ends with a variant on a line of its own.
+    fn variant_hint(self: *const Self, name: Name) -> string {
+        let text = self.text(name)
+        let first = text.bytes()[0]
+        if first < 65 || first > 90 { return "" }
+        f". A line that starts with `.` continues the line before it. To end a block with a variant, write `return .{text}`".to_string(self.a)
+    }
+}

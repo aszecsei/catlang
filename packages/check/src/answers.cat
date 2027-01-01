@@ -1,0 +1,57 @@
+// Connects the queries about types to the functions that find their answers.
+
+import blocks.{find_fitting, find_implementation, find_known_type, find_slots}
+import bodies.{find_body, find_circle, find_circle_body, find_inferred, find_result}
+import checking.{find_mistakes}
+import contents.{find_contents, find_type_info}
+import declarations.{
+    find_blocks, find_declared, find_implementations, find_interface, find_interfaces, find_members, find_methods, find_own_parameters
+    find_usable_modules
+}
+import globals.{find_global}
+import model.{
+    BodyOf, ContentsOf, ImplementationOf, KnownType, MainBody, ProgramCheck, ResultOf, Shared, SignatureOf, SlotsOf
+}
+import programs.{find_main_body, find_program_check}
+import queries.{
+    AliasOf, AllBlocks, BoundsOf, CheckOf, CircleBody, CircleResults, DeclaredAs, FittingOf, GlobalOf, HeaderOf, ImplementationsOf, InferredOf
+    InterfaceOf, InterfacesWith, MemberMeaning, MembersOf, MethodsNamed, OwnParameters, RequirementsOf, TypeInfoOf, UsableModules
+}
+import query.{Engine}
+import resolving.{find_alias, find_bounds, find_requirements}
+import signatures.{find_header, find_member_meaning, find_signature}
+
+/// Adds everything that this package knows. The engine then needs the queries of `names`, `lower`, `instances`, and `evaluate` too,
+/// because a type can contain a number that has to be computed.
+fn add_queries(engine: *Engine<Shared>) {
+    engine.add_query<DeclaredAs>(find_declared)
+    engine.add_query<MembersOf>(find_members)
+    engine.add_query<InterfaceOf>(find_interface)
+    engine.add_query<BoundsOf>(find_bounds)
+    engine.add_query<RequirementsOf>(find_requirements)
+    engine.add_query<HeaderOf>(find_header)
+    engine.add_query<MemberMeaning>(find_member_meaning)
+    engine.add_query<ImplementationsOf>(find_implementations)
+    engine.add_query<MethodsNamed>(find_methods)
+    engine.add_query<InterfacesWith>(find_interfaces)
+    engine.add_query<AllBlocks>(find_blocks)
+    engine.add_query<FittingOf>(find_fitting)
+    engine.add_query<AliasOf>(find_alias)
+    engine.add_query<OwnParameters>(find_own_parameters)
+    engine.add_query<TypeInfoOf>(find_type_info)
+    engine.add_query<GlobalOf>(find_global)
+    engine.add_query<CheckOf>(find_mistakes)
+    engine.add_query<InferredOf>(find_inferred)
+    engine.add_query<CircleResults>(find_circle)
+    engine.add_query<CircleBody>(find_circle_body)
+    engine.add_query<UsableModules>(find_usable_modules)
+    engine.add_query<SignatureOf>(find_signature)
+    engine.add_query<ContentsOf>(find_contents)
+    engine.add_query<BodyOf>(find_body)
+    engine.add_query<ResultOf>(find_result)
+    engine.add_query<ImplementationOf>(find_implementation)
+    engine.add_query<SlotsOf>(find_slots)
+    engine.add_query<KnownType>(find_known_type)
+    engine.add_query<MainBody>(find_main_body)
+    engine.add_query<ProgramCheck>(find_program_check)
+}

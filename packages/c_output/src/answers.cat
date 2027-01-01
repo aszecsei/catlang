@@ -1,0 +1,8 @@
+// Connects the query for the C code to the function that writes it.
+
+import model.{CodeInC, Shared}
+import program.{find_c}
+import query.{Engine}
+
+/// Adds everything that this package knows. It needs the packages `names`, `check`, `evaluate`, and `instances`.
+fn add_queries(engine: *Engine<Shared>) { engine.add_query<CodeInC>(find_c) }

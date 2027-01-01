@@ -1,0 +1,301 @@
+// Each kind of step in C, compiled by Clang.
+
+import base.{BigInt}
+import building.{Code, Sample, number}
+import model.{
+    Action, Address, AddressPart, BOOL, BitsPosition, Bound, CHAR, Constant, Evaluated, F32, F64, FunctionId, FunctionUse, GlobalId
+    GlobalVariable, I32, I64, MadeType, Named, NO_TYPES, Operand, PlaceOf, PlacePart, STRING, Shared, Shape, Type, U16, U32, U64, U8, UNIT, USIZE
+}
+import std.{GrowingArena}
+import std.testing.{equal}
+import std.text
+
+/// Writes a program whose `main` is the code, and runs it in three ways.
+private fn check<F: fn(*Sample, *Code)>(write: F, expected: string = "", code: i32 = 0) {
+    for way in 0..3 {
+        var arena = GrowingArena.init()
+        defer arena.free_all()
+        var shared = Shared.init()
+        defer shared.free()
+        var sample = Sample.init(&shared, &arena)
+        var main = sample.code([])
+        write(&sample, &main)
+        main.steps.push(.Return(number(0)))
+        sample.functions.set(.Main, sample.lowered("start", .Some(sample.id("main")), &main, I32))
+        let outcome = sample.run(way == 2, way == 1)
+        equal(outcome.errors, expected)
+        assert(outcome.code == code, f"the program ended with {outcome.code}")
+    }
+}
+
+@test
+fn numbers() {
+    check((sample, main) => {
+        let big = main.set(I32, .Use(number(2147483647)))
+        let least = main.set(I32, .Binary(.Add, .Local(big), number(1)))
+        main.expect("a sum wraps", .Compare(.Equal, .Local(least), number(-2147483648)))
+        let fits = main.set(BOOL, .Fits(.Add, .Local(big), number(1)))
+        main.expect("a sum does not fit", .Not(.Local(fits)))
+        let quotient = main.set(I32, .Binary(.Divide, .Local(least), number(-1)))
+        main.expect("a quotient wraps", .Compare(.Equal, .Local(quotient), .Local(least)))
+        let divides = main.set(BOOL, .Fits(.Divide, .Local(least), number(-1)))
+        main.expect("a quotient does not fit", .Not(.Local(divides)))
+        let gone = main.set(U8, .Binary(.ShiftLeft, number(255, U8), number(9)))
+        main.expect("a shift moves everything out", .Compare(.Equal, .Local(gone), number(0, U8)))
+        let sign = main.set(I32, .Binary(.ShiftRight, number(-8), number(40)))
+        main.expect("a shift keeps the sign", .Compare(.Equal, .Local(sign), number(-1)))
+        let small = main.set(U8, .Convert(number(300)))
+        main.expect("a conversion drops bits", .Compare(.Equal, .Local(small), number(44, U8)))
+        let has = main.set(BOOL, .HasValueIn(number(300), U8))
+        main.expect("a number has no value in `u8`", .Not(.Local(has)))
+        main.expect("a number has a value in `char`", .HasValueIn(number(65), CHAR))
+        let third = main.set(F32, .Binary(.Divide, .Float(sample.shared.name("1"), F32), .Float(sample.shared.name("3.0"), F32)))
+        main.expect("an `f32` is rounded once", .Compare(.Equal, .Local(third), .Float(sample.shared.name("0.33333334"), F32)))
+        let rest = main.set(F64, .Binary(.Remainder, .Float(sample.shared.name("7.5"), F64), .Float(sample.shared.name("2"), F64)))
+        main.expect("the rest of a division", .Compare(.Equal, .Local(rest), .Float(sample.shared.name("1.5"), F64)))
+        let negative = main.set(I64, .Negate(number(5, I64)))
+        main.expect("a negated number", .Compare(.Equal, .Local(negative), number(-5, I64)))
+        main.expect("equal texts", .Compare(.Equal, .Text(sample.shared.name("a\"b?é")), .Text(sample.shared.name("a\"b?é"))))
+    })
+}
+
+@test
+fn values_with_parts() {
+    check((sample, main) => {
+        let point = sample.structure("Point", .Struct, [[I32, UNIT, F64]])
+        let p = main.set(point, .Build(main.list([(u32(2), Operand.Float(sample.shared.name("2.5"), F64)), (0, number(7))])))
+        main.expect_number("a field", main.place(p, [.Field(0)], I32), 7)
+        let size = main.set(USIZE, .SizeOf(point))
+        main.expect("the size of a struct", .Compare(.Equal, .Local(size), number(16, USIZE)))
+
+        let three = sample.shared.add(.Array(point, 3))
+        let all = main.set(three, .Use(.Uninit(three)))
+        let index = main.set(USIZE, .Use(number(1, USIZE)))
+        main.store(main.place(all, [.Element(.Local(index))], point), .Use(.Local(p)))
+        main.expect_number("an element", main.place(all, [.Element(.Local(index)), .Field(0)], I32), 7)
+
+        let shape = sample.structure("Shape", .Enum, [[], [I32, point]])
+        let s = main.set(shape, .BuildVariant(1, main.list([(u32(0), number(3)), (1, Operand.Local(p))])))
+        main.expect("the variant", .HoldsVariant(main.place(s, [], shape), 1))
+        main.expect_number("a field of a variant", main.place(s, [.VariantField(1, 1), .Field(0)], I32), 7)
+        let variant = main.set(U32, .VariantNumber(main.place(s, [], shape)))
+        main.expect("the number of the variant", .Compare(.Equal, .Local(variant), number(1, U32)))
+
+        let keys = sample.a.create_slice_uninit<BigInt>(3)
+        keys[0] = BigInt.from_i64(-1)
+        keys[1] = BigInt.from_i64(5)
+        keys[2] = BigInt.from_i64(6)
+        let key = sample.structure("Key", .NumberedEnum(.I16, keys), [[], [], []])
+        main.expect("a variant has the number", .HasValueIn(number(6), key))
+        let missing = main.set(BOOL, .HasValueIn(number(4), key))
+        main.expect("no variant has the number", .Not(.Local(missing)))
+        let k = main.set(key, .Convert(number(5)))
+        main.expect("the variant with the number", .HoldsVariant(main.place(k, [], key), 1))
+
+        let positions = sample.a.create_slice_uninit<BitsPosition>(3)
+        positions[0] = BitsPosition { start: 0, count: 3 }
+        positions[1] = BitsPosition { start: 3, count: 1 }
+        positions[2] = BitsPosition { start: 4, count: 4 }
+        let flags = sample.structure("Flags", .Bits(.U8, positions), [[U8, BOOL, I32]])
+        let f = main.set(flags, .Build(main.list([(u32(0), number(5, U8)), (2, number(-3))])))
+        main.expect_number("a field of bits", main.place(f, [.Field(0)], U8), 5)
+        main.expect_number("a field of bits with a sign", main.place(f, [.Field(2)], I32), -3)
+        main.store(main.place(f, [.Field(1)], BOOL), .Use(.Bool(true)))
+        main.store(main.place(f, [.Field(0)], U8), .Use(number(2, U8)))
+        let whole = main.set(U8, .SameBits(.Local(f)))
+        main.expect("the whole integer", .Compare(.Equal, .Local(whole), number(0xDA, U8)))
+    })
+}
+
+@test
+fn pointers_slices_and_joins() {
+    check((sample, main) => {
+        let shared = sample.shared
+        let pointer = shared.pointer(I32, false)
+        let maybe = shared.option(pointer)
+        sample.describe(maybe, .Enum, [[pointer], []])
+        let x = main.set(I32, .Use(number(4)))
+        let p = main.set(pointer, .AddressOf(main.place(x, [], I32)))
+        main.store(main.target(.Local(p), [], I32), .Use(number(9)))
+        main.expect_number("a change through a pointer", main.place(x, [], I32), 9)
+        let some = main.set(maybe, .BuildVariant(0, main.list([(u32(0), Operand.Local(p))])))
+        let none = main.set(maybe, .BuildVariant(1, []))
+        main.expect("a pointer that is there", .HoldsVariant(main.place(some, [], maybe), 0))
+        main.expect("a pointer that is missing", .HoldsVariant(main.place(none, [], maybe), 1))
+        main.expect_number("what an optional pointer leads to", main.target(.Local(some), [], I32), 9)
+
+        let array = shared.add(.Array(U16, 4))
+        let values = main.set(array, .BuildArray(main.list([number(1, U16), number(2, U16), number(3, U16), number(4, U16)])))
+        let element = main.set(shared.pointer(U16, false), .AddressOf(main.place(values, [.Element(number(1, USIZE))], U16)))
+        let slice_type = shared.slice(U16, false)
+        let slice = main.set(slice_type, .BuildSlice(.Local(element), number(3, USIZE)))
+        main.expect_number("an element of a slice", PlaceOf { base: .Element(.Local(slice), number(2, USIZE)), path: [], type_: U16 }, 4)
+        let empty = main.set(slice_type, .EmptySlice)
+        let length = main.set(USIZE, .Length(.Local(empty)))
+        main.expect("an empty slice", .Compare(.Equal, .Local(length), number(0, USIZE)))
+
+        let small = shared.join([I32, BOOL])
+        let large = shared.join([STRING, I32, BOOL, UNIT])
+        let members = (join: Type) => match *shared.shape(join) {
+            case .Join(types) => types
+            default => []
+        }
+        for join in [small, large] {
+            let lists = sample.a.create_slice_uninit<[]const Type>(members(join).len())
+            for i in 0..lists.len() { lists[i] = members(join)[i..i + 1] }
+            sample.describe(join, .Join, lists)
+        }
+        let a = main.set(small, .IntoJoin(number(12)))
+        let b = main.set(large, .IntoJoin(.Local(a)))
+        main.expect("the type in a join", .HoldsType(main.place(b, [], large), small))
+        main.expect_number("the value in a join", main.place(b, [.Joined(I32)], I32), 12)
+        let back = main.set(small, .Read(main.place(b, [.Joined(small)], small)))
+        main.expect_number("a smaller join", main.place(back, [.Joined(I32)], I32), 12)
+    })
+}
+
+@test
+fn functions_with_type_arguments() {
+    check((sample, main) => {
+        let shared = sample.shared
+        // fn pair<T>(x: T, text: string) -> (T, T)
+        let t = sample.parameter("pair")
+        let two = shared.add(.Tuple(main.list([t, t])))
+        var pair = sample.code([t, STRING])
+        let result = pair.set(two, .Build(pair.list([(u32(0), Operand.Local(0)), (1, Operand.Local(0))])))
+        pair.steps.push(.Return(.Local(result)))
+        sample.add("pair", &pair, two, 1)
+        for type_ in [I32, U8] {
+            let pairs = shared.add(.Tuple(main.list([type_, type_])))
+            sample.describe(pairs, .Struct, [[type_, type_]])
+            let use_ = shared.use_(.Declared(sample.id("pair")), [type_])
+            let found = main.set(pairs, .Call(use_, main.list([number(3, type_), Operand.Text(shared.name("text"))])))
+            main.expect_number("a copy of a function", main.place(found, [.Field(1)], type_), 3)
+        }
+
+        // Interface `Animal` with `legs`, which two types implement.
+        let animal = Bound {
+            interface_: Named { id: GlobalId { owner: sample.id("").owner, name: shared.name("Animal") }, args: [] }, members: []
+        }
+        let dyn_animal = shared.add(.Dyn(animal, false))
+        let legs = FunctionId.Declared(sample.id("legs"))
+        sample.sign(sample.id("legs"), 0, true)
+        let slots = sample.a.create_slice_uninit<FunctionUse>(1)
+        slots[0] = shared.use_(legs, [dyn_animal])
+        sample.slots.set(dyn_animal, slots)
+        // fn count<T: Animal>(animal: *const T) -> i32
+        let any = sample.parameter("count")
+        var count = sample.code([shared.pointer(any, true)])
+        let number_of_legs = count.set(I32, .Call(shared.use_(legs, [any]), count.list([Operand.Local(0)])))
+        count.steps.push(.Return(.Local(number_of_legs)))
+        sample.add("count", &count, I32, 1)
+        for (name, value) in [("Dog", i64(4)), ("Bird", 2)] {
+            let type_ = sample.structure(name, .Struct, [[I32]])
+            let own = f"legs_of_{name}".to_string(sample.a)
+            var code = sample.code([shared.pointer(type_, true)])
+            let more = code.set(I32, .Read(code.target(.Local(0), [.Field(0)], I32)))
+            let sum = code.set(I32, .Binary(.Add, .Local(more), number(value)))
+            code.steps.push(.Return(.Local(sum)))
+            sample.add(own, &code, I32)
+            sample.implementations.set(shared.use_(legs, [type_]), shared.use_(.Declared(sample.id(own)), []))
+
+            let one = main.set(type_, .Build(main.list([(u32(0), number(100))])))
+            let address = main.set(shared.pointer(type_, false), .AddressOf(main.place(one, [], type_)))
+            let direct = main.set(I32, .Call(shared.use_(.Declared(sample.id("count")), [type_]), main.list([Operand.Local(address)])))
+            main.expect("a function of an implementation", .Compare(.Equal, .Local(direct), number(100 + value)))
+            let value_ = main.set(dyn_animal, .IntoDyn(.Local(address)))
+            let through = main.set(I32, .Call(shared.use_(legs, [dyn_animal]), main.list([Operand.Local(value_)])))
+            main.expect("a function in a table", .Compare(.Equal, .Local(through), number(100 + value)))
+            main.expect("the type of a `dyn` value", .RefersTo(.Local(value_), type_))
+        }
+    })
+}
+
+@test
+fn closures() {
+    check((sample, main) => {
+        let shared = sample.shared
+        let inner = FunctionId.Inner(sample.id("main"), 0)
+        sample.sign(sample.id("main"), 0, false)
+        let closure = shared.add(.Made(MadeType { kind: .Closure, function: inner, args: [] }))
+        sample.describe(closure, .Struct, [[I32]])
+        var code = sample.code([closure, I32])
+        let captured = code.set(I32, .Read(code.place(0, [.Field(0)], I32)))
+        let product = code.set(I32, .Binary(.Multiply, .Local(captured), .Local(1)))
+        code.steps.push(.Return(.Local(product)))
+        sample.functions.set(inner, sample.lowered("closure", .Some(sample.id("main")), &code, I32))
+        var through = sample.code([shared.pointer(closure, false), I32])
+        let value = through.set(closure, .Read(through.target(.Local(0), [], closure)))
+        let called = through.set(I32, .CallValue(.Local(value), through.list([Operand.Local(1)])))
+        through.steps.push(.Return(.Local(called)))
+        sample.functions.set(.Through(closure), sample.lowered("closure", .None, &through, I32))
+
+        let c = main.set(closure, .Build(main.list([(u32(0), number(6))])))
+        let direct = main.set(I32, .CallValue(.Local(c), main.list([number(7)])))
+        main.expect("a call of a closure", .Compare(.Equal, .Local(direct), number(42)))
+        let bound = Bound { interface_: Named { id: shared.function_interface(), args: [I32, I32] }, members: [] }
+        let function = shared.add(.Dyn(bound, true))
+        let address = main.set(shared.pointer(closure, false), .AddressOf(main.place(c, [], closure)))
+        let value_ = main.set(function, .IntoDyn(.Local(address)))
+        let result = main.set(I32, .CallValue(.Local(value_), main.list([number(5)])))
+        main.expect("a call through a `dyn` value", .Compare(.Equal, .Local(result), number(30)))
+    })
+}
+
+@test
+fn global_variables() {
+    check((sample, main) => {
+        let shared = sample.shared
+        let text = shared.slice(I32, false)
+        let config = sample.structure("Config", .Struct, [[F64, text, STRING, shared.pointer(I32, true)]])
+        let id = GlobalId { owner: sample.id("").owner, name: shared.name("config") }
+        let array = shared.add(.Array(I32, 3))
+        let list = (items: []const Constant) => main.list(items)
+        let numbers = list([.Integer(BigInt.from_i64(1)), .Integer(BigInt.from_i64(2)), .Integer(BigInt.from_i64(3))])
+        for (name, can_change, is_thread) in [("config", true, false), ("fixed", false, false), ("each", true, true)] {
+            let id = GlobalId { owner: id.owner, name: shared.name(name) }
+            var lowered = sample.lowered(name, .Some(sample.id("config")), &sample.code([]), config)
+            lowered.variable = .Some(GlobalVariable { id, type_: config, can_change, is_thread, section: .None })
+            sample.functions.set(.StartOf(id), lowered)
+            let value = Constant.Parts(list([
+                Constant.Float(0xBFF8000000000000), Constant.Slice(Address { base: .Storage(0), path: main.list([AddressPart.Element(1)]) }, 2),
+                Constant.Text(shared.name("hello")), Constant.Pointer(Address { base: .Storage(0), path: main.list([AddressPart.Element(2)]) })
+            ]))
+            sample.values.set(FunctionUse { function: .StartOf(id), args: NO_TYPES }, Evaluated {
+                value: .Some(value), storage: main.list([(array, Constant.Parts(numbers))]), failure: .None
+            })
+            let place = (path: []const PlacePart, type_: Type) => PlaceOf { base: .Global(id), path: main.list(path), type_ }
+            let half = main.set(F64, .Read(place([.Field(0)], F64)))
+            main.expect("a number of a variable", .Compare(.Equal, .Local(half), .Float(shared.name("-1.5"), F64)))
+            let slice = main.set(text, .Read(place([.Field(1)], text)))
+            let element = PlaceOf { base: .Element(.Local(slice), number(1, USIZE)), path: [], type_: I32 }
+            main.expect_number("an element of a slice in a variable", element, 3)
+            main.store(element, .Use(number(8)))
+            let pointer = main.set(shared.pointer(I32, true), .Read(place([.Field(3)], shared.pointer(I32, true))))
+            main.expect_number("both lead to the same memory", main.target(.Local(pointer), [], I32), 8)
+        }
+    })
+}
+
+@test
+fn loops_end() {
+    check((sample, main) => {
+        let i = main.set(I32, .Use(number(0)))
+        var body = main.list<Action>([])
+        let add = Action.Set(main.place(i, [], I32), .Binary(.Add, .Local(i), number(1)), 0)
+        let is_last = main.local(BOOL)
+        let test = Action.Set(main.place(is_last, [], BOOL), .Compare(.Equal, .Local(i), number(10)), 0)
+        body = main.list([add, test, .If(.Local(is_last), main.list([Action.Leave(1)]), [])])
+        main.steps.push(.Loop(1, main.list([Action.Block(2, body)])))
+        main.expect_number("the count of a loop", main.place(i, [], I32), 10)
+    })
+}
+
+@test
+fn a_program_stops_with_its_line() {
+    check((sample, main) => {
+        let length = main.set(USIZE, .Use(number(3, USIZE)))
+        let fits = main.set(BOOL, .Compare(.Less, number(7, USIZE), .Local(length)))
+        main.steps.push(.Check(.Local(fits), .Index(number(7, USIZE), .Local(length)), true, 12))
+    }, "game.cat:8: stopped: index 7 is out of bounds for the length 3\n", 2)
+}

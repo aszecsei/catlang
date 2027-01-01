@@ -1,0 +1,186 @@
+// Global variables, and `const` expressions, which are global variables without a name.
+
+import patterns
+import bodies
+import building
+import converting
+import declaring
+import expressions
+import finishing
+import model.{
+    Body, BodyOf, Code, DeclarationId, GlobalId, GlobalKind, GlobalVariable, NEVER, ResolvedTreeOf, Shared, Statement, Type, UNKNOWN
+}
+import queries.{DeclaredAs, GlobalOf}
+import query.{Context}
+import replacing
+import resolving.{enter}
+import signatures
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+import work.{Checker, Scope, Typed}
+
+implement Checker {
+    fn read_global(self: *Self, id: GlobalId, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        let declared = self.ask<DeclaredAs>(id)?
+        let type_ = self.type_of_global(id, declared.ids[0], at)?
+        if declared.kind != GlobalKind.Fixed && !self.changing.iter().any(other => other == id) { self.changing.push(id) }
+        self.place(.Global(id), type_, at)
+    }
+    private fn type_of_global(self: *Self, id: GlobalId, declaration: DeclarationId, at: u32) -> ?Type {
+        let nodes = self.ask<ResolvedTreeOf>(declaration)?.nodes
+        var has_type = false
+        var is_pattern = false
+        var i: usize = 1
+        while i < nodes.len() {
+            if nodes[i].kind.is_type() { has_type = true }
+            if nodes[i].kind == Kind.TupleBinding || nodes[i].kind == Kind.StructBinding { is_pattern = true }
+            i += nodes[i].size
+        }
+        if has_type { return self.ask<GlobalOf>(id)?.type_ }
+        let name = self.text(id.name)
+        let advice = if is_pattern { "Write the type of the whole value after the pattern".to_string(self.a) }
+            else { f"Write it after the name, as in `{name}: i32`".to_string(self.a) }
+        let whole = self.inferred_result(declaration, at, f"the type of `{name}` depends on itself. {advice}".to_string(self.a))?
+        if !is_pattern || whole == NEVER { return .Some(whole) }
+        if self.inferring.is_circle { return UNKNOWN }
+        self.ask<GlobalOf>(id)?.type_
+    }
+
+    // --- Declarations of global variables ---
+
+    private fn binding_of(self: *const Self) -> u32 {
+        self.parts(0).find(part => match self.kind(part) {
+            case .NameBinding | .TupleBinding | .StructBinding | .GroupBinding | .PackBinding => true
+            default => false
+        })!
+    }
+    private fn start_of_global(self: *Self, written: ?Type) -> ?Typed {
+        let node = self.last_part(0)
+        self.outside(c => match written {
+            case .Some(type_) => c.expect_start(c.new_scope(), type_, node)
+            case .None => c.infer_start(c.new_scope(), .None, node)
+        })
+    }
+    /// The type of the value that the declaration starts with.
+    fn infer_global(self: *Self) -> ?Type { .Some(self.type_of(self.start_of_global(.None)?)) }
+    private fn variable_named(self: *const Self, id: GlobalId, type_: Type) -> GlobalVariable {
+        GlobalVariable {
+            id, type_, can_change: self.part_of(0, .Var) != .None, is_thread: self.part_of(0, .Name) != .None, section: self.section()
+        }
+    }
+    /// The global variables with these parts of the value.
+    private fn name_parts(self: *const Self, binding: u32, parts: []const (u32, Typed)) -> []const (GlobalVariable, Typed) {
+        var all = List<(GlobalVariable, Typed)>.init(self.a)
+        for node in binding..self.after(binding) {
+            if self.kind(node) != Kind.NameBinding { continue }
+            match self.value(node) {
+                case .Target(.Global(id)) => {
+                    for (variable, part) in parts {
+                        if self.variables[usize(variable)].name == id.name { all.push((self.variable_named(id, self.type_of(part)), part)) }
+                    }
+                }
+                default => {}
+            }
+        }
+        all.items()
+    }
+    fn global_body(self: *Self) -> ?Body {
+        let binding = self.strip_pattern(self.binding_of())
+        var written: ?Type = .None
+        if let node = self.parts(0).find(part => self.kind(part).is_type()) { written = self.resolve(node) } else {
+            let mistakes = self.mistakes_of_inference()?
+            if mistakes.len() > 0 { return bodies.body_with(self.copy(mistakes)) }
+        }
+        if self.is_stopped { return .None }
+        if self.mistakes.len() > 0 { return self.finish_body(.None) }
+        let start = self.start_of_global(written)
+        self.finish_functions()?
+        let value = start ?? return self.finish_body(.None)
+        let type_ = written ?? self.type_of(value)
+        var globals = List<(GlobalVariable, Code)>.init(self.a)
+        if self.kind(binding) == Kind.NameBinding {
+            match self.value(binding) {
+                case .Target(.Global(id)) => globals.push((self.variable_named(id, type_), Code { parameters: [], result: type_, value }))
+                // `let _ = ...`
+                default => {}
+            }
+            return self.finish_body(.None, [], globals.items())
+        }
+        let whole = self.add_variable(self.name("_"), type_, false, self.offset_of(value))
+        let parts = self.divide_global(binding, whole) ?? return self.finish_body(.None)
+        for (variable, part) in self.name_parts(binding, parts) {
+            let all = self.sequence([Statement.Declare(whole, value)], part)
+            globals.push((variable, Code { parameters: [], result: self.type_of(part), value: all }))
+        }
+        self.finish_body(.None, [], globals.items())
+    }
+    private fn divide_global(self: *Self, binding: u32, whole: u32) -> ?[]const (u32, Typed) {
+        var scope = self.new_scope()
+        self.divide(&scope, false, binding, whole, self.start_of(self.last_part(0)))
+    }
+
+    // --- Constants ---
+
+    /// `const operand`: a hidden global variable with the operand as its starting value. `is_start` tells whether the context needs
+    /// exactly the expected type, as for the starting value of a variable.
+    fn constant(self: *Self, scope: Scope, context: ?Type, is_start: bool, at: u32, operand: u32) -> ?Typed {
+        // A type that depends on a type parameter is not the one of a global variable.
+        var expected: ?Type = .None
+        if let type_ = context { if !self.is_generic(type_) { expected = .Some(type_) } }
+        let key = (operand, expected, is_start)
+        for (i, other) in self.constant_keys.items().iter().enumerate() {
+            if other == key { return self.place(.Fixed(i as! u32), self.constants[i].result, at) }
+        }
+        let (hides_self, hidden) = (self.hides_self, self.hidden_parameters)
+        self.hides_self = match self.self_type {
+            case .Some(type_) => hides_self || self.is_generic(type_)
+            case .None => hides_self
+        }
+        self.hidden_parameters = 0xFFFFFFFF
+        for node in operand..self.after(operand) {
+            if self.kind(node) != Kind.TypeParameter { continue }
+            match self.value(node) {
+                case .Target(.TypeParameter(number)) if number < self.hidden_parameters => { self.hidden_parameters = number }
+                default => {}
+            }
+        }
+        var inside = self.new_scope()
+        inside.closed = .Some("a `const` expression")
+        let found = self.outside(c => if is_start && expected != .None { c.expect_start(inside, expected!, operand) }
+            else { c.infer_start(inside, expected, operand) })
+        self.hides_self = hides_self
+        self.hidden_parameters = hidden
+        let value = self.moved(found?, at)
+        self.constants.push(Code { parameters: [], result: self.type_of(value), value })
+        self.constant_keys.push(key)
+        self.place(.Fixed((self.constants.len() - 1) as! u32), self.type_of(value), at)
+    }
+}
+
+/// The type of one variable, without the mistakes, which the body of its declaration has.
+fn find_global(context: *Context<Shared>, id: GlobalId) -> ?GlobalVariable {
+    let declaration = context.ask<DeclaredAs>(id)?.ids[0]
+    var c = bodies.enter_body(context, declaration)?
+    let unknown = c.variable_named(id, UNKNOWN)
+    let found = c.global_named(id)
+    if c.is_stopped { return .None }
+    found ?? unknown
+}
+implement Checker {
+    private fn global_named(self: *Self, id: GlobalId) -> ?GlobalVariable {
+        let binding = self.strip_pattern(self.binding_of())
+        let node = self.parts(0).find(part => self.kind(part).is_type()) ?? {
+            let body = self.ask<BodyOf>(self.at)?
+            for i in 0..body.globals.len() { if body.globals[i].0.id == id { return body.globals[i].0 } }
+            return .None
+        }
+        let type_ = self.resolve(node)?
+        if self.kind(binding) == Kind.NameBinding { return self.variable_named(id, type_) }
+        let whole = self.add_variable(self.name("_"), type_, false, 0)
+        for (variable, _) in self.name_parts(binding, self.divide_global(binding, whole)?) { if variable.id == id { return variable } }
+        return .None
+    }
+}

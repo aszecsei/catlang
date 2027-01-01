@@ -1,0 +1,214 @@
+// The questions about types and code. Each comes with the package that has the function for the answer.
+
+import declared.{Contents, NO_CONTENTS, Signature}
+import ids.{DeclarationId, GlobalId, Shared}
+import lowered.{Lowered, code_with_mistake}
+import query.{Circle, Query, QueryInfo}
+import std.{List}
+import std.iterators
+import std.text
+import storing
+import storing_code
+import showing
+import storing_types
+import typed.{Body}
+import types.{FunctionUse, FunctionId, Type, UNKNOWN}
+import values.{CheckedProgram, Evaluated, Failure, ProgramParts, Size}
+
+// --- check ---
+
+struct SignatureOf {}
+implement Query<Shared> for SignatureOf {
+    type Key = DeclarationId
+    type Value = Signature
+    fn info() -> QueryInfo { QueryInfo { number: 100, name: "signature" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// The parts of a value of a type that has some: a struct, an enum, a tuple, a join, or a made type.
+struct ContentsOf {}
+implement Query<Shared> for ContentsOf {
+    type Key = Type
+    type Value = Contents
+    fn info() -> QueryInfo { QueryInfo { number: 101, name: "contents" } }
+    fn show_key(key: *const Type, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+    fn in_circle(key: Type, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Contents { NO_CONTENTS }
+}
+
+/// The checked code of a function, or of a declaration of global variables.
+struct BodyOf {}
+implement Query<Shared> for BodyOf {
+    type Key = DeclarationId
+    type Value = Body
+    fn info() -> QueryInfo { QueryInfo { number: 102, name: "body" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+    fn in_circle(key: DeclarationId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Body {
+        Body {
+            expressions: [], variables: [], code: .None, fills: [], inner: [], constants: [], globals: [], mistakes: []
+            circle: values_in(circle, a)
+        }
+    }
+}
+
+/// The type of the result of a function, also if the body decides it.
+struct ResultOf {}
+implement Query<Shared> for ResultOf {
+    type Key = DeclarationId
+    type Value = Type
+    fn info() -> QueryInfo { QueryInfo { number: 103, name: "result" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// The function that runs for one of an interface, without type parameters in the key: one of a block, the one that the interface
+/// provides, or a `FunctionId.Automatic`.
+struct ImplementationOf {}
+implement Query<Shared> for ImplementationOf {
+    type Key = FunctionUse
+    type Value = ?FunctionUse
+    fn info() -> QueryInfo { QueryInfo { number: 104, name: "implementation" } }
+    fn show_key(key: *const FunctionUse, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+}
+
+/// The functions in the tables of a `dyn` type, in their order. The `dyn` type is the `Self` of each. A `dyn fn(...)` has none.
+struct SlotsOf {}
+implement Query<Shared> for SlotsOf {
+    type Key = Type
+    type Value = []const FunctionUse
+    fn info() -> QueryInfo { QueryInfo { number: 105, name: "slots" } }
+    fn show_key(key: *const Type, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+}
+
+/// The same type with what its member types mean, as far as this is known.
+struct KnownType {}
+implement Query<Shared> for KnownType {
+    type Key = Type
+    type Value = Type
+    fn info() -> QueryInfo { QueryInfo { number: 106, name: "meaning of type" } }
+    fn show_key(key: *const Type, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+}
+
+/// The body of `FunctionId.Main`.
+struct MainBody {}
+implement Query<Shared> for MainBody {
+    type Key = ()
+    type Value = Body
+    fn info() -> QueryInfo { QueryInfo { number: 107, name: "start" } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+
+/// All mistakes in the types and bodies of the program, and its `main`. It is only asked if the names have no mistakes.
+struct ProgramCheck {}
+implement Query<Shared> for ProgramCheck {
+    type Key = ()
+    type Value = CheckedProgram
+    fn info() -> QueryInfo { QueryInfo { number: 108, name: "program check" } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+
+// --- lower ---
+
+/// The code of a function as steps, which can contain type parameters.
+struct LoweredOf {}
+implement Query<Shared> for LoweredOf {
+    type Key = FunctionId
+    type Value = Lowered
+    fn info() -> QueryInfo { QueryInfo { number: 200, name: "lowered" } }
+    fn show_key(key: *const FunctionId, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+    fn in_circle(key: FunctionId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Lowered {
+        code_with_mistake(shared.name(""), .None, UNKNOWN)
+    }
+}
+
+// --- evaluate ---
+
+/// The value of a `FunctionId.StartOf` or a `FunctionId.ConstantOf`, without type parameters.
+struct ValueOf {}
+implement Query<Shared> for ValueOf {
+    type Key = FunctionUse
+    type Value = Evaluated
+    fn info() -> QueryInfo { QueryInfo { number: 300, name: "value" } }
+    fn show_key(key: *const FunctionUse, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+    fn in_circle(key: FunctionUse, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Evaluated {
+        let members = values_in(circle, a)
+        let reason = match value_with_name(key, members).function {
+            case .StartOf(id) => f"the starting value of `{shared.text(id.name)}` depends on itself".to_string(a)
+            default => "it depends on itself"
+        }
+        Evaluated { value: .None, storage: [], failure: .Some(Failure { reason, cause: .Program, circle: members }) }
+    }
+}
+/// The values that need each other.
+private fn values_in(circle: *const Circle, a: dyn Allocator) -> []const FunctionUse {
+    var members = List<FunctionUse>.init(a)
+    for i in 0..circle.len() {
+        if let member = circle.key<Shared, ValueOf>(i) { members.push(member) }
+    }
+    // An evaluation asks for the code of a global variable before it asks for the value.
+    for i in 0..circle.len() {
+        if let member = circle.key<Shared, CodeOf>(i) {
+            if let .StartOf(_) = member.function { if !members.items().iter().any(other => other == member) { members.push(member) } }
+        }
+    }
+    members.items()
+}
+/// What a message about a circle names: a global variable, if one of the values belongs to one.
+fn value_with_name(key: FunctionUse, circle: []const FunctionUse) -> FunctionUse {
+    if let .StartOf(_) = key.function { return key }
+    for member in circle { if let .StartOf(_) = member.function { return member } }
+    key
+}
+
+// --- instances ---
+
+/// The code of a function with its type arguments. It has no type parameter, and each call has its function.
+struct CodeOf {}
+implement Query<Shared> for CodeOf {
+    type Key = FunctionUse
+    type Value = Lowered
+    fn info() -> QueryInfo { QueryInfo { number: 400, name: "code" } }
+    fn show_key(key: *const FunctionUse, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+    fn in_circle(key: FunctionUse, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Lowered {
+        code_with_mistake(shared.name(""), .None, UNKNOWN)
+    }
+}
+
+/// The functions in the table for a type and a `dyn` type. Each takes a pointer to the value first.
+struct TableFor {}
+implement Query<Shared> for TableFor {
+    type Key = (Type, Type)
+    type Value = []const FunctionUse
+    fn info() -> QueryInfo { QueryInfo { number: 401, name: "table" } }
+    fn show_key(key: *const (Type, Type), shared: *Shared, out: dyn Writer) {
+        f"{shared.show(key.0)} as {shared.show(key.1)}".display(out)
+    }
+}
+
+/// The size and the alignment of a type without type parameters. C agrees with them.
+struct SizeOfType {}
+implement Query<Shared> for SizeOfType {
+    type Key = Type
+    type Value = Size
+    fn info() -> QueryInfo { QueryInfo { number: 402, name: "size" } }
+    fn show_key(key: *const Type, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+    fn in_circle(key: Type, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Size { Size { size: 0, alignment: 1 } }
+}
+
+/// Everything that the program uses, starting from its `main` and from the functions that C can call.
+struct PartsOfProgram {}
+implement Query<Shared> for PartsOfProgram {
+    type Key = ()
+    type Value = ProgramParts
+    fn info() -> QueryInfo { QueryInfo { number: 403, name: "parts of the program" } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+
+// --- c_output ---
+
+/// The program as one file in C.
+struct CodeInC {}
+implement Query<Shared> for CodeInC {
+    type Key = ()
+    type Value = string
+    fn info() -> QueryInfo { QueryInfo { number: 500, name: "C" } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}

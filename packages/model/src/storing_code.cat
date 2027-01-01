@@ -1,0 +1,1141 @@
+// How types of declarations, code, and values are written. The store on disk does not have these values, only the fingerprints of what is
+// written here, so nothing reads them.
+
+import base.{BigInt, Decoder, Encoder, Id}
+import declared.{
+    BitsPosition, Contents, FieldContents, Form, GlobalVariable, Linkage, Parameter, Signature, TypeParameter, VariantContents
+}
+import lowered.{Action, Compute, LocalSlot, Lowered, Operand, PlaceBase, PlaceOf, PlacePart, StopReason}
+import typed.{
+    Arm, Body, Code, DeferKind, Expression, ExpressionKind, InnerFunction, Operation, Operator, Overflow, RangeLoop, SliceParts
+    Statement, Variable
+}
+import values.{Address, AddressBase, AddressPart, CheckedProgram, Constant, Evaluated, Failure, ProgramParts, Size}
+import ids.{Shared}
+import query.{Stored}
+import std.{StringBuilder}
+import std.text
+import storing
+import storing_types
+
+implement Stored<Shared> for BigInt {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match self.to_i64() {
+            case .Some(value) => {
+                out.write_bool(true)
+                out.write_i64(value)
+            }
+            case .None => {
+                out.write_bool(false)
+                var text = StringBuilder.init()
+                defer text.free()
+                self.display(&text)
+                out.write_text(text.text())
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?BigInt { return .None }
+}
+implement<K> Stored<Shared> for Id<K> {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u32(self.number() as! u32) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Id<K> { return .None }
+}
+
+// --- declared.cat ---
+
+implement Stored<Shared> for TypeParameter {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.id.write(shared, out)
+        self.bounds.write(shared, out)
+        self.is_maybe_owned.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TypeParameter { return .None }
+}
+implement Stored<Shared> for Parameter {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        self.type_.write(shared, out)
+        self.has_default.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Parameter { return .None }
+}
+implement Stored<Shared> for Linkage {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .OnlyHere => out.write_u8(0)
+            case .FromC(a) => {
+                out.write_u8(1)
+                a.write(shared, out)
+            }
+            case .ForC => out.write_u8(2)
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Linkage { return .None }
+}
+implement Stored<Shared> for Signature {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.id.write(shared, out)
+        self.type_parameters.write(shared, out)
+        self.outer_count.write(shared, out)
+        self.parameters.write(shared, out)
+        self.result.write(shared, out)
+        self.has_self.write(shared, out)
+        self.is_in_interface.write(shared, out)
+        self.has_body.write(shared, out)
+        self.is_private.write(shared, out)
+        self.linkage.write(shared, out)
+        self.is_inline.write(shared, out)
+        self.is_shared.write(shared, out)
+        self.section.write(shared, out)
+        self.libraries.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Signature { return .None }
+}
+implement Stored<Shared> for FieldContents {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        self.type_.write(shared, out)
+        self.is_private.write(shared, out)
+        self.default_.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FieldContents { return .None }
+}
+implement Stored<Shared> for VariantContents {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        self.fields.write(shared, out)
+        self.has_names.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?VariantContents { return .None }
+}
+implement Stored<Shared> for BitsPosition {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.start.write(shared, out)
+        self.count.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?BitsPosition { return .None }
+}
+implement Stored<Shared> for Form {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Struct => out.write_u8(0)
+            case .Union => out.write_u8(1)
+            case .Bits(a, b) => {
+                out.write_u8(2)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Enum => out.write_u8(3)
+            case .NumberedEnum(a, b) => {
+                out.write_u8(4)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Join => out.write_u8(5)
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Form { return .None }
+}
+implement Stored<Shared> for Contents {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.form.write(shared, out)
+        self.variants.write(shared, out)
+        self.alignment.write(shared, out)
+        self.pack.write(shared, out)
+        self.is_owned.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Contents { return .None }
+}
+implement Stored<Shared> for GlobalVariable {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.id.write(shared, out)
+        self.type_.write(shared, out)
+        self.can_change.write(shared, out)
+        self.is_thread.write(shared, out)
+        self.section.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?GlobalVariable { return .None }
+}
+
+// --- typed.cat ---
+
+implement Stored<Shared> for Variable {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        self.type_.write(shared, out)
+        self.can_change.write(shared, out)
+        self.start.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Variable { return .None }
+}
+implement Stored<Shared> for Overflow {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u8(u8(*self)) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Overflow { return .None }
+}
+implement Stored<Shared> for Operator {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u8(u8(*self)) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Operator { return .None }
+}
+implement Stored<Shared> for Expression {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.kind.write(shared, out)
+        self.type_.write(shared, out)
+        self.offset.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Expression { return .None }
+}
+implement Stored<Shared> for ExpressionKind {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Integer(a) => {
+                out.write_u8(0)
+                a.write(shared, out)
+            }
+            case .Float(a) => {
+                out.write_u8(1)
+                a.write(shared, out)
+            }
+            case .Bool(a) => {
+                out.write_u8(2)
+                a.write(shared, out)
+            }
+            case .Text(a) => {
+                out.write_u8(3)
+                a.write(shared, out)
+            }
+            case .CText(a) => {
+                out.write_u8(4)
+                a.write(shared, out)
+            }
+            case .WideText(a) => {
+                out.write_u8(5)
+                a.write(shared, out)
+            }
+            case .Char(a) => {
+                out.write_u8(6)
+                a.write(shared, out)
+            }
+            case .Unit => out.write_u8(7)
+            case .Uninit => out.write_u8(8)
+            case .Local(a) => {
+                out.write_u8(9)
+                a.write(shared, out)
+            }
+            case .Global(a) => {
+                out.write_u8(10)
+                a.write(shared, out)
+            }
+            case .Fixed(a) => {
+                out.write_u8(11)
+                a.write(shared, out)
+            }
+            case .Part(a, b) => {
+                out.write_u8(12)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .VariantPart(a, b, c) => {
+                out.write_u8(13)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
+            case .HoldsVariant(a, b) => {
+                out.write_u8(14)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .VariantNumber(a) => {
+                out.write_u8(15)
+                a.write(shared, out)
+            }
+            case .IntoJoin(a) => {
+                out.write_u8(16)
+                a.write(shared, out)
+            }
+            case .HoldsType(a, b) => {
+                out.write_u8(17)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .FromJoin(a) => {
+                out.write_u8(18)
+                a.write(shared, out)
+            }
+            case .Follow(a) => {
+                out.write_u8(19)
+                a.write(shared, out)
+            }
+            case .Constant(a) => {
+                out.write_u8(20)
+                a.write(shared, out)
+            }
+            case .Element(a, b, c) => {
+                out.write_u8(21)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
+            case .AddressOf(a) => {
+                out.write_u8(22)
+                a.write(shared, out)
+            }
+            case .Temporary(a) => {
+                out.write_u8(23)
+                a.write(shared, out)
+            }
+            case .TakeSlice(a) => {
+                out.write_u8(24)
+                a.write(shared, out)
+            }
+            case .Length(a) => {
+                out.write_u8(25)
+                a.write(shared, out)
+            }
+            case .FirstElement(a) => {
+                out.write_u8(26)
+                a.write(shared, out)
+            }
+            case .BytesOf(a) => {
+                out.write_u8(27)
+                a.write(shared, out)
+            }
+            case .FunctionPointer(a) => {
+                out.write_u8(28)
+                a.write(shared, out)
+            }
+            case .CallPointer(a, b) => {
+                out.write_u8(29)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .BuildArray(a) => {
+                out.write_u8(30)
+                a.write(shared, out)
+            }
+            case .Build(a) => {
+                out.write_u8(31)
+                a.write(shared, out)
+            }
+            case .BuildVariant(a, b) => {
+                out.write_u8(32)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Negate(a, b) => {
+                out.write_u8(33)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Not(a) => {
+                out.write_u8(34)
+                a.write(shared, out)
+            }
+            case .BitNot(a) => {
+                out.write_u8(35)
+                a.write(shared, out)
+            }
+            case .Arithmetic(a) => {
+                out.write_u8(36)
+                a.write(shared, out)
+            }
+            case .Compare(a, b, c) => {
+                out.write_u8(37)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
+            case .ShortCircuit(a, b, c) => {
+                out.write_u8(38)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
+            case .Convert(a) => {
+                out.write_u8(39)
+                a.write(shared, out)
+            }
+            case .Fits(a, b) => {
+                out.write_u8(40)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .CastAddress(a) => {
+                out.write_u8(41)
+                a.write(shared, out)
+            }
+            case .PointsTo(a, b) => {
+                out.write_u8(42)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Offset(a, b) => {
+                out.write_u8(43)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .SliceFrom(a, b) => {
+                out.write_u8(44)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .SizeOf(a) => {
+                out.write_u8(45)
+                a.write(shared, out)
+            }
+            case .AlignmentOf(a) => {
+                out.write_u8(46)
+                a.write(shared, out)
+            }
+            case .SameBits(a) => {
+                out.write_u8(47)
+                a.write(shared, out)
+            }
+            case .IntoField(a, b, c) => {
+                out.write_u8(48)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
+            case .Wrap(a) => {
+                out.write_u8(49)
+                a.write(shared, out)
+            }
+            case .CheckedCast(a, b) => {
+                out.write_u8(50)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Call(a, b) => {
+                out.write_u8(51)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .CallValue(a, b) => {
+                out.write_u8(52)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .IntoDyn(a) => {
+                out.write_u8(53)
+                a.write(shared, out)
+            }
+            case .RefersTo(a, b) => {
+                out.write_u8(54)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .FromDyn(a) => {
+                out.write_u8(55)
+                a.write(shared, out)
+            }
+            case .Panic(a) => {
+                out.write_u8(56)
+                a.write(shared, out)
+            }
+            case .DisplayPanic(a) => {
+                out.write_u8(57)
+                a.write(shared, out)
+            }
+            case .Sequence(a, b) => {
+                out.write_u8(58)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Choose(a, b, c) => {
+                out.write_u8(59)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
+            case .While(a, b, c) => {
+                out.write_u8(60)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
+            case .ForRange(a) => {
+                out.write_u8(61)
+                a.write(shared, out)
+            }
+            case .Select(a) => {
+                out.write_u8(62)
+                a.write(shared, out)
+            }
+            case .Return(a) => {
+                out.write_u8(63)
+                a.write(shared, out)
+            }
+            case .Break(a) => {
+                out.write_u8(64)
+                a.write(shared, out)
+            }
+            case .Continue(a) => {
+                out.write_u8(65)
+                a.write(shared, out)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ExpressionKind { return .None }
+}
+implement Stored<Shared> for SliceParts {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.whole.write(shared, out)
+        self.start.write(shared, out)
+        self.end.write(shared, out)
+        self.includes_end.write(shared, out)
+        self.is_checked.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?SliceParts { return .None }
+}
+implement Stored<Shared> for Operation {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.operator.write(shared, out)
+        self.left.write(shared, out)
+        self.right.write(shared, out)
+        self.overflow.write(shared, out)
+        self.is_checked.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Operation { return .None }
+}
+implement Stored<Shared> for RangeLoop {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.number.write(shared, out)
+        self.variable.write(shared, out)
+        self.start.write(shared, out)
+        self.end.write(shared, out)
+        self.includes_end.write(shared, out)
+        self.body.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?RangeLoop { return .None }
+}
+implement Stored<Shared> for Arm {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.test.write(shared, out)
+        self.bindings.write(shared, out)
+        self.guard.write(shared, out)
+        self.body.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Arm { return .None }
+}
+implement Stored<Shared> for Statement {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Declare(a, b) => {
+                out.write_u8(0)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Store(a, b) => {
+                out.write_u8(1)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Evaluate(a) => {
+                out.write_u8(2)
+                a.write(shared, out)
+            }
+            case .Deferred(a, b) => {
+                out.write_u8(3)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Statement { return .None }
+}
+implement Stored<Shared> for DeferKind {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u8(u8(*self)) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeferKind { return .None }
+}
+implement Stored<Shared> for Code {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.parameters.write(shared, out)
+        self.result.write(shared, out)
+        self.value.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Code { return .None }
+}
+implement Stored<Shared> for InnerFunction {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        self.offset.write(shared, out)
+        self.captures.write(shared, out)
+        self.code.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?InnerFunction { return .None }
+}
+implement Stored<Shared> for Body {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.expressions.write(shared, out)
+        self.variables.write(shared, out)
+        self.code.write(shared, out)
+        self.fills.write(shared, out)
+        self.inner.write(shared, out)
+        self.constants.write(shared, out)
+        self.globals.write(shared, out)
+        self.mistakes.write(shared, out)
+        self.circle.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Body { return .None }
+}
+
+// --- lowered.cat ---
+
+implement Stored<Shared> for LocalSlot {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        self.type_.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?LocalSlot { return .None }
+}
+implement Stored<Shared> for Operand {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Local(a) => {
+                out.write_u8(0)
+                a.write(shared, out)
+            }
+            case .Integer(a, b) => {
+                out.write_u8(1)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Float(a, b) => {
+                out.write_u8(2)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Bool(a) => {
+                out.write_u8(3)
+                a.write(shared, out)
+            }
+            case .Char(a) => {
+                out.write_u8(4)
+                a.write(shared, out)
+            }
+            case .Text(a) => {
+                out.write_u8(5)
+                a.write(shared, out)
+            }
+            case .CText(a) => {
+                out.write_u8(6)
+                a.write(shared, out)
+            }
+            case .WideText(a) => {
+                out.write_u8(7)
+                a.write(shared, out)
+            }
+            case .Unit => out.write_u8(8)
+            case .Uninit(a) => {
+                out.write_u8(9)
+                a.write(shared, out)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Operand { return .None }
+}
+implement Stored<Shared> for PlaceOf {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.base.write(shared, out)
+        self.path.write(shared, out)
+        self.type_.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?PlaceOf { return .None }
+}
+implement Stored<Shared> for PlaceBase {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Local(a) => {
+                out.write_u8(0)
+                a.write(shared, out)
+            }
+            case .Global(a) => {
+                out.write_u8(1)
+                a.write(shared, out)
+            }
+            case .Fixed(a) => {
+                out.write_u8(2)
+                a.write(shared, out)
+            }
+            case .Target(a) => {
+                out.write_u8(3)
+                a.write(shared, out)
+            }
+            case .Element(a, b) => {
+                out.write_u8(4)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?PlaceBase { return .None }
+}
+implement Stored<Shared> for PlacePart {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Field(a) => {
+                out.write_u8(0)
+                a.write(shared, out)
+            }
+            case .VariantField(a, b) => {
+                out.write_u8(1)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Element(a) => {
+                out.write_u8(2)
+                a.write(shared, out)
+            }
+            case .Joined(a) => {
+                out.write_u8(3)
+                a.write(shared, out)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?PlacePart { return .None }
+}
+implement Stored<Shared> for StopReason {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Message(a) => {
+                out.write_u8(0)
+                a.write(shared, out)
+            }
+            case .Value(a) => {
+                out.write_u8(1)
+                a.write(shared, out)
+            }
+            case .Index(a, b) => {
+                out.write_u8(2)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Range(a, b, c, d) => {
+                out.write_u8(3)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+                d.write(shared, out)
+            }
+            case .Mistake => out.write_u8(4)
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?StopReason { return .None }
+}
+implement Stored<Shared> for Action {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Set(a, b, c) => {
+                out.write_u8(0)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
+            case .Run(a, b) => {
+                out.write_u8(1)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .If(a, b, c) => {
+                out.write_u8(2)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
+            case .Block(a, b) => {
+                out.write_u8(3)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Loop(a, b) => {
+                out.write_u8(4)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Leave(a) => {
+                out.write_u8(5)
+                a.write(shared, out)
+            }
+            case .Return(a) => {
+                out.write_u8(6)
+                a.write(shared, out)
+            }
+            case .Check(a, b, c, d) => {
+                out.write_u8(7)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+                d.write(shared, out)
+            }
+            case .Stop(a, b) => {
+                out.write_u8(8)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Unreachable => out.write_u8(9)
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Action { return .None }
+}
+implement Stored<Shared> for Compute {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Use(a) => {
+                out.write_u8(0)
+                a.write(shared, out)
+            }
+            case .Read(a) => {
+                out.write_u8(1)
+                a.write(shared, out)
+            }
+            case .AddressOf(a) => {
+                out.write_u8(2)
+                a.write(shared, out)
+            }
+            case .Negate(a) => {
+                out.write_u8(3)
+                a.write(shared, out)
+            }
+            case .Not(a) => {
+                out.write_u8(4)
+                a.write(shared, out)
+            }
+            case .BitNot(a) => {
+                out.write_u8(5)
+                a.write(shared, out)
+            }
+            case .Binary(a, b, c) => {
+                out.write_u8(6)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
+            case .Fits(a, b, c) => {
+                out.write_u8(7)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
+            case .Compare(a, b, c) => {
+                out.write_u8(8)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
+            case .Convert(a) => {
+                out.write_u8(9)
+                a.write(shared, out)
+            }
+            case .HasValueIn(a, b) => {
+                out.write_u8(10)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .CastAddress(a) => {
+                out.write_u8(11)
+                a.write(shared, out)
+            }
+            case .PointsTo(a, b) => {
+                out.write_u8(12)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Offset(a, b) => {
+                out.write_u8(13)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .BuildSlice(a, b) => {
+                out.write_u8(14)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .EmptySlice => out.write_u8(15)
+            case .BytesOf(a) => {
+                out.write_u8(16)
+                a.write(shared, out)
+            }
+            case .Length(a) => {
+                out.write_u8(17)
+                a.write(shared, out)
+            }
+            case .FirstElement(a) => {
+                out.write_u8(18)
+                a.write(shared, out)
+            }
+            case .SizeOf(a) => {
+                out.write_u8(19)
+                a.write(shared, out)
+            }
+            case .AlignmentOf(a) => {
+                out.write_u8(20)
+                a.write(shared, out)
+            }
+            case .SameBits(a) => {
+                out.write_u8(21)
+                a.write(shared, out)
+            }
+            case .Build(a) => {
+                out.write_u8(22)
+                a.write(shared, out)
+            }
+            case .BuildArray(a) => {
+                out.write_u8(23)
+                a.write(shared, out)
+            }
+            case .BuildVariant(a, b) => {
+                out.write_u8(24)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .VariantNumber(a) => {
+                out.write_u8(25)
+                a.write(shared, out)
+            }
+            case .HoldsVariant(a, b) => {
+                out.write_u8(26)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .IntoJoin(a) => {
+                out.write_u8(27)
+                a.write(shared, out)
+            }
+            case .HoldsType(a, b) => {
+                out.write_u8(28)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Call(a, b) => {
+                out.write_u8(29)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .CallPointer(a, b) => {
+                out.write_u8(30)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .CallValue(a, b) => {
+                out.write_u8(31)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .FunctionPointer(a) => {
+                out.write_u8(32)
+                a.write(shared, out)
+            }
+            case .IntoDyn(a) => {
+                out.write_u8(33)
+                a.write(shared, out)
+            }
+            case .RefersTo(a, b) => {
+                out.write_u8(34)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .FromDyn(a) => {
+                out.write_u8(35)
+                a.write(shared, out)
+            }
+            case .CallTable(a, b) => {
+                out.write_u8(36)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Compute { return .None }
+}
+implement Stored<Shared> for Lowered {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        self.source.write(shared, out)
+        self.slots.write(shared, out)
+        self.parameter_count.write(shared, out)
+        self.result.write(shared, out)
+        self.steps.write(shared, out)
+        self.linkage.write(shared, out)
+        self.is_inline.write(shared, out)
+        self.section.write(shared, out)
+        self.variable.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Lowered { return .None }
+}
+
+// --- values.cat ---
+
+implement Stored<Shared> for Constant {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Uninit => out.write_u8(0)
+            case .Unit => out.write_u8(1)
+            case .Integer(a) => {
+                out.write_u8(2)
+                a.write(shared, out)
+            }
+            case .Float(a) => {
+                out.write_u8(3)
+                a.write(shared, out)
+            }
+            case .Bool(a) => {
+                out.write_u8(4)
+                a.write(shared, out)
+            }
+            case .Char(a) => {
+                out.write_u8(5)
+                a.write(shared, out)
+            }
+            case .Text(a) => {
+                out.write_u8(6)
+                a.write(shared, out)
+            }
+            case .Parts(a) => {
+                out.write_u8(7)
+                a.write(shared, out)
+            }
+            case .Bits(a) => {
+                out.write_u8(8)
+                a.write(shared, out)
+            }
+            case .Variant(a, b) => {
+                out.write_u8(9)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Joined(a, b) => {
+                out.write_u8(10)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Pointer(a) => {
+                out.write_u8(11)
+                a.write(shared, out)
+            }
+            case .Slice(a, b) => {
+                out.write_u8(12)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Function(a) => {
+                out.write_u8(13)
+                a.write(shared, out)
+            }
+            case .Dyn(a, b) => {
+                out.write_u8(14)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Constant { return .None }
+}
+implement Stored<Shared> for Address {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.base.write(shared, out)
+        self.path.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Address { return .None }
+}
+implement Stored<Shared> for AddressBase {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Number(a) => {
+                out.write_u8(0)
+                a.write(shared, out)
+            }
+            case .Global(a) => {
+                out.write_u8(1)
+                a.write(shared, out)
+            }
+            case .Fixed(a) => {
+                out.write_u8(2)
+                a.write(shared, out)
+            }
+            case .Storage(a) => {
+                out.write_u8(3)
+                a.write(shared, out)
+            }
+            case .StorageOf(a, b) => {
+                out.write_u8(4)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Text(a) => {
+                out.write_u8(5)
+                a.write(shared, out)
+            }
+            case .WideText(a) => {
+                out.write_u8(6)
+                a.write(shared, out)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?AddressBase { return .None }
+}
+implement Stored<Shared> for AddressPart {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Field(a) => {
+                out.write_u8(0)
+                a.write(shared, out)
+            }
+            case .VariantField(a, b) => {
+                out.write_u8(1)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Element(a) => {
+                out.write_u8(2)
+                a.write(shared, out)
+            }
+            case .Joined(a) => {
+                out.write_u8(3)
+                a.write(shared, out)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?AddressPart { return .None }
+}
+implement Stored<Shared> for Evaluated {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.value.write(shared, out)
+        self.storage.write(shared, out)
+        self.failure.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Evaluated { return .None }
+}
+implement Stored<Shared> for Failure {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.reason.write(shared, out)
+        self.cause.write(shared, out)
+        self.circle.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Failure { return .None }
+}
+implement Stored<Shared> for ProgramParts {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.functions.write(shared, out)
+        self.globals.write(shared, out)
+        self.constants.write(shared, out)
+        self.tables.write(shared, out)
+        self.libraries.write(shared, out)
+        self.mistakes.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ProgramParts { return .None }
+}
+implement Stored<Shared> for Size {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.size.write(shared, out)
+        self.alignment.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Size { return .None }
+}
+implement Stored<Shared> for CheckedProgram {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.mistakes.write(shared, out)
+        self.main.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?CheckedProgram { return .None }
+}

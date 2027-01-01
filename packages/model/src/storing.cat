@@ -6,7 +6,7 @@ import files.{FileContents, FileSyntax, FolderContents, FolderEntry, ModulePlace
 import ids.{DeclarationId, GlobalId, ModuleId, Shared}
 import mistakes.{Mistake, Place, Step}
 import query.{Stored}
-import resolved.{DeclarationSource, Local, LocalKind, Resolution, ResolvedNode, ResolvedTree, Span, Value}
+import resolved.{DeclarationSource, Local, LocalKind, Resolution, ResolvedNode, ResolvedTree, SourceLines, Span, Value}
 import session.{Library, Root, Roots, Session}
 import std.text
 import syntax.{Kind, SyntaxTree}
@@ -53,11 +53,12 @@ implement Stored<Shared> for DeclarationId {
         out.write_u32(self.block_number)
         self.name.write(shared, out)
         out.write_u32(self.number)
+        out.write_u32(self.part)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeclarationId {
         DeclarationId {
             owner: ModuleId.read(from, shared, a)?, block: Name.read(from, shared, a)?, block_number: from.read_u32()?
-            name: Name.read(from, shared, a)?, number: from.read_u32()?
+            name: Name.read(from, shared, a)?, number: from.read_u32()?, part: from.read_u32()?
         }
     }
 }
@@ -101,7 +102,13 @@ implement Stored<Shared> for Session {
         self.tested.write(shared, out)
         self.platforms.write(shared, out)
         out.write_u32(self.long_bits)
+        out.write_u32(self.address_bits)
+        out.write_u32(self.wide_bits)
         out.write_bool(self.is_release)
+        out.write_bool(self.checks_overflow)
+        out.write_u64(self.evaluation_steps)
+        out.write_bool(self.has_system)
+        out.write_bool(self.has_lines)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Session {
         Session {
@@ -110,7 +117,9 @@ implement Stored<Shared> for Session {
             libraries: read_list<Library>(from, shared, a)?
             std_folder: Name.read(from, shared, a)?, math_folder: Name.read(from, shared, a)?, core: Name.read(from, shared, a)?
             is_test: from.read_bool()?, tested: read_name(from, shared, a)?
-            platforms: read_list<Name>(from, shared, a)?, long_bits: from.read_u32()?, is_release: from.read_bool()?
+            platforms: read_list<Name>(from, shared, a)?, long_bits: from.read_u32()?, address_bits: from.read_u32()?
+            wide_bits: from.read_u32()?, is_release: from.read_bool()?, checks_overflow: from.read_bool()?
+            evaluation_steps: from.read_u64()?, has_system: from.read_bool()?, has_lines: from.read_bool()?
         }
     }
 }
@@ -574,6 +583,20 @@ implement Stored<Shared> for Resolution {
             locals: read_list<Local>(from, shared, a)?, parameters: read_list<Local>(from, shared, a)?
             outer_count: from.read_u32()?, uses: read_list<Use>(from, shared, a)?
             mistakes: read_list<Mistake>(from, shared, a)?
+        }
+    }
+}
+implement Stored<Shared> for SourceLines {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.path.write(shared, out)
+        self.shown.write(shared, out)
+        out.write_u32(self.first)
+        self.starts.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?SourceLines {
+        SourceLines {
+            path: Name.read(from, shared, a)?, shown: read_name(from, shared, a)?, first: from.read_u32()?
+            starts: read_list<u32>(from, shared, a)?
         }
     }
 }

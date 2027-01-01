@@ -1,0 +1,172 @@
+// What the output of C has at hand while it writes a program.
+
+import base.{Fingerprint, Name}
+import literals.{literal, readable}
+import model.{
+    Address, CodeOf, DeclarationId, FunctionId, FunctionUse, GlobalId, LinesOf, LocalSlot, Lowered, ModuleId, NO_TYPES, Session, Shared
+    SourceLines, Type
+}
+import query.{Context, Query}
+import std.{HashMap, HashSet, List, StringBuilder}
+import std.text
+import types.{CType}
+
+/// If the query has to stop, `is_stopped` is true, and everything that is written from then on has no meaning.
+struct Emitter {
+    context: *Context<Shared>
+    shared: *Shared
+    /// For everything that the finished text does not need.
+    a: dyn Allocator
+    session: *const Session
+    is_stopped: bool
+
+    types: HashMap<Type, *CType>
+    /// The same type without `const`, which makes no difference in C.
+    plains: HashMap<Type, Type>
+    sized: HashSet<Type>
+    functions: HashMap<FunctionUse, string>
+    /// The tables that exist.
+    tables: HashMap<(Type, Type), string>
+    /// The value that is written now.
+    value: FunctionUse
+    /// The memory of values that the program can change, because a pointer without `const` leads there.
+    changing: HashSet<(FunctionUse, u32)>
+
+    // The parts of the program, in their order. A pointer needs only the declaration of a type, and the definitions are in the order
+    // in which they need each other.
+    declarations: StringBuilder
+    definitions: StringBuilder
+    prototypes: StringBuilder
+    data: StringBuilder
+    code: StringBuilder
+
+    // The function that is written now.
+    body: StringBuilder
+    depth: usize
+    slots: []const LocalSlot
+    names: []const string
+    result: Type
+    lines: ?*const SourceLines
+    /// Variables besides the slots, as they are declared.
+    extra: List<string>
+    /// The number of variables and labels of the function that the output has made.
+    count: usize
+    /// The blocks and loops around the current step: the number in the step, the label in C, and whether something leads there.
+    labels: List<Label>
+    offset: u32
+    /// The line that the program has told the runtime, or an empty text if this is not known.
+    marked: string
+    /// The file and the line that Clang would give to the next line of C.
+    expected: (string, u32)
+}
+struct Label { number: u32, name: string, is_used: bool }
+
+/// What a debugger shows as the file of code that the compiler writes.
+private let NO_FILE = "<generated>"
+
+implement Emitter {
+    fn init(context: *Context<Shared>, session: *const Session, a: dyn Allocator) -> Emitter {
+        Emitter {
+            context, shared: context.shared, a, session, is_stopped: false, types: HashMap.init(a), plains: HashMap.init(a)
+            sized: HashSet.init(a), functions: HashMap.init(a), tables: HashMap.init(a)
+            value: FunctionUse { function: .Main, args: NO_TYPES }, changing: HashSet.init(a)
+            declarations: StringBuilder.init(a), definitions: StringBuilder.init(a), prototypes: StringBuilder.init(a)
+            data: StringBuilder.init(a), code: StringBuilder.init(a), body: StringBuilder.init(a), depth: 1, slots: [], names: []
+            result: NO_TYPES, lines: .None, extra: List.init(a), count: 0, labels: List.init(a), offset: 0, marked: "", expected: ("", 0)
+        }
+    }
+
+    fn ask<Q: Query<Shared>>(self: *Self, key: Q.Key) -> ?*const Q.Value {
+        let answer = self.context.ask<Q>(key)
+        if answer == .None { self.is_stopped = true }
+        answer
+    }
+    /// A text that stays as long as the program is written.
+    fn keep(self: *const Self, text: dyn const Display) -> string { text.to_string(self.a) }
+
+    // --- Names ---
+    // They come from what something is, and not from a number, so that they do not change with other code.
+
+    private fn hash(self: *const Self, fingerprint: Fingerprint) -> string { self.keep(f"{fingerprint.low >> 24:010x}") }
+    fn type_hash(self: *const Self, type_: Type) -> string { self.hash(self.shared.fingerprint(type_)) }
+
+    fn function_name(self: *Self, use_: FunctionUse) -> string {
+        if let known = self.functions[use_] { return known }
+        let code = self.ask<CodeOf>(use_) ?? return ""
+        let name = if code.steps == .None && code.linkage == .OnlyHere { self.keep(f"cat_{self.shared.text(code.name)}") }
+            else { self.keep(f"{self.path_of(use_.function)}{self.readable(code.name)}_{self.hash(self.shared.fingerprint(use_))}") }
+        self.functions.set(use_, name)
+        name
+    }
+    /// The name of a global variable, or of a `const` expression.
+    fn value_name(self: *Self, use_: FunctionUse) -> string {
+        if let known = self.functions[use_] { return known }
+        let own = match use_.function {
+            case .StartOf(id) => self.readable(id.name)
+            default => "constant"
+        }
+        let name = self.keep(f"{self.path_of(use_.function)}{own}_{self.hash(self.shared.fingerprint(use_))}")
+        self.functions.set(use_, name)
+        name
+    }
+    fn storage_name(self: *Self, use_: FunctionUse, number: u32) -> string { self.keep(f"{self.value_name(use_)}_{number}") }
+
+    private fn readable(self: *const Self, name: Name) -> string { readable(self.shared.text(name), self.a) }
+    /// The module of a function, as the start of its name.
+    private fn path_of(self: *const Self, function: FunctionId) -> string {
+        let owner = match function {
+            case .Declared(id) | .FillsIn(id, _) | .Inner(id, _) | .Automatic(id, _) | .ConstantOf(id, _) => id.owner
+            case .StartOf(id) => id.owner
+            case .Through(_) | .Main => return ""
+        }
+        let path = self.shared.text(owner.path)
+        if path == "" { "" } else if path == "core.cat" { "core_" } else { self.keep(f"{readable(path, self.a)}_") }
+    }
+
+    /// The table with the functions of a type for a `dyn` type. `.None` if no value has it.
+    fn table(self: *Self, content: Type, dyn_type: Type) -> ?string { self.tables[self.shared.table_key(content, dyn_type)] }
+
+    // --- Lines ---
+
+    /// A place in the program as the runtime wants it.
+    fn location(self: *const Self) -> string {
+        let lines = self.lines ?? return "NULL"
+        let shown = lines.shown ?? return "NULL"
+        literal(self.keep(f"{self.shared.text(shown)}:{lines.line(self.offset)}"), self.a)
+    }
+
+    /// Tells Clang which line of the program the next line of C belongs to, unless it knows that already.
+    private fn write_directive(self: *Self, out: *StringBuilder) {
+        if !self.session.has_lines { return }
+        let (file, line) = match self.lines {
+            case .Some(lines) => (self.shared.text(lines.path), lines.line(self.offset))
+            case .None => if self.expected.0 == NO_FILE { self.expected } else { (NO_FILE, 1) }
+        }
+        if self.expected.0 != file { f"#line {line} {literal(file, self.a)}\n".display(out) }
+        else if self.expected.1 != line { f"#line {line}\n".display(out) }
+        self.expected = (file, line + 1)
+    }
+    /// A line outside of the body of a function.
+    fn write_line(self: *Self, out: *StringBuilder, text: dyn const Display) {
+        self.write_directive(out)
+        text.display(out)
+        out.write("\n")
+    }
+    /// A line in the body of the function.
+    fn line(self: *Self, text: dyn const Display) {
+        self.write_directive(&self.body)
+        for _ in 0..self.depth { self.body.write("    ") }
+        text.display(&self.body)
+        self.body.write("\n")
+    }
+    fn new_name(self: *Self, kind: string) -> string {
+        self.count += 1
+        self.keep(f"{kind}{self.count}")
+    }
+    /// A variable that exists as long as the function runs, so that its address can be used everywhere.
+    fn new_variable(self: *Self, type_: Type) -> string {
+        let name = self.new_name("extra")
+        self.extra.push(self.keep(f"{self.c_type(type_)} {name};"))
+        name
+    }
+}

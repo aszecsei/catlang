@@ -1,0 +1,465 @@
+// The code of functions, and the types of their results.
+
+import declarations.{place_in_program}
+import joining
+import model
+import base
+import base.{Name}
+import building
+import closures
+import converting
+import declaring
+import expressions
+import finishing
+import functions
+import globals
+import implementing
+import model.{
+    Body, BodyOf, Code, DeclarationId, FunctionUse, Mistake, NEVER, Parameter, Shared, Signature, SignatureOf, Statement, Type, UNIT
+}
+import numbers
+import opening
+import queries.{CircleResults, FittingOf, Inferred, InferredOf, InferredMember}
+import query.{Context}
+import replacing
+import resolving.{enter}
+import std.{List}
+import std.iterators
+import std.text
+import statements
+import syntax.{Kind}
+import work.{Checker, Inference, Inferring, LocalMeaning, Returned, Scope, Typed, start_inferring}
+
+/// The body of a function, checked once.
+struct CheckedFunction { parameters: []const u32, value: Typed, returned: []const Returned }
+
+/// Starts with the code of a declaration.
+fn enter_body(context: *Context<Shared>, id: DeclarationId) -> ?Checker {
+    var c = enter(context, id)?
+    c.is_thorough = true
+    c.step = .Bodies
+    let nothing = LocalMeaning { variable: .None, depth: 0, is_reference: false, function: .None }
+    c.locals = c.a.create_slice<LocalMeaning>(c.names.locals.len(), nothing)
+    if id.part == 0 && c.kind(0) == Kind.FunctionItem { c.enclosing = c.callees_of(id)?[0].parameters }
+    c
+}
+
+implement Checker {
+    /// Checks something that is not part of the code around it, so `return` in it does not belong to the function.
+    fn outside<F: fn(*Checker) -> ?Typed>(self: *Self, check: F) -> ?Typed {
+        let (outer_result, outer_returned, outer_enclosing) = (self.expected_result, self.returned, self.enclosing)
+        self.expected_result = .None
+        self.returned = List.init(self.a)
+        self.enclosing = []
+        var found = check(self)
+        if found != .None && self.returned.len() > 0 {
+            match self.returned[0] {
+                case .Value(_, at) => self.report_at(at, "`return` is only allowed inside a function")
+                case .NoValue(at) | .Failure(_, at) => self.report_at(at, "`?` is only allowed inside a function")
+            }
+            found = .None
+        }
+        self.expected_result = outer_result
+        self.returned = outer_returned
+        self.enclosing = outer_enclosing
+        found
+    }
+
+    // --- Functions ---
+
+    private fn in_function<T, F: fn() -> ?T>(self: *Self, enclosing: []const Type, result: ?Type, check: F) -> ?T {
+        let (outer_result, outer_returned, outer_enclosing) = (self.expected_result, self.returned, self.enclosing)
+        self.expected_result = result
+        self.returned = List.init(self.a)
+        self.enclosing = enclosing
+        let found = check()
+        self.expected_result = outer_result
+        self.returned = outer_returned
+        self.enclosing = outer_enclosing
+        found
+    }
+    /// The variables for the first parameters of a function.
+    private fn declare_parameters(self: *Self, scope: *Scope, node: u32, parameters: []const Parameter) -> []const u32 {
+        let variables = self.a.create_slice_uninit<u32>(parameters.len())
+        for (i, part) in self.parts(self.part_of(node, .Parameters)!).enumerate() {
+            if i >= parameters.len() { break }
+            variables[i] = self.add_variable(parameters[i].name, parameters[i].type_, false, self.start_of(part))
+            if let number = self.local_of(part) { self.bind(scope, number, variables[i]) }
+        }
+        variables
+    }
+    /// Checks the body of the function in a node.
+    fn check_function(self: *Self, node: u32, parameters: []const Parameter, enclosing: []const Type, result: ?Type) -> ?CheckedFunction {
+        self.in_function(enclosing, result, () => {
+            var scope = self.new_scope()
+            let variables = self.declare_parameters(&scope, node, parameters)
+            let value = self.block(scope, result, self.part_of(node, .Block)!)?
+            CheckedFunction { parameters: variables, value, returned: self.returned.items() }
+        })
+    }
+    /// What runs if a call gives only the first arguments: the function with one more, which has its default value.
+    fn fill(
+        self: *Self, node: u32, parameters: []const Parameter, count: usize, next: FunctionUse, enclosing: []const Type, result: Type
+    ) -> ?Code {
+        self.in_function(enclosing, result, () => {
+            var scope = self.new_scope()
+            let variables = self.declare_parameters(&scope, node, parameters[..count])
+            let written = self.parts(self.part(self.part_of(node, .Parameters)!, count)).find(part => self.kind(part).is_expression())!
+            let at = self.start_of(written)
+            let values = self.a.create_slice_uninit<Typed>(count + 1)
+            for i in 0..count { values[i] = self.read(variables[i], at) }
+            values[count] = self.expect_start(scope, parameters[count].type_, written)?
+            Code { parameters: variables, result, value: self.call(next, values, result, at) }
+        })
+    }
+    fn code_of(self: *Self, checked: *const CheckedFunction, result: Type) -> ?Code {
+        Code { parameters: checked.parameters, result, value: self.mark_function_value(self.convert(checked.value, result)?) }
+    }
+    /// The value of some sequences is also the value of the function. Their `errdefer` statements depend on that value.
+    fn mark_function_value(self: *Self, e: Typed) -> Typed {
+        let at = self.offset_of(e)
+        match self.kind_of(e) {
+            case .Sequence(statements, value) => {
+                let marked = self.a.create_slice_uninit<Statement>(statements.len())
+                for i in 0..marked.len() {
+                    marked[i] = match statements[i] {
+                        case .Deferred(action, .OnFailure) => .Deferred(action, .OnFailureOrValue)
+                        default => statements[i]
+                    }
+                }
+                let inner = self.mark_function_value(value)
+                self.make(.Sequence(marked, inner), self.type_of(e), at)
+            }
+            case .Choose(condition, a, b) => {
+                let (first, second) = (self.mark_function_value(a), self.mark_function_value(b))
+                self.make(.Choose(condition, first, second), self.type_of(e), at)
+            }
+            case .Select(arms) => {
+                let marked = self.a.create_slice_uninit<model.Arm>(arms.len())
+                for i in 0..marked.len() {
+                    marked[i] = arms[i]
+                    marked[i].body = self.mark_function_value(arms[i].body)
+                }
+                self.make(.Select(marked), self.type_of(e), at)
+            }
+            default => e
+        }
+    }
+
+    // --- Results that are not written ---
+
+    /// The type that a body gives, from its value and from the places where it returns.
+    fn inferred_type(self: *Self, name: string, body: Typed, returned: []const Returned) -> ?Type {
+        var values = List<(Type, u32)>.init(self.a)
+        values.push((self.type_of(body), self.offset_of(body)))
+        var failures = List<Type>.init(self.a)
+        var can_be_missing = false
+        for one in returned {
+            match one {
+                case .Value(type_, at) => values.push((type_, at))
+                case .NoValue(_) => { can_be_missing = true }
+                case .Failure(type_, _) => failures.push(type_)
+            }
+        }
+        var success = NEVER
+        for (type_, at) in values {
+            var inner = type_
+            if let (value, error) = self.shared.outcome(type_) {
+                inner = value
+                failures.push(error)
+            }
+            success = self.common_type(success, inner)? ?? {
+                return self.fail_at(at, f"{name} returns {self.shared.show(inner)} here, but {self.shared.show(success)} elsewhere")
+            }
+        }
+        if can_be_missing && self.shared.optional(success) == .None { success = self.shared.option(success) }
+        if failures.len() == 0 { success } else { self.shared.result(success, self.shared.join(failures.items())) }
+    }
+
+    /// Whether the form of a body shows that its function returns nothing: it has a `return` without a value, or a way to its end that
+    /// gives no value. With `?`, the function could also return a failure.
+    fn gives_nothing(self: *const Self, block: u32) -> bool {
+        if self.has_outside_closures(block, node => self.kind(node) == Kind.Propagate) { return false }
+        self.ends_with_nothing(block) || self.has_outside_closures(block, node => self.kind(node) == Kind.ReturnValue && self.count(node) == 0)
+    }
+    private fn has_outside_closures<F: fn(u32) -> bool>(self: *const Self, block: u32, test: F) -> bool {
+        var node = block
+        while node < self.after(block) {
+            if test(node) { return true }
+            node = match self.kind(node) {
+                case .Closure | .FunctionItem | .DeferStatement => self.after(node)
+                case .Unary if self.kind(node + 1) == Kind.Const => self.after(node)
+                default => node + 1
+            }
+        }
+        false
+    }
+    private fn ends_with_nothing(self: *const Self, block: u32) -> bool {
+        if let last = self.last_value(block) { self.is_nothing(last) } else { true }
+    }
+    private fn is_nothing(self: *const Self, node: u32) -> bool {
+        match self.kind(node) {
+            case .WhileLoop | .ForLoop => true
+            case .Tuple => self.count(node) == 0
+            case .IfValue => self.count(node) < 3 || self.ends_with_nothing(self.part(node, 1)) || self.is_nothing(self.part(node, 2))
+            case .MatchValue => self.parts(node).skip(1).any(arm => self.is_nothing(self.last_part(arm)))
+            case .Block => self.ends_with_nothing(node)
+            case .UncheckedBlock => self.ends_with_nothing(node + 1)
+            default => false
+        }
+    }
+
+    fn endless_function(self: *const Self, name: string) -> string {
+        f"the return type of `{name}` depends on itself. Write it after the parameters, as in `-> i32`, or `-> ()` if it returns nothing".to_string(self.a)
+    }
+    /// Finds a type that something could need which the type itself depends on. `endless` is the message if nothing else decides it.
+    fn result_in_circle<F: fn() -> ?Type>(self: *Self, state: *Inference, at: u32, endless: string, infer: F) -> ?Type {
+        if let known = state.result { return .Some(known) }
+        let inferring = self.inferring
+        if state.is_running {
+            if state.gives_nothing {
+                if state.assumed_at == .None { state.assumed_at = .Some((self.at, at)) }
+                return .Some(UNIT)
+            }
+            // Another function in the circle can decide the type. Checking this one again uses that, so the result does not depend on which
+            // of them is checked first.
+            var i = inferring.running.len()
+            while i > 0 {
+                i -= 1
+                let other = inferring.running[i]
+                if other == state { break }
+                if other.gives_nothing { return self.run_inference(state, infer) }
+            }
+            return self.fail_at(at, endless)
+        }
+        state.is_running = true
+        let before = inferring.mistakes.len()
+        var result = self.run_inference(state, infer)
+        if self.is_stopped { return .None }
+        if let (id, offset) = state.assumed_at {
+            if let type_ = result {
+                if type_ != UNIT && type_ != NEVER {
+                    inferring.mistakes.push(Mistake { step: .Bodies, place: .Declaration(id, offset), message: endless })
+                } else { result = .Some(UNIT) }
+            }
+        }
+        // After a mistake in the body, the type is unknown. `Never` fits everywhere, so it causes no more mistakes.
+        state.has_mistakes = result == .None || inferring.mistakes.len() > before
+        let type_ = if state.has_mistakes { NEVER } else { result! }
+        state.result = .Some(type_)
+        state.is_running = false
+        type_
+    }
+    /// What is wrong there counts, even if the type is needed only for an attempt.
+    private fn run_inference<F: fn() -> ?Type>(self: *Self, state: *Inference, infer: F) -> ?Type {
+        let before = self.mistakes
+        self.mistakes = List.init(self.a)
+        self.inferring.running.push(state)
+        let found = infer()
+        _ = self.inferring.running.pop()
+        for mistake in self.mistakes { self.inferring.mistakes.push(mistake) }
+        self.mistakes = before
+        found
+    }
+
+    /// The result of the function that this is for, from its body alone.
+    private fn infer_whole(self: *Self) -> ?Type {
+        if self.kind(0) != Kind.FunctionItem { return self.infer_global() }
+        let signature = self.ask<SignatureOf>(self.at)?
+        let checked = self.check_function(0, signature.parameters, self.enclosing, .None)?
+        self.inferred_type(f"`{self.text(self.at.name)}`".to_string(self.a), checked.value, checked.returned)
+    }
+    /// The same for another declaration of the circle.
+    private fn infer_other(self: *Self, id: DeclarationId) -> ?Type {
+        var c = enter_body(self.context, id) ?? {
+            self.is_stopped = true
+            return .None
+        }
+        c.inferring = self.inferring
+        let found = c.infer_whole()
+        for mistake in c.mistakes { self.mistakes.push(mistake) }
+        if c.is_stopped { self.is_stopped = true }
+        found
+    }
+    private fn start_inference(self: *Self, id: DeclarationId) -> ?*Inference {
+        let nodes = self.ask<model.ResolvedTreeOf>(id)?.nodes
+        var gives_nothing = false
+        if nodes[0].kind == Kind.FunctionItem {
+            if id == self.at { gives_nothing = self.gives_nothing(self.part_of(0, .Block)!) } else {
+                let other = enter_body(self.context, id) ?? {
+                    self.is_stopped = true
+                    return .None
+                }
+                gives_nothing = other.gives_nothing(other.part_of(0, .Block)!)
+            }
+        }
+        let state: *Inference = self.a.create(Inference {
+            name: id.name, gives_nothing, is_running: false, assumed_at: .None, result: .None, has_mistakes: false
+        })
+        self.inferring.members.push((id, state))
+        state
+    }
+
+    /// The result of a function that does not write it, or the type of what declares a global variable.
+    fn inferred_result(self: *Self, id: DeclarationId, at: u32) -> ?Type { self.inferred_result(id, at, self.endless_function(self.text(id.name))) }
+    fn inferred_result(self: *Self, id: DeclarationId, at: u32, endless: string) -> ?Type {
+        for (other, state) in self.inferring.members {
+            if other == id { return self.result_in_circle(state, at, endless, () => self.infer_other(id)) }
+        }
+        if id.around(self.shared) != .None { if let fitting = *self.ask<FittingOf>(id)? { return fitting.result } }
+        if self.inferring.is_circle {
+            let state = self.start_inference(id)?
+            return self.result_in_circle(state, at, endless, () => self.infer_other(id))
+        }
+        let found = self.ask<InferredOf>(id)?
+        if found.circle.len() == 0 { return found.result }
+        for other in *self.ask<CircleResults>(found.circle[0])? { if other.id == id { return other.result } }
+        NEVER
+    }
+
+    // --- Whole declarations ---
+
+    private fn function_body(self: *Self) -> ?Body {
+        let signature = self.ask<SignatureOf>(self.at)?
+        if !signature.has_body { return self.finish_body(.None) }
+        let result = signature.result ?? {
+            let found = self.inferred_result(self.at, 0)?
+            let mistakes = self.mistakes_of_inference()?
+            if mistakes.len() > 0 { return body_with(self.copy(mistakes)) }
+            // The functions in the body must have the same numbers as in the type.
+            if self.contains(found, type_ => self.is_own(type_)) { _ = self.infer_alone()? }
+            found
+        }
+        var code: ?Code = .None
+        if let checked = self.check_function(0, signature.parameters, self.enclosing, .Some(result)) { code = self.code_of(&checked, result) }
+        if self.is_stopped { return .None }
+        var fills = List<(u32, Code)>.init(self.a)
+        var next = self.shared.use_(.Declared(self.at), self.enclosing)
+        for callee in self.callees_of(self.at)?[1..] {
+            let count = callee.values.len()
+            if let code = self.fill(0, signature.parameters, count, next, self.enclosing, result) { fills.push((count as! u32, code)) }
+            if self.is_stopped { return .None }
+            next = self.shared.use_(callee.function, self.enclosing)
+        }
+        self.finish_functions()?
+        self.finish_body(code, fills.items())
+    }
+    /// Whether a type belongs to something in this declaration.
+    private fn is_own(self: *const Self, type_: Type) -> bool {
+        match *self.shape(type_) {
+            case .Made(made) => match made.function {
+                case .Inner(id, _) => id == self.at
+                default => false
+            }
+            default => false
+        }
+    }
+    /// The mistakes that the search for the type of this declaration has found.
+    fn mistakes_of_inference(self: *Self) -> ?[]const Mistake {
+        if self.at.around(self.shared) != .None && *self.ask<FittingOf>(self.at)? != .None { return .Some([]) }
+        let found = self.ask<InferredOf>(self.at)?
+        if found.circle.len() == 0 { return found.mistakes }
+        for other in *self.ask<CircleResults>(found.circle[0])? { if other.id == self.at { return other.mistakes } }
+        return .Some([])
+    }
+    fn infer_alone(self: *Self) -> ?Type {
+        let state = self.start_inference(self.at)?
+        let found = self.result_in_circle(state, 0, self.endless_function(self.text(self.at.name)), () => self.infer_whole())
+        if state.has_mistakes { self.finish_functions()? }
+        found
+    }
+
+    /// The default values of the fields, which are the first constants.
+    private fn defaults_body(self: *Self) -> ?Body {
+        var nodes = List<(u32, Type)>.init(self.a)
+        for list in self.parts(0) {
+            if self.kind(list) == Kind.Fields { self.add_defaults(list, &nodes)? }
+            if self.kind(list) != Kind.Variants { continue }
+            for variant in self.parts(list) { if let fields = self.part_of(variant, .Fields) { self.add_defaults(fields, &nodes)? } }
+        }
+        let nothing = Code { parameters: [], result: UNIT, value: base.Id<model.Expression>.from_number(0) }
+        for (node, _) in nodes {
+            self.constants.push(nothing)
+            self.constant_keys.push((node, .None, false))
+        }
+        for (i, (node, type_)) in nodes.iter().enumerate() {
+            if let value = self.outside(c => c.expect(c.new_scope(), type_, node)) {
+                self.constants[i] = Code { parameters: [], result: type_, value }
+            }
+            if self.is_stopped { return .None }
+        }
+        self.kept_constants = nodes.len()
+        self.finish_functions()?
+        self.finish_body(.None)
+    }
+    private fn add_defaults(self: *Self, fields: u32, nodes: *List<(u32, Type)>) -> ?() {
+        for field in self.parts(fields) {
+            let value = self.parts(field).find(part => self.kind(part).is_expression()) ?? continue
+            let written = self.parts(field).find(part => self.kind(part).is_type()) ?? continue
+            // A mistake in the type has been reported with the declaration.
+            let type_ = self.attempt(() => self.resolve(written))? ?? continue
+            nodes.push((value, type_))
+        }
+        return .Some(())
+    }
+}
+
+fn body_with(mistakes: []const Mistake) -> Body {
+    Body { expressions: [], variables: [], code: .None, fills: [], inner: [], constants: [], globals: [], mistakes }
+}
+
+fn find_body(context: *Context<Shared>, id: DeclarationId) -> ?Body {
+    var c = enter_body(context, id)?
+    if id.part > 0 { return c.find_part(id.part) }
+    match c.kind(0) {
+        case .FunctionItem => c.function_body()
+        case .GlobalItem => c.global_body()
+        case .StructItem | .EnumItem => c.defaults_body()
+        default => body_with([])
+    }
+}
+
+/// Finds the type of a declaration that does not write it.
+fn find_inferred(context: *Context<Shared>, id: DeclarationId) -> ?Inferred {
+    var c = enter_body(context, id)?
+    let result = c.infer_alone()?
+    for mistake in c.mistakes { c.inferring.mistakes.push(mistake) }
+    Inferred { result, mistakes: c.inferring.mistakes.items(), circle: [] }
+}
+
+/// Every value in the circle has its failure now, so the same way leads to the mistake.
+fn find_circle_body(context: *Context<Shared>, id: DeclarationId) -> ?Body { find_body(context, id) }
+
+/// Finds the types of declarations that need each other.
+fn find_circle(context: *Context<Shared>, first: DeclarationId) -> ?[]const InferredMember {
+    let a = context.allocator
+    var c = enter_body(context, first)?
+    c.inferring = a.create(start_inferring(true, a))
+    // The first one in the program decides where the mistake is.
+    var places = List<((string, u32, usize), DeclarationId)>.init(a)
+    for id in context.ask<InferredOf>(first)?.circle { places.push((place_in_program(context, id)?, id)) }
+    places.items().sort_by(entry => entry.0)
+    // What a variable starts with does not decide the type of a function.
+    for is_function in [false, true] {
+        for (_, id) in places {
+            if (context.ask<model.ResolvedTreeOf>(id)?.nodes[0].kind == Kind.FunctionItem) == is_function { _ = c.inferred_result(id, 0)? }
+        }
+    }
+    var members = List<InferredMember>.init(a)
+    for (id, state) in c.inferring.members {
+        var mistakes = List<Mistake>.init(a)
+        for mistake in c.inferring.mistakes {
+            match mistake.place {
+                case .Declaration(other, _) if other == id => mistakes.push(mistake)
+                default => {}
+            }
+        }
+        members.push(InferredMember { id, result: state.result ?? NEVER, mistakes: mistakes.items() })
+    }
+    members.items()
+}
+fn find_result(context: *Context<Shared>, id: DeclarationId) -> ?Type {
+    if let known = context.ask<SignatureOf>(id)?.result { return known }
+    var c = enter(context, id)?
+    c.inferred_result(id, 0)
+}

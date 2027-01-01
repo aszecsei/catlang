@@ -1,0 +1,277 @@
+// The last step of checking a body: it keeps only what the code really uses.
+//
+// An expression can be checked several times, for example for each function that a call could mean. Only one of these attempts counts.
+
+import globals
+import base.{Id, Name}
+import building
+import model.{
+    Arm, Body, Code, Expression, ExpressionKind, FunctionId, FunctionUse, GlobalVariable, InnerFunction, MadeKind, Mistake, Operation
+    RangeLoop, Shape, SliceParts, Statement, Type, UNIT, Variable
+}
+import std.{List}
+import std.iterators
+import work.{Checker, Typed}
+
+private struct Moving {
+    c: *const Checker
+    expressions: List<Expression>
+    variables: List<Variable>
+    constants: List<?Code>
+    /// The functions whose code is still to be moved.
+    waiting: List<u32>
+    inner: []InnerFunction
+    // The new numbers of everything that has one already.
+    places: []?Typed
+    variable_numbers: []?u32
+    constant_numbers: []?u32
+    is_kept: []bool
+}
+
+implement Moving {
+    private fn all(self: *Self, list: []const Typed) -> []const Typed {
+        let copy = self.c.a.create_slice_uninit<Typed>(list.len())
+        for i in 0..copy.len() { copy[i] = self.expression(list[i]) }
+        copy
+    }
+    private fn pairs(self: *Self, list: []const (u32, Typed)) -> []const (u32, Typed) {
+        let copy = self.c.a.create_slice_uninit<(u32, Typed)>(list.len())
+        for i in 0..copy.len() { copy[i] = (list[i].0, self.expression(list[i].1)) }
+        copy
+    }
+    private fn maybe(self: *Self, e: ?Typed) -> ?Typed { if let given = e { self.expression(given) } else { return .None } }
+    private fn variable(self: *Self, number: u32) -> u32 {
+        if let known = self.variable_numbers[usize(number)] { return known }
+        self.variables.push(self.c.variables[usize(number)])
+        let new = (self.variables.len() - 1) as! u32
+        self.variable_numbers[usize(number)] = .Some(new)
+        new
+    }
+    private fn constant(self: *Self, number: u32) -> u32 {
+        if let known = self.constant_numbers[usize(number)] { return known }
+        let new = self.constants.len()
+        self.constants.push(.None)
+        self.constant_numbers[usize(number)] = .Some(new as! u32)
+        self.constants[new] = .Some(self.code(self.c.constants[usize(number)]))
+        new as! u32
+    }
+    private fn use_(self: *Self, function: FunctionUse) -> FunctionUse {
+        self.keep(function.function)
+        function
+    }
+    private fn keep(self: *Self, function: FunctionId) {
+        match function {
+            case .Inner(id, number) if id == self.c.at && !self.is_kept[usize(number)] => {
+                self.is_kept[usize(number)] = true
+                self.waiting.push(number)
+            }
+            default => {}
+        }
+    }
+    private fn statement(self: *Self, statement: Statement) -> Statement {
+        match statement {
+            case .Declare(variable, value) => {
+                let start = self.expression(value)
+                Statement.Declare(self.variable(variable), start)
+            }
+            case .Store(place, value) => {
+                let target = self.expression(place)
+                Statement.Store(target, self.expression(value))
+            }
+            case .Evaluate(value) => .Evaluate(self.expression(value))
+            case .Deferred(value, kind) => .Deferred(self.expression(value), kind)
+        }
+    }
+    private fn arm(self: *Self, arm: Arm) -> Arm {
+        let test = self.maybe(arm.test)
+        let bindings = self.c.a.create_slice_uninit<(u32, Typed)>(arm.bindings.len())
+        for i in 0..bindings.len() {
+            let value = self.expression(arm.bindings[i].1)
+            bindings[i] = (self.variable(arm.bindings[i].0), value)
+        }
+        let guard = self.maybe(arm.guard)
+        Arm { test, bindings, guard, body: self.expression(arm.body) }
+    }
+    private fn code(self: *Self, code: Code) -> Code {
+        let parameters = self.c.a.create_slice_uninit<u32>(code.parameters.len())
+        for i in 0..parameters.len() { parameters[i] = self.variable(code.parameters[i]) }
+        Code { parameters, result: code.result, value: self.expression(code.value) }
+    }
+
+    private fn expression(self: *Self, e: Typed) -> Typed {
+        if let known = self.places[e.number()] { return known }
+        let old = self.c.get(e)
+        match *self.c.shape(old.type_) {
+            case .Made(made) => self.keep(made.function)
+            default => {}
+        }
+        let kind: ExpressionKind = match old.kind {
+            case .Local(number) => .Local(self.variable(number))
+            case .Fixed(number) => .Fixed(self.constant(number))
+            case .Part(inner, i) => .Part(self.expression(inner), i)
+            case .VariantPart(inner, v, i) => .VariantPart(self.expression(inner), v, i)
+            case .HoldsVariant(inner, v) => .HoldsVariant(self.expression(inner), v)
+            case .VariantNumber(inner) => .VariantNumber(self.expression(inner))
+            case .IntoJoin(inner) => .IntoJoin(self.expression(inner))
+            case .HoldsType(inner, type_) => .HoldsType(self.expression(inner), type_)
+            case .FromJoin(inner) => .FromJoin(self.expression(inner))
+            case .Follow(inner) => .Follow(self.expression(inner))
+            case .Constant(inner) => .Constant(self.expression(inner))
+            case .Element(whole, index, is_checked) => {
+                let first = self.expression(whole)
+                ExpressionKind.Element(first, self.expression(index), is_checked)
+            }
+            case .AddressOf(inner) => .AddressOf(self.expression(inner))
+            case .Temporary(inner) => .Temporary(self.expression(inner))
+            case .TakeSlice(parts) => {
+                let whole = self.expression(parts.whole)
+                let start = self.maybe(parts.start)
+                let end = self.maybe(parts.end)
+                ExpressionKind.TakeSlice(SliceParts { whole, start, end, includes_end: parts.includes_end, is_checked: parts.is_checked })
+            }
+            case .Length(inner) => .Length(self.expression(inner))
+            case .FirstElement(inner) => .FirstElement(self.expression(inner))
+            case .BytesOf(inner) => .BytesOf(self.expression(inner))
+            case .FunctionPointer(function) => .FunctionPointer(self.use_(function))
+            case .CallPointer(callee, args) => {
+                let first = self.expression(callee)
+                ExpressionKind.CallPointer(first, self.all(args))
+            }
+            case .BuildArray(parts) => .BuildArray(self.all(parts))
+            case .Build(parts) => .Build(self.pairs(parts))
+            case .BuildVariant(variant, parts) => .BuildVariant(variant, self.pairs(parts))
+            case .Negate(inner, overflow) => .Negate(self.expression(inner), overflow)
+            case .Not(inner) => .Not(self.expression(inner))
+            case .BitNot(inner) => .BitNot(self.expression(inner))
+            case .Arithmetic(operation) => {
+                var copy = operation
+                copy.left = self.expression(operation.left)
+                copy.right = self.expression(operation.right)
+                ExpressionKind.Arithmetic(copy)
+            }
+            case .Compare(operator, a, b) => {
+                let first = self.expression(a)
+                ExpressionKind.Compare(operator, first, self.expression(b))
+            }
+            case .ShortCircuit(is_and, a, b) => {
+                let first = self.expression(a)
+                ExpressionKind.ShortCircuit(is_and, first, self.expression(b))
+            }
+            case .Convert(inner) => .Convert(self.expression(inner))
+            case .Fits(inner, type_) => .Fits(self.expression(inner), type_)
+            case .CastAddress(inner) => .CastAddress(self.expression(inner))
+            case .PointsTo(inner, type_) => .PointsTo(self.expression(inner), type_)
+            case .Offset(a, b) => {
+                let first = self.expression(a)
+                ExpressionKind.Offset(first, self.expression(b))
+            }
+            case .SliceFrom(a, b) => {
+                let first = self.expression(a)
+                ExpressionKind.SliceFrom(first, self.expression(b))
+            }
+            case .SameBits(inner) => .SameBits(self.expression(inner))
+            case .IntoField(inner, type_, i) => .IntoField(self.expression(inner), type_, i)
+            case .Wrap(inner) => .Wrap(self.expression(inner))
+            case .CheckedCast(inner, is_checked) => .CheckedCast(self.expression(inner), is_checked)
+            case .Call(function, args) => {
+                let values = self.all(args)
+                ExpressionKind.Call(self.use_(function), values)
+            }
+            case .CallValue(callee, args) => {
+                let first = self.expression(callee)
+                ExpressionKind.CallValue(first, self.all(args))
+            }
+            case .IntoDyn(inner) => .IntoDyn(self.expression(inner))
+            case .RefersTo(inner, type_) => .RefersTo(self.expression(inner), type_)
+            case .FromDyn(inner) => .FromDyn(self.expression(inner))
+            case .Panic(inner) => .Panic(self.expression(inner))
+            case .DisplayPanic(inner) => .DisplayPanic(self.expression(inner))
+            case .Sequence(statements, value) => {
+                let copy = self.c.a.create_slice_uninit<Statement>(statements.len())
+                for i in 0..copy.len() { copy[i] = self.statement(statements[i]) }
+                ExpressionKind.Sequence(copy, self.expression(value))
+            }
+            case .Choose(condition, a, b) => {
+                let test = self.expression(condition)
+                let first = self.expression(a)
+                ExpressionKind.Choose(test, first, self.expression(b))
+            }
+            case .While(number, condition, body) => {
+                let test = self.expression(condition)
+                ExpressionKind.While(number, test, self.expression(body))
+            }
+            case .ForRange(loop) => {
+                var copy = loop
+                copy.start = self.expression(loop.start)
+                copy.end = self.expression(loop.end)
+                copy.variable = self.variable(loop.variable)
+                copy.body = self.expression(loop.body)
+                ExpressionKind.ForRange(copy)
+            }
+            case .Select(arms) => {
+                let copy = self.c.a.create_slice_uninit<Arm>(arms.len())
+                for i in 0..copy.len() { copy[i] = self.arm(arms[i]) }
+                ExpressionKind.Select(copy)
+            }
+            case .Return(inner) => .Return(self.expression(inner))
+            case .Integer(_) | .Float(_) | .Bool(_) | .Text(_) | .CText(_) | .WideText(_) | .Char(_) | .Unit | .Uninit | .Global(_)
+                | .SizeOf(_) | .AlignmentOf(_) | .Break(_) | .Continue(_) => old.kind
+        }
+        self.expressions.push(Expression { kind, type_: old.type_, offset: old.offset })
+        let new = Id<Expression>.from_number(self.expressions.len() - 1)
+        self.places[e.number()] = .Some(new)
+        new
+    }
+}
+
+implement Checker {
+    /// The result of checking a declaration. After a mistake, it has no code.
+    fn finish_body(self: *Self, code: ?Code, fills: []const (u32, Code) = [], globals: []const (GlobalVariable, Code) = []) -> ?Body {
+        if self.is_stopped { return .None }
+        var mistakes = List<Mistake>.init(self.a)
+        for list in [self.inferring.mistakes.items(), self.mistakes.items()] {
+            for mistake in list {
+                let is_known = mistakes.items().iter().any(other => other.place == mistake.place && other.message == mistake.message)
+                if !is_known { mistakes.push(mistake) }
+            }
+        }
+        if mistakes.len() > 0 {
+            return Body { expressions: [], variables: [], code: .None, fills: [], inner: [], constants: [], globals: [], mistakes: mistakes.items() }
+        }
+        let a = self.a
+        // The value of a function that nothing uses.
+        let nothing = self.unit(0)
+        let inner = a.create_slice_uninit<InnerFunction>(self.inner.len())
+        var moving = Moving {
+            c: self, expressions: List.init(a), variables: List.init(a), constants: List.init(a), waiting: List.init(a), inner
+            places: a.create_slice<?Typed>(self.expressions.len(), .None)
+            variable_numbers: a.create_slice<?u32>(self.variables.len(), .None)
+            constant_numbers: a.create_slice<?u32>(self.constants.len(), .None), is_kept: a.create_slice(self.inner.len(), false)
+        }
+        // They keep their numbers, also if one of them contains others.
+        for i in 0..self.kept_constants {
+            moving.constants.push(.None)
+            moving.constant_numbers[i] = .Some(i as! u32)
+        }
+        for i in 0..self.kept_constants { moving.constants[i] = .Some(moving.code(self.constants[i])) }
+        let whole: ?Code = if let given = code { moving.code(given) } else { .None }
+        let new_fills = a.create_slice_uninit<(u32, Code)>(fills.len())
+        for i in 0..fills.len() { new_fills[i] = (fills[i].0, moving.code(fills[i].1)) }
+        let new_globals = a.create_slice_uninit<(GlobalVariable, Code)>(globals.len())
+        for i in 0..globals.len() { new_globals[i] = (globals[i].0, moving.code(globals[i].1)) }
+        while let number = moving.waiting.pop() {
+            let old = self.inner[usize(number)]
+            inner[usize(number)] = InnerFunction { name: old.name, offset: old.offset, captures: old.captures, code: moving.code(old.code) }
+        }
+        let unused = Code { parameters: [], result: UNIT, value: moving.expression(nothing) }
+        for i in 0..inner.len() {
+            if !moving.is_kept[i] { inner[i] = InnerFunction { name: self.name(""), offset: 0, captures: [], code: unused } }
+        }
+        let constants = a.create_slice_uninit<Code>(moving.constants.len())
+        for i in 0..constants.len() { constants[i] = moving.constants[i]! }
+        Body {
+            expressions: moving.expressions.items(), variables: moving.variables.items(), code: whole, fills: new_fills, inner, constants
+            globals: new_globals, mistakes: []
+        }
+    }
+}

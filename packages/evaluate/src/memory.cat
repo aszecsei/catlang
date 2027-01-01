@@ -1,0 +1,159 @@
+// The memory of the code that an evaluation runs.
+//
+// It consists of blocks, such as a variable or an allocation. An address has the number of its block in the upper 32 bits, and
+// the place in the block in the lower ones. So nothing leads from one block into another, and every access can be checked. The
+// number of a block is never used again.
+
+import model.{FunctionUse, GlobalId, Type, UNIT}
+import std.{List}
+
+/// What no code can access without a closer look.
+let IS_DEAD: u8 = 1
+/// The value is not there yet.
+let IS_EMPTY: u8 = 2
+/// Nobody knows the value during compilation, because the program can change it.
+let CAN_CHANGE: u8 = 4
+/// Nothing can change the value.
+let IS_FIXED: u8 = 8
+
+enum Owner {
+    /// The calls of functions.
+    Calls
+    Variable(GlobalId)
+    /// A `FunctionId.ConstantOf`.
+    Constant(FunctionUse)
+    /// `AddressBase.StorageOf`
+    Storage(FunctionUse, u32)
+    /// A text, and whether its units have 16 bits.
+    Text(string, bool)
+    Heap
+}
+
+/// Something that the program does: the number of a function, and the one of an instruction in it.
+struct Site { function: u32, instruction: u32 }
+let NOWHERE = Site { function: 0xFFFFFFFF, instruction: 0 }
+
+struct Block {
+    data: *u8
+    size: u64
+    flags: u8
+    /// One byte for each byte of the memory. It is 1 if the other one has no defined value. `.None` if all have one.
+    marks: ?*u8
+    owner: Owner
+    type_: Type
+    allocated: Site
+    freed: Site
+}
+
+struct Memory { blocks: List<Block>, a: dyn Allocator }
+
+implement Memory {
+    /// The block with the number 0 stands for addresses without memory.
+    fn init(a: dyn Allocator) -> Memory {
+        var memory = Memory { blocks: List.init(a), a }
+        _ = memory.add(0, .Calls, UNIT)
+        memory
+    }
+    fn free_all(self: *Self) {
+        for &block in self.blocks.items() { self.free_data(block) }
+        self.blocks.free()
+    }
+
+    fn add(self: *Self, size: u64, owner: Owner, type_: Type) -> u32 {
+        let data = self.a.create_slice_uninit<u64>((size / 8 + 1) as! usize).ptr() as! *u8
+        let block = Block { data, size, flags: 0, marks: .None, owner, type_, allocated: NOWHERE, freed: NOWHERE }
+        self.blocks.push(block)
+        u32.wrap(self.blocks.len() - 1)
+    }
+    fn block(self: *Self, number: u32) -> *Block { &self.blocks.items()[number] }
+
+    /// Ends the use of a block.
+    fn end(self: *Self, number: u32) {
+        let block = self.block(number)
+        self.free_data(block)
+        block.flags = IS_DEAD
+    }
+    private fn free_data(self: *Self, block: *Block) {
+        if block.flags & IS_DEAD != 0 { return }
+        let count = (block.size / 8 + 1) as! usize
+        self.a.free_slice(slice_from(block.data as! *u64, count))
+        if let marks = block.marks { self.a.free_slice(slice_from(marks, block.size as! usize)) }
+        block.marks = .None
+    }
+
+    /// Says whether some bytes have a defined value.
+    fn mark(self: *Self, number: u32, start: u64, size: u64, is_undefined: bool) {
+        let block = self.block(number)
+        let marks = block.marks ?? {
+            if !is_undefined { return }
+            let marks = self.a.create_slice<u8>(block.size as! usize, 0).ptr()
+            block.marks = .Some(marks)
+            marks
+        }
+        fill(marks.offset(start), size, if is_undefined { 1 } else { 0 })
+    }
+    fn is_undefined(self: *Self, number: u32, start: u64, size: u64) -> bool {
+        let marks = self.block(number).marks ?? return false
+        for i in start..start + size { if *marks.offset(i) != 0 { return true } }
+        false
+    }
+    fn is_all_undefined(self: *Self, number: u32, start: u64, size: u64) -> bool {
+        let marks = self.block(number).marks ?? return false
+        for i in start..start + size { if *marks.offset(i) == 0 { return false } }
+        size > 0
+    }
+}
+
+fn block_of(address: u64) -> u32 { u32.wrap(address >> 32) }
+fn start_of(address: u64) -> u64 { address & 0xFFFFFFFF }
+fn address_in(block: u32, start: u64) -> u64 { u64(block) << 32 | start }
+
+fn copy(to: *u8, from: *const u8, size: u64) {
+    unchecked {
+        // Most values are small.
+        if size == 8 {
+            *(to as! *u64) = *(from as! *const u64)
+            return
+        }
+        if size == 4 {
+            *(to as! *u32) = *(from as! *const u32)
+            return
+        }
+        if size == 1 {
+            *to = *from
+            return
+        }
+        var i: u64 = 0
+        while i + 8 <= size {
+            *(to.offset(i) as! *u64) = *(from.offset(i) as! *const u64)
+            i += 8
+        }
+        while i < size {
+            *to.offset(i) = *from.offset(i)
+            i += 1
+        }
+    }
+}
+fn fill(to: *u8, size: u64, byte: u8) { unchecked { for i in 0..size { *to.offset(i) = byte } } }
+
+/// The bytes have to be valid UTF-8.
+fn text_of(bytes: []const u8) -> string { *(&bytes as! *const string) }
+/// What follows a text at the start.
+fn rest_after(text: string, start: string) -> ?string {
+    let (bytes, wanted) = (text.bytes(), start.bytes())
+    if bytes.len() < wanted.len() || text_of(bytes[..wanted.len()]) != start { return .None }
+    text_of(bytes[wanted.len()..])
+}
+/// The units of a text in UTF-16, and a 0.
+fn wide_units(text: string, a: dyn Allocator) -> []const u16 {
+    var units = List<u16>.init(a)
+    for c in text.chars() {
+        let code = u32(c)
+        if code < 0x10000 { units.push(u16.wrap(code)) } else {
+            units.push(u16.wrap(0xD800 + (code - 0x10000 >> 10)))
+            units.push(u16.wrap(0xDC00 + (code & 0x3FF)))
+        }
+    }
+    units.push(0)
+    units.items()
+}

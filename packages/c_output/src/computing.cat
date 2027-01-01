@@ -1,0 +1,437 @@
+// What a step computes, as an expression in C.
+
+import base.{BigInt}
+import emitter.{Emitter}
+import literals.{integer_name, integer_text, limits}
+import model.{Compute, FunctionUse, IntKind, Operand, Operator, PlaceOf, Type, U8}
+import places.{BitsPart, NOTHING}
+import std.{List, StringBuilder}
+import std.iterators
+import std.sorting
+import std.text
+import types.{CType}
+
+private let FIRST_SURROGATE: u64 = 0xD800
+private let LAST_SURROGATE: u64 = 0xDFFF
+private let LAST_CHAR: u64 = 0x10FFFF
+
+implement Emitter {
+    fn bits_of(self: *const Self, kind: IntKind) -> u32 { kind.bits(self.session.address_bits) }
+    /// The unsigned type in which integer arithmetic is done, because a signed overflow is undefined in C.
+    private fn wide(self: *const Self, kind: IntKind) -> string { if self.bits_of(kind) == 64 { "uint64_t" } else { "uint32_t" } }
+    private fn limits_of(self: *const Self, kind: IntKind) -> (BigInt, BigInt) {
+        limits(self.bits_of(kind), kind.is_signed(), self.a)
+    }
+
+    /// The expression for a value of the type. It is empty if the value takes no memory, and only a call then does something.
+    fn compute(self: *Self, compute: Compute, type_: Type) -> string {
+        let name = self.c_type(type_)
+        match compute {
+            case .Use(value) => self.change_join(self.operand(value), self.operand_type(value), type_)
+            case .Read(place) => self.read(self.place(place), type_)
+            case .AddressOf(place) => self.address_of(place)
+            case .Negate(value) => match self.integer_kind(self.operand_type(value)) {
+                case .Some(kind) => self.keep(f"({name})(({self.wide(kind)})0 - ({self.wide(kind)}){self.operand(value)})")
+                case .None => self.keep(f"-{self.operand(value)}")
+            }
+            case .Not(value) => self.keep(f"!{self.operand(value)}")
+            case .BitNot(value) => self.keep(f"({name})~{self.operand(value)}")
+            case .Binary(operator, left, right) => self.binary(operator, left, right, type_)
+            case .Fits(operator, left, right) => self.fits(operator, left, right)
+            case .Compare(operator, left, right) => self.compare(operator, left, right)
+            case .Convert(value) => self.convert(value, type_)
+            case .HasValueIn(value, target) => {
+                let tests = self.misfits(value, target)
+                if tests.len() == 0 { return "true" }
+                var text = StringBuilder.init(self.a)
+                for (i, test) in tests.iter().enumerate() { f"{if i > 0 { " || " } else { "" }}{test}".display(&text) }
+                self.keep(f"!({text.text()})")
+            }
+            case .CastAddress(value) => match self.type_(self.operand_type(value)).kind {
+                case .Integer(_) => self.keep(f"({name})(uintptr_t){self.operand(value)}")
+                default => match self.type_(type_).kind {
+                    case .Integer(_) => self.keep(f"({name})(uintptr_t){self.operand(value)}")
+                    default => self.keep(f"({name}){self.operand(value)}")
+                }
+            }
+            case .PointsTo(value, target) => {
+                let address = self.keep(f"(uintptr_t){self.operand(value)}")
+                self.keep(f"{address} != 0 && {address} % {self.size(target).1} == 0")
+            }
+            case .Offset(pointer, count) => {
+                let inner = match self.type_(self.operand_type(pointer)).kind {
+                    case .Pointer(inner) => inner
+                    default => U8
+                }
+                // All values without memory have the same address.
+                if !self.has_value(inner) { return self.operand(pointer) }
+                _ = self.c_type(inner)
+                self.keep(f"{self.operand(pointer)} + (ptrdiff_t){self.operand(count)}")
+            }
+            case .BuildSlice(pointer, length) => self.keep(f"({name}){{ {self.operand(pointer)}, {self.operand(length)} }}")
+            case .EmptySlice => self.keep(f"({name}){{ {self.no_elements(type_)}, 0 }}")
+            case .BytesOf(text) => self.keep(f"({name}){{ (uint8_t *){self.operand(text)}.ptr, {self.operand(text)}.len }}")
+            case .Length(slice) => self.keep(f"{self.operand(slice)}.len")
+            case .FirstElement(slice) => self.keep(f"({name}){self.operand(slice)}.ptr")
+            case .SizeOf(target) => self.keep(f"({name}){self.size(target).0}")
+            case .AlignmentOf(target) => self.keep(f"({name}){self.size(target).1}")
+            case .SameBits(value) => self.keep(f"({name}){self.operand(value)}")
+            case .Build(fields) => self.build(fields, type_)
+            case .BuildArray(values) => {
+                let (inner, length) = match self.type_(type_).kind {
+                    case .Array(inner, length) => (inner, length)
+                    default => panic("only an array has elements")
+                }
+                if length == 0 || !self.has_value(inner) { self.zero(type_) }
+                else { self.keep(f"({name}){{ {{ {self.arguments(values)} }} }}") }
+            }
+            case .BuildVariant(variant, fields) => self.build_variant(variant, fields, type_)
+            case .VariantNumber(place) => {
+                let whole = self.type_(place.type_)
+                let value = self.read(self.place(place), place.type_)
+                match whole.kind {
+                    case .Optional(_) => {
+                        let is_first = whole.fields(0).len() > 0
+                        self.keep(f"{value} {if is_first { "==" } else { "!=" }} 0")
+                    }
+                    default => self.keep(f"({name}){value}.tag")
+                }
+            }
+            case .HoldsVariant(place, variant) => {
+                let whole = self.type_(place.type_)
+                let value = self.read(self.place(place), place.type_)
+                match whole.kind {
+                    case .Optional(_) => self.keep(f"{value} {if whole.fields(variant).len() > 0 { "!=" } else { "==" }} 0")
+                    default => self.keep(f"{value}.tag == {self.tag(whole, variant)}")
+                }
+            }
+            case .IntoJoin(value) => self.change_join(self.operand(value), self.operand_type(value), type_)
+            case .HoldsType(place, target) => self.holds_type(place, target)
+            case .Call(use_, values) => self.keep(f"{self.function_name(use_)}({self.arguments(values)})")
+            case .CallPointer(function, values) => self.keep(f"{self.operand(function)}({self.arguments(values)})")
+            case .CallValue(_, _) => panic("`CodeOf` has no call of a value")
+            case .FunctionPointer(use_) => self.keep(f"({name}){self.function_name(use_)}")
+            case .IntoDyn(pointer) => {
+                let table = self.table(self.target_of(pointer), type_) ?? panic("the program has no table for a `dyn` value")
+                self.keep(f"(cat_dyn){{ (char *){self.operand(pointer)}, {table} }}")
+            }
+            case .RefersTo(value, content) => match self.table(content, self.operand_type(value)) {
+                case .Some(table) => self.keep(f"{self.operand(value)}.table == {table}")
+                // No value in the program refers to this type.
+                case .None => "false"
+            }
+            case .FromDyn(value) => self.keep(f"({name}){self.operand(value)}.value")
+            case .CallTable(slot, values) => {
+                let value = match *self.shared.shape(self.shared.without_const(self.operand_type(values[0]))) {
+                    case .Pointer(_, _) => f"(*{self.operand(values[0])})".to_string(self.a)
+                    default => self.operand(values[0])
+                }
+                var types = StringBuilder.init(self.a)
+                types.write("char *")
+                for other in values[1..] {
+                    let other_type = self.operand_type(other)
+                    if self.has_value(other_type) { f", {self.c_type(other_type)}".display(&types) }
+                }
+                let rest = self.arguments(values[1..])
+                let first = if rest == "" { "" } else { ", " }
+                self.keep(f"(({name} (*)({types.text()})){value}.table[{slot}])({value}.value{first}{rest})")
+            }
+        }
+    }
+
+    private fn target_of(self: *Self, pointer: Operand) -> Type {
+        match *self.shared.shape(self.shared.without_const(self.operand_type(pointer))) {
+            case .Pointer(content, _) => content
+            default => panic("only a pointer becomes a `dyn` value")
+        }
+    }
+    fn integer_kind(self: *Self, type_: Type) -> ?IntKind {
+        match self.type_(type_).kind {
+            case .Integer(kind) | .Bits(kind, _) => kind
+            default => .None
+        }
+    }
+    /// The address of the elements of a slice without any. It is aligned, and not 0.
+    fn no_elements(self: *Self, slice: Type) -> string {
+        match self.type_(slice).kind {
+            case .Slice(inner) if self.has_value(inner) => {
+                let name = self.type_(inner).name
+                self.keep(f"({name} *)(uintptr_t){self.size(inner).1}")
+            }
+            case .Text => "(const uint8_t *)1"
+            default => "(char *)&cat_nothing"
+        }
+    }
+
+    // --- Numbers ---
+
+    private fn binary(self: *Self, operator: Operator, left: Operand, right: Operand, type_: Type) -> string {
+        let (a, b) = (self.operand(left), self.operand(right))
+        let kind = self.integer_kind(type_) ?? {
+            return match operator {
+                case .Remainder => self.keep(f"{if *self.shared.shape(self.plain(type_)) == .F32 { "__builtin_fmodf" } else { "__builtin_fmod" }}({a}, {b})")
+                default => self.keep(f"{a} {operator_text(operator)} {b}")
+            }
+        }
+        let (name, wide, bits) = (integer_name(kind), self.wide(kind), self.bits_of(kind))
+        let is_too_far = self.keep(f"(uint64_t){b} >= {bits}")
+        match operator {
+            case .Divide | .Remainder => {
+                let plain = self.keep(f"({name})({a} {operator_text(operator)} {b})")
+                if !kind.is_signed() { return plain }
+                // The smallest value divided by -1 does not fit, and is undefined in C.
+                let other = if operator == .Divide { self.keep(f"({name})(({wide})0 - ({wide}){a})") } else { "0" }
+                self.keep(f"{b} == -1 ? {other} : {plain}")
+            }
+            // A shift by the number of bits in the type or more is undefined in C.
+            case .ShiftLeft => self.keep(f"{is_too_far} ? 0 : ({name})(({wide}){a} << {b})")
+            case .ShiftRight if kind.is_signed() => self.keep(f"({name})({a} >> ({is_too_far} ? {bits - 1} : {b}))")
+            case .ShiftRight => self.keep(f"{is_too_far} ? 0 : ({name})({a} >> {b})")
+            default => self.keep(f"({name})(({wide}){a} {operator_text(operator)} ({wide}){b})")
+        }
+    }
+
+    private fn fits(self: *Self, operator: Operator, left: Operand, right: Operand) -> string {
+        let kind = self.integer_kind(self.operand_type(left)) ?? return "true"
+        let (a, b) = (self.operand(left), self.operand(right))
+        let builtin = match operator {
+            case .Add => "add"
+            case .Subtract => "sub"
+            case .Multiply => "mul"
+            case .Divide | .Remainder => {
+                if !kind.is_signed() { return "true" }
+                return self.keep(f"!({b} == -1 && {a} == {integer_text(self.limits_of(kind).0, kind, self.a)})")
+            }
+            case .ShiftLeft | .ShiftRight => return self.keep(f"(uint64_t){b} < {self.bits_of(kind)}")
+            default => return "true"
+        }
+        self.keep(f"({{ {integer_name(kind)} cat_new; !__builtin_{builtin}_overflow({a}, {b}, &cat_new); }})")
+    }
+
+    private fn compare(self: *Self, operator: Operator, left: Operand, right: Operand) -> string {
+        let (a, b) = (self.operand(left), self.operand(right))
+        match self.type_(self.operand_type(left)).kind {
+            case .Text => self.keep(f"{if operator == .Equal { "" } else { "!" }}cat_string_equal({a}, {b})")
+            case .Numbered(_) => self.keep(f"{a}.tag {operator_text(operator)} {b}.tag")
+            case .Nothing => if operator == .Equal || operator == .LessEqual || operator == .GreaterEqual { "true" } else { "false" }
+            default => self.keep(f"{a} {operator_text(operator)} {b}")
+        }
+    }
+
+    private fn convert(self: *Self, value: Operand, type_: Type) -> string {
+        let (from, to) = (self.type_(self.operand_type(value)), self.type_(type_))
+        let text = self.operand(value)
+        // Code that converts from `Never` does not run.
+        if !from.has_value() { return if to.has_value() { self.zero(type_) } else { "" } }
+        if from.type_ == to.type_ { return text }
+        let name = self.c_type(type_)
+        match to.kind {
+            case .Numbered(kind) if !from.is_struct() => return self.keep(f"({name}){{ .tag = ({integer_name(kind)}){text} }}")
+            case .Join(_) => return self.change_join(text, self.operand_type(value), type_)
+            default => {}
+        }
+        match from.kind {
+            case .Numbered(_) if !to.is_struct() => return self.keep(f"({name}){text}.tag")
+            default => {}
+        }
+        if to.is_struct() {
+            // Two types with the same form are different ones in C.
+            return self.keep(f"({{ {self.c_type(from.type_)} cat_old = {text}; *({name} *)&cat_old; }})")
+        }
+        self.keep(f"({name}){text}")
+    }
+
+    /// The conditions for a number that has no value in another type.
+    private fn misfits(self: *Self, value: Operand, target: Type) -> []const string {
+        var tests = List<string>.init(self.a)
+        let (from, to) = (self.type_(self.operand_type(value)), self.type_(target))
+        let text = match from.kind {
+            case .Numbered(_) => self.keep(f"{self.operand(value)}.tag")
+            default => self.operand(value)
+        }
+        let number = (value: u64, kind: IntKind) => integer_text(BigInt.from_u64(value), kind, self.a)
+        match from.kind {
+            case .Integer(kind) | .Bits(kind, _) | .Numbered(kind) => {
+                let (least, most) = self.limits_of(kind)
+                match to.kind {
+                    case .Integer(other) | .Bits(other, _) => {
+                        let (low, high) = self.limits_of(other)
+                        if least < low { tests.push(self.keep(f"{text} < {integer_text(low, kind, self.a)}")) }
+                        if most > high { tests.push(self.keep(f"{text} > {integer_text(high, kind, self.a)}")) }
+                    }
+                    case .Char => {
+                        if kind.is_signed() { tests.push(self.keep(f"{text} < 0")) }
+                        if most >= BigInt.from_u64(FIRST_SURROGATE) {
+                            tests.push(self.keep(f"({text} >= {number(FIRST_SURROGATE, kind)} && {text} <= {number(LAST_SURROGATE, kind)})"))
+                        }
+                        if most > BigInt.from_u64(LAST_CHAR) { tests.push(self.keep(f"{text} > {number(LAST_CHAR, kind)}")) }
+                    }
+                    case .Numbered(_) => {
+                        let test = self.belongs(text, kind, to)
+                        if test != "true" { tests.push(self.keep(f"!({test})")) }
+                    }
+                    default => {}
+                }
+            }
+            case .Char => match to.kind {
+                case .Integer(other) => {
+                    let high = self.limits_of(other).1
+                    if high < BigInt.from_u64(LAST_CHAR) { tests.push(self.keep(f"{text} > {integer_text(high, .U32, self.a)}")) }
+                }
+                default => {}
+            }
+            case .F32 | .F64 => match to.kind {
+                case .Integer(other) => {
+                    // Both limits are powers of two, so they are exact. The comparison is false for NaN.
+                    let bits = self.bits_of(other)
+                    let low = if other.is_signed() { self.keep(f"-0x1p{bits - 1}") } else { "0.0" }
+                    let high = if other.is_signed() { bits - 1 } else { bits }
+                    tests.push(self.keep(f"!(trunc((double){text}) >= {low} && trunc((double){text}) < 0x1p{high})"))
+                }
+                default => {}
+            }
+            default => {}
+        }
+        tests.items()
+    }
+    /// Whether an enum with numbers has a variant with this one.
+    private fn belongs(self: *Self, text: string, kind: IntKind, type_: *const CType) -> string {
+        let given = match type_.contents {
+            case .Some(contents) => match contents.form {
+                case .NumberedEnum(_, numbers) => numbers
+                default => []
+            }
+            case .None => []
+        }
+        let numbers = self.a.create_slice_uninit<BigInt>(given.len())
+        for i in 0..given.len() { numbers[i] = given[i] }
+        numbers.sort()
+        let (least, most) = self.limits_of(kind)
+        let one = BigInt.from_u64(1)
+        var out = StringBuilder.init(self.a)
+        var i: usize = 0
+        while i < numbers.len() {
+            // The numbers without gaps between them are one test.
+            var first = numbers[i]
+            var last = first
+            while i + 1 < numbers.len() && numbers[i + 1] <= last.add(&one, self.a) {
+                i += 1
+                last = numbers[i]
+            }
+            i += 1
+            // A number that the type cannot represent never occurs, and would change if C converted it.
+            if first < least { first = least }
+            if last > most { last = most }
+            if first > last { continue }
+            if first == least && last == most { return "true" }
+            if out.len() > 0 { out.write(" || ") }
+            if first == last { f"{text} == {integer_text(first, kind, self.a)}".display(&out) }
+            else { f"({text} >= {integer_text(first, kind, self.a)} && {text} <= {integer_text(last, kind, self.a)})".display(&out) }
+        }
+        if out.len() == 0 { "false" } else { out.text() }
+    }
+
+    // --- Values with parts ---
+
+    /// The value of the tag for a variant.
+    fn tag(self: *const Self, type_: *const CType, variant: u32) -> string {
+        match type_.contents {
+            case .Some(contents) => match contents.form {
+                case .NumberedEnum(kind, numbers) => integer_text(numbers[variant], kind, self.a)
+                default => self.keep(f"{variant}")
+            }
+            case .None => "0"
+        }
+    }
+
+    /// The fields that have a value, as C writes them in braces.
+    private fn parts(self: *Self, fields: []const (u32, Operand)) -> string {
+        var text = StringBuilder.init(self.a)
+        for (i, value) in fields {
+            if !self.has_value(self.operand_type(value)) { continue }
+            f"{if text.len() > 0 { ", " } else { "" }}.f{i} = {self.operand(value)}".display(&text)
+        }
+        text.text()
+    }
+    private fn build(self: *Self, fields: []const (u32, Operand), type_: Type) -> string {
+        let found = self.type_(type_)
+        match found.kind {
+            case .Bits(kind, positions) => {
+                var text = StringBuilder.init(self.a)
+                for (i, value) in fields {
+                    let bits = BitsPart { kind, start: positions[i].start, count: positions[i].count }
+                    let part = self.into_bits(self.operand(value), self.type_(self.operand_type(value)), bits)
+                    f"{if text.len() > 0 { " | " } else { "" }}{part}".display(&text)
+                }
+                if text.len() == 0 { integer_text(BigInt.zero(), kind, self.a) }
+                else { self.keep(f"({integer_name(kind)})({text.text()})") }
+            }
+            default => {
+                let parts = self.parts(fields)
+                if parts == "" { self.zero(type_) } else { self.keep(f"({self.c_type(type_)}){{ {parts} }}") }
+            }
+        }
+    }
+    private fn build_variant(self: *Self, variant: u32, fields: []const (u32, Operand), type_: Type) -> string {
+        let found = self.type_(type_)
+        let name = self.c_type(type_)
+        match found.kind {
+            case .Optional(_) => {
+                if found.fields(variant).len() == 0 { return self.keep(f"({name})0") }
+                if fields.len() == 0 { self.operand(.Uninit(type_)) } else { self.operand(fields[0].1) }
+            }
+            default => {
+                let parts = self.parts(fields)
+                let contents = if parts == "" { "" } else { self.keep(f", .as.v{variant} = {{ {parts} }}") }
+                self.keep(f"({name}){{ .tag = {self.tag(found, variant)}{contents} }}")
+            }
+        }
+    }
+
+    private fn holds_type(self: *Self, place: PlaceOf, target: Type) -> string {
+        let at = self.place(place)
+        let types = match self.type_(at.type_).kind {
+            case .Join(types) => types
+            // A type argument has made the join a single type.
+            default => {
+                let wanted = self.plain(target)
+                let is_held = match *self.shared.shape(wanted) {
+                    case .Join(members) => self.member_index(members, at.type_) != .None
+                    default => wanted == self.plain(at.type_)
+                }
+                return if is_held { "true" } else { "false" }
+            }
+        }
+        let wanted = self.plain(target)
+        var text = StringBuilder.init(self.a)
+        for (i, type_) in types.iter().enumerate() {
+            let is_wanted = match *self.shared.shape(wanted) {
+                case .Join(members) => members.iter().any(member => member == type_)
+                default => wanted == type_
+            }
+            if is_wanted { f"{if text.len() > 0 { " || " } else { "" }}{at.text}.tag == {i}".display(&text) }
+        }
+        if text.len() == 0 { "false" } else { text.text() }
+    }
+}
+
+private fn operator_text(operator: Operator) -> string {
+    match operator {
+        case .Add => "+"
+        case .Subtract => "-"
+        case .Multiply => "*"
+        case .Divide => "/"
+        case .Remainder => "%"
+        case .And => "&"
+        case .Or => "|"
+        case .Xor => "^"
+        case .ShiftLeft => "<<"
+        case .ShiftRight => ">>"
+        case .Equal => "=="
+        case .NotEqual => "!="
+        case .Less => "<"
+        case .LessEqual => "<="
+        case .Greater => ">"
+        case .GreaterEqual => ">="
+    }
+}

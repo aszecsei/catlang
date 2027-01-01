@@ -1,0 +1,446 @@
+// Finds the types that type parameters stand for. The checker says what has to be true, and the solver works on these conditions until
+// nothing new follows, so the checker does not need to know in which order something can be found.
+//
+// `.None` always means that the query has to stop, and never that something does not fit.
+
+import functions
+import converting
+import implementing
+import model.{Bound, NEVER, Named, Shape, Type}
+import replacing
+import std.{List}
+import std.iterators
+import work.{Checker, Meanings, find_meaning}
+
+/// Something that has to be true. The first type is the pattern, which contains the type parameters to find. Those in the second one
+/// belong to the code that is checked.
+enum Condition {
+    /// Both are the same type.
+    Same(Type, Type)
+    /// A value of the second type converts to the pattern. Several values for one type parameter decide their common type, and
+    /// `Never` decides a type parameter only if nothing else does.
+    Converts(Type, Type)
+    /// The context has the second type where the pattern is needed. `Never` decides nothing.
+    Expected(Type, Type)
+    /// The pattern is a type parameter that stands for the type of this function, whatever was found for it before.
+    Chosen(Type, Type)
+    /// Nothing else follows for the type parameters that only a `Never` was given to, so they are `Never`.
+    NeverRemains
+}
+implement Condition {
+    fn types(self) -> ?(Type, Type) {
+        match self {
+            case .Same(p, t) | .Converts(p, t) | .Expected(p, t) | .Chosen(p, t) => (p, t)
+            case .NeverRemains => return .None
+        }
+    }
+    private fn when_never(self) -> WhenNever {
+        match self {
+            case .Same(_, _) => .Decides
+            case .Converts(_, _) => .Remembers
+            default => .Nothing
+        }
+    }
+}
+/// What a `Never` says about a type parameter.
+private enum WhenNever { Decides, Remembers, Nothing }
+
+/// What a solver knew at some point.
+struct SolverState {
+    private found: []const (Type, Type)
+    private owners: []const (Type, Type)
+    private groups: usize
+    private families: usize
+}
+
+/// The conditions come in groups. What an earlier group decides counts more than what a later one says, because the arguments of a
+/// call come before its context, and literals come after that. In a group, the order does not matter.
+struct Solver {
+    c: *Checker
+    /// Other type parameters that the patterns or the requirements can contain, with their meaning.
+    outer: Meanings
+    wanted: []const Type
+    /// The ones that the program writes itself.
+    private stated: Meanings
+    found: List<(Type, Type)>
+    private groups: List<[]const Condition>
+    private never: List<Type>
+    /// The meaning of the type parameters with which member types were replaced.
+    private owners: Meanings
+    /// The patterns with a member type.
+    private families: List<Type>
+}
+
+implement Solver {
+    fn init(c: *Checker, outer: Meanings, wanted: []const Type, stated: Meanings = []) -> Solver {
+        var solver = Solver {
+            c, outer, wanted, stated, found: List.init(c.a), groups: List.init(c.a), never: List.init(c.a), owners: []
+            families: List.init(c.a)
+        }
+        solver.restart()
+        solver.owners = c.copy(solver.found.items())
+        solver
+    }
+    private fn restart(self: *Self) {
+        self.found.clear()
+        for pair in self.stated { self.found.push(pair) }
+    }
+
+    fn is_wanted(self: *const Self, type_: Type) -> bool { self.wanted.iter().any(other => other == type_) }
+    fn meaning(self: *const Self, parameter: Type) -> ?Type { find_meaning(parameter, self.found.items()) }
+    private fn set(self: *Self, parameter: Type, type_: Type) {
+        for &pair in self.found.items() {
+            if pair.0 == parameter {
+                pair.1 = type_
+                return
+            }
+        }
+        self.found.push((parameter, type_))
+    }
+    /// The type parameters that are not known yet.
+    fn missing(self: *const Self) -> []const Type {
+        var missing = List<Type>.init(self.c.a)
+        for type_ in self.wanted { if self.meaning(type_) == .None { missing.push(type_) } }
+        missing.items()
+    }
+    fn is_complete(self: *const Self) -> bool { self.wanted.iter().all(type_ => self.meaning(type_) != .None) }
+    /// Whether a type contains a type parameter that is not known yet.
+    fn is_open(self: *const Self, type_: Type) -> bool { self.c.mentions(type_, self.missing()) }
+    /// Whether a value for this type parameter was a `Never`, and nothing else has decided it yet.
+    fn is_never_so_far(self: *const Self, type_: Type) -> bool {
+        self.meaning(type_) == .None && self.never.iter().any(other => other == type_)
+    }
+    /// A type with everything that is known now.
+    fn now(self: *const Self, type_: Type) -> ?Type { self.c.replace(type_, self.c.copy(self.found.items())) }
+    /// The meanings of `outer` and of what was found.
+    fn all(self: *const Self) -> ?Meanings {
+        let found = self.c.copy(self.found.items())
+        var all = List<(Type, Type)>.init(self.c.a)
+        for pair in found { all.push(pair) }
+        for (parameter, type_) in self.outer {
+            if find_meaning(parameter, found) == .None { all.push((parameter, self.c.replace(type_, found)?)) }
+        }
+        all.items()
+    }
+
+    /// Replaces the member types in a type whose owner is among `types`. Their type arguments stay open, so that they can still be
+    /// found.
+    private fn expand(self: *Self, types: Meanings, type_: Type) -> ?Type {
+        if types.len() == 0 || !self.c.has_member_type(type_) { return .Some(type_) }
+        var owners = List<(Type, Type)>.init(self.c.a)
+        var others = List<(Type, Type)>.init(self.c.a)
+        for pair in types {
+            let decides = self.c.contains(type_, t => match *self.c.shape(t) {
+                case .Member(m) => self.c.is_visible(pair.0, m.of) || m.interface_.args.iter().any(arg => self.c.is_visible(pair.0, arg))
+                default => false
+            })
+            if decides { owners.push(pair) } else { others.push(pair) }
+        }
+        // The meaning can contain member types of other owners.
+        if owners.len() == 0 { return .Some(type_) }
+        let replaced = self.c.replace(type_, owners.items())?
+        self.expand(others.items(), replaced)
+    }
+
+    // --- Learning ---
+
+    private fn learn_all(self: *Self, never: WhenNever, patterns: []const Type, types: []const Type) -> ?() {
+        if patterns.len() == types.len() { for i in 0..patterns.len() { self.learn(never, patterns[i], types[i])? } }
+        return .Some(())
+    }
+    /// Compares a pattern with a type.
+    private fn learn(self: *Self, never: WhenNever, pattern: Type, actual: Type) -> ?() {
+        let c = self.c
+        if self.is_wanted(pattern) {
+            if actual == NEVER {
+                match never {
+                    case .Decides => if self.meaning(pattern) == .None { self.set(pattern, NEVER) }
+                    case .Remembers => self.never.push(pattern)
+                    case .Nothing => {}
+                }
+            } else if self.meaning(pattern) == .None { self.set(pattern, c.shared.without_const(actual)) }
+            return .Some(())
+        }
+        let target = *c.shape(actual)
+        match *c.shape(pattern) {
+            case .Const(p) => return self.learn(never, p, c.shared.without_const(actual))
+            case .Pointer(p, _) => match target {
+                case .Pointer(a, _) => return self.learn(never, p, a)
+                default => {}
+            }
+            // An array literal can become a slice.
+            case .Slice(p, _) => match target {
+                case .Slice(a, _) => return self.learn(never, p, a)
+                case .Array(a, _) => return self.learn(never, p, a)
+                default => {}
+            }
+            case .Array(p, _) => match target {
+                case .Array(a, _) => return self.learn(never, p, a)
+                default => {}
+            }
+            case .Tuple(ps) => match target {
+                case .Tuple(types) => return self.learn_all(never, ps, types)
+                default => {}
+            }
+            case .CFunction(ps, p) => match target {
+                case .CFunction(types, t) if types.len() == ps.len() => {
+                    self.learn(never, p, t)?
+                    return self.learn_all(never, ps, types)
+                }
+                // A function or a closure in a variable.
+                case .Made(_) => if let (types, t) = c.signature_of_value(actual)? {
+                    if types.len() == ps.len() {
+                        self.learn(never, p, t)?
+                        return self.learn_all(never, ps, types)
+                    }
+                }
+                default => {}
+            }
+            case .Struct(p) => match target {
+                case .Struct(a) if a.id == p.id => return self.learn_all(never, p.args, a.args)
+                default => {}
+            }
+            case .Enum(p) => {
+                match target {
+                    case .Enum(a) if a.id == p.id => return self.learn_all(never, p.args, a.args)
+                    default => {}
+                }
+                if p.id == c.core("Option") || p.id == c.core("Result") { return self.learn(never, p.args[0], actual) }
+            }
+            case .Dyn(p, _) => match target {
+                case .Dyn(a, _) => {
+                    if a.interface_.id != p.interface_.id { return .Some(()) }
+                    self.learn_all(never, p.interface_.args, a.interface_.args)?
+                    for member in p.members {
+                        if member.own.iter().any(type_ => self.is_open(type_)) { continue }
+                        let own = c.replace(member.own, c.copy(self.found.items()))?
+                        if let type_ = c.stated_in(&a, member.name, own) { self.learn(never, member.type_, type_)? }
+                    }
+                }
+                // A pointer can become a `dyn` value, and so can another value if it is an argument.
+                case .Pointer(t, _) => return self.learn_from_implementation(p, t)
+                default => return self.learn_from_implementation(p, actual)
+            }
+            // The type parameters that decide the first type are known, so only the arguments can be open.
+            case .Member(p) => match target {
+                case .Member(a) => {
+                    let is_same = p.of == a.of && p.interface_ == a.interface_ && p.name == a.name
+                    let is_known = !c.mentions(p.of, self.wanted) && !p.interface_.args.iter().any(t => c.mentions(t, self.wanted))
+                    if is_same && is_known { return self.learn_all(never, p.own, a.own) }
+                }
+                default => {}
+            }
+            default => {}
+        }
+        return .Some(())
+    }
+
+    /// Learns from the arguments and the member types of an interface that a type implements.
+    private fn learn_from_implementation(self: *Self, pattern: Bound, type_: Type) -> ?() {
+        let c = self.c
+        let missing = self.missing()
+        if missing.len() == 0 || type_ == NEVER || !c.bound_mentions(&pattern, missing) { return .Some(()) }
+        let id = pattern.interface_.id
+        var chosen: ?implementing.Match = .None
+        if !pattern.interface_.args.iter().any(arg => c.mentions(arg, missing)) {
+            let wanted = c.replace(pattern.interface_, c.copy(self.found.items()))?
+            let found = c.most_specific(c.find(wanted, type_)?)?
+            if found.len() == 1 { chosen = .Some(found[0]) }
+        }
+        if chosen == .None {
+            let found = c.most_specific(c.matches(id, type_)?)?
+            if found.len() != 1 || found[0].open.len() > 0 { return .Some(()) }
+            self.learn_all(.Nothing, pattern.interface_.args, found[0].args)?
+            chosen = .Some(found[0])
+        }
+        // The type arguments of a member type have to be known first.
+        for member in pattern.members {
+            if member.own.iter().any(own => self.is_open(own)) { continue }
+            let own = c.replace(member.own, c.copy(self.found.items()))?
+            let match_ = chosen!
+            if let meaning = c.member_in(&match_, id, member.name, own)? { self.learn(.Nothing, member.type_, meaning)? }
+        }
+        return .Some(())
+    }
+
+    /// Learns from what the type parameters that are known require of the others, as in `<T, I: Iterator<Item = T>>`.
+    private fn learn_from_requirements(self: *Self) -> ?() {
+        let c = self.c
+        let missing = self.missing()
+        let found = c.copy(self.found.items())
+        var known = List<(Type, Type)>.init(c.a)
+        for pair in found { if self.is_wanted(pair.0) { known.push(pair) } }
+        // A type that contains a type parameter to find says nothing about it yet.
+        for (parameter, type_) in self.outer {
+            if find_meaning(parameter, found) == .None && !c.mentions(type_, missing) {
+                known.push((parameter, c.replace(type_, found)?))
+            }
+        }
+        for (parameter, type_) in known {
+            for bound in c.required_of(parameter)? {
+                // A member type decides nothing before the type that it belongs to is known.
+                let meanings = if c.bound_has_member_type(&bound) { self.with_outer()? } else { self.outer }
+                self.learn_from_implementation(c.replace(bound, meanings)?, type_)?
+            }
+        }
+        return .Some(())
+    }
+    /// What was found, and then the others as they are.
+    private fn with_outer(self: *Self) -> ?Meanings { self.c.join(self.c.copy(self.found.items()), self.outer) }
+
+    private fn learn_group(self: *Self, group: []const Condition) -> ?() {
+        let c = self.c
+        // What a member type means can be known already, but a type parameter can also appear next to it.
+        for condition in group {
+            match condition {
+                case .Same(p, t) | .Converts(p, t) | .Expected(p, t) if c.has_member_type(p) => self.learn(condition.when_never(), p, t)?
+                default => {}
+            }
+        }
+        var whole = List<(Type, Type)>.init(c.a)
+        for condition in group {
+            match condition {
+                case .Converts(p, t) => {
+                    let pattern = self.expand(self.owners, p)?
+                    if self.is_wanted(pattern) { whole.push((pattern, t)) } else { self.learn(.Remembers, pattern, t)? }
+                }
+                case .Same(p, t) | .Expected(p, t) => self.learn(condition.when_never(), self.expand(self.owners, p)?, t)?
+                case .Chosen(p, t) => {
+                    let pattern = self.expand(self.owners, p)?
+                    if self.is_wanted(pattern) { self.set(pattern, t) }
+                }
+                case .NeverRemains => {
+                    for parameter in self.never.items() { if self.meaning(parameter) == .None { self.set(parameter, NEVER) } }
+                }
+            }
+        }
+        // If a parameter is only a type parameter, its argument can convert, so the type parameter becomes the common type of all
+        // such arguments. Anything else that decides it does not leave this choice.
+        let settled = c.copy(self.found.items())
+        for (parameter, type_) in whole {
+            if find_meaning(parameter, settled) != .None { continue }
+            match self.meaning(parameter) {
+                case .Some(other) => if let common = c.common_type(other, type_)? { self.set(parameter, common) }
+                case .None => {
+                    if type_ == NEVER { self.never.push(parameter) } else { self.set(parameter, c.shared.without_const(type_)) }
+                }
+            }
+        }
+        return .Some(())
+    }
+
+    /// Repeats the first groups and the requirements until nothing new follows.
+    private fn repeat(self: *Self, count: usize) -> ?() {
+        var before: ?usize = .None
+        while (before == .None || self.found.len() > before!) && !self.is_complete() {
+            before = .Some(self.found.len())
+            for i in 0..count {
+                for condition in self.groups[i] {
+                    let (pattern, type_) = condition.types() ?? continue
+                    let now = self.expand(self.c.copy(self.found.items()), pattern)?
+                    if self.is_open(now) { self.learn(condition.when_never(), now, type_)? }
+                }
+            }
+            self.learn_from_requirements()?
+        }
+        return .Some(())
+    }
+
+    /// Whether a member type has another meaning now, because its owner is known.
+    private fn has_changed(self: *Self) -> ?bool {
+        let types = self.c.copy(self.found.items())
+        for family in self.families.items() {
+            if self.expand(types, family)? != self.expand(self.owners, family)? { return .Some(true) }
+        }
+        return .Some(false)
+    }
+
+    /// Adds a group of conditions, and finds what follows from them alone. `solve` finds the rest.
+    fn add(self: *Self, group: []const Condition) -> ?() {
+        let copy = self.c.copy(group)
+        self.groups.push(copy)
+        for condition in copy {
+            let (pattern, _) = condition.types() ?? continue
+            self.watch(pattern)
+        }
+        self.learn_group(copy)
+    }
+    /// Says that a member type of this pattern matters, although no condition contains the pattern yet.
+    fn watch(self: *Self, pattern: Type) { if self.c.has_member_type(pattern) { self.families.push(pattern) } }
+
+    /// Works on all conditions and requirements until nothing new follows.
+    fn solve(self: *Self) -> ?() {
+        self.repeat(self.groups.len())?
+        // Two type parameters could depend on each other so that this never ends.
+        var left = 10 + 2 * self.wanted.len()
+        // An earlier condition can have decided something else than it does with this meaning, so all of them start again.
+        while left > 0 && self.families.len() > 0 && self.has_changed()? {
+            left -= 1
+            self.owners = self.c.copy(self.found.items())
+            self.restart()
+            for i in 0..self.groups.len() {
+                self.learn_group(self.groups[i])?
+                self.repeat(i + 1)?
+            }
+        }
+        return .Some(())
+    }
+    fn learn(self: *Self, group: []const Condition) -> ?() {
+        self.add(group)?
+        self.solve()
+    }
+
+    /// Takes back which function a type parameter stands for, because the function is checked again.
+    fn forget(self: *Self, pattern: Type) -> ?() {
+        for &group in self.groups.items() {
+            var kept = List<Condition>.init(self.c.a)
+            for condition in *group {
+                match condition {
+                    case .Chosen(p, _) if p == pattern => {}
+                    default => kept.push(condition)
+                }
+            }
+            *group = kept.items()
+        }
+        let parameter = self.expand(self.owners, pattern)?
+        for i in 0..self.found.len() {
+            if self.found[i].0 == parameter && self.is_wanted(parameter) {
+                _ = self.found.remove(i)
+                break
+            }
+        }
+        return .Some(())
+    }
+
+    /// The first requirement that the types do not meet: the type parameter, what it requires, and its type. One that contains a
+    /// type parameter that is not known waits. What an interface requires itself was checked where the type implements it.
+    fn unmet(self: *Self) -> ??(Type, Bound, Type) {
+        let c = self.c
+        let missing = self.missing()
+        let types = c.copy(self.found.items())
+        for parameter in self.wanted {
+            let type_ = find_meaning(parameter, types) ?? continue
+            for stated in c.stated_for(parameter)? {
+                let bound = c.replace(stated, self.outer)?
+                if c.bound_mentions(&bound, missing) { continue }
+                let now = c.replace(bound, types)?
+                if !c.meets(now, type_)? { return .Some(.Some((parameter, now, type_))) }
+            }
+        }
+        return .Some(.None)
+    }
+
+    fn save(self: *const Self) -> SolverState {
+        SolverState {
+            found: self.c.copy(self.found.items()), owners: self.owners, groups: self.groups.len(), families: self.families.len()
+        }
+    }
+    /// Goes back to an earlier state, to try something else.
+    fn restore(self: *Self, state: SolverState) {
+        self.found.clear()
+        for pair in state.found { self.found.push(pair) }
+        self.owners = state.owners
+        while self.groups.len() > state.groups { _ = self.groups.pop() }
+        while self.families.len() > state.families { _ = self.families.pop() }
+    }
+}

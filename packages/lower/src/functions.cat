@@ -1,0 +1,179 @@
+// Finds the code for each kind of function.
+
+import automatic.{write_automatic}
+import base.{Name}
+import expressions.{Lowering}
+import model.{
+    Body, BodyOf, Code, CodeOf, Compute, DeclarationId, FunctionId, FunctionUse, GlobalId, LocalSlot, Lowered, MainBody, NEVER
+    Operand, PlaceOfModule, Shared, SignatureOf, TableOf, Type, UNIT, UNKNOWN, code_with_mistake
+}
+import places
+import query.{Context}
+import std.{GrowingArena, List}
+import std.build.{DEBUG}
+import steps.{Steps}
+import verify.{verify}
+
+fn find_lowered(context: *Context<Shared>, function: FunctionId) -> ?Lowered {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let writer = Writing { context, shared: context.shared, scratch: &arena }
+    let lowered = match function {
+        case .Declared(id) => writer.declared(id)?
+        case .FillsIn(id, count) => {
+            let body = context.ask<BodyOf>(id)?
+            var found: ?*const Code = .None
+            for i in 0..body.fills.len() { if body.fills[i].0 == count { found = .Some(&body.fills[i].1) } }
+            match found {
+                case .Some(code) => writer.from_code(body, .Some(id), id.name, code)?
+                case .None => code_with_mistake(id.name, .Some(id), UNKNOWN)
+            }
+        }
+        case .Inner(id, number) => {
+            let body = context.ask<BodyOf>(id)?
+            if number < body.inner.len() { writer.from_code(body, .Some(id), body.inner[number].name, &body.inner[number].code)? }
+            else { code_with_mistake(id.name, .Some(id), UNKNOWN) }
+        }
+        case .ConstantOf(id, number) => {
+            let body = context.ask<BodyOf>(id)?
+            let name = context.shared.name("constant")
+            if number < body.constants.len() { writer.from_code(body, .Some(id), name, &body.constants[number])? }
+            else { code_with_mistake(name, .Some(id), UNKNOWN) }
+        }
+        case .StartOf(id) => writer.start_of(id)?
+        case .Main => {
+            let body = context.ask<MainBody>(())?
+            let name = context.shared.name("main")
+            match body.code {
+                case .Some(code) => writer.from_code(body, .None, name, &code)?
+                case .None => code_with_mistake(name, .None, UNIT)
+            }
+        }
+        case .Through(type_) => writer.through(type_)?
+        case .Automatic(id, type_) => write_automatic(context, &arena, id, type_)?
+    }
+    if DEBUG { verify(context.shared, function, &lowered) }
+    lowered
+}
+
+/// A function from its steps.
+fn finished(steps: *Steps, name: Name, source: ?DeclarationId, parameter_count: usize, result: Type) -> Lowered {
+    Lowered {
+        name, source, slots: steps.copy(steps.slots.items()), parameter_count: u32.wrap(parameter_count), result
+        steps: .Some(steps.end().actions), linkage: .OnlyHere, is_inline: .None, section: .None, variable: .None
+    }
+}
+
+private struct Writing { context: *Context<Shared>, shared: *Shared, scratch: dyn Allocator }
+implement Writing {
+    fn from_code(self: *const Self, body: *const Body, id: ?DeclarationId, name: Name, code: *const Code) -> ?Lowered {
+        var lowering = Lowering.init(self.context, self.scratch, body, id)
+        lowering.run(code)
+        if lowering.is_stopped { return .None }
+        finished(&lowering.steps, name, id, code.parameters.len(), self.shared.without_const(code.result))
+    }
+
+    fn declared(self: *const Self, id: DeclarationId) -> ?Lowered {
+        let signature = self.context.ask<SignatureOf>(id)?
+        var lowered = code_with_mistake(id.name, .Some(id), signature.result ?? UNKNOWN)
+        if signature.has_body {
+            let body = self.context.ask<BodyOf>(id)?
+            if body.mistakes.len() == 0 { if let code = body.code { lowered = self.from_code(body, .Some(id), id.name, &code)? } }
+        } else { lowered.steps = .None }
+        if lowered.slots.len() == 0 && signature.parameters.len() > 0 {
+            let slots = self.context.allocator.create_slice_uninit<LocalSlot>(signature.parameters.len())
+            for i in 0..slots.len() {
+                let parameter = &signature.parameters[i]
+                slots[i] = LocalSlot { name: parameter.name, type_: self.shared.without_const(parameter.type_) }
+            }
+            lowered.slots = slots
+            lowered.parameter_count = u32.wrap(slots.len())
+        }
+        lowered.linkage = signature.linkage
+        lowered.is_inline = signature.is_inline
+        lowered.section = signature.section
+        lowered
+    }
+
+    /// The first value of a global variable. Its declaration can have several.
+    fn start_of(self: *const Self, id: GlobalId) -> ?Lowered {
+        let declaration = self.declaration_of(id)? ?? return .Some(code_with_mistake(id.name, .None, UNKNOWN))
+        let body = self.context.ask<BodyOf>(declaration)?
+        for i in 0..body.globals.len() {
+            let (variable, code) = body.globals[i]
+            if variable.id != id { continue }
+            var lowered = code_with_mistake(id.name, .Some(declaration), UNKNOWN)
+            if body.mistakes.len() == 0 { lowered = self.from_code(body, .Some(declaration), id.name, &code)? }
+            lowered.result = self.shared.without_const(variable.type_)
+            lowered.variable = .Some(variable)
+            return .Some(lowered)
+        }
+        return .Some(code_with_mistake(id.name, .Some(declaration), UNKNOWN))
+    }
+    /// The outer `.None` means that the query has to stop.
+    private fn declaration_of(self: *const Self, id: GlobalId) -> ??DeclarationId {
+        let place = *self.context.ask<PlaceOfModule>((id.owner, false))? ?? return .Some(.None)
+        let table = &self.context.ask<TableOf>(place.file)?.modules[place.index]
+        for entry in table.entries {
+            if entry.name != id.name || !entry.kind.is_variable() { continue }
+            for item in table.items { if item.element == entry.item { return .Some(.Some(item.id)) } }
+        }
+        return .Some(.None)
+    }
+
+    /// Calls a value of the type, which it gets as a pointer.
+    fn through(self: *const Self, type_: Type) -> ?Lowered {
+        let (context, shared) = (self.context, self.shared)
+        var steps = Steps.init(shared, context.allocator, self.scratch)
+        let pointer = steps.add_slot(shared.name("self"), shared.pointer(type_, true))
+        var wanted = List<LocalSlot>.init(self.scratch)
+        var result = UNIT
+        var is_pointer = false
+        match *shared.shape(type_) {
+            case .Made(made) => {
+                let code = context.ask<CodeOf>(FunctionUse { function: made.function, args: shared.pack(made.args) })?
+                // A closure takes its own value only if it contains something.
+                let skipped: usize = match made.function {
+                    case .Inner(id, number) => {
+                        let inner = context.ask<BodyOf>(id)?.inner
+                        if number < inner.len() && inner[number].captures.len() > 0 { 1 } else { 0 }
+                    }
+                    default => 0
+                }
+                for slot in code.slots[skipped..code.parameter_count] { wanted.push(slot) }
+                result = code.result
+            }
+            case .Dyn(bound, _) if bound.interface_.id == shared.function_interface() => {
+                let args = bound.interface_.args
+                for parameter in args[..args.len() - 1] {
+                    wanted.push(LocalSlot { name: shared.name(""), type_: parameter })
+                }
+                result = args[args.len() - 1]
+            }
+            case .CFunction(parameters, given) => {
+                for parameter in parameters { wanted.push(LocalSlot { name: shared.name(""), type_: parameter }) }
+                result = given
+                is_pointer = true
+            }
+            default => panic(f"{shared.show(type_)} cannot be called")
+        }
+        let args = context.allocator.create_slice_uninit<Operand>(wanted.len())
+        for i in 0..args.len() { args[i] = .Local(steps.add_slot(wanted[i].name, wanted[i].type_)) }
+        let value = steps.keep(type_, .Read(steps.target(.Local(pointer), type_)), 0)
+        steps.finish_call(if is_pointer { .CallPointer(value, args) } else { .CallValue(value, args) }, result)
+        finished(&steps, shared.name("call"), .None, args.len() + 1, result)
+    }
+}
+
+implement Steps {
+    /// Makes a call, and returns its result.
+    fn finish_call(self: *Self, call: Compute, result: Type) {
+        if result == UNIT || result == NEVER {
+            self.add(.Run(call, 0))
+            self.add(if result == UNIT { .Return(.Unit) } else { .Unreachable })
+        } else {
+            let value = self.keep(result, call, 0)
+            self.add(.Return(value))
+        }
+    }
+}

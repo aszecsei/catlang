@@ -4,7 +4,7 @@ import base.{Name}
 import files.{FileContents, FileSyntax, FolderContents, ModulePlace, SourceFile}
 import ids.{DeclarationId, ModuleId, Shared}
 import query.{Query, QueryInfo}
-import resolved.{DeclarationSource, Resolution, ResolvedTree}
+import resolved.{DeclarationSource, Resolution, ResolvedTree, SourceLines}
 import session.{Roots, Session}
 import storing
 import syntax.{SyntaxTree}
@@ -161,5 +161,14 @@ implement Query<Shared> for ResolvedTreeOf {
     type Key = DeclarationId
     type Value = ResolvedTree
     fn info() -> QueryInfo { QueryInfo { number: 15, name: "resolved tree" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// The lines of a declaration, for the messages of a running program and for debuggers.
+struct LinesOf {}
+implement Query<Shared> for LinesOf {
+    type Key = DeclarationId
+    type Value = SourceLines
+    fn info() -> QueryInfo { QueryInfo { number: 16, name: "lines" } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }

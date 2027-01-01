@@ -1,0 +1,108 @@
+// Numbers and texts as C writes them.
+
+import base.{BigInt, Name}
+import model.{IntKind}
+import std.{StringBuilder}
+import std.iterators
+import std.text
+
+/// The name of an integer type in C.
+fn integer_name(kind: IntKind) -> string {
+    match kind {
+        case .I8 => "int8_t"
+        case .I16 => "int16_t"
+        case .I32 => "int32_t"
+        case .I64 => "int64_t"
+        case .ISize => "ptrdiff_t"
+        case .U8 => "uint8_t"
+        case .U16 => "uint16_t"
+        case .U32 => "uint32_t"
+        case .U64 => "uint64_t"
+        case .USize => "size_t"
+    }
+}
+
+/// An integer with its type. C has no negative constants, and the smallest `i64` is not a negated one.
+fn integer_text(value: BigInt, kind: IntKind, a: dyn Allocator) -> string {
+    if value.is_negative() {
+        let size = value.negate(a).subtract(&BigInt.from_u64(1), a)
+        return f"(({integer_name(kind)})(-{size}LL - 1))".to_string(a)
+    }
+    f"(({integer_name(kind)}){value}ULL)".to_string(a)
+}
+
+/// The smallest and the largest number of an integer type with this many bits.
+fn limits(bits: u32, is_signed: bool, a: dyn Allocator) -> (BigInt, BigInt) {
+    let one = BigInt.from_u64(1)
+    if !is_signed { return (BigInt.zero(), BigInt.power_of_two(bits, a).subtract(&one, a)) }
+    let half = BigInt.power_of_two(bits - 1, a)
+    (half.negate(a), half.subtract(&one, a))
+}
+
+/// A number as the program writes it. C rounds it in the same way.
+fn float_text(digits: string, is_f32: bool, a: dyn Allocator) -> string {
+    var out = StringBuilder.init(a)
+    var has_fraction = false
+    for c in digits.chars() {
+        if c == '_' { continue }
+        if c == '.' || c == 'e' || c == 'E' { has_fraction = true }
+        f"{c}".display(&out)
+    }
+    f"{out.text()}{if has_fraction { "" } else { ".0" }}{if is_f32 { "f" } else { "" }}".to_string(a)
+}
+
+/// The value of an `f64` from its bits, as a number in base 16. An `f32` is exact as well.
+fn float_text(bits: u64, is_f32: bool, a: dyn Allocator) -> string {
+    let sign = if bits >> 63 == 1 { "-" } else { "" }
+    let exponent = (bits >> 52 & 0x7FF) as! i32
+    let fraction = bits & 0xFFFFFFFFFFFFF
+    let end = if is_f32 { "f" } else { "" }
+    if exponent == 0x7FF {
+        if fraction != 0 { return f"__builtin_nan{end}(\"\")".to_string(a) }
+        return f"{sign}__builtin_inf{end}()".to_string(a)
+    }
+    if exponent == 0 && fraction == 0 { return f"{sign}0.0{end}".to_string(a) }
+    // A number close to 0 has no 1 before the point.
+    let (first, power) = if exponent == 0 { (0, -1022) } else { (1, exponent - 1023) }
+    f"{sign}0x{first}.{fraction:013x}p{power}{end}".to_string(a)
+}
+
+/// The contents of a literal. `?` could start a trigraph.
+private fn write_byte(byte: u8, out: dyn Writer) {
+    if byte >= 32 && byte < 127 && byte != 34 && byte != 92 && byte != 63 { f"{char(byte)}".display(out) }
+    else { f"\\{byte >> 6}{byte >> 3 & 7}{byte & 7}".display(out) }
+}
+fn literal(text: string, a: dyn Allocator) -> string {
+    var out = StringBuilder.init(a)
+    out.write("\"")
+    for byte in text.bytes() { write_byte(byte, &out) }
+    out.write("\"")
+    out.text()
+}
+/// C converts the text to UTF-16. It accepts `\U` only for characters from U+00A0 on.
+fn wide_literal(text: string, a: dyn Allocator) -> string {
+    var out = StringBuilder.init(a)
+    out.write("u\"")
+    for c in text.chars() {
+        if u32(c) < 0xA0 { write_byte(u32(c) as! u8, &out) } else { f"\\U{u32(c):08x}".display(&out) }
+    }
+    out.write("\"")
+    out.text()
+}
+/// The parts of a `cat_string`.
+fn string_parts(text: string, a: dyn Allocator) -> string {
+    f"(const uint8_t *){literal(text, a)}, {text.bytes().len()}".to_string(a)
+}
+
+/// The part of a name that C accepts.
+fn readable(name: string, a: dyn Allocator) -> string {
+    var out = StringBuilder.init(a)
+    for byte in name.bytes() {
+        match byte {
+            case 48..=57 | 65..=90 | 97..=122 | 95 => out.write(f"{char(byte)}".to_string(a))
+            case 46 => out.write("_")
+            default => {}
+        }
+    }
+    out.text()
+}

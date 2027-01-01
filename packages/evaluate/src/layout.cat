@@ -1,0 +1,203 @@
+// Where the parts of a value are in the memory of an evaluation.
+//
+// It is the same as in C on a computer with addresses of 64 bits, also if the program is for another one. A `usize` has the size
+// that it has on that one. A value without memory has the alignment 0.
+
+import asking.{Asker}
+import model.{BitsPosition, ContentsOf, FieldContents, IntKind, Shared, Type, VariantContents}
+import std.{HashMap, max, min}
+
+/// How an integer is stored. The order matters: the last two bits give the size, and the ones with a sign come first.
+enum Number: u8 { I8, I16, I32, I64, U8, U16, U32, U64 }
+implement Equal for Number
+implement Number {
+    fn size(self) -> u32 { u32(1) << (u8(self) & 3) }
+    fn bits(self) -> u32 { self.size() * 8 }
+    fn is_signed(self) -> bool { u8(self) < 4 }
+}
+
+struct Part { start: u32, layout: *const Layout }
+
+enum Form {
+    Nothing
+    /// Also a `bool` and a `char`.
+    Integer(Number)
+    F32
+    F64
+    /// Also one of a function, and an `Option` of a pointer, where 0 stands for `.None`.
+    Pointer
+    /// An address and a length.
+    String
+    Slice(Type)
+    /// An address, and the number of a table.
+    Dyn
+    Array(*const Layout, u64)
+    Struct([]const Part)
+    Union([]const Part)
+    Bits(Number, []const BitsPosition, []const Part)
+    /// An enum with the numbers of its variants.
+    Numbered(Number, []const u64)
+    /// The number of the variant, and the fields of each.
+    Enum(Number, []const []const Part)
+    /// The same with one value in each variant.
+    Join(Number, []const Part)
+}
+
+struct Layout {
+    type_: Type
+    size: u64
+    alignment: u32
+    form: Form
+    /// Whether it can contain an address.
+    has_address: bool
+    /// The variant that holds a pointer, if this is an `Option` of one.
+    some: u32
+}
+
+/// The layouts of all types that an evaluation needs.
+struct Layouts { asker: Asker, shared: *Shared, a: dyn Allocator, address_bits: u32, known: HashMap<Type, *const Layout> }
+
+private let NO_LIMIT: u32 = 0xFFFFFFFF
+
+implement Layouts {
+    fn init(asker: Asker, shared: *Shared, address_bits: u32, a: dyn Allocator) -> Layouts {
+        Layouts { asker, shared, a, address_bits, known: HashMap.init(a) }
+    }
+
+    /// `.None` if the evaluation has to end.
+    fn of(self: *Self, type_: Type) -> ?*const Layout {
+        if let known = self.known[type_] { return known }
+        let layout: *Layout = self.a.create(self.find(type_)?)
+        self.known.set(type_, layout)
+        layout
+    }
+
+    fn number(self: *const Self, kind: IntKind) -> Number {
+        let size = u8.wrap(kind.bits(self.address_bits).trailing_zeros()) - 3
+        (if kind.is_signed() { size } else { size + 4 }) as! Number
+    }
+
+    private fn find(self: *Self, type_: Type) -> ?Layout {
+        let simple = (size: u64, form: Form, has_address: bool) => {
+            Layout { type_, size, alignment: if size > 8 { 8 } else { u32.wrap(size) }, form, has_address, some: 0 }
+        }
+        match *self.shared.shape(type_) {
+            case .Integer(kind) => {
+                let number = self.number(kind)
+                simple(number.size(), .Integer(number), false)
+            }
+            case .F32 => simple(4, .F32, false)
+            case .F64 => simple(8, .F64, false)
+            case .Bool => simple(1, .Integer(.U8), false)
+            case .Char => simple(4, .Integer(.U32), false)
+            case .Pointer(_, _) | .CFunction(_, _) => simple(8, .Pointer, true)
+            case .String => simple(16, .String, true)
+            case .Slice(inner, _) => simple(16, .Slice(inner), true)
+            case .Dyn(_, _) => simple(16, .Dyn, true)
+            case .Unit | .Never | .Unknown => simple(0, .Nothing, false)
+            case .Const(inner) => *self.of(inner)?
+            case .Array(inner, length) => {
+                let one = self.of(inner)?
+                let size = if one.alignment == 0 { 1 } else { one.size *% max(length, 1) }
+                let form = Form.Array(one, length)
+                Layout { type_, size, alignment: max(one.alignment, 1), form, has_address: one.has_address, some: 0 }
+            }
+            case .Tuple(_) | .Struct(_) | .Enum(_) | .Join(_) | .Made(_) => self.of_contents(type_)?
+            case .Parameter(_) | .Open(_, _) | .Member(_) | .Pack(_) => {
+                panic(f"no value has the type `{self.shared.show(type_)}`")
+            }
+        }
+    }
+
+    private fn of_contents(self: *Self, type_: Type) -> ?Layout {
+        let contents = self.asker.ask<ContentsOf>(type_)?
+        if let inner = self.shared.optional(type_) {
+            if let .Pointer = self.of(inner)?.form {
+                if self.shared.optional(self.shared.without_const(inner)) == .None {
+                    let some: u32 = if contents.variants[0].fields.len() == 1 { 0 } else { 1 }
+                    return Layout { type_, size: 8, alignment: 8, form: .Pointer, has_address: true, some }
+                }
+            }
+        }
+        var result = Layout { type_, size: 0, alignment: 0, form: .Nothing, has_address: false, some: 0 }
+        match contents.form {
+            case .Struct => {
+                let pack = contents.pack ?? NO_LIMIT
+                result.form = .Struct(self.fields(contents.variants[0].fields, u32.wrap(pack), 0, &result)?)
+                // An empty struct contains one byte in C.
+                if result.alignment == 0 {
+                    result.size = 1
+                    result.alignment = 1
+                }
+            }
+            case .Union => {
+                let parts = self.a.create_slice_uninit<Part>(contents.variants[0].fields.len())
+                result.alignment = 1
+                for i in 0..parts.len() {
+                    let layout = self.of(contents.variants[0].fields[i].type_)?
+                    parts[i] = Part { start: 0, layout }
+                    result.alignment = max(result.alignment, layout.alignment)
+                    result.size = max(result.size, layout.size)
+                    result.has_address = result.has_address || layout.has_address
+                }
+                result.form = .Union(parts)
+            }
+            case .Bits(kind, positions) => {
+                let number = self.number(kind)
+                let parts = self.a.create_slice_uninit<Part>(positions.len())
+                for i in 0..parts.len() { parts[i] = Part { start: 0, layout: self.of(contents.variants[0].fields[i].type_)? } }
+                result.form = .Bits(number, positions, parts)
+                result.size = number.size()
+                result.alignment = number.size()
+            }
+            case .NumberedEnum(kind, numbers) => {
+                let number = self.number(kind)
+                let values = self.a.create_slice_uninit<u64>(numbers.len())
+                for i in 0..values.len() { values[i] = numbers[i].wrap(64, false).to_u64() ?? 0 }
+                result.form = .Numbered(number, values)
+                result.size = number.size()
+                result.alignment = number.size()
+            }
+            case .Enum | .Join => {
+                let variants = contents.variants
+                let tag: Number = if variants.len() <= 256 { .U8 } else { .U32 }
+                // The values start after the number of the variant, at the alignment of all of them together.
+                var inside = result
+                for variant in variants { _ = self.fields(variant.fields, NO_LIMIT, 0, &inside)? }
+                let start = if inside.alignment == 0 { 0 } else { max(tag.size(), inside.alignment) }
+                let all = self.a.create_slice_uninit<[]const Part>(variants.len())
+                for i in 0..all.len() { all[i] = self.fields(variants[i].fields, NO_LIMIT, start, &inside)? }
+                result.alignment = max(tag.size(), inside.alignment)
+                result.size = if inside.alignment == 0 { tag.size() } else { round_up(inside.size, result.alignment) }
+                result.has_address = inside.has_address
+                if let .Join = contents.form {
+                    let parts = self.a.create_slice_uninit<Part>(all.len())
+                    for i in 0..all.len() { parts[i] = all[i][0] }
+                    result.form = .Join(tag, parts)
+                } else { result.form = .Enum(tag, all) }
+            }
+        }
+        if let alignment = contents.alignment { result.alignment = max(result.alignment, u32.wrap(alignment)) }
+        if result.alignment > 0 { result.size = round_up(result.size, result.alignment) }
+        result
+    }
+
+    /// Puts fields one after the other. `whole` gets large enough for them.
+    private fn fields(self: *Self, fields: []const FieldContents, pack: u32, start: u32, whole: *Layout) -> ?[]const Part {
+        let parts = self.a.create_slice_uninit<Part>(fields.len())
+        var end: u64 = start
+        for i in 0..parts.len() {
+            let layout = self.of(fields[i].type_)?
+            let alignment = min(layout.alignment, pack)
+            if alignment > 0 { end = round_up(end, alignment) }
+            parts[i] = Part { start: u32.wrap(end), layout }
+            end += layout.size
+            whole.alignment = max(whole.alignment, alignment)
+            whole.has_address = whole.has_address || layout.has_address
+        }
+        whole.size = max(whole.size, end)
+        parts
+    }
+}
+
+fn round_up(size: u64, alignment: u32) -> u64 { (size + alignment - 1) / alignment * alignment }

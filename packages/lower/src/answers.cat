@@ -1,0 +1,8 @@
+// Connects the query to the function that finds its answer.
+
+import functions.{find_lowered}
+import model.{LoweredOf, Shared}
+import query.{Engine}
+
+/// Adds `LoweredOf`. It needs `BodyOf`, `SignatureOf`, `ContentsOf`, and `ImplementationOf`, and sometimes `CodeOf`.
+fn add_queries(engine: *Engine<Shared>) { engine.add_query<LoweredOf>(find_lowered) }

@@ -18,9 +18,9 @@ for the folder, and `{temp}` for a new folder that is deleted afterwards. If the
 can use them with `@link("native")`.
 
 A program must have exactly the warnings in its comments. One with an `error` comment must have exactly those mistakes. Every other program runs twice: in a debug build and
-in a release build.
+in a release build. With `--interpret`, it runs once without being compiled, which only the compiler in CatLang can do.
 
-Usage: python tools/run_tests.py [--no-build] [part of a path ...]
+Usage: python tools/run_tests.py [--no-build] [--interpret] [part of a path ...]
 """
 import os
 import re
@@ -93,8 +93,8 @@ def check_errors(path, options, errors, warnings):
     return problems
 
 
-def check_run(path, options, given, printed, stops, fails, warnings, leaks=()):
-    code, stdout, stderr = run(*command(), "run", path, *options, given=given)
+def check_run(path, options, given, printed, stops, fails, warnings, leaks=(), word="run"):
+    code, stdout, stderr = run(*command(), word, path, *options, given=given)
     problems = compare_reports("warning", stderr, warnings)
     # The rest of the output is from the program. A warning also shows its line and a marker.
     stderr = re.sub(r"^.*?:\d+:\d+: warning: .*\r?\n.*\r?\n.*\r?\n", "", stderr, flags=re.M)
@@ -143,6 +143,8 @@ def check(path, lines, options, errors):
         printed, stops, fails = marked(lines, ">"), marked(lines, "stops:"), marked(lines, "fails:")
         debug_stops, leaks = marked(lines, "debug stops:"), marked(lines, "leaks:")
         given = input_from(lines)
+        if "--interpret" in sys.argv:
+            return check_run(path, options, given, printed, stops or debug_stops, fails, warnings, leaks, "interpret")
         problems = [f"debug build: {problem}" for problem in check_run(path, options, given, printed, stops or debug_stops, fails, warnings, leaks)]
         # What a release build does after a mistake that only a debug build detects is undefined.
         if not debug_stops:
@@ -162,7 +164,7 @@ def main():
             return 1
 
     failures = 0
-    filters = [part for part in sys.argv[1:] if part != "--no-build"]
+    filters = [part for part in sys.argv[1:] if part not in ("--no-build", "--interpret")]
 
     # Every sample must parse. check_docs.py does the same for the documentation.
     if not filters:

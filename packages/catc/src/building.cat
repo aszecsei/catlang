@@ -1,0 +1,120 @@
+// The commands that make a program: `build`, `run`, `emit-c`, and `link`.
+
+import arguments.{Arguments}
+import check.{checked}
+import driver.{Linking, Opened, libraries_line, libraries_of, link, linked_libraries}
+import platforms.{Platform}
+import std.{
+    StringBuilder, delete_file, file_exists, file_name, file_stem, folder_exists, full_path, join_paths, print_error, read_file
+    run_process, stderr, stdout, temp_folder, write_file
+}
+import std.crypto.{SecureRandom}
+import std.text
+
+/// Calls `body` with a program that can become C code. Gives the exit code.
+private fn ready<F: fn(*const Opened) -> i32>(path: string, arguments: *const Arguments, body: F) -> i32 {
+    checked(path, arguments, (program, _) => {
+        // Their mistakes can be found without starting them.
+        if arguments.options.has_tests {
+            print_error("this compiler cannot make a program of tests yet")
+            return 1
+        }
+        body(program)
+    })
+}
+
+fn build(path: string, arguments: *const Arguments) -> i32 {
+    ready(path, arguments, program => {
+        let output = arguments.output ?? name_of(path, &arguments.options.platform, program.a)
+        compile(program, arguments, output)
+    })
+}
+
+fn run_program(path: string, arguments: *const Arguments, words: []const string) -> i32 {
+    ready(path, arguments, program => {
+        let output = temporary(extension(&arguments.options.platform), program.a) ?? return 1
+        defer { _ = delete_file(output) }
+        let code = compile(program, arguments, output)
+        if code != 0 { return code }
+        match run_process(output, words) {
+            case .Ok(code) => code
+            case .Err(error) => fail(f"{output}: {error}")
+        }
+    })
+}
+
+/// Runs a program without compiling it.
+fn interpret(path: string, arguments: *const Arguments) -> i32 {
+    ready(path, arguments, program => program.interpret(stdout(), stderr()))
+}
+
+fn emit(path: string, arguments: *const Arguments) -> i32 {
+    ready(path, arguments, program => {
+        let libraries = linked_libraries(&arguments.options.platform, program.libraries(), program.a)
+        let code = f"{libraries_line(libraries, program.a)}\n{program.code()}".to_string(program.a)
+        match arguments.output {
+            case .Some(file) => if write(file, code) { 0 } else { 1 }
+            case .None => {
+                stdout().write(code)
+                0
+            }
+        }
+    })
+}
+
+/// Makes a program from the C code of `emit`, which is the first file.
+fn link_code(files: []const string, arguments: *const Arguments, a: dyn Allocator) -> i32 {
+    let source = files[0]
+    if !file_exists(source) { return fail(f"there is no file {source}") }
+    let names = match read_file(source, a) {
+        case .Ok(bytes) => libraries_of(string.from_utf8(bytes) ?? "", a)
+        case .Err(error) => return fail(f"{source}: {error}")
+    }
+    let output = arguments.output ?? f"{file_stem(source)}{extension(&arguments.options.platform)}".to_string(a)
+    match names {
+        case .Some(names) => link(Linking { options: &arguments.options, parts: files[1..] }, names, source, output, a)
+        case .None => fail(f"{source} does not begin like the C code of `emit-c`")
+    }
+}
+
+private fn compile(program: *const Opened, arguments: *const Arguments, output: string) -> i32 {
+    let source = temporary(".c", program.a) ?? return 1
+    defer { _ = delete_file(source) }
+    if !write(source, program.code()) { return 1 }
+    let libraries = linked_libraries(&arguments.options.platform, program.libraries(), program.a)
+    link(Linking { options: &arguments.options }, libraries, source, output, program.a)
+}
+
+private fn fail(message: dyn const Display) -> i32 {
+    print_error(message)
+    1
+}
+private fn write(file: string, text: string) -> bool {
+    match write_file(file, text.bytes()) {
+        case .Ok(_) => true
+        case .Err(error) => {
+            print_error(f"{file}: {error}")
+            false
+        }
+    }
+}
+
+private fn extension(platform: *const Platform) -> string { if platform.has_system && platform.is("windows") { ".exe" } else { "" } }
+
+/// The name of a program without `-o`. The full path has a name for `.` as well.
+private fn name_of(path: string, platform: *const Platform, a: dyn Allocator) -> string {
+    let full = full_path(path, a) ?? path
+    let name = if folder_exists(full) { file_name(full) } else { file_stem(full) }
+    f"{if name == "" { "program" } else { name }}{extension(platform)}".to_string(a)
+}
+/// The path of a new file that will be deleted.
+private fn temporary(end: string, a: dyn Allocator) -> ?string {
+    var random = SecureRandom {}
+    match temp_folder(a) {
+        case .Ok(folder) => join_paths(folder, f"catc-{random.next_bits():016x}{end}".to_string(a), a)
+        case .Err(error) => {
+            print_error(f"there is no folder for temporary files: {error}")
+            return .None
+        }
+    }
+}

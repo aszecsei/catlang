@@ -1,0 +1,239 @@
+// Finds declarations, and what can be known about them without the meaning of any type.
+
+import base.{Name}
+import model.{
+    DeclarationId, GlobalId, GlobalKind, Item, ModuleId, ModuleTable, ParameterId, PlaceOfModule, Resolution, ResolvedTreeOf
+    ResolutionOf, ResolvedNode, SELF, ScopeOf, Shared, SourceFile, TableOf, Target, Type, UNKNOWN, Value, WholeProgram, CurrentSession
+}
+import queries.{
+    AllBlocks, Blocks, Declared, DeclaredAs, DeclaredInterface, DeclaredMember, ImplementationsOf, InterfacesWith, MembersOf
+    MethodsNamed, OwnParameters, UsableModules
+}
+import query.{Context}
+import std.{HashMap, List}
+import std.text
+import syntax.{Kind}
+
+/// The table of a module. The outer `.None` means that the query has to stop.
+private fn table_of(context: *Context<Shared>, id: ModuleId) -> ?*const ModuleTable {
+    let place = (*context.ask<PlaceOfModule>((id, false))?)?
+    &context.ask<TableOf>(place.file)?.modules[place.index]
+}
+
+fn find_declared(context: *Context<Shared>, id: GlobalId) -> ?Declared {
+    let table = table_of(context, id.owner)?
+    var ids = List<DeclarationId>.init(context.allocator)
+    for entry in table.entries {
+        if entry.name != id.name { continue }
+        for item in table.items {
+            // There can be several functions with a name, and several global variables can come from one declaration.
+            let is_wanted = if entry.kind == GlobalKind.Function { item.block == 0 && item.id.name == id.name } else { item.element == entry.item }
+            if is_wanted { ids.push(item.id) }
+        }
+        return Declared { kind: entry.kind, ids: ids.items(), is_private: entry.is_private }
+    }
+    // Something that an edit has just removed.
+    Declared { kind: .Alias, ids: [], is_private: false }
+}
+
+fn find_members(context: *Context<Shared>, block: DeclarationId) -> ?[]const (DeclarationId, bool) {
+    var members = List<(DeclarationId, bool)>.init(context.allocator)
+    for item in table_of(context, block.owner)?.items {
+        let id = item.id
+        if id.block != block.name || id.block_number != block.number { continue }
+        let tree = context.ask<ResolvedTreeOf>(id)?
+        members.push((id, tree.nodes[0].kind == Kind.FunctionItem))
+    }
+    members.items()
+}
+
+fn find_own_parameters(context: *Context<Shared>, id: DeclarationId) -> ?[]const Type {
+    let names = context.ask<ResolutionOf>(id)?
+    // The ones of functions inside of it come after its own.
+    var count: usize = 0
+    let nodes = names.tree.nodes
+    var i: usize = 1
+    while i < nodes.len() {
+        if nodes[i].kind == Kind.TypeParameters {
+            var inner = i + 1
+            while inner < i + nodes[i].size {
+                count += 1
+                inner += nodes[inner].size
+            }
+            break
+        }
+        i += nodes[i].size
+    }
+    parameter_types(context.shared, id, names, context.allocator)[..count]
+}
+
+/// All type parameters that a declaration declares, also those of the functions in its body.
+fn parameter_types(shared: *Shared, id: DeclarationId, names: *const Resolution, a: dyn Allocator) -> []const Type {
+    let types = a.create_slice_uninit<Type>(names.parameters.len())
+    for i in 0..types.len() {
+        let number = names.outer_count + (i as! u32)
+        types[i] = shared.add(.Parameter(ParameterId { owner: id, number, name: names.parameters[i].name }))
+    }
+    types
+}
+
+fn declared_members(context: *Context<Shared>, block: DeclarationId) -> ?([]const DeclaredMember, []const DeclarationId) {
+    var types = List<DeclaredMember>.init(context.allocator)
+    var functions = List<DeclarationId>.init(context.allocator)
+    for (id, is_function) in *context.ask<MembersOf>(block)? {
+        if is_function { functions.push(id) } else {
+            types.push(DeclaredMember { id, parameters: *context.ask<OwnParameters>(id)? })
+        }
+    }
+    (types.items(), functions.items())
+}
+
+fn find_interface(context: *Context<Shared>, id: GlobalId) -> ?DeclaredInterface {
+    let shared = context.shared
+    let function = shared.function_interface()
+    if id == function {
+        let declaration = DeclarationId {
+            owner: id.owner, block: shared.name(""), block_number: 0, name: id.name, number: 0
+        }
+        return DeclaredInterface {
+            id, declaration, self_type: UNKNOWN, parameters: [], members: [], functions: [], has_requirements: false
+        }
+    }
+    let declaration = context.ask<DeclaredAs>(id)?.ids[0]
+    let (members, functions) = declared_members(context, declaration)?
+    var has_requirements = false
+    let nodes = context.ask<ResolvedTreeOf>(declaration)?.nodes
+    var i: usize = 1
+    while i < nodes.len() {
+        if nodes[i].kind == Kind.Requirements { has_requirements = true }
+        i += nodes[i].size
+    }
+    let self_type = shared.add(.Parameter(ParameterId { owner: declaration, number: SELF, name: shared.name("Self") }))
+    DeclaredInterface {
+        id, declaration, self_type, parameters: *context.ask<OwnParameters>(declaration)?, members, functions, has_requirements
+    }
+}
+
+/// Every file of the program, with core.cat.
+fn all_files(context: *Context<Shared>) -> ?[]const SourceFile {
+    let core = context.shared.name("core.cat")
+    var files = List<SourceFile>.init(context.allocator)
+    files.push(SourceFile { path: context.ask<CurrentSession>(())?.core, owner: ModuleId { library: core, path: core } })
+    for file in context.ask<WholeProgram>(())?.files { files.push(file) }
+    files.items()
+}
+
+fn find_blocks(context: *Context<Shared>, _: ()) -> ?Blocks {
+    let a = context.allocator
+    var implementations = List<(GlobalId, DeclarationId)>.init(a)
+    var methods = List<(Name, (DeclarationId, DeclarationId))>.init(a)
+    var interfaces = List<(Name, (GlobalId, bool))>.init(a)
+    for file in all_files(context)? {
+        for table in context.ask<TableOf>(file)?.modules {
+            if table.is_conditional { continue }
+            for item in table.items {
+                if item.block != 0 { continue }
+                let nodes = context.ask<ResolvedTreeOf>(item.id)?.nodes
+                match nodes[0].kind {
+                    case .InterfaceItem => {
+                        let id = GlobalId { owner: table.id, name: item.id.name }
+                        for (member, is_function) in *context.ask<MembersOf>(item.id)? {
+                            var is_known = false
+                            for entry in interfaces { if entry == (member.name, (id, is_function)) { is_known = true } }
+                            if !is_known { interfaces.push((member.name, (id, is_function))) }
+                        }
+                    }
+                    case .ImplementItem => match interface_of_block(nodes) {
+                        case .Some(target) => match target {
+                            case .Global(id) => implementations.push((id, item.id))
+                            default => {}
+                        }
+                        case .None => {
+                            for (member, is_function) in *context.ask<MembersOf>(item.id)? {
+                                if is_function { methods.push((member.name, (item.id, member))) }
+                            }
+                        }
+                    }
+                    default => {}
+                }
+            }
+        }
+    }
+    Blocks { implementations: implementations.items(), methods: methods.items(), interfaces: interfaces.items() }
+}
+
+/// The name of the interface in the header of a block. `.None` if it has none.
+private fn interface_of_block(nodes: []const ResolvedNode) -> ?Target {
+    var first: ?Value = .None
+    var i: usize = 1
+    while i < nodes.len() {
+        if nodes[i].kind.is_type() {
+            if let value = first {
+                match value {
+                    case .Target(target) => return .Some(target)
+                    default => return .None
+                }
+            }
+            first = .Some(nodes[i].value)
+        }
+        i += nodes[i].size
+    }
+    return .None
+}
+
+fn find_implementations(context: *Context<Shared>, id: GlobalId) -> ?[]const DeclarationId {
+    var found = List<DeclarationId>.init(context.allocator)
+    for (other, block) in context.ask<AllBlocks>(())?.implementations { if other == id { found.push(block) } }
+    found.items()
+}
+fn find_methods(context: *Context<Shared>, name: Name) -> ?[]const (DeclarationId, DeclarationId) {
+    var found = List<(DeclarationId, DeclarationId)>.init(context.allocator)
+    for (other, method) in context.ask<AllBlocks>(())?.methods { if other == name { found.push(method) } }
+    found.items()
+}
+fn find_interfaces(context: *Context<Shared>, name: Name) -> ?[]const (GlobalId, bool) {
+    var found = List<(GlobalId, bool)>.init(context.allocator)
+    for (other, entry) in context.ask<AllBlocks>(())?.interfaces { if other == name { found.push(entry) } }
+    found.items()
+}
+
+/// Whether the code of a module can use the methods that another one adds to types.
+fn is_in_scope(context: *Context<Shared>, user: ModuleId, owner: ModuleId) -> ?bool {
+    if user == owner || context.shared.text(owner.path) == "core.cat" { return .Some(true) }
+    context.ask<UsableModules>(user)?.iter().any(other => other == owner)
+}
+fn find_usable_modules(context: *Context<Shared>, user: ModuleId) -> ?[]const ModuleId {
+    var found = List<ModuleId>.init(context.allocator)
+    let place = (*context.ask<PlaceOfModule>((user, false))?)?
+    let table = context.ask<TableOf>(place.file)?
+    let scope = context.ask<ScopeOf>(place.file)?
+    var index: ?u32 = .Some(place.index)
+    while let inner = index {
+        for other in scope.modules[inner].uses { add_usable(context, other, &found)? }
+        index = table.modules[inner].around
+        if let outer = index { if !found.items().iter().any(other => other == table.modules[outer].id) { found.push(table.modules[outer].id) } }
+    }
+    found.items()
+}
+private fn add_usable(context: *Context<Shared>, id: ModuleId, found: *List<ModuleId>) -> ?() {
+    if found.items().iter().any(other => other == id) { return .Some(()) }
+    found.push(id)
+    if let place = *context.ask<PlaceOfModule>((id, false))? {
+        for other in context.ask<ScopeOf>(place.file)?.modules[place.index].exports { add_usable(context, other, found)? }
+    }
+    return .Some(())
+}
+
+/// The file, the module in it, and the number of the declaration in that.
+fn place_in_program(context: *Context<Shared>, id: DeclarationId) -> ?(string, u32, usize) {
+    let place = (*context.ask<PlaceOfModule>((id.owner, false))?)!
+    let items = context.ask<TableOf>(place.file)?.modules[place.index].items
+    (context.shared.text(place.file.path), place.index, items.iter().enumerate().find(entry => entry.1.id == id)!.0)
+}
+
+/// Whether the code of the first module can use what is private in the second one.
+fn can_use_private(shared: *const Shared, user: ModuleId, owner: ModuleId) -> bool {
+    if user == owner { return true }
+    let (inner, outer) = (shared.text(user.path).bytes(), shared.text(owner.path).bytes())
+    inner.len() > outer.len() && inner[..outer.len()] == outer && inner[outer.len()] == 46
+}

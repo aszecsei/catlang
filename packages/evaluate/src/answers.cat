@@ -1,0 +1,9 @@
+// Connects the query to the function that finds its answer.
+
+import model.{Shared, ValueOf}
+import query.{Engine}
+import values.{find_value}
+
+/// Adds `ValueOf`. It needs `CodeOf`, `ContentsOf`, `SizeOfType`, `TableFor`, and `CurrentSession`, and for a whole program also
+/// `LinesOf`.
+fn add_queries(engine: *Engine<Shared>) { engine.add_query<ValueOf>(find_value) }

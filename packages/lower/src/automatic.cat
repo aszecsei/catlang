@@ -1,0 +1,621 @@
+// The implementations that the compiler writes: the ones that a program asks for without a body, and those of built-in types,
+// tuples, arrays, and joins.
+//
+// Each is for a type without type parameters. What it needs from the parts of a value, it calls through the same interface.
+
+import base.{BigInt}
+import functions.{finished}
+import model.{
+    BOOL, Compute, Contents, ContentsOf, DeclarationId, F64, FunctionId, FunctionUse, I64, ImplementationOf, KnownType, Lowered
+    Operand, PlaceOf, PlacePart, Shared, SignatureOf, STRING, Type, U32, U64, UNIT, USIZE, integer_type
+}
+import places.{core_id, whole_number}
+import query.{Context}
+import replacing.{Replacing}
+import std.{List}
+import std.iterators
+import std.text
+import steps.{Piece, Steps}
+
+private let NOTHING: Piece = Piece { actions: [], is_over: false }
+// The variants of `Ordering`.
+private let LESS: u32 = 0
+private let EQUAL: u32 = 1
+private let GREATER: u32 = 2
+
+/// A part of a value. An element of a tuple has no name.
+private struct Part { name: ?string, place: PlaceOf }
+private struct Variant { name: ?string, has_names: bool, parts: []const Part }
+private enum Parts {
+    /// Of a tuple or a struct. Their places have no address if they are in a packed struct or a `bits` type.
+    All([]const Part, bool)
+    /// The variants of an enum or a join.
+    Variants([]const Variant)
+    /// The elements of an array.
+    Elements(u64)
+    None
+}
+
+private struct Automatic {
+    context: *Context<Shared>
+    shared: *Shared
+    a: dyn Allocator
+    steps: Steps
+    /// The function of the interface, and the type that it is for.
+    id: DeclarationId
+    type_: Type
+    /// The type parameters of the interface and of the function, which come after `Self` in a call.
+    others: []const Type
+    result: Type
+    parameter_count: u32
+    is_stopped: bool
+}
+
+fn write_automatic(context: *Context<Shared>, scratch: dyn Allocator, id: DeclarationId, type_: Type) -> ?Lowered {
+    let shared = context.shared
+    let signature = context.ask<SignatureOf>(id)?
+    let replacing = Replacing { shared, with: type_, a: scratch }
+    var steps = Steps.init(shared, context.allocator, scratch)
+    for parameter in signature.parameters {
+        _ = steps.add_slot(parameter.name, *context.ask<KnownType>(replacing.replace(parameter.type_))?)
+    }
+    let others = signature.type_parameters.iter().map(parameter => shared.add(.Parameter(parameter.id))).to_list(scratch).items()
+    let result = *context.ask<KnownType>(replacing.replace(signature.result ?? UNIT))?
+    var work = Automatic {
+        context, shared, a: scratch, steps, id, type_, others, result, parameter_count: u32.wrap(signature.parameters.len())
+        is_stopped: false
+    }
+    let is_core = id.owner == shared.core("Equal").owner
+    work.write(if is_core { shared.text(id.block) } else { "" })
+    if work.is_stopped { return .None }
+    finished(&work.steps, id.name, .None, signature.parameters.len(), result)
+}
+
+implement Automatic {
+    private fn write(self: *Self, interface_: string) {
+        let first: Operand = .Local(0)
+        let is_known = match interface_ {
+            case "Equal" | "Comparable" | "Hash" | "Display" | "Default" | "Free" => true
+            default => false
+        }
+        match *self.shared.shape(self.type_) {
+            // The `display` of a formatted literal is a function of its own.
+            case .Made(made) if interface_ == "Display" => {
+                let function = FunctionUse { function: made.function, args: self.shared.pack(made.args) }
+                return self.steps.finish_call(.Call(function, self.steps.copy([first, .Local(1)])), self.result)
+            }
+            case .Join(types) if !is_known || interface_ == "Free" => return self.pass_on(types)
+            case .Array(_, _) if !is_known => return self.pass_on_elements()
+            default => {}
+        }
+        match interface_ {
+            case "Equal" => self.equal(self.behind(0), self.behind(1))
+            case "Comparable" => self.order(self.behind(0), self.behind(1))
+            case "Hash" => self.hash(self.behind(0))
+            case "Display" => self.display(self.behind(0))
+            case "Default" => self.default_value()
+            case "Free" => self.free_parts()
+            default => self.missing()
+        }
+    }
+    private fn missing(self: *const Self) -> Never {
+        panic(f"the compiler does not write `{self.shared.text(self.id.block)}` for {self.shared.show(self.type_)}")
+    }
+
+    // --- Parts of values ---
+
+    /// The value that a parameter points to.
+    private fn behind(self: *const Self, slot: u32) -> PlaceOf { self.steps.target(.Local(slot), self.type_) }
+
+    private fn contents(self: *Self, type_: Type) -> ?*const Contents {
+        let contents = self.context.ask<ContentsOf>(type_)
+        if contents == .None { self.is_stopped = true }
+        contents
+    }
+
+    private fn parts(self: *Self, place: PlaceOf) -> Parts {
+        match *self.shared.shape(place.type_) {
+            case .Unit | .Never => return .All([], true)
+            case .Array(_, length) => return .Elements(length)
+            case .Tuple(_) | .Struct(_) | .Enum(_) | .Join(_) | .Made(_) => {}
+            default => return .None
+        }
+        let contents = self.contents(place.type_) ?? return .None
+        let is_join = match contents.form {
+            case .Join => true
+            default => false
+        }
+        var variants = List<Variant>.init(self.a)
+        for (v, variant) in contents.variants.iter().enumerate() {
+            var parts = List<Part>.init(self.a)
+            for (i, field) in variant.fields.iter().enumerate() {
+                let part: PlacePart = match contents.form {
+                    case .Enum | .NumberedEnum(_, _) => .VariantField(u32.wrap(v), u32.wrap(i))
+                    case .Join => .Joined(field.type_)
+                    default => .Field(u32.wrap(i))
+                }
+                let name = match *self.shared.shape(place.type_) {
+                    case .Tuple(_) | .Join(_) => Option<string>.None
+                    default => .Some(self.shared.text(field.name))
+                }
+                parts.push(Part { name, place: self.steps.part(place, part, field.type_) })
+            }
+            let name = if is_join { Option<string>.None } else { .Some(self.shared.text(variant.name)) }
+            variants.push(Variant { name, has_names: variant.has_names, parts: parts.items() })
+        }
+        match contents.form {
+            case .Struct => .All(variants[0].parts, contents.pack == .None)
+            case .Bits(_, _) => .All(variants[0].parts, false)
+            case .Union => self.missing()
+            default => .Variants(variants.items())
+        }
+    }
+
+    /// The value of a `bits` type as an integer.
+    private fn integer_of(self: *Self, place: PlaceOf) -> ?(Operand, Type) {
+        match *self.shared.shape(place.type_) {
+            case .Struct(_) => {}
+            default => return .None
+        }
+        match self.contents(place.type_)?.form {
+            case .Bits(kind, _) => {
+                let type_ = integer_type(kind)
+                let value = self.keep(place.type_, .Read(place))
+                (self.keep(type_, .SameBits(value)), type_)
+            }
+            default => return .None
+        }
+    }
+
+    // --- Steps ---
+
+    private fn keep(self: *Self, type_: Type, value: Compute) -> Operand { self.steps.keep(type_, value, 0) }
+    private fn read(self: *Self, place: PlaceOf) -> Operand { self.keep(place.type_, .Read(place)) }
+    private fn pointer_to(self: *Self, place: PlaceOf, has_address: bool) -> Operand {
+        var at = place
+        if !has_address {
+            let slot = self.steps.add_slot(place.type_)
+            self.steps.set(slot, .Read(place), 0)
+            at = self.steps.place_of(slot)
+        }
+        self.keep(self.shared.pointer(place.type_, true), .AddressOf(at))
+    }
+    /// The address of a value that nothing changes later.
+    private fn address_of(self: *Self, value: Operand, is_const: bool = true) -> Operand {
+        let slot = match value {
+            case .Local(slot) => slot
+            default => panic("only a slot has an address")
+        }
+        let place = self.steps.place_of(slot)
+        self.keep(self.shared.pointer(place.type_, is_const), .AddressOf(place))
+    }
+    private fn holds(self: *Self, place: PlaceOf, variants: []const Variant, i: usize) -> Operand {
+        let is_join = match *self.shared.shape(place.type_) {
+            case .Join(_) => true
+            default => false
+        }
+        self.keep(BOOL, if is_join { .HoldsType(place, variants[i].parts[0].place.type_) }
+                        else { .HoldsVariant(place, u32.wrap(i)) })
+    }
+    /// The function of this interface for another type.
+    private fn same_for(self: *const Self, type_: Type) -> FunctionUse {
+        var types = List<Type>.init(self.a)
+        types.push(self.shared.without_const(type_))
+        for other in self.others { types.push(other) }
+        FunctionUse { function: .Declared(self.id), args: self.shared.pack(types.items()) }
+    }
+    private fn call(self: *Self, use_: FunctionUse, args: []const Operand) -> Compute { .Call(use_, self.steps.copy(args)) }
+    private fn run(self: *Self, use_: FunctionUse, args: []const Operand) { self.steps.add(.Run(self.call(use_, args), 0)) }
+    private fn helper(self: *const Self, name: string, args: []const Type) -> FunctionUse {
+        FunctionUse { function: .Declared(core_id(self.shared, "", name)), args: self.shared.pack(args) }
+    }
+    private fn give(self: *Self, value: Operand) { self.steps.add(.Return(value)) }
+
+    /// Does something for the variant that a value holds, if the variant carries something.
+    private fn by_variant<F: fn(usize) -> ()>(self: *Self, place: PlaceOf, variants: []const Variant, body: F) {
+        for (i, variant) in variants.iter().enumerate() {
+            if variant.parts.len() == 0 { continue }
+            let holds = self.holds(place, variants, i)
+            self.steps.begin()
+            body(i)
+            self.steps.add_if(holds, self.steps.end(), NOTHING)
+        }
+    }
+    /// The number of the variant that a value holds, and its type.
+    private fn number_of(self: *Self, place: PlaceOf) -> (Operand, Type) {
+        var type_ = U32
+        if let contents = self.contents(place.type_) {
+            if let .NumberedEnum(kind, _) = contents.form { type_ = integer_type(kind) }
+        }
+        (self.keep(type_, .VariantNumber(place)), type_)
+    }
+    private fn slice_of(self: *Self, place: PlaceOf, length: u64, is_const: bool) -> (Operand, Type) {
+        let element = self.steps.inner_type(place.type_)
+        let first = self.steps.part(place, .Element(whole_number(0)), element)
+        let pointer = self.keep(self.shared.pointer(element, is_const), .AddressOf(first))
+        let type_ = self.shared.slice(self.shared.without_const(element), is_const)
+        (self.keep(type_, .BuildSlice(pointer, whole_number(length))), type_)
+    }
+
+    // --- Equal and Comparable ---
+
+    /// Returns `false` as soon as two parts are different.
+    private fn compare_parts(self: *Self, a: []const Part, b: []const Part, has_address: bool) {
+        for i in 0..a.len() {
+            let args = [self.pointer_to(a[i].place, has_address), self.pointer_to(b[i].place, has_address)]
+            self.leave_if_different(self.keep(BOOL, self.call(self.same_for(a[i].place.type_), args[..])))
+        }
+    }
+    private fn leave_if_different(self: *Self, same: Operand) {
+        self.steps.begin()
+        self.give(.Bool(false))
+        self.steps.add_if(same, NOTHING, self.steps.end())
+    }
+
+    private fn equal(self: *Self, a: PlaceOf, b: PlaceOf) {
+        if let (x, _) = self.integer_of(a) {
+            let (y, _) = self.integer_of(b) ?? return
+            return self.give(self.keep(BOOL, .Compare(.Equal, x, y)))
+        }
+        match (self.parts(a), self.parts(b)) {
+            case (.All(x, has_address), .All(y, _)) => {
+                self.compare_parts(x, y, has_address)
+                self.give(.Bool(true))
+            }
+            case (.Elements(length), _) => {
+                let (x, type_) = self.slice_of(a, length, true)
+                let (y, _) = self.slice_of(b, length, true)
+                let args = [self.address_of(x), self.address_of(y)]
+                self.give(self.keep(BOOL, self.call(self.same_for(type_), args[..])))
+            }
+            case (.Variants(x), .Variants(y)) => {
+                let (left, right) = (self.number_of(a), self.number_of(b))
+                self.leave_if_different(self.keep(BOOL, .Compare(.Equal, left.0, right.0)))
+                self.by_variant(a, x, i => self.compare_parts(x[i].parts, y[i].parts, true))
+                self.give(.Bool(true))
+            }
+            default => {
+                let (x, y) = (self.read(a), self.read(b))
+                self.give(self.keep(BOOL, .Compare(.Equal, x, y)))
+            }
+        }
+    }
+
+    private fn ordering(self: *Self, variant: u32) { self.give(self.keep(self.result, .BuildVariant(variant, []))) }
+    /// Returns the order of two parts unless they are equal.
+    private fn leave_if_unequal(self: *Self, use_: FunctionUse, args: []const Operand) {
+        let slot = self.steps.add_slot(self.result)
+        self.steps.set(slot, self.call(use_, args), 0)
+        let same = self.keep(BOOL, .HoldsVariant(self.steps.place_of(slot), EQUAL))
+        self.steps.begin()
+        self.give(.Local(slot))
+        self.steps.add_if(same, NOTHING, self.steps.end())
+    }
+    private fn order_parts(self: *Self, a: []const Part, b: []const Part, has_address: bool) {
+        for i in 0..a.len() {
+            let args = [self.pointer_to(a[i].place, has_address), self.pointer_to(b[i].place, has_address)]
+            self.leave_if_unequal(self.same_for(a[i].place.type_), args[..])
+        }
+    }
+
+    private fn order(self: *Self, a: PlaceOf, b: PlaceOf) {
+        match *self.shared.shape(self.type_) {
+            case .F32 | .F64 => {
+                var (x, y) = (self.read(a), self.read(b))
+                if self.type_ != F64 {
+                    x = self.keep(F64, .Convert(x))
+                    y = self.keep(F64, .Convert(y))
+                }
+                return self.steps.finish_call(self.call(self.helper("core_compare_floats", []), [x, y]), self.result)
+            }
+            case .String => {
+                let args = [self.read(a), self.read(b)]
+                return self.steps.finish_call(self.call(self.helper("core_compare_strings", []), args[..]), self.result)
+            }
+            default => {}
+        }
+        match (self.parts(a), self.parts(b)) {
+            case (.All(x, has_address), .All(y, _)) => {
+                self.order_parts(x, y, has_address)
+                self.ordering(EQUAL)
+            }
+            case (.Variants(x), .Variants(y)) => {
+                let ((left, type_), (right, _)) = (self.number_of(a), self.number_of(b))
+                self.leave_if_unequal(self.same_for(type_), [self.address_of(left), self.address_of(right)])
+                self.by_variant(a, x, i => self.order_parts(x[i].parts, y[i].parts, true))
+                self.ordering(EQUAL)
+            }
+            case (.Elements(_), _) => self.missing()
+            default => {
+                let (x, y) = (self.read(a), self.read(b))
+                let is_less = self.keep(BOOL, .Compare(.Less, x, y))
+                self.steps.begin()
+                self.ordering(LESS)
+                self.steps.add_if(is_less, self.steps.end(), NOTHING)
+                let is_greater = self.keep(BOOL, .Compare(.Greater, x, y))
+                self.steps.begin()
+                self.ordering(GREATER)
+                self.steps.add_if(is_greater, self.steps.end(), NOTHING)
+                self.ordering(EQUAL)
+            }
+        }
+    }
+
+    // --- Hash ---
+
+    private fn hash_value(self: *Self, value: Operand, type_: Type) {
+        self.run(self.same_for(type_), [self.address_of(value), .Local(1)])
+    }
+    private fn hash_parts(self: *Self, parts: []const Part, has_address: bool) {
+        for part in parts { self.run(self.same_for(part.place.type_), [self.pointer_to(part.place, has_address), .Local(1)]) }
+    }
+    private fn hash(self: *Self, place: PlaceOf) {
+        if let (number, type_) = self.integer_of(place) { self.hash_value(number, type_) } else {
+            match self.parts(place) {
+                case .All(parts, has_address) => self.hash_parts(parts, has_address)
+                case .Elements(length) => {
+                    let (slice, type_) = self.slice_of(place, length, true)
+                    self.hash_value(slice, type_)
+                }
+                case .Variants(variants) => {
+                    let (number, type_) = self.number_of(place)
+                    self.hash_value(number, type_)
+                    self.by_variant(place, variants, i => self.hash_parts(variants[i].parts, true))
+                }
+                case .None => if self.type_ == STRING {
+                    let text = self.read(place)
+                    self.run(self.helper("core_hash_string", []), [text, .Local(1)])
+                } else { self.run(self.helper("core_hash_bytes", [self.type_]), [.Local(0), .Local(1)]) }
+            }
+        }
+        self.give(.Unit)
+    }
+
+    // --- Display ---
+
+    private fn write_value(self: *Self, text: Operand) {
+        let writer = self.steps.slots[1].type_
+        let function: FunctionId = .Declared(core_id(self.shared, "Writer", "write"))
+        self.run(FunctionUse { function, args: self.shared.pack([writer]) }, [.Local(1), text])
+    }
+    private fn write_text(self: *Self, text: dyn const Display) {
+        self.write_value(.Text(self.shared.name(text.to_string(self.a))))
+    }
+    private fn display_part(self: *Self, place: PlaceOf, has_address: bool) {
+        self.run(self.same_for(place.type_), [self.pointer_to(place, has_address), .Local(1)])
+    }
+    /// The parts with commas between them.
+    private fn list(self: *Self, first: string, parts: []const Part, has_names: bool, last: string, has_address: bool) {
+        for (i, part) in parts.iter().enumerate() {
+            let start = if i == 0 { first } else { ", " }
+            let name = if has_names { part.name ?? "" } else { "" }
+            self.write_text(f"{start}{name}{if name == "" { "" } else { ": " }}")
+            self.display_part(part.place, has_address)
+        }
+        if parts.len() == 0 { self.write_text(f"{first}{last}") } else if last != "" { self.write_text(last) }
+    }
+
+    private fn display(self: *Self, place: PlaceOf) {
+        let name = match *self.shared.shape(self.type_) {
+            case .Struct(named) | .Enum(named) => self.shared.text(named.id.name)
+            default => ""
+        }
+        match self.parts(place) {
+            case .All(parts, has_address) => {
+                if name == "" { self.list("(", parts, false, ")", has_address) }
+                else if parts.len() == 0 { self.write_text(f"{name} {{}}") }
+                else {
+                    self.list(f"{name} {{ ".to_string(self.a), parts, true, "", has_address)
+                    self.display_unnamed(place)
+                    self.write_text(" }")
+                }
+            }
+            case .Elements(length) => {
+                let (slice, type_) = self.slice_of(place, length, true)
+                self.run(self.same_for(type_), [self.address_of(slice), .Local(1)])
+            }
+            case .Variants(variants) => {
+                for (i, variant) in variants.iter().enumerate() {
+                    let holds = self.holds(place, variants, i)
+                    self.steps.begin()
+                    if let text = variant.name {
+                        if variant.parts.len() == 0 { self.write_text(text) } else if variant.has_names {
+                            self.list(f"{text} {{ ".to_string(self.a), variant.parts, true, " }", true)
+                        } else { self.list(f"{text}(".to_string(self.a), variant.parts, false, ")", true) }
+                    } else { self.display_part(variant.parts[0].place, true) }
+                    self.give(.Unit)
+                    self.steps.add_if(holds, self.steps.end(), NOTHING)
+                }
+            }
+            case .None => self.display_simple(place)
+        }
+        self.give(.Unit)
+    }
+
+    /// The bits of a `bits` type that belong to no field, if there can be some.
+    private fn display_unnamed(self: *Self, place: PlaceOf) {
+        let contents = self.contents(self.type_) ?? return
+        match contents.form {
+            case .Bits(kind, positions) => {
+                let count = kind.bits(64)
+                var unnamed = ~u64(0) >> (64 - count)
+                for position in positions {
+                    unnamed &= ~((if position.count == 64 { ~u64(0) } else { (u64(1) << position.count) - 1 }) << position.start)
+                }
+                if unnamed == 0 { return }
+                let (number, _) = self.integer_of(place) ?? return
+                let wide = self.keep(U64, .Convert(number))
+                let rest = self.keep(U64, .Binary(.And, wide, .Integer(BigInt.from_u64(unnamed), U64)))
+                self.run(self.helper("core_display_unnamed", []), [rest, .Local(1)])
+            }
+            default => {}
+        }
+    }
+
+    private fn display_simple(self: *Self, place: PlaceOf) {
+        let value = self.read(place)
+        let helper = match *self.shared.shape(self.type_) {
+            case .Integer(kind) => {
+                let wide = self.keep(if kind.is_signed() { I64 } else { U64 }, .Convert(value))
+                let name = if kind.is_signed() { "core_display_signed" } else { "core_display_unsigned" }
+                return self.run(self.helper(name, []), [wide, .Local(1)])
+            }
+            case .F32 => "core_display_f32"
+            case .F64 => "core_display_f64"
+            case .Char => "core_display_char"
+            case .String => return self.write_value(value)
+            case .Bool => {
+                self.steps.begin()
+                self.write_text("true")
+                let yes = self.steps.end()
+                self.steps.begin()
+                self.write_text("false")
+                return self.steps.add_if(value, yes, self.steps.end())
+            }
+            default => self.missing()
+        }
+        self.run(self.helper(helper, []), [value, .Local(1)])
+    }
+
+    // --- Default and Free ---
+
+    private fn default_of(self: *Self, type_: Type) -> Operand {
+        if type_ == UNIT { return .Unit }
+        self.keep(type_, self.call(self.same_for(type_), []))
+    }
+    private fn default_value(self: *Self) {
+        let type_ = self.type_
+        match *self.shared.shape(type_) {
+            case .Unit | .Never => return self.give(.Unit)
+            case .Integer(_) => return self.give(.Integer(BigInt.zero(), type_))
+            case .F32 | .F64 => return self.give(.Float(self.shared.name("0.0"), type_))
+            case .Bool => return self.give(.Bool(false))
+            case .String => return self.give(.Text(self.shared.name("")))
+            case .Array(element, length) => {
+                let array = self.steps.add_slot(type_)
+                self.steps.set(array, .Use(.Uninit(type_)), 0)
+                self.repeat(length, index => {
+                    let value = self.default_of(self.shared.without_const(element))
+                    self.steps.set(self.steps.part(self.steps.place_of(array), .Element(index), element), .Use(value), 0)
+                })
+                return self.give(.Local(array))
+            }
+            case .Tuple(_) | .Struct(_) | .Enum(_) | .Made(_) => {}
+            default => self.missing()
+        }
+        let contents = self.contents(type_) ?? return
+        if let .Bits(_, _) = contents.form { return self.give(self.keep(type_, .Build([]))) }
+        let fields = contents.variants[0].fields
+        let values = self.steps.a.create_slice_uninit<(u32, Operand)>(fields.len())
+        for (i, field) in fields.iter().enumerate() {
+            let inner = self.shared.without_const(field.type_)
+            let value = match field.default_ {
+                case .Some(function) => self.keep(inner, self.call(function, []))
+                case .None => self.default_of(inner)
+            }
+            values[i] = (u32.wrap(i), value)
+        }
+        let is_enum = match contents.form {
+            case .Enum | .NumberedEnum(_, _) => true
+            default => false
+        }
+        self.give(self.keep(type_, if is_enum { .BuildVariant(0, values) } else { .Build(values) }))
+    }
+
+    /// Counts from 0, and gives the number to the body.
+    private fn repeat<F: fn(Operand) -> ()>(self: *Self, count: u64, body: F) {
+        if count == 0 { return }
+        let index = self.steps.add_slot(USIZE)
+        self.steps.set(index, .Use(whole_number(0)), 0)
+        let label = self.steps.new_label()
+        self.steps.begin()
+        body(.Local(index))
+        self.steps.set(index, .Binary(.Add, .Local(index), whole_number(1)), 0)
+        let goes_on = self.keep(BOOL, .Compare(.Less, .Local(index), whole_number(count)))
+        self.steps.begin()
+        self.steps.add(.Leave(label))
+        self.steps.add_if(goes_on, NOTHING, self.steps.end())
+        self.steps.add_loop(label, self.steps.end())
+    }
+
+    private fn is_freed(self: *Self, type_: Type) -> bool {
+        let found = self.context.ask<ImplementationOf>(self.same_for(type_)) ?? {
+            self.is_stopped = true
+            return false
+        }
+        *found != .None
+    }
+    /// The last part comes first, because it can refer to an earlier one. Parts that do not implement `Free` need nothing.
+    private fn free_each(self: *Self, parts: []const Part) {
+        var i = parts.len()
+        while i > 0 {
+            i -= 1
+            let place = parts[i].place
+            if !self.is_freed(place.type_) { continue }
+            let value = self.read(place)
+            self.run(self.same_for(place.type_), [value])
+        }
+    }
+    private fn free_parts(self: *Self) {
+        let place = self.steps.place_of(0)
+        match self.parts(place) {
+            case .All(parts, _) => self.free_each(parts)
+            case .Variants(variants) => self.by_variant(place, variants, i => self.free_each(variants[i].parts))
+            case .Elements(length) => {
+                let element = self.shared.without_const(self.steps.inner_type(self.type_))
+                self.repeat(length, index => {
+                    let last = self.keep(USIZE, .Binary(.Subtract, whole_number(length - 1), index))
+                    let value = self.read(self.steps.part(place, .Element(last), element))
+                    self.run(self.same_for(element), [value])
+                })
+            }
+            case .None => self.missing()
+        }
+        self.give(.Unit)
+    }
+
+    // --- Other interfaces ---
+
+    private fn arguments(self: *Self, first: Operand) -> []const Operand {
+        let args = self.steps.a.create_slice_uninit<Operand>(self.parameter_count)
+        for i in 0..args.len() { args[i] = if i == 0 { first } else { .Local(u32.wrap(i)) } }
+        args
+    }
+    /// Whether `self` is a pointer, and whether it is one to a constant.
+    private fn pointer_kind(self: *const Self) -> ?bool {
+        match *self.shared.shape(self.steps.slots[0].type_) {
+            case .Pointer(_, is_const) => is_const
+            default => return .None
+        }
+    }
+
+    /// A join calls the function of the type that it holds.
+    private fn pass_on(self: *Self, types: []const Type) {
+        let pointer = self.pointer_kind()
+        let whole = if pointer == .None { self.steps.place_of(0) } else { self.behind(0) }
+        for (i, type_) in types.iter().enumerate() {
+            let is_last = i + 1 == types.len()
+            let holds: Operand = if is_last { .Bool(true) } else { self.keep(BOOL, .HoldsType(whole, type_)) }
+            if !is_last { self.steps.begin() }
+            let part = self.steps.part(whole, .Joined(type_), type_)
+            let first = match pointer {
+                case .Some(is_const) => self.keep(self.shared.pointer(type_, is_const), .AddressOf(part))
+                case .None => self.read(part)
+            }
+            self.steps.finish_call(.Call(self.same_for(type_), self.arguments(first)), self.result)
+            if !is_last { self.steps.add_if(holds, self.steps.end(), NOTHING) }
+        }
+    }
+
+    /// An array calls the function of a slice.
+    private fn pass_on_elements(self: *Self) {
+        let is_const = self.pointer_kind() ?? self.missing()
+        let length = match *self.shared.shape(self.type_) {
+            case .Array(_, length) => length
+            default => 0
+        }
+        let (slice, type_) = self.slice_of(self.behind(0), length, is_const)
+        let first = self.address_of(slice, is_const)
+        self.steps.finish_call(.Call(self.same_for(type_), self.arguments(first)), self.result)
+    }
+}

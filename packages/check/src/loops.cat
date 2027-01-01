@@ -1,0 +1,198 @@
+// Loops.
+
+import implementing
+import replacing
+import declaring
+import base
+import base.{BigInt}
+import blocks
+import building
+import converting
+import expressions
+import functions
+import matching
+import operators
+import model
+import model.{Arm, BOOL, NEVER, RangeLoop, Shape, SliceParts, Statement, Type, UNIT, UNKNOWN, USIZE}
+import queries
+import statements
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+import work.{Checker, Loop, Scope, Typed}
+
+implement Checker {
+    /// The scope in a new loop, and its number.
+    private fn enter_loop(self: *Self, outer: Scope, node: u32) -> (Scope, u32) {
+        self.next_loop += 1
+        let number = self.next_loop
+        var scope = outer
+        let label: ?base.Name = match self.part_of(node, .Label) {
+            case .Some(part) => .Some(self.text_of(part))
+            case .None => .None
+        }
+        scope.loops = self.join(self.copy([Loop { number, label }]), outer.loops)
+        (scope, number)
+    }
+    private fn leave_loop(self: *Self, number: u32, at: u32) -> ?Typed { self.convert(self.make(.Break(number), NEVER, at), UNIT) }
+
+    fn while_loop(self: *Self, scope: Scope, node: u32) -> ?Typed {
+        let at = self.start_of(node)
+        let condition = node + 1
+        let body = self.last_part(node)
+        let (inner, number) = self.enter_loop(scope, node)
+        if self.kind(condition) != Kind.LetCondition {
+            let test = self.expect(scope, BOOL, condition)?
+            return .Some(self.make(.While(number, test, self.unit_block(inner, body)?), UNIT, at))
+        }
+        // `while let p = x { ... }` is `while true { if let p = x { ... } else { break } }`.
+        let matching = self.start_matching(inner, condition)?
+        let (arm, inside) = self.failing_arm(inner, &matching, condition + 1, "while")?
+        let arms = [
+            Arm { test: arm.test, bindings: arm.bindings, guard: .None, body: self.unit_block(inside, body)? },
+            Arm { test: .None, bindings: [], guard: .None, body: self.leave_loop(number, at)? }
+        ]
+        let step = self.finish_matching(&matching, self.make(.Select(self.copy(arms[..])), UNIT, at))
+        self.make(.While(number, self.bool_value(true, at), step), UNIT, at)
+    }
+
+    fn for_loop(self: *Self, scope: Scope, node: u32) -> ?Typed {
+        let by_reference = self.kind(node + 1) == Kind.Ampersand
+        let binding = if by_reference { node + 2 } else { node + 1 }
+        let sequence = self.strip(self.after(binding))
+        if self.kind(sequence) == Kind.Range { return self.for_range(scope, node, by_reference, binding, sequence) }
+        self.for_each(scope, node, by_reference, binding, sequence)
+    }
+
+    private fn for_range(self: *Self, outer: Scope, node: u32, by_reference: bool, binding: u32, sequence: u32) -> ?Typed {
+        let at = self.start_of(node)
+        let (first, last) = match self.ends_of(sequence) {
+            case (.Some(first), .Some(last)) => (first, last)
+            default => return self.fail(sequence, "this range needs a start and an end")
+        }
+        if by_reference { return self.fail(node, "a range computes its numbers, so there is nothing for `&` to point to") }
+        if self.kind(binding) != Kind.NameBinding { return self.fail(node, "the elements of a range are numbers, so the loop needs one name") }
+        let (start, end) = self.range_ends(outer, self.start_of(sequence), .None, first, last)?
+        var (scope, number) = self.enter_loop(outer, node)
+        let variable = self.add_variable(self.text_of(binding), self.type_of(start), false, self.start_of(binding))
+        if let local = self.local_of(binding) { self.bind(&scope, local, variable) }
+        let body = self.unit_block(scope, self.last_part(node))?
+        self.make(.ForRange(RangeLoop { number, variable, start, end, includes_end: self.includes_end(sequence), body }), UNIT, at)
+    }
+
+    private fn for_each(self: *Self, scope: Scope, node: u32, by_reference: bool, binding: u32, sequence: u32) -> ?Typed {
+        let at = self.start_of(node)
+        let value = self.infer(scope, .None, sequence)?
+        let place = self.start_of(sequence)
+        let type_ = self.type_of(value)
+        // Without `&`, the loop can use a copy.
+        if by_reference {
+            if let reason = self.no_address(value)? {
+                return self.fail_at(place, f"no pointer can refer to an element of this field: {reason}")
+            }
+        }
+        match *self.shape(type_) {
+            case .Never | .Unknown => value
+            case .Slice(element, is_const) => self.for_elements(scope, node, by_reference, binding, element, is_const, value)
+            case .Array(element, _) => {
+                let whole = self.as_place(value)?
+                let plain = self.shared.without_const(element)
+                let is_const = self.obstacle(whole) != .None || plain != element
+                let parts = SliceParts { whole, start: .None, end: .None, includes_end: false, is_checked: false }
+                let slice = self.make(.TakeSlice(parts), self.shared.slice(plain, is_const), place)
+                self.for_elements(scope, node, by_reference, binding, plain, is_const, slice)
+            }
+            case .Pointer(inner, _) if self.can_loop(inner)? => {
+                self.fail_at(place, "a loop does not work through a pointer. Add `*` before it")
+            }
+            default => self.for_iterator(scope, node, by_reference, binding, value, at)
+        }
+    }
+    /// Whether `for` works with a type.
+    private fn can_loop(self: *Self, type_: Type) -> ?bool { return .Some(self.matches(self.core("Iterable"), type_)?.len() > 0) }
+
+    /// The names of a loop, which a statement at the start of the body declares.
+    private fn declare_element(self: *Self, scope: *Scope, binding: u32, value: Typed) -> ?[]const Statement {
+        if self.kind(binding) == Kind.NameBinding {
+            let variable = self.add_variable(self.text_of(binding), self.type_of(value), false, self.start_of(binding))
+            if let local = self.local_of(binding) { self.bind(scope, local, variable) }
+            return .Some(self.copy([Statement.Declare(variable, value)]))
+        }
+        var result = List<Statement>.init(self.a)
+        let whole = self.add_variable(self.name("_"), self.type_of(value), false, self.offset_of(value))
+        result.push(.Declare(whole, value))
+        for (variable, part) in self.divide(scope, false, binding, whole, self.offset_of(value))? { result.push(.Declare(variable, part)) }
+        result.items()
+    }
+
+    /// A loop over the elements of a slice, which becomes one over their indexes.
+    private fn for_elements(
+        self: *Self, outer: Scope, node: u32, by_reference: bool, binding: u32, element: Type, is_const: bool, whole: Typed
+    ) -> ?Typed {
+        let at = self.start_of(node)
+        let (declare, slice) = self.hold("elements", whole)
+        let index = self.add_variable(self.name("i"), USIZE, false, at)
+        let place = self.place(.Element(slice, self.read(index, at), false), element, at)
+        let value = if by_reference { self.make(.AddressOf(place), self.shared.pointer(element, is_const), at) } else { place }
+        var (scope, number) = self.enter_loop(outer, node)
+        let declared = self.declare_element(&scope, binding, value)?
+        let body = self.sequence(declared, self.unit_block(scope, self.last_part(node))?)
+        let start = self.make(.Integer(BigInt.from_u64(0)), USIZE, at)
+        let end = self.make(.Length(slice), USIZE, at)
+        let loop = self.make(.ForRange(RangeLoop { number, variable: index, start, end, includes_end: false, body }), UNIT, at)
+        self.sequence([declare], loop)
+    }
+
+    /// A loop over the elements that an iterator gives.
+    private fn for_iterator(
+        self: *Self, outer: Scope, node: u32, by_reference: bool, binding: u32, sequence: Typed, at: u32
+    ) -> ?Typed {
+        let type_ = self.type_of(sequence)
+        let place = self.offset_of(sequence)
+        let shown = self.shared.show(type_)
+        let can_change = self.is_place(sequence) && self.obstacle(sequence) == .None
+        let (interface_, function, is_const) = if !by_reference {
+            if !self.can_loop(type_)? {
+                if *self.shape(type_) == Shape.String {
+                    return self.fail_at(place, "a loop over a string needs `.chars()` for its characters, or `.bytes()` for its bytes")
+                }
+                return self.fail_at(place, f"a loop needs an array, a slice, or a type that implements `Iterable`, but this is {shown}")
+            }
+            ("Iterable", "iter", true)
+        } else {
+            let can_give = self.matches(self.core("IterableRef"), type_)?.len() > 0
+            if can_change && can_give { ("IterableRef", "iter_ref", false) }
+            else if self.matches(self.core("IterableConstRef"), type_)?.len() > 0 { ("IterableConstRef", "iter_const_ref", true) }
+            else if can_give {
+                let reason = if self.is_place(sequence) { self.obstacle(sequence)! } else { "this value has no variable" }
+                return self.fail_at(place, f"{shown} gives pointers only if it can be changed, but {reason}")
+            } else {
+                return self.fail_at(place, f"{shown} computes its elements, or does not implement `IterableRef`, so there is nothing for `&` to point to")
+            }
+        }
+        let address = self.make(.AddressOf(self.as_place(sequence)?), self.shared.pointer(type_, is_const), place)
+        let start = self.core_call(interface_, function, type_, [address], at)?
+        let iterator_type = self.type_of(start)
+        let iterator = self.add_variable(self.name("iterator"), iterator_type, true, at)
+        let pointer = self.make(.AddressOf(self.read(iterator, at)), self.shared.pointer(iterator_type, false), at)
+        let next = self.core_call("Iterator", "next", iterator_type, [pointer], at)?
+        let element = self.shared.optional(self.type_of(next)) ?? return .None
+
+        let (declare_step, step) = self.hold("next", next)
+        var (scope, number) = self.enter_loop(outer, node)
+        let declared = self.declare_element(&scope, binding, self.make(.VariantPart(step, 0, 0), element, at))?
+        let body = self.sequence(declared, self.unit_block(scope, self.last_part(node))?)
+        let choice = self.make(.Choose(self.make(.HoldsVariant(step, 0), BOOL, at), body, self.leave_loop(number, at)?), UNIT, at)
+        let loop = self.make(.While(number, self.bool_value(true, at), self.sequence([declare_step], choice)), UNIT, at)
+        self.sequence([.Declare(iterator, start)], loop)
+    }
+    /// A call of a function in one of the interfaces of core.cat.
+    private fn core_call(self: *Self, interface_: string, function: string, type_: Type, args: []const Typed, at: u32) -> ?Typed {
+        let id = self.function_in(interface_, function)?
+        let signature = self.ask<model.SignatureOf>(id)?
+        let meanings = self.copy([(self.ask<queries.InterfaceOf>(self.core(interface_))?.self_type, type_)])
+        let result = self.replace(self.result_of(signature)?, meanings)?
+        self.call(self.shared.use_(.Declared(id), [type_]), args, result, at)
+    }
+}

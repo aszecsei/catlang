@@ -1,0 +1,5 @@
+name = "check"
+dependencies = [{ path = "../base" }, { path = "../model" }, { path = "../query" }, { path = "../syntax" }]
+test_dependencies = [
+    { path = "../evaluate" }, { path = "../instances" }, { path = "../jobs" }, { path = "../lower" }, { path = "../names" }
+]

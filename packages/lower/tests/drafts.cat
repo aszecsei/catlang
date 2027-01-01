@@ -1,0 +1,190 @@
+// Programs that a test writes as checked code, without the packages that come before this one.
+
+import base.{BigInt, Id, Name}
+import jobs.{JobSystem}
+import lower.{add_queries}
+import model.{
+    BOOL, Body, BodyOf, Code, Contents, ContentsOf, DeclarationId, Expression, ExpressionKind, FieldContents, Form, FunctionId
+    FunctionUse, I32, ImplementationOf, KnownType, LoweredOf, ModuleId, NO_TYPES, Named, Operation, Operator, Overflow, Parameter
+    ParameterId, SELF, Shared, Signature, SignatureOf, Statement, Type, UNIT, Variable, VariantContents, write_steps
+}
+import query.{Engine}
+import std.{GrowingArena, HashMap, List, StringBuilder}
+import std.testing.{equal}
+import std.text
+
+/// What the queries of the other packages answer.
+struct Draft {
+    shared: *Shared
+    a: dyn Allocator
+    signatures: HashMap<DeclarationId, Signature>
+    bodies: HashMap<DeclarationId, Body>
+    contents: HashMap<Type, Contents>
+}
+implement Draft {
+    fn init(shared: *Shared, a: dyn Allocator) -> Draft {
+        Draft { shared, a, signatures: HashMap.init(a), bodies: HashMap.init(a), contents: HashMap.init(a) }
+    }
+    fn id(self: *Self, name: string) -> DeclarationId {
+        let empty = self.shared.name("")
+        DeclarationId {
+            owner: ModuleId { library: empty, path: self.shared.name("main") }, block: empty, block_number: 0
+            name: self.shared.name(name)
+            number: 0
+        }
+    }
+
+    fn signature(self: *Self, id: DeclarationId, parameters: []const Type, result: Type, has_body: bool) {
+        let list = self.a.create_slice_uninit<Parameter>(parameters.len())
+        for i in 0..list.len() {
+            let name = self.shared.name(if i == 0 { "self" } else { "other" })
+            list[i] = Parameter { name, type_: parameters[i], has_default: false }
+        }
+        self.signatures.set(id, Signature {
+            id, type_parameters: [], outer_count: 0, parameters: list, result: .Some(result), has_self: false
+            is_in_interface: self.shared.text(id.block) != "", has_body, is_private: false, linkage: .OnlyHere, is_inline: .None
+            is_shared: false, section: .None, libraries: []
+        })
+    }
+    /// A function of an interface in core.cat, in which `Self` is a type parameter.
+    fn interface_function(
+        self: *Self, interface_: string, name: string, others: []const Type, result: Type, is_pointer: bool
+    ) -> DeclarationId {
+        let shared = self.shared
+        let id = DeclarationId {
+            owner: shared.core("").owner, block: shared.name(interface_), block_number: 0, name: shared.name(name), number: 0
+        }
+        let owner = id.around(shared)!
+        let own = shared.add(.Parameter(ParameterId { owner, number: SELF, name: shared.name("Self") }))
+        let first = if is_pointer { shared.pointer(own, true) } else { own }
+        var types = List<Type>.init(self.a)
+        types.push(first)
+        for type_ in others { types.push(if type_ == UNIT { first } else { type_ }) }
+        self.signature(id, types.items(), result, false)
+        id
+    }
+
+    /// A struct whose fields have the names `a`, `b`, and so on.
+    fn struct_type(self: *Self, name: string, fields: []const Type, form: Form = .Struct) -> Type {
+        let type_ = self.shared.add(.Struct(Named { id: self.shared.core(name), args: [] }))
+        let variants = [self.variant(name, fields, true)]
+        self.add_contents(type_, form, variants.iter().to_list(self.a).items())
+        type_
+    }
+    fn enum_type(self: *Self, name: string, variants: []const VariantContents, form: Form = .Enum) -> Type {
+        let type_ = self.shared.add(.Enum(Named { id: self.shared.core(name), args: [] }))
+        self.add_contents(type_, form, variants.iter().to_list(self.a).items())
+        type_
+    }
+    fn join_type(self: *Self, types: []const Type) -> Type {
+        let type_ = self.shared.join(types)
+        var variants = List<VariantContents>.init(self.a)
+        if let .Join(sorted) = *self.shared.shape(type_) { for one in sorted { variants.push(self.variant("", [one], false)) } }
+        self.add_contents(type_, .Join, variants.items())
+        type_
+    }
+    fn variant(self: *Self, name: string, fields: []const Type, has_names: bool) -> VariantContents {
+        let list = self.a.create_slice_uninit<FieldContents>(fields.len())
+        let names = ["a", "b", "c", "d", "e", "f"]
+        for i in 0..list.len() {
+            list[i] = FieldContents { name: self.shared.name(names[i]), type_: fields[i], is_private: false, default_: .None }
+        }
+        VariantContents { name: self.shared.name(name), fields: list, has_names }
+    }
+    fn add_contents(self: *Self, type_: Type, form: Form, variants: []const VariantContents) {
+        self.contents.set(type_, Contents { form, variants, alignment: .None, pack: .None, is_owned: false })
+    }
+
+    /// The steps of a function as text.
+    fn steps_of(self: *Self, function: FunctionId) -> string {
+        let jobs = JobSystem.init(1)
+        defer jobs.free()
+        var engine = Engine<Shared>.init(self.shared, &jobs)
+        defer engine.free()
+        engine.add_query<SignatureOf>((context, id) => .Some(self.signatures[id]!))
+        engine.add_query<BodyOf>((context, id) => .Some(self.bodies[id]!))
+        engine.add_query<ContentsOf>((context, type_) => .Some(self.contents[type_]!))
+        engine.add_query<KnownType>((context, type_) => .Some(type_))
+        engine.add_query<ImplementationOf>((context, use_) => .Some(.Some(use_)))
+        add_queries(&engine)
+        let reading = engine.read()
+        defer reading.free()
+        var out = StringBuilder.init(self.a)
+        write_steps(self.shared, reading.ask<LoweredOf>(function)!, &out)
+        out.text()
+    }
+}
+
+/// The code of one function.
+struct CodeDraft { draft: *Draft, expressions: List<Expression>, variables: List<Variable>, parameter_count: u32 }
+type E = Id<Expression>
+implement CodeDraft {
+    fn init(draft: *Draft) -> CodeDraft {
+        CodeDraft { draft, expressions: List.init(draft.a), variables: List.init(draft.a), parameter_count: 0 }
+    }
+    fn add(self: *Self, kind: ExpressionKind, type_: Type) -> E {
+        self.expressions.push(Expression { kind, type_, offset: u32.wrap(self.expressions.len()) })
+        E.from_number(self.expressions.len() - 1)
+    }
+    fn variable(self: *Self, name: string, type_: Type, can_change: bool = true) -> u32 {
+        self.variables.push(Variable { name: self.draft.shared.name(name), type_, can_change, start: 0 })
+        u32.wrap(self.variables.len() - 1)
+    }
+    fn parameter(self: *Self, name: string, type_: Type, can_change: bool = false) -> u32 {
+        self.parameter_count += 1
+        self.variable(name, type_, can_change)
+    }
+
+    fn local(self: *Self, number: u32) -> E { self.add(.Local(number), self.variables[number].type_) }
+    fn number(self: *Self, value: i64, type_: Type = I32) -> E { self.add(.Integer(BigInt.from_i64(value)), type_) }
+    fn unit(self: *Self) -> E { self.add(.Unit, UNIT) }
+    fn all(self: *Self, parts: []const E) -> []const E { parts.iter().to_list(self.draft.a).items() }
+    fn binary(self: *Self, operator: Operator, left: E, right: E, stops: bool = false) -> E {
+        let type_ = self.expressions[left.number()].type_
+        let overflow: Overflow = if stops { .Stops } else { .Wraps }
+        self.add(.Arithmetic(Operation { operator, left, right, overflow, is_checked: true }), type_)
+    }
+    fn compare(self: *Self, operator: Operator, left: E, right: E) -> E { self.add(.Compare(operator, left, right), BOOL) }
+    fn call(self: *Self, name: string, args: []const E, result: Type) -> E {
+        let use_ = FunctionUse { function: .Declared(self.draft.id(name)), args: NO_TYPES }
+        self.add(.Call(use_, self.all(args)), result)
+    }
+    fn sequence(self: *Self, statements: []const Statement, value: E) -> E {
+        let type_ = self.expressions[value.number()].type_
+        self.add(.Sequence(statements.iter().to_list(self.draft.a).items(), value), type_)
+    }
+
+    /// Makes this the code of the function.
+    fn finish(self: *Self, name: string, value: E, result: Type) -> FunctionId {
+        let id = self.draft.id(name)
+        let parameters = self.draft.a.create_slice_uninit<u32>(self.parameter_count)
+        let types = self.draft.a.create_slice_uninit<Type>(self.parameter_count)
+        for i in 0..parameters.len() {
+            parameters[i] = u32.wrap(i)
+            types[i] = self.variables[i].type_
+        }
+        self.draft.signature(id, types, result, true)
+        self.draft.bodies.set(id, Body {
+            expressions: self.expressions.items(), variables: self.variables.items()
+            code: .Some(Code { parameters, result, value }), fills: [], inner: [], constants: [], globals: [], mistakes: []
+        })
+        return .Declared(id)
+    }
+}
+
+/// Calls `body` with an empty program.
+fn with_draft<F: fn(*Draft)>(body: F) {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var shared = Shared.init()
+    defer shared.free()
+    var draft = Draft.init(&shared, &arena)
+    body(&draft)
+}
+
+/// The steps of a function have to be these lines.
+fn has_steps(draft: *Draft, function: FunctionId, lines: []const string) {
+    var expected = StringBuilder.init(draft.a)
+    for line in lines { f"{line}\n".display(&expected) }
+    equal(draft.steps_of(function), expected.text())
+}

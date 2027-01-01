@@ -1,0 +1,346 @@
+// The functions of a program.
+
+
+import computing
+import emitter.{Emitter, Label}
+import literals.{literal, readable}
+import model.{Action, CodeOf, Compute, FunctionUse, LinesOf, LocalSlot, Lowered, Operand, PlaceOf, StopReason, UNIT}
+import places.{Placed}
+import std.iterators
+import std.text
+import types.{CType}
+
+/// The size in bytes of the largest parameter that a function copies, which is that of a `Mat4f`. The copy of a larger array costs more
+/// than reading one element of it.
+private let LARGEST_COPY: u64 = 64
+
+implement Emitter {
+    /// The declaration of a function. One that C knows gets a name of its own here, so that it cannot clash with one in the headers of
+    /// the runtime.
+    fn write_prototype(self: *Self, use_: FunctionUse) {
+        let code = self.ask<CodeOf>(use_) ?? return
+        if code.steps == .None && code.linkage == .OnlyHere { return }
+        self.start_function(code)
+        if self.session.has_lines && code.source == .None { self.prototypes.write("__attribute__((nodebug)) ") }
+        // Clang would otherwise copy a small function with a section to the place of the call.
+        match code.is_inline {
+            case .Some(true) => self.prototypes.write("__attribute__((always_inline)) ")
+            case .Some(false) => self.prototypes.write("__attribute__((noinline)) ")
+            case .None => { if code.section != .None { self.prototypes.write("__attribute__((noinline)) ") } }
+        }
+        self.prototypes.write(self.signature(use_, code))
+        if code.linkage != .OnlyHere {
+            f" __asm__(CAT_SYMBOL({literal(self.shared.text(code.name), self.a)}))".display(&self.prototypes)
+        }
+        if let section = code.section { f" __attribute__((section(\"{self.shared.text(section)}\")))".display(&self.prototypes) }
+        self.prototypes.write(";\n")
+    }
+
+    private fn start_function(self: *Self, code: *const Lowered) {
+        self.slots = code.slots
+        let names = self.a.create_slice_uninit<string>(code.slots.len())
+        for (i, slot) in code.slots.iter().enumerate() {
+            let name = readable(self.shared.text(slot.name), self.a)
+            names[i] = if name == "" { self.keep(f"t{i}") } else { self.keep(f"{name}_{i}") }
+        }
+        self.names = names
+        self.result = code.result
+        self.lines = match code.source {
+            case .Some(id) => self.ask<LinesOf>(id)
+            case .None => .None
+        }
+        self.count = 0
+        self.extra.clear()
+        self.labels.clear()
+        self.marked = ""
+        self.offset = first_offset(code.steps ?? []) ?? 0
+    }
+
+    private fn signature(self: *Self, use_: FunctionUse, code: *const Lowered) -> string {
+        var text = ""
+        for i in 0..code.parameter_count {
+            let slot = code.slots[i]
+            if !self.has_value(slot.type_) { continue }
+            let start = if self.is_copied(slot) { "a_" } else { "" }
+            text = self.keep(f"{text}{if text == "" { "" } else { ", " }}{self.c_type(slot.type_)} {start}{self.names[i]}")
+        }
+        let has_more = match code.linkage {
+            case .FromC(has_more) => has_more
+            default => false
+        }
+        if has_more { text = self.keep(f"{text}, ...") }
+        let start = if code.linkage == .OnlyHere { "static " } else { "" }
+        self.keep(f"{start}{self.c_type(code.result)} {self.function_name(use_)}({if text == "" { "void" } else { text }})")
+    }
+    /// Whether a function copies a parameter to a variable at its start. Many calling conventions pass a struct as the address of a
+    /// copy, and Clang assumes that every write through a pointer can change it. It would read the address and the length of a slice
+    /// again for each element, and could not vectorize a loop that writes to the slice.
+    private fn is_copied(self: *Self, slot: LocalSlot) -> bool {
+        self.type_(slot.type_).is_struct() && self.size(slot.type_).0 <= LARGEST_COPY
+    }
+
+    fn write_function(self: *Self, use_: FunctionUse) {
+        let code = self.ask<CodeOf>(use_) ?? return
+        let steps = code.steps ?? return
+        self.start_function(code)
+        let has_place = self.location() != "NULL"
+        self.code.write("\n")
+        self.expected = ("", 0)
+        self.write_line(&self.code, self.keep(f"{self.signature(use_, code)} {{"))
+        // Without this, a function of the standard library that calls one of the program would then stop with a line inside of it.
+        if !self.session.is_release && has_place { self.write_line(&self.code, "    CAT_KEEP_WHERE;") }
+
+        self.body.clear()
+        self.expected = ("", 0)
+        self.steps(steps)
+        for (i, slot) in code.slots.iter().enumerate() {
+            if !self.has_value(slot.type_) { continue }
+            let name = self.names[i]
+            if i >= code.parameter_count { f"    {self.c_type(slot.type_)} {name};\n".display(&self.code) }
+            else if self.is_copied(slot) { f"    {self.c_type(slot.type_)} {name} = a_{name};\n".display(&self.code) }
+        }
+        for text in self.extra { f"    {text}\n".display(&self.code) }
+        self.code.write(self.body.text())
+        self.code.write("}\n")
+    }
+
+    // --- Steps ---
+
+    private fn steps(self: *Self, steps: []const Action) -> () { for step in steps { self.step(step) } }
+    private fn nested(self: *Self, steps: []const Action) -> () {
+        self.depth += 1
+        self.marked = ""
+        self.steps(steps)
+        self.marked = ""
+        self.depth -= 1
+    }
+
+    private fn step(self: *Self, step: Action) -> () {
+        match step {
+            case .Set(place, compute, offset) => {
+                self.offset = offset
+                if is_call(compute) || uses_pointer(place) || reads_pointer(compute) { self.mark() }
+                self.set(place, compute)
+            }
+            case .Run(compute, offset) => {
+                if let .Read(_) = compute { return }
+                self.offset = offset
+                self.mark()
+                self.line(f"{self.call(compute)};")
+            }
+            case .If(condition, first, second) => {
+                self.line(f"if ({self.operand(condition)}) {{")
+                self.nested(first)
+                if second.len() > 0 {
+                    self.line("} else {")
+                    self.nested(second)
+                }
+                self.line("}")
+            }
+            case .Block(number, inner) => {
+                self.labels.push(Label { number, name: self.new_name("end"), is_used: false })
+                self.steps(inner)
+                self.close_label()
+            }
+            case .Loop(number, inner) => {
+                self.labels.push(Label { number, name: self.new_name("end"), is_used: false })
+                self.line("for (;;) {")
+                self.nested(inner)
+                self.line("}")
+                self.close_label()
+            }
+            case .Leave(number) => {
+                var i = self.labels.len()
+                while i > 0 {
+                    i -= 1
+                    if self.labels[i].number != number { continue }
+                    self.labels[i].is_used = true
+                    self.line(f"goto {self.labels[i].name};")
+                    return
+                }
+                panic("a step leaves a block that is not around it")
+            }
+            case .Return(value) => {
+                if self.has_value(self.result) {
+                    self.line(f"return {self.change_join(self.operand(value), self.operand_type(value), self.result)};")
+                } else { self.line("return;") }
+            }
+            case .Check(condition, reason, is_kept, offset) => {
+                if !is_kept && self.session.is_release { return }
+                self.offset = offset
+                let stop = self.stop(reason)
+                self.line(f"if (!{self.operand(condition)}) {stop}")
+            }
+            case .Stop(reason, offset) => {
+                self.offset = offset
+                self.line(self.stop(reason))
+            }
+            case .Unreachable => self.line("__builtin_unreachable();")
+        }
+    }
+    private fn close_label(self: *Self) {
+        let label = self.labels.pop()!
+        if !label.is_used { return }
+        self.line(f"{label.name}:;")
+        self.marked = ""
+    }
+
+    /// Tells the runtime which line is running. Code of core.cat and of the standard library keeps the line that called it.
+    private fn mark(self: *Self) {
+        if self.session.is_release { return }
+        let location = self.location()
+        if location == "NULL" || location == self.marked { return }
+        self.line(f"cat_where = {location};")
+        self.marked = location
+    }
+
+    private fn stop(self: *Self, reason: StopReason) -> string {
+        let location = self.location()
+        match reason {
+            case .Message(name) => {
+                let text = self.shared.text(name)
+                if text.bytes().iter().any(byte => byte == 0) {
+                    return self.keep(f"cat_panic({location}, {self.operand(.Text(name))});")
+                }
+                self.keep(f"cat_fail({location}, {literal(text, self.a)});")
+            }
+            case .Value(value) => match self.type_(self.operand_type(value)).kind {
+                case .Dyn => {
+                    let write = self.function_name(self.shared.core_function("core_panic"))
+                    self.keep(f"{{ cat_panic_where = {location}; {write}({self.operand(value)}); }}")
+                }
+                default => self.keep(f"cat_panic({location}, {self.operand(value)});")
+            }
+            case .Index(index, length) => self.keep(f"cat_fail_index({location}, {self.operand(index)}, {self.operand(length)});")
+            case .Range(start, end, length, _) => {
+                self.keep(f"cat_fail_range({location}, {self.operand(start)}, {self.operand(end)}, {self.operand(length)});")
+            }
+            case .Mistake => "__builtin_trap();"
+        }
+    }
+
+    /// The expression for a call whose result nobody needs.
+    private fn call(self: *Self, compute: Compute) -> string {
+        match compute {
+            // The result decides the type of the function, which comes from its address in the table.
+            case .Call(_, _) | .CallPointer(_, _) | .CallTable(_, _) => self.compute(compute, UNIT)
+            default => panic("only a call does something without a result")
+        }
+    }
+
+    private fn set(self: *Self, place: PlaceOf, compute: Compute) {
+        if !self.has_value(place.type_) {
+            if is_call(compute) { self.line(f"{self.compute(compute, place.type_)};") }
+            return
+        }
+        let at = self.place(place)
+        if self.set_parts(&at, compute) { return }
+        // The call can change what leads to the place.
+        let value = if is_call(compute) && uses_pointer(place) {
+            let result = self.new_variable(place.type_)
+            self.line(f"{result} = {self.compute(compute, place.type_)};")
+            result
+        } else { self.compute(compute, place.type_) }
+        match at.bits {
+            case .Some(bits) => self.store_bits(at, bits, value)
+            case .None => self.line(f"{at.text} = {value};")
+        }
+    }
+
+    /// Writes only the parts that have a value, because a large array without one would cost much time. Gives `false` if everything
+    /// has a value.
+    private fn set_parts(self: *Self, at: *const Placed, compute: Compute) -> bool {
+        if at.bits != .None { return false }
+        let found = self.type_(at.type_)
+        match compute {
+            case .Use(value) if is_uninit(value) => {
+                self.fill(at)
+                true
+            }
+            case .Build(fields) => {
+                match found.kind {
+                    case .Parts => {}
+                    default => return false
+                }
+                if !self.has_gap(found, 0, fields) { return false }
+                self.fill(at)
+                self.set_fields(self.keep(f"{at.text}."), fields)
+                true
+            }
+            case .BuildVariant(variant, fields) => {
+                match found.kind {
+                    case .Enum => {}
+                    default => return false
+                }
+                if !self.has_gap(found, variant, fields) { return false }
+                self.fill(at)
+                self.line(f"{at.text}.tag = {self.tag(found, variant)};")
+                self.set_fields(self.keep(f"{at.text}.as.v{variant}."), fields)
+                true
+            }
+            case .BuildArray(values) => {
+                if !values.iter().any(value => is_uninit(value)) { return false }
+                self.fill(at)
+                for (i, value) in values.iter().enumerate() {
+                    if !is_uninit(value) && self.has_value(self.operand_type(value)) {
+                        self.line(f"{at.text}.e[{i}] = {self.operand(value)};")
+                    }
+                }
+                true
+            }
+            default => false
+        }
+    }
+    private fn has_gap(self: *Self, type_: *const CType, variant: u32, fields: []const (u32, Operand)) -> bool {
+        var count: usize = 0
+        for field in type_.fields(variant) { if self.has_value(field.type_) { count += 1 } }
+        for (_, value) in fields { if !is_uninit(value) && self.has_value(self.operand_type(value)) { count -= 1 } }
+        count > 0
+    }
+    private fn set_fields(self: *Self, start: string, fields: []const (u32, Operand)) {
+        for (i, value) in fields {
+            if is_uninit(value) || !self.has_value(self.operand_type(value)) { continue }
+            self.line(f"{start}f{i} = {self.operand(value)};")
+        }
+    }
+    /// A pattern that is easy to recognize makes it easier to notice a value that nobody has written.
+    private fn fill(self: *Self, at: *const Placed) {
+        if !self.session.is_release { self.line(f"memset(&{at.text}, 0xAA, sizeof {at.text});") }
+    }
+}
+
+private fn is_uninit(value: Operand) -> bool {
+    match value {
+        case .Uninit(_) => true
+        default => false
+    }
+}
+private fn is_call(compute: Compute) -> bool {
+    match compute {
+        case .Call(_, _) | .CallPointer(_, _) | .CallTable(_, _) => true
+        default => false
+    }
+}
+/// Whether the way to a place goes through a pointer, which could be wrong.
+private fn uses_pointer(place: PlaceOf) -> bool {
+    match place.base {
+        case .Target(_) | .Element(_, _) => true
+        default => false
+    }
+}
+private fn reads_pointer(compute: Compute) -> bool {
+    match compute {
+        case .Read(place) | .VariantNumber(place) | .HoldsVariant(place, _) | .HoldsType(place, _) => uses_pointer(place)
+        default => false
+    }
+}
+private fn first_offset(steps: []const Action) -> ?u32 {
+    for step in steps {
+        match step {
+            case .Set(_, _, offset) | .Run(_, offset) | .Check(_, _, _, offset) | .Stop(_, offset) => return offset
+            case .Block(_, inner) | .Loop(_, inner) | .If(_, inner, _) => { if let offset = first_offset(inner) { return offset } }
+            default => {}
+        }
+    }
+    return .None
+}

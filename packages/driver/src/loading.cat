@@ -1,0 +1,95 @@
+// Files and folders, and where the parts of a program are.
+
+import base.{Name}
+import model.{FileContents, FolderContents, FolderEntry, Library, Session, Shared}
+import options.{Options}
+import std.{List, file_name, folder_exists, full_path, parent_folder, print_error, program_path, read_file, read_folder}
+import std.build.{is_platform}
+import std.iterators
+import std.text
+import syntax.{read_source}
+
+private let WINDOWS = is_platform("windows")
+
+fn load_text(path: Name, shared: *Shared, a: dyn Allocator) -> FileContents {
+    match read_file(shared.text(path)) {
+        case .Ok(bytes) => {
+            let owner: dyn Allocator = default()
+            defer owner.free_slice(bytes)
+            FileContents { text: read_source(bytes, a), problem: .None }
+        }
+        case .Err(error) => FileContents { text: "", problem: .Some(error.to_string(a)) }
+    }
+}
+fn load_folder(path: Name, shared: *Shared, a: dyn Allocator) -> FolderContents {
+    let folder = shared.text(path)
+    match read_folder(folder) {
+        case .Ok(found) => {
+            defer found.free()
+            let entries = a.create_slice_uninit<FolderEntry>(found.items().len())
+            for (i, entry) in found.items().iter().enumerate() {
+                entries[i] = FolderEntry { name: shared.name(entry.name), is_folder: entry.is_folder }
+            }
+            FolderContents { entries, problem: .None }
+        }
+        case .Err(error) => FolderContents { entries: [], problem: if folder_exists(folder) { .Some(error.to_string(a)) } else { .None } }
+    }
+}
+
+/// The full path with `/` between its parts. `.None` and a message if the system does not give one.
+private fn full_name(path: string, shared: *Shared, a: dyn Allocator) -> ?Name {
+    match full_path(path, a) {
+        case .Ok(full) => shared.name(with_slashes(full, a))
+        case .Err(error) => {
+            print_error(f"{path}: {error}")
+            return .None
+        }
+    }
+}
+private fn with_slashes(path: string, a: dyn Allocator) -> string {
+    let bytes = path.bytes()
+    let copy = a.create_slice_uninit<u8>(bytes.len())
+    for i in 0..bytes.len() { copy[i] = if WINDOWS && bytes[i] == 92 { 47 } else { bytes[i] } }
+    // A folder does not end with a `/`, because the name of a file comes after it.
+    let length = if copy.len() > 0 && copy[copy.len() - 1] == 47 { copy.len() - 1 } else { copy.len() }
+    string.from_utf8(copy[..length])!
+}
+
+private fn names_in(imports: ?[]const (string, string), shared: *Shared, a: dyn Allocator) -> ?[]const (Name, Name) {
+    let given = imports?
+    let names = a.create_slice_uninit<(Name, Name)>(given.len())
+    for i in 0..given.len() { names[i] = (shared.name(given[i].0), shared.name(given[i].1)) }
+    names
+}
+
+/// What the program at a path is. `.None` after a message.
+fn describe(path: string, options: *const Options, shared: *Shared, a: dyn Allocator) -> ?Session {
+    let full = full_name(path, shared, a)?
+    let is_folder = folder_exists(path)
+
+    let given = options.libraries.all.items()
+    let libraries = a.create_slice_uninit<Library>(given.len())
+    for i in 0..given.len() {
+        libraries[i] = Library {
+            name: shared.name(given[i].name), folder: full_name(given[i].folder, shared, a)?
+            imports: names_in(given[i].imports, shared, a), shown: shared.name(given[i].shown)
+        }
+    }
+    // These are next to the compiler.
+    let own = shared.text(full_name(parent_folder(program_path()), shared, a)?)
+    let provided = (name: string) => shared.name(f"{own}/{name}".to_string(a))
+    var platforms = List<Name>.init(a)
+    platforms.push(shared.name(options.platform.name))
+    if let base = options.platform.base { platforms.push(shared.name(base)) }
+    let sizes = options.platform.sizes()
+    Session {
+        folder: if !is_folder { shared.name(parent_folder(shared.text(full))) } else { full }
+        file: if !is_folder { .Some(shared.name(file_name(shared.text(full)))) } else { .None }
+        is_missing: false, imports: names_in(options.libraries.of_program, shared, a), shown: shared.name(options.libraries.shown)
+        libraries, std_folder: provided("std"), math_folder: provided("math"), core: provided("core/core.cat")
+        is_test: options.has_tests, tested: options.tested.map(name => shared.name(name)), platforms: platforms.items()
+        long_bits: sizes.long, address_bits: sizes.address, wide_bits: sizes.wide, is_release: options.is_release
+        checks_overflow: options.checks_overflow, evaluation_steps: options.evaluation_steps, has_system: options.platform.has_system
+        has_lines: options.has_lines
+    }
+}

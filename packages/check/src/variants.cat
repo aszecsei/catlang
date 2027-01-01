@@ -1,0 +1,175 @@
+// Values of enums, and the contents that structs and enums take.
+
+import structs
+import base.{Name}
+import building
+import calls
+import contents
+import converting
+import expressions
+import functions
+import implementing
+import model
+import model.{FieldContents, NEVER, Shape, Type, UNKNOWN, VariantContents}
+import replacing
+import resolving.{quantity}
+import std.{List}
+import std.iterators
+import std.text
+import work.{Checker, Scope, Typed}
+
+/// What the program writes after the name of a variant: expressions, or the nodes of named fields.
+enum Given { Nothing, Values([]const u32), Fields([]const u32) }
+
+implement Checker {
+    /// A variant with its number.
+    fn find_variant(self: *Self, type_: Type, name: Name, at: u32) -> ?(u32, VariantContents) {
+        for (i, variant) in self.contents(type_)?.variants.iter().enumerate() {
+            if variant.name == name { return (i as! u32, variant) }
+        }
+        self.fail_at(at, f"`{self.name_of_struct(type_)}` has no variant `{self.text(name)}`")
+    }
+    fn has_variant(self: *Self, type_: Type, name: Name) -> ?bool {
+        return .Some(self.contents(type_)?.variants.iter().any(variant => variant.name == name))
+    }
+
+    /// The enums that have the variant. One can be the value in an option or a result, or a type of a join.
+    private fn add_enums_with(self: *Self, type_: Type, name: Name, found: *List<Type>) -> ?() {
+        match *self.shape(type_) {
+            case .Enum(named) => {
+                if self.has_variant(type_, name)? { found.push(type_) }
+                else if named.id == self.core("Option") || named.id == self.core("Result") { self.add_enums_with(named.args[0], name, found)? }
+            }
+            case .Const(inner) => self.add_enums_with(inner, name, found)?
+            case .Join(types) => for inner in types { self.add_enums_with(inner, name, found)? }
+            default => {}
+        }
+        return .Some(())
+    }
+    /// `.Name`, whose enum the context decides.
+    fn short_variant(self: *Self, scope: Scope, expected: ?Type, node: u32, given: Given) -> ?Typed {
+        let name = self.text_of(node)
+        let text = self.text(name)
+        let type_ = expected ?? return self.fail(node, f"the type of `.{text}` is not known here. Write the name of the enum before it")
+        if type_ == NEVER || type_ == UNKNOWN { return .Some(self.make(.Unit, type_, self.start_of(node))) }
+        var found = List<Type>.init(self.a)
+        self.add_enums_with(type_, name, &found)?
+        if found.len() > 1 {
+            return self.fail(node, f"several types in {self.shared.show(type_)} have a variant `{text}`. Write the name of the enum before it")
+        }
+        if found.len() == 1 { return self.variant_value(scope, node, found[0], expected, node, given) }
+        let inner = self.innermost(type_)
+        match *self.shape(inner) {
+            // This reports that the variant does not exist.
+            case .Enum(_) => self.variant_value(scope, node, inner, expected, node, given)
+            default => self.fail(node, f"expected {self.shared.show(type_)}, so `.{text}` cannot be a variant here")
+        }
+    }
+
+    /// The types of the contents that are written, with their expressions.
+    fn variant_pairs(self: *const Self, variant: *const VariantContents, given: Given) -> []const (Type, u32) {
+        match given {
+            case .Values(values) if values.len() == variant.fields.len() => {
+                let pairs = self.a.create_slice_uninit<(Type, u32)>(values.len())
+                for i in 0..values.len() { pairs[i] = (variant.fields[i].type_, values[i]) }
+                pairs
+            }
+            case .Fields(fields) => self.field_pairs(variant.fields, fields)
+            default => []
+        }
+    }
+    fn field_pairs(self: *const Self, layout: []const FieldContents, fields: []const u32) -> []const (Type, u32) {
+        var pairs = List<(Type, u32)>.init(self.a)
+        for field in fields {
+            if let found = layout.iter().find(other => other.name == self.text_of(field)) { pairs.push((found.type_, field + 1)) }
+        }
+        pairs.items()
+    }
+
+    /// Builds a variant of an enum. `node` is the whole expression.
+    fn variant_value(
+        self: *Self, scope: Scope, node: u32, given_type: Type, expected: ?Type, name_node: u32, given: Given
+    ) -> ?Typed {
+        let at = self.start_of(node)
+        let name = self.text_of(name_node)
+        let full = f"{self.name_of_struct(given_type)}.{self.text(name)}".to_string(self.a)
+        var type_ = given_type
+        var (i, variant) = self.find_variant(type_, name, self.start_of(name_node))?
+        // The type arguments that are not written follow from the contents or from the context.
+        let parameters = self.unwritten_parameters(type_)?
+        if parameters.len() > 0 {
+            let found = self.solve(scope, at, [], parameters, [], self.variant_pairs(&variant, given), .Some(type_), expected, full)?
+            type_ = self.replace(type_, found)?
+            variant = self.contents(type_)?.variants[i]
+        }
+
+        let count = variant.fields.len()
+        let parts: []const (u32, Typed) = match given {
+            case .Nothing => {
+                if count > 0 && variant.has_names { return self.fail(node, f"`{full}` needs its fields, as in `{full} {{ ... }}`") }
+                if count > 0 { return self.fail(node, f"`{full}` needs {quantity(count, "value", self.a)}, as in `{full}(...)`") }
+                []
+            }
+            case .Values(values) => {
+                if variant.has_names || count == 0 { return self.fail(node, f"`{full}` has no unnamed values") }
+                if values.len() != count {
+                    return self.fail(node, f"`{full}` needs {quantity(count, "value", self.a)}, but this has {values.len()}")
+                }
+                let parts = self.a.create_slice_uninit<Typed>(count)
+                for j in 0..count { parts[j] = self.expect(scope, variant.fields[j].type_, values[j])? }
+                self.with_numbers(parts)
+            }
+            case .Fields(fields) => {
+                if !variant.has_names { return self.fail(node, f"`{full}` has no named fields") }
+                self.field_values(scope, false, node, .None, full, variant.fields, fields)?
+            }
+        }
+        self.make(.BuildVariant(i, parts), type_, at)
+    }
+
+    /// The fields that are written, with their numbers. `owner` is the struct, whose private fields need a check.
+    fn written_fields(
+        self: *Self, owner: ?model.GlobalId, name: string, layout: []const FieldContents, fields: []const u32
+    ) -> ?[]const (u32, u32) {
+        let written = self.a.create_slice_uninit<(u32, u32)>(fields.len())
+        for (n, field) in fields.iter().enumerate() {
+            var found: ?u32 = .None
+            for (i, other) in layout.iter().enumerate() { if other.name == self.text_of(field) { found = .Some(i as! u32) } }
+            let i = found ?? return self.fail(field, f"`{name}` has no field `{self.text(self.text_of(field))}`")
+            if let id = owner { self.check_field(id, &layout[i], self.start_of(field))? }
+            written[n] = (i, field + 1)
+        }
+        for (n, field) in fields.iter().enumerate() {
+            if written[..n].iter().any(other => other.0 == written[n].0) {
+                return self.fail(field, f"the field `{self.text(self.text_of(field))}` has two values")
+            }
+        }
+        written
+    }
+    /// The values of all fields: first the ones that are written, and then the default values of the others. In an argument or a starting
+    /// value, the fields can use temporary storage as well.
+    fn field_values(
+        self: *Self, scope: Scope, is_start: bool, node: u32, owner: ?model.GlobalId, name: string, layout: []const FieldContents,
+        fields: []const u32
+    ) -> ?[]const (u32, Typed) {
+        let written = self.written_fields(owner, name, layout, fields)?
+        var values = List<(u32, Typed)>.init(self.a)
+        for (i, value) in written {
+            let type_ = layout[i].type_
+            values.push((i, if is_start { self.expect_start(scope, type_, value)? } else { self.expect(scope, type_, value)? }))
+        }
+        var missing = ""
+        for (i, field) in layout.iter().enumerate() {
+            if written.iter().any(other => usize(other.0) == i) { continue }
+            match field.default_ {
+                case .Some(use_) => {
+                    let type_ = self.shared.without_const(field.type_)
+                    values.push((i as! u32, self.call(use_, [], type_, self.start_of(node))))
+                }
+                case .None => { missing = f"{missing}{if missing == "" { "" } else { ", " }}`{self.text(field.name)}`".to_string(self.a) }
+            }
+        }
+        if missing != "" { return self.fail(node, f"this `{name}` has no value for {missing}") }
+        values.items()
+    }
+}

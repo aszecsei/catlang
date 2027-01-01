@@ -1,0 +1,339 @@
+// The values of global variables.
+
+import drafts.{at, integer, set, show, slot, with_draft}
+import model.{Action, BitsPosition, BOOL, CHAR, Compute, F64, I32, I64, Named, STRING, Type, U8, U32, USIZE}
+import std.testing.{equal}
+import std.text
+
+@test
+fn runs_a_loop() {
+    with_draft(draft => {
+        // The sum of all numbers below 10, in a function with a parameter.
+        let sum = draft.function("sum")
+        let end: []const Action = [.Leave(0)]
+        draft.define(sum, [I32, I32, I32, BOOL, BOOL], 1, I32, [
+            set(1, I32, .Use(integer(0))), set(2, I32, .Use(integer(0))),
+            .Loop(0, draft.all([
+                set(3, BOOL, .Compare(.GreaterEqual, .Local(2), .Local(0))), .If(.Local(3), end, []),
+                set(4, BOOL, .Fits(.Add, .Local(1), .Local(2))),
+                .Check(.Local(4), .Message(draft.shared.name("integer overflow")), true, 7),
+                set(1, I32, .Binary(.Add, .Local(1), .Local(2))), set(2, I32, .Binary(.Add, .Local(2), integer(1)))
+            ])),
+            .Return(.Local(1))
+        ])
+        draft.define_global("S", false, [I32], I32, [set(0, I32, .Call(sum, draft.args([integer(10)]))), .Return(.Local(0))])
+        equal(draft.value("S"), "45")
+        draft.define_global("T", false, [I32], I32, [set(0, I32, .Call(sum, draft.args([integer(1_000_000)]))),
+        .Return(.Local(0))])
+        equal(draft.value("T"), "an integer overflows (in sum at 7)")
+        draft.session.evaluation_steps = 50
+        equal(draft.value("S"), "it takes more than 50 steps. The option --evaluation-steps raises the limit (in sum at 0)")
+    })
+}
+
+@test
+fn gives_parts() {
+    with_draft(draft => {
+        let shared = draft.shared
+        let pair = draft.struct_type("Pair", [U8, I64])
+        let shape = draft.enum_type("Shape", [[], [pair, CHAR]])
+        let maybe = draft.option(I32)
+        let join = shared.join([I32, STRING])
+        if let .Join(types) = *shared.shape(join) { draft.add_contents(join, .Join, [[types[0]], [types[1]]]) }
+        let whole = draft.tuple([shape, maybe, join, F64])
+        draft.define_global("V", false, [pair, shape, maybe, join, whole], whole, [
+            set(0, pair, .Build(draft.parts([(1, integer(-5, I64)), (0, integer(200, U8))]))),
+            set(1, shape, .BuildVariant(1, draft.parts([(0, .Local(0)), (1, .Char(97))]))),
+            set(2, maybe, .BuildVariant(1, [])), set(3, join, .IntoJoin(.Text(shared.name("text")))),
+            set(4, whole, .Build(draft.parts([
+                (0, .Local(1)), (1, .Local(2)), (2, .Local(3)), (3, .Float(shared.name("1.0"), F64))
+            ]))),
+            .Return(.Local(4))
+        ])
+        equal(draft.value("V"), "(#1((200, -5), char 97), #1(), string(\"text\"), float 3ff0000000000000)")
+
+        // Another value reads a part of it.
+        draft.define_global("P", false, [I64], I64, [
+            set(0, I64, .Read(at(.Global(draft.global_id("V")), I64, [.Field(0), .VariantField(1, 0), .Field(1)]))),
+            .Return(.Local(0))
+        ])
+        equal(draft.value("P"), "-5")
+    })
+}
+
+@test
+fn refers_to_other_memory() {
+    with_draft(draft => {
+        let shared = draft.shared
+        let array = shared.add(.Array(I32, 3))
+        let slice = shared.slice(I32, true)
+        let pointer = shared.pointer(I32, true)
+        let both = draft.tuple([slice, pointer])
+        draft.define_global("A", false, [array, slice, pointer, pointer, both], both, [
+            set(0, array, .BuildArray(draft.args([integer(4), integer(5), integer(6)]))),
+            set(2, pointer, .AddressOf(slot(0, I32, [.Element(integer(1, USIZE))]))),
+            set(1, slice, .BuildSlice(.Local(2), integer(2, USIZE))),
+            set(3, pointer, .AddressOf(slot(0, I32, [.Element(integer(2, USIZE))]))),
+            set(4, both, .Build(draft.parts([(0, .Local(1)), (1, .Local(3))]))), .Return(.Local(4))
+        ])
+        equal(draft.value("A"), "(&$0[1][2], &$0[2]); 0 = (4, 5, 6)")
+
+        // The last element of the slice, and the slice itself.
+        let first = at(.Global(draft.global_id("A")), slice, [.Field(0)])
+        let all = draft.tuple([I32, slice, pointer])
+        draft.define_global("B", false, [slice, I32, pointer, all], all, [
+            set(0, slice, .Read(first)), set(1, I32, .Read(at(.Element(.Local(0), integer(1, USIZE)), I32))),
+            set(2, pointer, .AddressOf(at(.Element(.Local(0), integer(0, USIZE)), I32))),
+            set(3, all, .Build(draft.parts([(0, .Local(1)), (1, .Local(0)), (2, .Local(2))]))),
+            .Return(.Local(3))
+        ])
+        equal(draft.value("B"), "(6, &main.A$0[1][2], &main.A$0[1])")
+    })
+}
+
+@test
+fn keeps_what_has_no_value() {
+    with_draft(draft => {
+        let array = draft.shared.add(.Array(I32, 2))
+        let start: []const Action = [set(0, array, .Use(.Uninit(array))),
+        .Set(slot(0, I32, [.Element(integer(1, USIZE))]), .Use(integer(3)), 0)]
+        draft.define_global("A", false, [array], array, [start[0], start[1], .Return(.Local(0))])
+        equal(draft.value("A"), "(uninit, 3)")
+        draft.define_global("B", false, [array, I32], I32, [
+            start[0], start[1], set(1, I32, .Read(slot(0, I32, [.Element(integer(0, USIZE))])), 12), .Return(.Local(1))
+        ])
+        equal(draft.value("B"), "it reads memory that has no defined value (in B at 12)")
+        draft.define_global("C", false, [I32, I32], I32, [
+            set(0, I32, .Use(.Uninit(I32))), set(1, I32, .Use(.Local(0)), 9), .Return(.Local(1))
+        ])
+        equal(draft.value("C"), "it reads memory that has no defined value (in C at 9)")
+        // The bytes of the pointers must not be taken for an address.
+        let pointers = draft.shared.add(.Array(draft.shared.pointer(I32, false), 2))
+        draft.define_global("D", false, [], pointers, [.Return(.Uninit(pointers))])
+        equal(draft.value("D"), "uninit")
+    })
+}
+
+@test
+fn refuses_what_is_not_known() {
+    with_draft(draft => {
+        let shared = draft.shared
+        draft.define_global("X", true, [], I32, [.Return(integer(1))])
+        let x = at(.Global(draft.global_id("X")), I32)
+        draft.define_global("A", false, [I32], I32, [set(0, I32, .Read(x), 3), .Return(.Local(0))])
+        equal(draft.value("A"), "it uses `X`, which can change while the program runs (in A at 3)")
+        let pointer = shared.pointer(I32, false)
+        draft.define_global("B", false, [pointer], pointer, [set(0, pointer, .AddressOf(x)), .Return(.Local(0))])
+        equal(draft.value("B"), "&X")
+        draft.define_global("Y", true, [], I32, [.Return(integer(1))], true)
+        let y = at(.Global(draft.global_id("Y")), I32)
+        draft.define_global("C", false, [pointer], pointer, [set(0, pointer, .AddressOf(y), 4), .Return(.Local(0))])
+        equal(draft.value("C"), "each thread has its own `Y`, so its address is not known (in C at 4)")
+        let allocate = draft.define_core("core_heap_alloc", [USIZE, USIZE], draft.option(shared.pointer(U8, false)))
+        let memory = draft.option(shared.pointer(U8, false))
+        draft.define_global("D", false, [memory], memory, [
+            set(0, memory, .Call(allocate, draft.args([integer(4, USIZE), integer(4, USIZE)])), 8), .Return(.Local(0))
+        ])
+        equal(draft.value("D"), "it uses the heap (in D at 8)")
+        draft.define_global("E", false, [], I32, [.Stop(.Message(shared.name("no")), 2)])
+        equal(draft.value("E"), "it stops with \"no\" (in E at 2)")
+        draft.define_global("F", false, [BOOL], I32, [
+            set(0, BOOL, .Compare(.Less, integer(7, USIZE), integer(3, USIZE))),
+            .Check(.Local(0), .Index(integer(7, USIZE), integer(3, USIZE)), true, 5), .Return(integer(0))
+        ])
+        equal(draft.value("F"), "index 7 is out of bounds for the length 3 (in F at 5)")
+        // Something that needs a value with a failure has an empty reason.
+        draft.define_global("G", false, [I32], I32, [
+            set(0, I32, .Read(at(.Global(draft.global_id("F")), I32)), 1), .Return(.Local(0))
+        ])
+        equal(draft.value("G"), " (in G at 1)")
+        let f = draft.function("f")
+        draft.define(f, [I32], 0, I32, [set(0, I32, .Call(f, []), 6), .Return(.Local(0))])
+        draft.define_global("H", false, [I32], I32, [set(0, I32, .Call(f, [])), .Return(.Local(0))])
+        equal(draft.value("H"), "`f` calls itself too deeply (in f at 6)")
+    })
+}
+
+@test
+fn works_with_bits() {
+    with_draft(draft => {
+        let positions = const [
+            BitsPosition { start: 0, count: 3 }, BitsPosition { start: 3, count: 1 }, BitsPosition { start: 4, count: 4 }
+        ]
+        let flags = draft.struct_type("Flags", [U8, BOOL, I32], .Bits(.U8, positions[..]))
+        draft.define_global("A", false, [flags, I32, BOOL, draft.tuple([flags, I32, BOOL])], draft.tuple([flags, I32, BOOL]), [
+            set(0, flags, .Build(draft.parts([(0, integer(5, U8)), (1, .Bool(true)), (2, integer(-2))]))),
+            set(1, I32, .Read(slot(0, I32, [.Field(2)]))), set(2, BOOL, .Read(slot(0, BOOL, [.Field(1)]))),
+            .Set(slot(0, U8, [.Field(0)]), .Use(integer(2, U8)), 0),
+            set(3, draft.tuple([flags, I32, BOOL]), .Build(draft.parts([(0, .Local(0)), (1, .Local(1)), (2, .Local(2))]))),
+            .Return(.Local(3))
+        ])
+        equal(draft.value("A"), "(bits 234, -2, true)")
+    })
+}
+
+@test
+fn computes_numbers() {
+    with_draft(draft => {
+        let name = (text: string) => draft.shared.name(text)
+        var count: u32 = 0
+        let is = [&count] (type_: Type, slots: []const Type, steps: []const Action, expected: string) => {
+            count += 1
+            let text = f"N{count}".to_string(draft.a)
+            draft.define_global(text, false, slots, type_, steps)
+            equal(draft.value(text), expected)
+        }
+        let one = [&count] (type_: Type, value: Compute, expected: string) => {
+            is(type_, [type_], [set(0, type_, value), .Return(.Local(0))], expected)
+        }
+        one(I32, .Binary(.Add, integer(2147483647), integer(1)), "-2147483648")
+        one(I32, .Binary(.Divide, integer(-7), integer(2)), "-3")
+        one(I32, .Binary(.Remainder, integer(-7), integer(2)), "-1")
+        one(U8, .Binary(.Subtract, integer(1, U8), integer(2, U8)), "255")
+        one(I32, .Binary(.ShiftRight, integer(-8), integer(1)), "-4")
+        one(I32, .Binary(.ShiftRight, integer(-8), integer(40)), "-1")
+        one(I32, .Binary(.ShiftLeft, integer(1), integer(32)), "0")
+        one(U32, .BitNot(integer(0, U32)), "4294967295")
+        one(I64, .Negate(integer(5, I64)), "-5")
+        one(BOOL, .Fits(.Multiply, integer(1 << 40, I64), integer(1 << 30, I64)), "false")
+        one(BOOL, .Fits(.Multiply, integer(-(1 << 40), I64), integer(1 << 23, I64)), "true")
+        one(BOOL, .Fits(.Subtract, integer(1, USIZE), integer(2, USIZE)), "false")
+        one(BOOL, .Fits(.Divide, integer(-2147483648), integer(-1)), "false")
+        one(BOOL, .HasValueIn(integer(-1), USIZE), "false")
+        one(BOOL, .HasValueIn(integer(300), U8), "false")
+        one(BOOL, .HasValueIn(integer(0xD800, U32), CHAR), "false")
+        one(BOOL, .HasValueIn(.Float(name("-0.5"), F64), U8), "true")
+        one(BOOL, .HasValueIn(.Float(name("256.0"), F64), U8), "false")
+        one(U8, .Convert(integer(-1)), "255")
+        one(I32, .Convert(.Float(name("-2.9"), F64)), "-2")
+        one(F64, .Convert(integer(1)), "float 3ff0000000000000")
+        one(BOOL, .Compare(.Less, integer(-1), integer(1)), "true")
+        one(BOOL, .Compare(.Equal, .Text(name("ab")), .Text(name("ab"))), "true")
+        one(USIZE, .Length(.Text(name("abc"))), "3")
+        one(USIZE, .SizeOf(I32), "4")
+    })
+}
+
+@test
+fn knows_pointers_that_can_be_missing() {
+    with_draft(draft => {
+        let shared = draft.shared
+        let pointer = shared.pointer(I32, true)
+        let maybe = draft.option(pointer)
+        let all = draft.tuple([maybe, maybe, U32, BOOL, pointer])
+        draft.define_global("A", false, [I32, pointer, maybe, maybe, U32, BOOL, pointer, all], all, [
+            set(0, I32, .Use(integer(8))), set(1, pointer, .AddressOf(slot(0, I32))),
+            set(2, maybe, .BuildVariant(0, draft.parts([(0, .Local(1))]))), set(3, maybe, .BuildVariant(1, [])),
+            set(4, U32, .VariantNumber(slot(3, maybe))), set(5, BOOL, .HoldsVariant(slot(2, maybe), 0)),
+            set(6, pointer, .Read(slot(2, pointer, [.VariantField(0, 0)]))),
+            set(7, all, .Build(draft.parts([(0, .Local(2)), (1, .Local(3)), (2, .Local(4)), (3, .Local(5)), (4, .Local(6))]))),
+            .Return(.Local(7))
+        ])
+        equal(draft.value("A"), "(#0(&$0), #1(), 1, true, &$0); 0 = 8")
+        // The address of the pointer in an `Option`.
+        let twice = shared.pointer(pointer, true)
+        draft.define_global("B", false, [maybe, twice], twice, [
+            set(0, maybe, .BuildVariant(0, draft.parts([(0, .CText(shared.name("x")))]))),
+            set(1, twice, .AddressOf(slot(0, pointer, [.VariantField(0, 0)]))), .Return(.Local(1))
+        ])
+        equal(draft.value("B"), "&$0.0.0; 0 = #0(&\"x\"[0])")
+    })
+}
+
+@test
+fn changes_joins() {
+    with_draft(draft => {
+        let shared = draft.shared
+        let add = (types: []const Type) => {
+            let join = shared.join(types)
+            let variants = draft.a.create_slice<[]const Type>(types.len(), types)
+            if let .Join(sorted) = *shared.shape(join) { for i in 0..sorted.len() { variants[i] = sorted[i..i + 1] } }
+            draft.add_contents(join, .Join, variants)
+            join
+        }
+        let (small, large) = (add([U8, I64]), add([BOOL, U8, STRING, I64]))
+        let pair = draft.tuple([large, large])
+        draft.define_global("A", false, [small, small, large, large, pair, BOOL, BOOL, I64], pair, [
+            set(0, small, .IntoJoin(integer(-3, I64))), set(1, small, .IntoJoin(integer(9, U8))),
+            set(2, large, .IntoJoin(.Local(0))),
+            set(3, large, .IntoJoin(.Local(1))), set(5, BOOL, .HoldsType(slot(2, large), I64)),
+            .Check(.Local(5), .Message(shared.name("no")), true, 0), set(6, BOOL, .HoldsType(slot(2, large), U8)),
+            set(5, BOOL, .Not(.Local(6))), .Check(.Local(5), .Message(shared.name("no")), true, 0),
+            set(7, I64, .Read(slot(2, I64, [.Joined(I64)]))), set(5, BOOL, .Compare(.Equal, .Local(7), integer(-3, I64))),
+            .Check(.Local(5), .Message(shared.name("no")), true, 0),
+            set(4, pair, .Build(draft.parts([(0, .Local(2)), (1, .Local(3))]))), .Return(.Local(4))
+        ])
+        equal(draft.value("A"), "(i64(-3), u8(9))")
+    })
+}
+
+@test
+fn refers_to_itself() {
+    with_draft(draft => {
+        let shared = draft.shared
+        // Two nodes in a circle, and a variable with its own address.
+        let id = Named { id: draft.global_id("Node"), args: [] }
+        let node = shared.add(.Struct(id))
+        let pointer = shared.pointer(node, true)
+        _ = draft.struct_type("Node", [I32, pointer])
+        draft.define_global("A", false, [node, node, pointer, pointer], node, [
+            set(2, pointer, .AddressOf(slot(1, node))), set(3, pointer, .AddressOf(slot(0, node))),
+            set(0, node, .Build(draft.parts([(0, integer(1)), (1, .Local(2))]))),
+            set(1, node, .Build(draft.parts([(0, integer(2)), (1, .Local(3))]))), .Return(.Local(0))
+        ])
+        equal(draft.value("A"), "(1, &$0); 0 = (2, &$1); 1 = (1, &$0)")
+        let own = at(.Global(draft.global_id("B")), node)
+        draft.define_global("B", false, [node, pointer], node, [
+            set(1, pointer, .AddressOf(own)), set(0, node, .Build(draft.parts([(0, integer(1)), (1, .Local(1))]))),
+            .Return(.Local(0))
+        ])
+        equal(draft.value("B"), "(1, &B)")
+        draft.define_global("C", false, [I32], I32, [
+            set(0, I32, .Read(at(.Global(draft.global_id("C")), I32)), 3), .Return(.Local(0))
+        ])
+        equal(draft.value("C"), "the starting value of `C` depends on itself")
+        // It reads through both nodes.
+        let next = at(.Global(draft.global_id("A")), pointer, [.Field(1)])
+        draft.define_global("D", false, [pointer, pointer, I32], I32, [
+            set(0, pointer, .Read(next)), set(1, pointer, .Read(at(.Target(.Local(0)), pointer, [.Field(1)]))),
+            set(2, I32, .Read(at(.Target(.Local(1)), I32, [.Field(0)]))), .Return(.Local(2))
+        ])
+        equal(draft.value("D"), "1")
+    })
+}
+
+@test
+fn refuses_old_frames_and_unions() {
+    with_draft(draft => {
+        let shared = draft.shared
+        let pointer = shared.pointer(I32, true)
+        let f = draft.function("f")
+        draft.define(f, [I32, pointer], 1, pointer, [set(1, pointer, .AddressOf(slot(0, I32))), .Return(.Local(1))])
+        draft.define_global("A", false, [pointer, I32], I32, [
+            set(0, pointer, .Call(f, draft.args([integer(3)]))), set(1, I32, .Read(at(.Target(.Local(0)), I32)), 5),
+            .Return(.Local(1))
+        ])
+        equal(draft.value("A"), "it uses a variable of a function that has returned (in A at 5)")
+        let bits = draft.struct_type("Bits", [U32, I32], .Union)
+        draft.define_global("B", false, [bits, I32], I32, [
+            set(0, bits, .Build(draft.parts([(0, integer(3, U32))]))), set(1, I32, .Read(slot(0, I32, [.Field(1)])), 5),
+            .Return(.Local(1))
+        ])
+        equal(draft.value("B"), "it uses a field of an `extern union` (in B at 5)")
+    })
+}
+
+@test
+fn has_short_addresses_on_other_platforms() {
+    with_draft(draft => {
+        draft.session.address_bits = 32
+        let all = draft.tuple([USIZE, BOOL, USIZE])
+        draft.define_global("A", false, [USIZE, BOOL, all], all, [
+            set(0, USIZE, .Binary(.Subtract, integer(0, USIZE), .Local(0))), set(0, USIZE, .BitNot(integer(0, USIZE))),
+            set(1, BOOL, .Fits(.Add, .Local(0), integer(1, USIZE))),
+            set(2, all, .Build(draft.parts([(0, .Local(0)), (1, .Local(1)), (2, integer(3, USIZE))]))),
+            .Return(.Local(2))
+        ])
+        equal(draft.value("A"), "(4294967295, false, 3)")
+    })
+}

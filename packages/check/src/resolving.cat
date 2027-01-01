@@ -1,0 +1,509 @@
+// What the types mean that a program writes.
+
+import expressions
+import model
+import queries
+import base.{Name}
+import declarations.{parameter_types}
+import implementing
+import model.{
+    BOOL, Bound, CHAR, DeclarationId, F32, F64, GlobalId, I32, IntKind, MemberType, MemberValue, NEVER, Named
+    STRING, Shape, Shared, Target, Type, UNIT, UNKNOWN, USIZE, Value, integer_type
+}
+import numbers
+import queries.{
+    Alias, AliasOf, BoundsOf, DeclaredAs, DeclaredInterface, DeclaredMember, Header, HeaderOf, InterfaceOf, OwnParameters, Requirements
+    RequirementsOf
+}
+import query.{Context}
+import replacing
+import signatures
+import std.{List}
+import std.iterators
+import std.sorting
+import std.text
+import syntax.{Kind}
+import using
+import work.{Checker, Meanings, start_checker}
+
+/// Starts with a declaration. `Self` and the type parameters mean what they mean inside of it.
+fn enter(context: *Context<Shared>, at: DeclarationId) -> ?Checker {
+    var c = start_checker(context, at)?
+    let own = parameter_types(context.shared, at, c.names, c.a)
+    c.parameters = own
+    let block = at.around(context.shared) ?? {
+        if c.kind(0) == Kind.InterfaceItem {
+            c.self_type = c.self_of(at)
+            c.around = .Some(c.ask<InterfaceOf>(GlobalId { owner: at.owner, name: at.name })?)
+        }
+        return .Some(c)
+    }
+    c.parameters = c.join(*c.ask<OwnParameters>(block)?, own)
+    if context.ask<model.ResolvedTreeOf>(block)?.nodes[0].kind == Kind.InterfaceItem {
+        c.self_type = c.self_of(block)
+        c.around = .Some(c.ask<InterfaceOf>(GlobalId { owner: at.owner, name: block.name })?)
+    } else {
+        let header = c.ask<HeaderOf>(block)?
+        c.self_type = header.target
+        c.block = header
+    }
+    c
+}
+
+fn integer_named(name: string) -> ?IntKind {
+    for number in 0..u8(10) { if (number as! IntKind).name() == name { return number as! IntKind } }
+    return .None
+}
+fn built_in_type(name: string) -> ?Type {
+    if let kind = integer_named(name) { return integer_type(kind) }
+    match name {
+        case "f32" => F32
+        case "f64" => F64
+        case "bool" => BOOL
+        case "char" => CHAR
+        case "string" => STRING
+        case "Never" => NEVER
+        default => return .None
+    }
+}
+
+/// How many of something, as in `1 type argument`.
+fn quantity(count: usize, what: string, a: dyn Allocator) -> string {
+    f"{if count == 0 { "no" } else { f"{count}".to_string(a) }} {what}{if count == 1 { "" } else { "s" }}".to_string(a)
+}
+
+implement Checker {
+    /// The type that a node means.
+    fn resolve(self: *Self, node: u32) -> ?Type {
+        match self.kind(node) {
+            case .PathType => {
+                let args = self.part_of(node, .TypeArguments)
+                let owner = self.named_type(node, self.value(node), match args {
+                    case .Some(list) => self.path_arguments(list)?
+                    case .None => []
+                })?
+                self.members_named(owner, node)
+            }
+            case .SelfType => {
+                if self.hides_self { return self.refuse_dependent(node, "Self") }
+                let owner = self.self_type ?? return self.fail(node, "`Self` is only allowed inside an `implement` block or an interface")
+                var parts = self.parts(node).filter(part => self.kind(part) == Kind.PathPart)
+                let first = parts.next() ?? return .Some(owner)
+                var type_ = self.member_of_self(owner, first)?
+                while let next = parts.next() { type_ = self.member_named(type_, next)? }
+                type_
+            }
+            case .GroupType => self.resolve(node + 1)
+            case .TupleType => {
+                if self.count(node) == 0 { return .Some(UNIT) }
+                var types = List<Type>.init(self.a)
+                for part in self.parts(node) {
+                    if self.kind(part) == Kind.ExpansionType { return self.not_yet(part, "a pack") }
+                    types.push(self.resolve(part)?)
+                }
+                self.add(.Tuple(types.items()))
+            }
+            case .ExpansionType => self.not_yet(node, "a pack")
+            case .PointerType => {
+                let (inner, is_const) = self.target_of(node + 1)?
+                self.add(.Pointer(inner, is_const))
+            }
+            case .SliceType => {
+                let (inner, is_const) = self.target_of(node + 1)?
+                self.add(.Slice(inner, is_const))
+            }
+            case .ArrayType => {
+                let element = self.resolve(self.part(node, 1))?
+                let length = self.known_number("length", .USize, node + 1)?
+                match length.to_u64() {
+                    case .Some(n) if n <= 2147483647 => self.add(.Array(element, n))
+                    default => self.fail(node + 1, f"an array of {length} elements is too large")
+                }
+            }
+            case .ConstType => self.add(.Const(self.resolve_variable(node + 1)?))
+            case .DynType => self.resolve_dyn(node)
+            case .OptionType => {
+                let is_double = self.kind(node + 1) == Kind.QuestionQuestion
+                let part = if is_double { node + 2 } else { node + 1 }
+                let inner = self.resolve(part)?
+                match *self.shape(inner) {
+                    case .Const(_) => self.fail(part, "a type argument cannot be `const`. A copy of the value can change anyway")
+                    default => self.shared.option(if is_double { self.shared.option(inner) } else { inner })
+                }
+            }
+            case .FunctionType => {
+                let (parameters, result, language) = self.function_type(node)?
+                let abi = language ?? return self.fail(
+                    node, "a function type is an interface, not the type of a value. Write `dyn fn(...)`, or use a type parameter that requires it"
+                )
+                if abi != "C" { return self.fail(node, f"the only language after `extern` is \"C\", but this is \"{abi}\"") }
+                let pointer = self.add(.CFunction(parameters, result))
+                if self.is_thorough { self.check_for_c(self.start_of(node), pointer)? }
+                pointer
+            }
+            case .JoinType => {
+                var types = List<Type>.init(self.a)
+                for part in self.parts(node) { types.push(self.resolve(part)?) }
+                self.shared.join(types.items())
+            }
+            default => self.fail(node, "this is not a type")
+        }
+    }
+    /// The type of a parameter, a result, or something else that is only copied, so that an outer `const` adds nothing.
+    fn resolve_variable(self: *Self, node: u32) -> ?Type { self.shared.without_const(self.resolve(node)?) }
+
+    /// Something that the next milestones add.
+    fn not_yet<T>(self: *Self, node: u32, what: string) -> ?T { self.fail(node, f"{what} is not supported by this compiler yet") }
+
+    /// The type behind a pointer or in a slice, and whether it is constant.
+    private fn target_of(self: *Self, node: u32) -> ?(Type, bool) {
+        let type_ = self.resolve(node)?
+        match *self.shape(type_) {
+            case .Const(inner) => (inner, true)
+            default => (type_, false)
+        }
+    }
+
+    /// The parameters and the result of a function type, and the language after `extern`.
+    private fn function_type(self: *Self, node: u32) -> ?([]const Type, Type, ?string) {
+        var language: ?string = .None
+        var parameters: []const Type = []
+        var result = UNIT
+        for part in self.parts(node) {
+            match self.kind(part) {
+                case .String => { language = .Some(self.string_text(part)) }
+                case .Parameters => {
+                    var types = List<Type>.init(self.a)
+                    for parameter in self.parts(part) {
+                        if self.kind(parameter) == Kind.ExpansionType {
+                            return self.fail(parameter, "an expansion cannot be the parameters of a function type")
+                        }
+                        types.push(self.resolve_variable(parameter)?)
+                    }
+                    parameters = types.items()
+                }
+                case .Arrow | .Extern => {}
+                default => { result = self.resolve_variable(part)? }
+            }
+        }
+        (parameters, result, language)
+    }
+
+    private fn resolve_dyn(self: *Self, node: u32) -> ?Type {
+        let is_const = self.kind(node + 1) == Kind.ConstType
+        let bound = self.resolve_bound(if is_const { node + 2 } else { node + 1 })?
+        let is_function = bound.interface_.id == self.shared.function_interface()
+        // A call never changes the function that it calls, so every `dyn fn` is `const`.
+        let result = self.add(.Dyn(bound, is_const || is_function))
+        if is_function || !self.is_thorough { return .Some(result) }
+        let name = self.text(bound.interface_.id.name)
+        let interface_ = self.ask<InterfaceOf>(bound.interface_.id)?
+        for member in interface_.members {
+            let member_name = self.text(member.id.name)
+            if member.parameters.len() > 0 {
+                return self.fail(node, f"`{name}` cannot be used with `dyn`, because its member type `{member_name}` has type parameters")
+            }
+            if self.stated_in(&bound, member.id.name, []) == .None {
+                return self.fail(node, f"a `dyn` type must state every member type, as in `dyn {name}<{member_name} = i32>`")
+            }
+        }
+        for required in self.with_required(result, bound)?[1..] {
+            let other = self.ask<InterfaceOf>(required.interface_.id)?
+            // A function that takes another `Self` is not in the table, so its types do not matter.
+            if !self.is_whole_dynamic(other, false)? { continue }
+            let other_name = self.text(other.id.name)
+            for member in other.members {
+                let member_name = self.text(member.id.name)
+                if member.parameters.len() > 0 {
+                    return self.fail(node, f"`{name}` requires `{other_name}`, whose member type `{member_name}` has type parameters, so it cannot be used with `dyn`")
+                }
+                if self.stated_in(&required, member.id.name, []) == .None {
+                    return self.fail(node, f"`{name}` requires `{other_name}`, but does not state its member type `{member_name}`, so it cannot be used with `dyn`")
+                }
+            }
+        }
+        result
+    }
+
+    /// The types in `<...>`.
+    fn path_arguments(self: *Self, list: u32) -> ?[]const Type {
+        var types = List<Type>.init(self.a)
+        for part in self.parts(list) {
+            if self.kind(part) == Kind.MemberArgument {
+                return self.fail(list, "`Item = T` is only allowed in what a type parameter requires")
+            }
+            types.push(self.type_argument(part)?)
+        }
+        types.items()
+    }
+    fn type_argument(self: *Self, node: u32) -> ?Type {
+        if self.kind(node) == Kind.ExpansionType { return self.not_yet(node, "a pack") }
+        let type_ = self.resolve(node)?
+        match *self.shape(type_) {
+            case .Const(_) => {
+                self.fail(node, "a type argument cannot be `const`. Put `const` where the type is used, as in `[]const T`")
+            }
+            default => type_
+        }
+    }
+
+    /// What a name means as a type, with its type arguments.
+    fn named_type(self: *Self, node: u32, value: Value, args: []const Type) -> ?Type {
+        let target = match value {
+            case .Target(target) => target
+            default => return self.fail(node, "this is not a type")
+        }
+        let id = match target {
+            case .TypeParameter(number) => {
+                if number < self.hidden_parameters { return self.refuse_dependent(node, self.text(self.text_of(node))) }
+                self.require_count(node, self.text(self.text_of(node)), 0, args.len())?
+                return .Some(self.parameters[number])
+            }
+            case .BuiltIn(name) => {
+                let type_ = built_in_type(self.text(name)) ?? return self.fail(node, f"there is no type `{self.text(name)}`")
+                self.require_count(node, self.text(name), 0, args.len())?
+                return .Some(type_)
+            }
+            case .Global(id) => id
+            // This is reported with the names.
+            case .Module(_) | .Unknown(_) => return .None
+            case .Local(_) => return self.fail(node, f"there is no type `{self.text(self.text_of(node))}`")
+        }
+        let declared = self.ask<DeclaredAs>(id)?
+        let name = self.text(id.name)
+        match declared.kind {
+            case .Struct | .Bits | .Enum => {
+                let parameters = *self.ask<OwnParameters>(declared.ids[0])?
+                self.require_count(node, name, parameters.len(), args.len())?
+                let named = Named { id, args }
+                if self.is_thorough { self.check_use(self.start_of(node), name, parameters, args)? }
+                self.add(if declared.kind == .Enum { .Enum(named) } else { .Struct(named) })
+            }
+            case .Alias => {
+                let alias = self.ask<AliasOf>(id)?
+                if alias.is_circle {
+                    if self.is_thorough { return self.fail(node, f"the type `{name}` refers to itself") }
+                    return .Some(UNKNOWN)
+                }
+                self.require_count(node, name, alias.parameters.len(), args.len())?
+                if self.is_thorough { self.check_use(self.start_of(node), name, alias.parameters, args)? }
+                self.replace(alias.meaning, self.meanings(alias.parameters, args))
+            }
+            case .Interface => {
+                self.fail(node, f"`{name}` is an interface, not the type of a value. Write `dyn {name}`, or use a type parameter that requires it")
+            }
+            default => self.fail(node, f"there is no type `{name}`")
+        }
+    }
+    private fn require_count(self: *Self, node: u32, name: string, wanted: usize, given: usize) -> ?() {
+        if wanted == given { return .Some(()) }
+        if wanted == 0 { return self.fail(node, f"`{name}` has no type parameters") }
+        self.fail(node, f"`{name}` needs {quantity(wanted, "type argument", self.a)}, but this has {given}")
+    }
+
+    // --- Member types ---
+
+    /// Follows the names after a type, as in `T.Item.Key`.
+    fn members_named(self: *Self, owner: Type, node: u32) -> ?Type {
+        var type_ = owner
+        for part in self.parts(node) { if self.kind(part) == Kind.PathPart { type_ = self.member_named(type_, part)? } }
+        type_
+    }
+
+    /// `Self.Item`, where `Self` is `type_`. The block around the code can state it.
+    fn member_of_self(self: *Self, type_: Type, part: u32) -> ?Type {
+        self.member_of_self(type_, part, self.part_of(part, .TypeArguments))
+    }
+    fn member_of_self(self: *Self, type_: Type, part: u32, list: ?u32) -> ?Type {
+        let name = self.text_of(part)
+        let header = self.block ?? return self.member_named(type_, name, part, list)
+        let bound = header.bound ?? return self.member_named(type_, name, part, list)
+        for member in header.members {
+            if member.id.name != name { continue }
+            return self.member_with(part, name, type_, bound.interface_, list)
+        }
+        self.member_named(type_, name, part, list)
+    }
+    /// Whether the block around the code states a member type with this name.
+    fn states_member(self: *const Self, name: Name) -> bool {
+        let header = self.block ?? return false
+        header.bound != .None && header.members.iter().any(member => member.id.name == name)
+    }
+
+    /// `T.Item`, or `T.Of<i32>`
+    fn member_named(self: *Self, type_: Type, part: u32) -> ?Type {
+        let name = self.text_of(part)
+        self.member_named(type_, name, part)
+    }
+    fn member_named(self: *Self, type_: Type, name: Name, part: u32) -> ?Type {
+        self.member_named(type_, name, part, self.part_of(part, .TypeArguments))
+    }
+    /// The type arguments of the member type can be written somewhere else than in the node with its name.
+    fn member_named(self: *Self, type_: Type, name: Name, part: u32, list: ?u32) -> ?Type {
+        if type_ == UNKNOWN { return .Some(UNKNOWN) }
+        var found = List<(Named, bool)>.init(self.a)
+        var is_declared = false
+        for (id, is_function) in *self.ask<queries.InterfacesWith>(name)? {
+            if is_function { continue }
+            is_declared = true
+            for match_ in self.matches(id, type_)? {
+                let entry = (Named { id, args: match_.args }, match_.open.len() > 0)
+                if !found.iter().any(other => other == entry) { found.push(entry) }
+            }
+        }
+        if found.len() > 1 {
+            return self.fail(part, f"{self.shared.show(type_)} has several member types `{self.text(name)}`, because it implements several interfaces with one")
+        }
+        if found.len() == 0 {
+            if type_ == NEVER && is_declared { return .Some(NEVER) }
+            return self.fail(part, f"{self.shared.show(type_)} has no member type `{self.text(name)}`")
+        }
+        let (interface_, is_open) = found[0]
+        if is_open {
+            let shown = self.shared.show(Bound { interface_, members: [] })
+            return self.fail(part, f"{self.shared.show(type_)} implements `{shown}` for more than one type, so it is not known here which `{self.text(name)}` this is")
+        }
+        self.member_with(part, name, type_, interface_, list)
+    }
+
+    /// A member type of an interface that `type_` implements, with its type arguments as they are written.
+    private fn member_with(self: *Self, part: u32, name: Name, type_: Type, interface_: Named, list: ?u32) -> ?Type {
+        let args = match list {
+            case .Some(list) => self.path_arguments(list)?
+            case .None => []
+        }
+        let declared = self.declared_member(interface_.id, name)?
+        self.require_count(part, self.text(name), declared.parameters.len(), args.len())?
+        if self.is_thorough && args.len() > 0 && !self.states(type_, interface_, name, args)? {
+            let owner = self.ask<InterfaceOf>(interface_.id)?
+            let meanings = self.join([(owner.self_type, type_)], self.meanings(owner.parameters, interface_.args))
+            self.check_use(self.start_of(part), self.text(name), declared.parameters, args, meanings)?
+        }
+        self.member_type(type_, interface_, name, args)
+    }
+    /// The declaration of a member type in an interface that has it.
+    fn declared_member(self: *Self, id: GlobalId, name: Name) -> ?DeclaredMember {
+        for member in self.ask<InterfaceOf>(id)?.members { if member.id.name == name { return .Some(member) } }
+        panic("the interface has no such member type")
+    }
+
+    // --- Requirements ---
+
+    /// An interface as it is written in a requirement, or after `dyn`.
+    fn resolve_bound(self: *Self, node: u32) -> ?Bound {
+        match self.kind(node) {
+            case .FunctionType => {
+                let (parameters, result, language) = self.function_type(node)?
+                if language != .None { return self.fail(node, "this is not an interface") }
+                return self.function_bound(parameters, result)
+            }
+            case .GroupType => return self.resolve_bound(node + 1)
+            case .PathType => {}
+            default => return self.fail(node, "this is not an interface")
+        }
+        let name = self.text(self.text_of(node))
+        let id = match self.value(node) {
+            case .Target(target) => match target {
+                case .Global(id) => id
+                case .Unknown(_) | .Module(_) => return self.fail(node, f"there is no interface `{name}`")
+                default => return self.fail(node, f"`{name}` is a type, not an interface")
+            }
+            default => return self.fail(node, "this is not an interface")
+        }
+        let kind = self.ask<DeclaredAs>(id)?.kind
+        if kind != .Interface {
+            return self.fail(node, if kind.is_type() { f"`{name}` is a type, not an interface".to_string(self.a) }
+                else { f"there is no interface `{name}`".to_string(self.a) })
+        }
+        if self.parts(node).any(part => self.kind(part) == Kind.PathPart) { return self.fail(node, "this is not an interface") }
+
+        let interface_ = self.ask<InterfaceOf>(id)?
+        var args = List<Type>.init(self.a)
+        var members = List<MemberValue>.init(self.a)
+        if let list = self.part_of(node, .TypeArguments) {
+            for part in self.parts(list) { if self.kind(part) != Kind.MemberArgument { args.push(self.type_argument(part)?) } }
+            if args.len() != interface_.parameters.len() { return self.wrong_count(node, name, interface_, args.len()) }
+            for part in self.parts(list) {
+                if self.kind(part) != Kind.MemberArgument { continue }
+                let named = part + 1
+                let member = self.text_of(named)
+                if !interface_.members.iter().any(declared => declared.id.name == member) {
+                    return self.fail(named, f"`{name}` has no member type `{self.text(member)}`")
+                }
+                let own = match self.part_of(named, .TypeArguments) {
+                    case .Some(list) => self.path_arguments(list)?
+                    case .None => []
+                }
+                let declared = self.declared_member(id, member)?
+                self.require_count(named, self.text(member), declared.parameters.len(), own.len())?
+                let value = MemberValue { name: member, own, type_: self.type_argument(self.after(named))? }
+                for other in members {
+                    if other.name == member && other.own == own {
+                        return self.fail(named, f"the member type `{self.text(member)}` is stated twice")
+                    }
+                }
+                members.push(value)
+            }
+        } else if interface_.parameters.len() > 0 { return self.wrong_count(node, name, interface_, 0) }
+        members.items().sort_by(member => self.text(member.name))
+        Bound { interface_: Named { id, args: args.items() }, members: members.items() }
+    }
+    private fn wrong_count<T>(self: *Self, node: u32, name: string, interface_: *const DeclaredInterface, given: usize) -> ?T {
+        let wanted = quantity(interface_.parameters.len(), "type argument", self.a)
+        self.fail(node, f"`{name}` needs {wanted}, but this has {given}")
+    }
+    fn function_bound(self: *const Self, parameters: []const Type, result: Type) -> Bound {
+        let args = self.a.create_slice_uninit<Type>(parameters.len() + 1)
+        for i in 0..parameters.len() { args[i] = parameters[i] }
+        args[parameters.len()] = result
+        Bound { interface_: Named { id: self.shared.function_interface(), args }, members: [] }
+    }
+
+    /// The requirements in a node, without the mark `maybe_owned`.
+    fn resolve_requirements(self: *Self, list: ?u32) -> ?Requirements {
+        var bounds = List<Bound>.init(self.a)
+        var is_maybe_owned = false
+        if let node = list {
+            for part in self.parts(node) {
+                if self.kind(part) == Kind.PathType && self.text(self.text_of(part)) == "maybe_owned" {
+                    is_maybe_owned = true
+                } else { bounds.push(self.resolve_bound(part)?) }
+            }
+        }
+        Requirements { bounds: bounds.items(), is_maybe_owned, is_circle: false }
+    }
+}
+
+let NOTHING = Requirements { bounds: [], is_maybe_owned: false, is_circle: false }
+
+/// The node that declares the type parameter with a number.
+fn parameter_node(c: *const Checker, number: u32) -> ?u32 {
+    for (i, node) in c.names.tree.nodes.iter().enumerate() {
+        if node.kind == Kind.TypeParameter && node.value == .Target(.TypeParameter(number)) { return i as! u32 }
+    }
+    return .None
+}
+
+// A mistake in a requirement, a header, or an alias is reported by the thorough check of its declaration. Here it only gives nothing.
+
+fn find_bounds(context: *Context<Shared>, key: (DeclarationId, u32)) -> ?Requirements {
+    var c = enter(context, key.0)?
+    let node = parameter_node(&c, key.1) ?? return .Some(NOTHING)
+    let found = c.resolve_requirements(c.part_of(node, .Requirements))
+    if c.is_stopped { .None } else { .Some(found ?? NOTHING) }
+}
+
+fn find_requirements(context: *Context<Shared>, id: DeclarationId) -> ?Requirements {
+    var c = enter(context, id)?
+    let found = c.resolve_requirements(c.part_of(0, .Requirements))
+    if c.is_stopped { .None } else { .Some(found ?? NOTHING) }
+}
+
+fn find_alias(context: *Context<Shared>, id: GlobalId) -> ?Alias {
+    let declaration = context.ask<DeclaredAs>(id)?.ids[0]
+    var c = enter(context, declaration)?
+    let node = c.parts(0).find(part => c.kind(part).is_type())!
+    let meaning = c.resolve(node)
+    if c.is_stopped { return .None }
+    Alias { parameters: c.parameters, meaning: meaning ?? UNKNOWN, is_circle: false }
+}

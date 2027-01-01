@@ -1,0 +1,176 @@
+// Code without nested expressions. Every value has a place, everything happens in the order in which it is written, and a check that can
+// stop the program is a step of its own. The evaluation at compile time and the output of C read only this.
+
+import base.{BigInt, Name}
+import declared.{GlobalVariable, Linkage}
+import ids.{DeclarationId, GlobalId}
+import typed.{Operator}
+import types.{FunctionUse, Type}
+
+struct LocalSlot {
+    /// An empty text if the program gives it no name.
+    name: Name
+    type_: Type
+}
+
+/// A value that is already there, or that is known.
+enum Operand {
+    Local(u32)
+    /// Of an integer type.
+    Integer(BigInt, Type)
+    Float(Name, Type)
+    Bool(bool)
+    Char(u32)
+    Text(Name)
+    /// Pointers to the first unit of a text with a zero at its end.
+    CText(Name)
+    WideText(Name)
+    Unit
+    /// A value of the type that nobody reads before it is written.
+    Uninit(Type)
+}
+
+/// Where a value is in memory: a start, and the way from there into its parts.
+struct PlaceOf { base: PlaceBase, path: []const PlacePart, type_: Type }
+enum PlaceBase {
+    Local(u32)
+    Global(GlobalId)
+    /// A `const` expression with the type arguments around it. The function is a `FunctionId.ConstantOf`.
+    Fixed(FunctionUse)
+    /// What a pointer leads to.
+    Target(Operand)
+    /// An element of a slice: the slice, and the index. The index fits, or it is the length if only the address is needed.
+    Element(Operand, Operand)
+}
+enum PlacePart {
+    /// Of a tuple, a struct, a `bits` type, or what a closure captures.
+    Field(u32)
+    /// A variant, and a field of it.
+    VariantField(u32, u32)
+    /// Of an array. The index fits, or it is the length if only the address is needed. An empty array has the address of a first
+    /// element too.
+    Element(Operand)
+    /// The value in a join, which holds this type.
+    Joined(Type)
+}
+
+/// Why the program stops. The message is different for each, but always the same.
+enum StopReason {
+    /// A text that the source or the compiler gives.
+    Message(Name)
+    /// A `string` that the program makes, or a `dyn const Display`, which `core_panic` in core.cat writes.
+    Value(Operand)
+    /// The index does not fit in the length.
+    Index(Operand, Operand)
+    /// The start and the end of a part, the length of the whole, and whether the end belongs to the part.
+    Range(Operand, Operand, Operand, bool)
+    /// The source has a mistake here, which is reported there. Only an evaluation at compile time can come to this.
+    Mistake
+}
+
+enum Action {
+    /// Computes a value, and writes it to a place.
+    Set(PlaceOf, Compute, u32)
+    /// Runs a call whose result has no value, or reads a global variable or a `const` expression whose value nobody uses. The second
+    /// matters only for an evaluation at compile time.
+    Run(Compute, u32)
+    If(Operand, []const Action, []const Action)
+    /// Runs the steps once. `Leave` with its label ends them.
+    Block(u32, []const Action)
+    /// Runs the steps again and again, until `Leave` ends them.
+    Loop(u32, []const Action)
+    Leave(u32)
+    Return(Operand)
+    /// Stops the program if the operand is false. `is_kept` says whether a release build has the check too.
+    Check(Operand, StopReason, bool, u32)
+    /// Stops the program.
+    Stop(StopReason, u32)
+    /// The steps before this never finish.
+    Unreachable
+}
+
+enum Compute {
+    Use(Operand)
+    Read(PlaceOf)
+    AddressOf(PlaceOf)
+    Negate(Operand)
+    Not(Operand)
+    BitNot(Operand)
+    /// Both sides have the type of the result, except the right one of a shift. A result that does not fit is wrapped. A shift by at
+    /// least as many bits as the type has, or by a negative number, moves every bit out.
+    Binary(Operator, Operand, Operand)
+    /// Whether the exact result of an operation with integers fits in the type of the left side. For a shift, this says whether the
+    /// number of bits fits.
+    Fits(Operator, Operand, Operand)
+    /// Numbers, truth values, characters, pointers, or strings.
+    Compare(Operator, Operand, Operand)
+    /// To the type of the place. It drops the bits that do not fit, and rounds a floating-point number towards zero for an integer.
+    /// An integer can become the variant of an enum that has this number. Between types with the same form, nothing changes.
+    Convert(Operand)
+    /// Whether the value of a number has one in the other numeric type. For an enum with numbers, whether a variant has it.
+    HasValueIn(Operand, Type)
+    CastAddress(Operand)
+    PointsTo(Operand, Type)
+    /// A pointer, and the number of elements after it.
+    Offset(Operand, Operand)
+    /// A slice of a pointer and a length, and the parts of a slice. A string is a slice of bytes here.
+    BuildSlice(Operand, Operand)
+    /// A slice without elements. Its pointer is not 0, and is aligned for an element.
+    EmptySlice
+    /// The bytes of a string as a slice.
+    BytesOf(Operand)
+    Length(Operand)
+    FirstElement(Operand)
+    SizeOf(Type)
+    AlignmentOf(Type)
+    SameBits(Operand)
+    /// The values of fields, each with the index of the field. Every other field has no defined value, or is 0 in a `bits` type. Only
+    /// one field of an `extern union` has a value.
+    Build([]const (u32, Operand))
+    BuildArray([]const Operand)
+    BuildVariant(u32, []const (u32, Operand))
+    /// The number of the variant as a `u32`, or the declared one in the type of the numbers.
+    VariantNumber(PlaceOf)
+    HoldsVariant(PlaceOf, u32)
+    /// Converts a value, or the value in another join, to the join of the place. The join has the type that the value has then.
+    IntoJoin(Operand)
+    HoldsType(PlaceOf, Type)
+    /// Here a type parameter can still decide which function runs. `CodeOf` has only functions with code, or ones from C.
+    Call(FunctionUse, []const Operand)
+    CallPointer(Operand, []const Operand)
+    /// Calls a closure, a function that is a value, or a `dyn fn(...)`. Not in `CodeOf`, where the last one is a `CallTable`.
+    CallValue(Operand, []const Operand)
+    FunctionPointer(FunctionUse)
+    IntoDyn(Operand)
+    RefersTo(Operand, Type)
+    FromDyn(Operand)
+    /// Only in `CodeOf`: a function in the table of a `dyn` value. The first operand is that value, or a
+    /// pointer to it.
+    CallTable(u32, []const Operand)
+}
+
+/// A function in this form.
+struct Lowered {
+    name: Name
+    /// The declaration to which the numbers in the steps belong, as bytes after its start. Nothing in automatic code has a place.
+    source: ?DeclarationId
+    /// The first slots are the parameters.
+    slots: []const LocalSlot
+    parameter_count: u32
+    result: Type
+    /// `.None` for a function that C defines.
+    steps: ?[]const Action
+    linkage: Linkage
+    is_inline: ?bool
+    section: ?Name
+    /// What it gives the value of, if it is a `FunctionId.StartOf`.
+    variable: ?GlobalVariable
+}
+
+/// What stands for a function with a mistake.
+fn code_with_mistake(name: Name, source: ?DeclarationId, result: Type) -> Lowered {
+    Lowered {
+        name, source, slots: [], parameter_count: 0, result, steps: .Some(const [.Stop(.Mistake, 0)])
+        linkage: .OnlyHere, is_inline: .None, section: .None, variable: .None
+    }
+}
