@@ -257,7 +257,7 @@ def main():
     args = parser.parse_args()
     if args.debug:
         global PROGRAM
-        PROGRAM = bootstrap.build_stage_2(compilers.own_version(), is_debug=True)
+        PROGRAM = bootstrap.build(compilers.own_version(), is_debug=True)
     parts = args.parts
     with tempfile.TemporaryDirectory() as folder:
         everything = Path(folder) / "everything.cat"

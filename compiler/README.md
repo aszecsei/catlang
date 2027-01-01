@@ -358,9 +358,9 @@ A program with mistakes or warnings must have exactly the ones in its comments. 
 | 2 | stage 1, from the same source | the suites test this one, and it becomes `catc-next` |
 | 3 | stage 2, from the same source | only its C code is made, and compared with the one of stage 2 |
 
-`test_bootstrap.py` makes stage 3. The C code has to be the same, byte for byte, in release and debug builds. The script also writes checksums of the C code for Windows, Linux, and macOS to `build/self-hosting.txt`. In CI, the three runners must get the same ones.
+`test_bootstrap.py` makes stage 3. The C code has to be the same, byte for byte, in release and debug builds, and the same that stage 2 was built from. The script also writes checksums of the C code for Windows, Linux, and macOS to `build/self-hosting.txt`. In CI, the three runners must get the same ones.
 
-`--compiler cat-debug` uses a debug build of stage 2 with `--check-overflow`. It stops at an overflow or a wrong use of memory in the compiler, and reports the memory that the compiler never freed, also after a mistake in a program. Every such line of output makes a test fail. The suites take about twice as long with it, so CI runs them only on Linux.
+`--compiler cat-debug` uses a debug build of stage 2 with `--check-overflow`. It stops at an overflow or a wrong use of memory in the compiler, and reports the memory that the compiler never freed, also after a mistake in a program. After a leak, its exit code is 99, so the test fails, whatever it expects. The suites take about twice as long with it, so CI runs them only on Linux.
 
 A run of the compiler on its own source needs over 2 GB of memory, and a debug build needs over 4 GB. The scripts therefore never start two of them at once, and `test` runs this suite after the others.
 

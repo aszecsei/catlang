@@ -67,9 +67,7 @@ def build():
     if done.returncode:
         sys.exit(done.stdout + done.stderr)
     if is_catlang():
-        version = compilers.own_version()
-        bootstrap.build_stage_1(version)
-        bootstrap.build_stage_2(version, is_debug=os.environ[compilers.VARIABLE] == str(compilers.CATLANG_DEBUG))
+        bootstrap.build(compilers.own_version(), is_debug=os.environ[compilers.VARIABLE] == str(compilers.CATLANG_DEBUG))
 
 
 def is_catlang():

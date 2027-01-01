@@ -241,7 +241,7 @@ def main():
     parser.add_argument("--debug", action="store_true", help="build and test a debug build of the compiler in CatLang")
     args = parser.parse_args()
 
-    program = bootstrap.build_stage_2(compilers.own_version(), is_debug=True) if args.debug else compilers.TESTED
+    program = bootstrap.build(compilers.own_version(), is_debug=True) if args.debug else compilers.TESTED
 
     listed = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "*.cat", "docs/*.md"], cwd=ROOT,
                             capture_output=True, text=True, encoding="utf-8", check=True).stdout.splitlines()
