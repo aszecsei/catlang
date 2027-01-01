@@ -1628,6 +1628,12 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         this.TableFunctions t bound
         |> List.exists (fun (_, info) -> match snd info.Parameters.Head with PointerTo _ -> false | _ -> true)
 
+    /// The same for the functions that `via` passes on, which are also the ones that cannot be called through a `dyn` value.
+    member private this.PassesValue(i: InterfaceInfo) =
+        i.Functions
+        |> List.collect (this.Signatures(InInterface i))
+        |> List.exists (fun info -> info.IsMethod && (match snd info.Parameters.Head with PointerTo _ -> false | _ -> true))
+
     member private _.UseType pos name =
         match typeNames.TryFind name with
         // While the meaning of an alias is resolved, its type parameters stand for those of the code that uses it.
@@ -3316,7 +3322,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
         let target, parameters, _ = this.Target implementation.Block
 
         match implementation.Body with
-        | Via field when isOwned target && (i.Name.Text = "Free" || this.TakesValue target bound) ->
+        | Via field when isOwned target && (i.Name.Text = "Free" || this.PassesValue i) ->
             fail field.Pos $"a function of `{i.Name.Text}` takes `self`, and `via` would pass only a part of the value. {typeName target} is owned, so the rest would be lost"
         | _ -> ()
 
@@ -3419,7 +3425,7 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
                 fail pos $"`{i.Name.Text}` cannot be automatic here, because the type of `{f.Name}` ({typeName f.Type}) does not implement it"
             | None -> ()
         | Via field ->
-            let _, inner = this.FieldOf implementation field
+            let number, inner = this.FieldOf implementation field
 
             if not (this.Meets bound inner) then
                 fail field.Pos $"the type of `{field.Text}` ({typeName inner}) does not implement `{boundName bound}`"
@@ -3427,9 +3433,18 @@ type private Checker(coreItems: Item list, program: Modules.Program, options: Op
             this.MisfitOf target inner bound.Interface
             |> Option.iter (fun reason -> fail field.Pos $"the member types of `{field.Text}` do not fit here, because {reason}")
 
+            let isConst =
+                match target with
+                | NamedStruct id -> (match (List.item number (layouts.Struct id)).Type with Const _ -> true | _ -> false)
+                | _ -> false
+
             for info in i.Functions |> List.collect (this.Signatures(InInterface i)) do
-                if not info.IsMethod || this.HasOtherSelf info then
-                    fail field.Pos $"`{info.Name.Text}` cannot be passed on to `{field.Text}`, because it has another `Self` or no `self`"
+                let refuse why = fail field.Pos $"`{info.Name.Text}` cannot be passed on to `{field.Text}`, because {why}"
+                if not info.IsMethod || this.HasOtherSelf info then refuse "it has another `Self` or no `self`"
+
+                match snd info.Parameters.Head with
+                | PointerTo(_, false) when isConst -> refuse "it takes a `*Self`, and the field is `const`"
+                | _ -> ()
         | Members members ->
             let written = this.StatedMemberTypes implementation
             for stated in written do this.StatedMemberType implementation stated |> ignore

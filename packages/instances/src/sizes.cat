@@ -38,7 +38,7 @@ fn find_size(context: *Context<Shared>, type_: Type) -> ?Size {
             if is_address(context.shared, type_) { return Size { size: address, alignment: address } }
             size_of_contents(context, context.ask<ContentsOf>(type_)?)
         }
-        case .Parameter(_) | .Open(_, _) | .Member(_) | .Pack(_) | .Unknown => {
+        case .Parameter(_) | .Open(_, _) | .Member(_) | .Expansion(_, _) | .Pack(_) | .Unknown => {
             panic(f"the size of `{context.shared.show(type_)}` is not known")
         }
     }

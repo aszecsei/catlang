@@ -1,0 +1,1188 @@
+// Follows owned values through a function, and reports the ones that are used after they were moved, or lost.
+//
+// It runs on the checked code of the program, so it sees a generic function only once.
+//
+// A variable of the program is moved as a whole. The hidden variables that patterns, `?`, `!`, and `??` use are moved part by part, so
+// the pass also knows which parts of them are left.
+
+import contents
+import implementing
+import blocks
+import bodies.{enter_body}
+import model.{
+    Body, BodyOf, Code, DeclarationId, DeferKind, FunctionId, FunctionUse, GlobalId, Mistake, NEVER, Named, Shape, Shared, SignatureOf
+    Statement, Type, Variable
+}
+import owning
+import queries.{FittingOf, InterfaceOf}
+import query.{Context}
+import replacing
+import std.{HashMap, List}
+import std.iterators
+import std.sorting
+import std.text
+import work.{Checker, Meanings, Typed, find_meaning}
+
+/// The way from a variable to a part of its value. A field is its number. A part of a variant also has the number of the variant, plus
+/// one, in the upper half.
+private type Path = []const u64
+/// The variants that parts certainly do not hold.
+private type Case = []const (Path, []const u32)
+
+private struct Known {
+    /// The parts that were moved. The empty path stands for the whole value.
+    moved: []const Path
+    /// The structs that a pattern took apart. Only their fields are left.
+    apart: []const Path
+    /// Several tests can leave several cases.
+    cases: []const Case
+}
+implement Equal for Known
+/// What is left of the value of a variable.
+private enum Content {
+    /// A mistake was reported, so nothing else is said about the variable.
+    Unknown
+    Known(Known)
+}
+implement Equal for Content
+/// What is left of each owned variable.
+private type State = []const (u32, Content)
+
+/// Whether a value that leaves a function is a failure, which decides whether `errdefer` runs.
+private enum Outcome { Success, Failure, Either }
+implement Equal for Outcome
+
+/// What a deferred statement does to the variables outside of it.
+private struct Effect { uses: []const u32, moves: []const u32, kind: DeferKind }
+/// The variables of a block, each with its place, and its deferred statements. The last one runs first.
+private struct Frame { declared: List<(u32, u32)>, deferred: List<Effect> }
+private struct Loop {
+    number: u32
+    /// The number of frames around the loop, and of values that the expression around it holds.
+    depth: usize
+    holding: usize
+    breaks: List<State>
+    continues: List<State>
+}
+/// Where a value that is being followed leaves the function.
+private struct Ending {
+    /// The number of frames around it.
+    depth: usize
+    /// The place of a `return`. It leaves the other frames as well.
+    return_at: ?u32
+}
+/// What meets other paths.
+private enum Meeting { Paths, Copies, Steps }
+
+/// The first mistake in each function that an interface provides, for owned types.
+private type Provided = HashMap<FunctionUse, ?string>
+
+private struct Pass {
+    c: *Checker
+    body: *const Body
+    provided: *Provided
+    /// The type arguments of a function that an interface provides. Only these can be owned.
+    known: Meanings
+    is_provided: bool
+    first_mistake: ?string
+
+    are_owned: HashMap<Type, bool>
+    /// `.None` if control cannot get here.
+    state: ?State
+    frames: List<*Frame>
+    loops: List<*Loop>
+    /// The owned values that an unfinished expression holds.
+    holding: List<Type>
+    /// The variables that the current deferred statement uses.
+    uses: ?*List<u32>
+    reported: List<u32>
+    /// The hidden pointers of patterns that both move a part and point to one, which is a mistake.
+    mixed: List<u32>
+}
+
+private let FULL: Content = .Known(Known { moved: [], apart: [], cases: const [[]] })
+private let EMPTY: Content = .Known(Known { moved: const [[]], apart: [], cases: const [[]] })
+
+private fn is_before(a: Path, b: Path) -> bool {
+    for i in 0..a.len() {
+        if i >= b.len() { return false }
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
+private fn has_path(paths: []const Path, path: Path) -> bool { paths.iter().any(other => other == path) }
+private fn excluded_in(excluded: Case, path: Path) -> []const u32 {
+    for (other, variants) in excluded { if other == path { return variants } }
+    []
+}
+private fn is_moved(content: ?Content) -> bool {
+    match content {
+        case .Some(.Known(known)) => has_path(known.moved, [])
+        default => false
+    }
+}
+private fn add_in_order<T>(list: *List<(Path, T)>, path: Path, value: T) {
+    var i = list.len()
+    list.push((path, value))
+    while i > 0 && is_before(path, (*list)[i - 1].0) {
+        (*list)[i] = (*list)[i - 1]
+        i -= 1
+    }
+    (*list)[i] = (path, value)
+}
+private fn contains(list: []const u32, number: u32) -> bool { list.iter().any(other => other == number) }
+private fn content_in(state: ?State, variable: u32) -> ?Content {
+    for (other, content) in state? { if other == variable { return content } }
+    return .None
+}
+
+fn start_pass(c: *Checker, body: *const Body, provided: *Provided, known: Meanings, is_provided: bool) -> Pass {
+    let a = c.a
+    Pass {
+        c, body, provided, known, is_provided, first_mistake: .None, are_owned: HashMap.init(a), state: .None, frames: List.init(a), loops: List.init(a)
+        holding: List.init(a), uses: .None, reported: List.init(a), mixed: List.init(a)
+    }
+}
+
+implement Pass {
+    // --- Types and variables ---
+
+    /// If the engine wants to stop, the answer does not matter.
+    private fn is_owned(self: *Self, type_: Type) -> bool {
+        if let known = self.are_owned[type_] { return known }
+        let found = self.find_owned(type_) ?? false
+        self.are_owned.set(type_, found)
+        found
+    }
+    private fn find_owned(self: *Self, type_: Type) -> ?bool {
+        self.c.is_owned(if self.known.len() == 0 { type_ } else { self.c.replace(type_, self.known)? })
+    }
+    private fn type_of(self: *const Self, e: Typed) -> Type { self.body.at(e).type_ }
+    private fn offset_of(self: *const Self, e: Typed) -> u32 { self.body.at(e).offset }
+    private fn variable(self: *const Self, number: u32) -> *const Variable { &self.body.variables[usize(number)] }
+    private fn is_hidden(self: *const Self, number: u32) -> bool { self.variable(number).is_hidden }
+    private fn keep(self: *const Self, text: dyn const Display) -> string { text.to_string(self.c.a) }
+    private fn show(self: *const Self, type_: Type) -> string { self.keep(self.c.shared.show_full(type_)) }
+    private fn name_of(self: *const Self, number: u32) -> string {
+        let variable = self.variable(number)
+        if variable.is_hidden { self.keep(f"this value ({self.c.shared.show_full(variable.type_)})") } else { self.keep(f"`{self.c.text(variable.name)}`") }
+    }
+    private fn is_declared(self: *const Self, number: u32) -> bool {
+        self.frames.items().iter().any(frame => frame.declared.items().iter().any(pair => pair.0 == number))
+    }
+
+    private fn fail(self: *Self, at: u32, message: dyn const Display) {
+        if self.state == .None { return }
+        if !self.is_provided { self.c.report_at(at, message) }
+        else if self.first_mistake == .None { self.first_mistake = .Some(message.to_string(self.c.a)) }
+    }
+    private fn lose(self: *Self, at: u32, type_: Type) {
+        self.fail(at, f"this would lose the value, but {self.show(type_)} is owned. Move it to a function that ends it, such as `free` or `forget`")
+    }
+
+    // --- What is left ---
+
+    private fn find(self: *const Self, number: u32) -> ?Content { content_in(self.state, number) }
+    private fn set(self: *Self, number: u32, content: Content) {
+        let state = self.state ?? return
+        var copy = List<(u32, Content)>.init(self.c.a)
+        var is_new = true
+        for (other, old) in state {
+            copy.push((other, if other == number { content } else { old }))
+            if other == number { is_new = false }
+        }
+        if is_new { copy.push((number, content)) }
+        self.state = .Some(copy.items())
+    }
+    private fn remove(self: *Self, number: u32) {
+        let state = self.state ?? return
+        var copy = List<(u32, Content)>.init(self.c.a)
+        for pair in state { if pair.0 != number { copy.push(pair) } }
+        self.state = .Some(copy.items())
+    }
+    private fn with_path(self: *const Self, paths: []const Path, path: Path) -> []const Path {
+        if has_path(paths, path) { return paths }
+        var i: usize = 0
+        while i < paths.len() && is_before(paths[i], path) { i += 1 }
+        self.c.join(paths[..i], self.c.join(self.c.copy([path]), paths[i..]))
+    }
+    private fn after(self: *const Self, path: Path, step: u64) -> Path { self.c.join(path, self.c.copy([step])) }
+
+    /// The variable that a place belongs to, and the way to the place.
+    private fn root_of(self: *const Self, e: Typed) -> ?(u32, Path) {
+        match self.body.at(e).kind {
+            case .Local(number) => (number, [])
+            case .Part(inner, i) => {
+                let (number, path) = self.root_of(inner)?
+                (number, self.after(path, i))
+            }
+            case .VariantPart(inner, variant, i) => {
+                let (number, path) = self.root_of(inner)?
+                (number, self.after(path, (u64(variant) + 1) * 4294967296 + i))
+            }
+            case .Constant(inner) => self.root_of(inner)
+            default => return .None
+        }
+    }
+
+    private fn add_remaining(self: *Self, type_: Type, path: Path, known: *const Known, excluded: Case, found: *List<(Path, Type)>) {
+        if has_path(known.moved, path) || !self.is_owned(type_) { return }
+        match *self.c.shape(type_) {
+            case .Const(inner) => { return self.add_remaining(inner, path, known, excluded, found) }
+            case .Tuple(types) => {
+                for (i, part) in types.iter().enumerate() { self.add_remaining(part, self.after(path, i), known, excluded, found) }
+                return
+            }
+            case .Struct(_) if has_path(known.apart, path) => {
+                for (i, field) in (self.c.fields_of(type_) ?? []).iter().enumerate() {
+                    self.add_remaining(field.type_, self.after(path, i), known, excluded, found)
+                }
+                return
+            }
+            case .Enum(_) => {
+                let contents = self.c.contents(type_) ?? return
+                let others = excluded_in(excluded, path)
+                for (number, variant) in contents.variants.iter().enumerate() {
+                    if others.iter().any(other => other == number) { continue }
+                    for (i, field) in variant.fields.iter().enumerate() {
+                        self.add_remaining(field.type_, self.after(path, (u64(number) + 1) * 4294967296 + i), known, excluded, found)
+                    }
+                }
+                return
+            }
+            default => {}
+        }
+        if !found.items().iter().any(pair => pair.0 == path) { add_in_order(found, path, type_) }
+    }
+    /// The owned parts that are left in a variable.
+    private fn remaining(self: *Self, number: u32, content: Content) -> []const (Path, Type) {
+        var found = List<(Path, Type)>.init(self.c.a)
+        if let .Known(known) = content {
+            for excluded in known.cases { self.add_remaining(self.variable(number).type_, [], &known, excluded, &found) }
+        }
+        found.items()
+    }
+    private fn left(self: *Self, number: u32) -> ?Type {
+        let parts = self.remaining(number, self.find(number)?)
+        if parts.len() > 0 { parts[0].1 } else { return .None }
+    }
+
+    /// Whether an expression has an owned type but surely holds no owned value, such as `.None`.
+    private fn holds_nothing(self: *Self, e: Typed) -> bool {
+        let found = self.body.at(e)
+        let parts = match found.kind {
+            case .BuildVariant(_, parts) => parts
+            case .Build(parts) => match *self.c.shape(found.type_) {
+                case .Struct(_) => return false
+                default => parts
+            }
+            default => return false
+        }
+        for (_, part) in parts { if self.is_owned(self.type_of(part)) && !self.holds_nothing(part) { return false } }
+        true
+    }
+
+    // --- Tests ---
+
+    private fn narrow(self: *Self, number: u32, test: Typed, is_true: bool, cases: []const Case) -> []const Case {
+        match self.body.at(test).kind {
+            case .HoldsVariant(place, variant) => {
+                let (root, path) = self.root_of(place) ?? return cases
+                if root != number { return cases }
+                let count = (self.c.contents(self.c.shared.without_const(self.type_of(place))) ?? return cases).variants.len()
+                var kept = List<Case>.init(self.c.a)
+                for excluded in cases {
+                    let before = excluded_in(excluded, path)
+                    var now = List<u32>.init(self.c.a)
+                    for i in 0..count {
+                        let other = u32.wrap(i)
+                        if (other != variant) == is_true || contains(before, other) { now.push(other) }
+                    }
+                    if now.len() == count { continue }
+                    var copy = List<(Path, []const u32)>.init(self.c.a)
+                    for pair in excluded { if pair.0 != path { copy.push(pair) } }
+                    add_in_order(&copy, path, now.items())
+                    kept.push(copy.items())
+                }
+                kept.items()
+            }
+            case .Not(inner) => self.narrow(number, inner, !is_true, cases)
+            case .ShortCircuit(is_and, a, b) => {
+                if is_and == is_true { return self.narrow(number, b, is_true, self.narrow(number, a, is_true, cases)) }
+                // Either the first operand decides, or the second one.
+                let second = self.narrow(number, b, is_true, self.narrow(number, a, !is_true, cases))
+                self.all_cases(self.narrow(number, a, is_true, cases), second)
+            }
+            default => cases
+        }
+    }
+    /// The cases of two lists, each once.
+    private fn all_cases(self: *const Self, first: []const Case, second: []const Case) -> []const Case {
+        var all = List<Case>.init(self.c.a)
+        for list in [first, second] { for one in list { if !all.items().iter().any(other => other == one) { all.push(one) } } }
+        all.items()
+    }
+    private fn refine_all<F: fn(u32, []const Case) -> []const Case>(self: *Self, change: F) {
+        let state = self.state ?? return
+        for (number, content) in state {
+            if !self.is_hidden(number) { continue }
+            match content {
+                case .Known(known) => {
+                    var copy = known
+                    copy.cases = change(number, known.cases)
+                    if copy.cases.len() > 64 { copy.cases = const [[]] }
+                    if copy.cases != known.cases { self.set(number, .Known(copy)) }
+                }
+                case .Unknown => {}
+            }
+        }
+    }
+    /// What is known about the hidden variables after a test.
+    private fn refine(self: *Self, test: Typed, is_true: bool) { self.refine_all((number, cases) => self.narrow(number, test, is_true, cases)) }
+
+    // --- Paths that meet ---
+
+    private fn both(self: *Self, a: State, b: State, at: u32, meeting: Meeting) -> State {
+        var all = List<(u32, Content)>.init(self.c.a)
+        for (number, mine) in a {
+            let other = content_in(.Some(b), number) ?? continue
+            if mine == other {
+                all.push((number, mine))
+                continue
+            }
+            let (x, y) = match (mine, other) {
+                case (.Known(x), .Known(y)) if self.is_declared(number) => (x, y)
+                default => {
+                    all.push((number, .Unknown))
+                    continue
+                }
+            }
+            let (first, second) = (self.remaining(number, mine), self.remaining(number, other))
+            if first.len() == 0 && second.len() == 0 { all.push((number, EMPTY)) }
+            else if first == second { all.push((number, mine)) }
+            else if x.moved == y.moved && x.apart == y.apart {
+                all.push((number, .Known(Known { moved: x.moved, apart: x.apart, cases: self.all_cases(x.cases, y.cases) })))
+            } else {
+                let name = self.name_of(number)
+                match meeting {
+                    case .Paths => self.fail(at, f"{name} is empty after one of the paths that meet here, but not after another. Move it on all of them, or on none")
+                    case .Copies => self.fail(at, f"the expansion moves {name}, which is from outside the expansion, so the next copy would find it empty")
+                    case .Steps => self.fail(at, f"the loop moves {name}, which is from outside the loop, so the next step would find it empty")
+                }
+                all.push((number, .Unknown))
+            }
+        }
+        all.items()
+    }
+    /// The state after several paths meet.
+    private fn join(self: *Self, states: []const ?State, at: u32, meeting: Meeting) {
+        var all: ?State = .None
+        for one in states {
+            let state = one ?? continue
+            let before = all ?? {
+                // A mistake is reported only if the program can get here.
+                self.state = .Some(state)
+                all = .Some(state)
+                continue
+            }
+            all = .Some(self.both(before, state, at, meeting))
+        }
+        self.state = all
+    }
+
+    // --- Leaving blocks ---
+
+    private fn enter_frame(self: *Self) -> *Frame {
+        let frame: *Frame = self.c.a.create(Frame { declared: List.init(self.c.a), deferred: List.init(self.c.a) })
+        self.frames.push(frame)
+        frame
+    }
+    private fn leave_frame(self: *Self) { _ = self.frames.pop() }
+
+    /// Runs the deferred statements of a frame, and checks that its variables are empty.
+    private fn exit_frame(self: *Self, frame: *const Frame, outcome: Outcome, is_end: bool, at: u32) {
+        var i = frame.deferred.len()
+        while i > 0 {
+            i -= 1
+            let effect = frame.deferred[i]
+            if effect.kind != .Always && outcome != .Failure { continue }
+            for number in self.in_order(effect.uses, effect.moves) {
+                if !is_moved(self.find(number)) { continue }
+                let name = if self.is_declared(number) { self.name_of(number) } else { "a variable" }
+                if effect.kind != .Always {
+                    self.fail(at, f"the function can fail here, and the `errdefer` would then use {name}, which is empty already. End the block with the `errdefer` before its value is moved")
+                } else { self.fail(at, f"the `defer` uses {name} when control leaves here, but it is empty already") }
+                self.set(number, .Unknown)
+            }
+            for number in effect.moves { if self.find(number) != .Some(.Unknown) { self.set(number, EMPTY) } }
+        }
+        i = frame.declared.len()
+        while i > 0 {
+            i -= 1
+            let (number, declared) = frame.declared[i]
+            if let type_ = self.left(number) {
+                if !contains(self.reported.items(), number) {
+                    self.reported.push(number)
+                    if self.is_hidden(number) { self.lose(declared, type_) }
+                    else if is_end {
+                        self.fail(declared, f"{self.name_of(number)} still holds its value at the end of its block, so the value would be lost. Move it, for example to `free`, or end it with `defer`")
+                    } else {
+                        self.fail(at, f"{self.name_of(number)} still holds its value when control leaves here, so the value would be lost. End it before, or with `defer` or `errdefer`")
+                    }
+                }
+            }
+            self.remove(number)
+        }
+    }
+    /// The variables of two lists in the order of their numbers, each once.
+    private fn in_order(self: *const Self, first: []const u32, second: []const u32) -> []const u32 {
+        var all = List<u32>.init(self.c.a)
+        for list in [first, second] { for number in list { if !contains(all.items(), number) { all.push(number) } } }
+        all.items().sort()
+        all.items()
+    }
+    private fn outcomes(self: *const Self, outcome: Outcome, has_failures: bool) -> []const Outcome {
+        if outcome != .Either { return self.c.copy([outcome]) }
+        if has_failures { self.c.copy([Outcome.Success, .Failure]) } else { self.c.copy([Outcome.Success]) }
+    }
+    private fn can_fail_in(self: *const Self, frame: *const Frame) -> bool { frame.deferred.items().iter().any(effect => effect.kind != .Always) }
+
+    /// Leaves the frames from `start` down to a depth, and gives the states after that. The frames stay for the paths that do not leave.
+    private fn leave(self: *Self, start: usize, depth: usize, held: usize, outcome: Outcome, at: u32) -> []const State {
+        let before = self.state ?? return []
+        if self.holding.len() > held {
+            let type_ = self.holding[self.holding.len() - 1]
+            self.fail(at, f"leaving the expression here would lose a value ({self.show(type_)}) that it already holds. Store the value in a variable first")
+        }
+        var has_failures = false
+        for i in depth..start { if self.can_fail_in(self.frames[i]) { has_failures = true } }
+        var results = List<State>.init(self.c.a)
+        for one in self.outcomes(outcome, has_failures) {
+            self.state = .Some(before)
+            var i = start
+            while i > depth {
+                i -= 1
+                self.exit_frame(self.frames[i], one, false, at)
+            }
+            if let state = self.state { results.push(state) }
+        }
+        self.state = .None
+        results.items()
+    }
+    /// Leaves the innermost of `level` frames first, up to the end of the function.
+    private fn finish(self: *Self, outcome: Outcome, at: u32, ending: Ending, level: usize) {
+        if level == ending.depth {
+            if let place = ending.return_at { _ = self.leave(ending.depth, 0, 0, outcome, place) }
+            return
+        }
+        let start = self.state
+        let frame = self.frames[level - 1]
+        for one in if self.can_fail_in(frame) { self.outcomes(outcome, true) } else { self.c.copy([outcome]) } {
+            self.state = start
+            self.exit_frame(frame, one, true, at)
+            self.finish(one, at, ending, level - 1)
+        }
+        self.state = .None
+    }
+
+    // --- Using values ---
+
+    private fn declare(self: *Self, frame: *Frame, number: u32, at: u32) {
+        let variable = self.variable(number)
+        if self.state == .None || !self.is_owned(variable.type_) { return }
+        frame.declared.push((number, if variable.is_hidden { at } else { variable.start }))
+        self.set(number, FULL)
+    }
+    private fn take_apart(self: *Self, places: []const Typed) {
+        for place in places {
+            let (number, path) = self.root_of(place) ?? continue
+            match self.find(number) {
+                case .Some(.Known(known)) => {
+                    var copy = known
+                    copy.apart = self.with_path(known.apart, path)
+                    self.set(number, .Known(copy))
+                }
+                default => {}
+            }
+        }
+    }
+
+    /// Uses a variable without moving its value.
+    private fn use_variable(self: *Self, number: u32, at: u32) {
+        if let uses = self.uses { if !contains(uses.items(), number) { uses.push(number) } }
+        // A pattern looks at a value again after it has moved a part.
+        if self.is_hidden(number) || !is_moved(self.find(number)) { return }
+        self.fail(at, f"{self.name_of(number)} is empty here, because its value was moved")
+        self.set(number, .Unknown)
+    }
+
+    private fn is_place(self: *const Self, e: Typed) -> bool {
+        let found = self.body.at(e)
+        match found.kind {
+            case .Local(_) | .Global(_) | .Fixed(_) | .Follow(_) | .Temporary(_) => true
+            case .Part(inner, _) | .VariantPart(inner, _, _) | .Constant(inner) | .PackElement(inner, _) => self.is_place(inner)
+            case .FromJoin(inner) => match *self.c.shape(found.type_) {
+                case .Join(_) => false
+                default => self.is_place(inner)
+            }
+            case .Element(whole, _, _) => match *self.c.shape(self.type_of(whole)) {
+                case .Slice(_, _) => true
+                default => self.is_place(whole)
+            }
+            default => false
+        }
+    }
+    private fn is_in_mixed(self: *const Self, e: Typed) -> bool {
+        match self.body.at(e).kind {
+            case .Follow(pointer) => match self.body.at(pointer).kind {
+                case .Local(number) => contains(self.mixed.items(), number)
+                default => false
+            }
+            case .Part(inner, _) | .VariantPart(inner, _, _) | .Constant(inner) => self.is_in_mixed(inner)
+            default => false
+        }
+    }
+
+    /// Uses a place, or a value that has none, without moving it.
+    private fn look(self: *Self, e: Typed) {
+        let at = self.offset_of(e)
+        match self.body.at(e).kind {
+            case .Local(number) => self.use_variable(number, at)
+            case .Global(_) | .Fixed(_) => {}
+            case .Part(inner, _) | .PackElement(inner, _) | .VariantPart(inner, _, _) | .Constant(inner) | .FromJoin(inner) => self.look(inner)
+            case .Element(inner, index, _) => {
+                self.look(inner)
+                self.value(index)
+            }
+            case .Follow(pointer) => self.value(pointer)
+            case .Temporary(value) => {
+                let type_ = self.type_of(value)
+                let is_lost = self.is_owned(type_) && !self.holds_nothing(value)
+                if is_lost && self.is_place(value) {
+                    self.look(value)
+                    self.fail(at, f"this needs a copy of the value, but {self.show(type_)} is owned. Refer to a variable with `&`. In a comparison, store the other operand in a variable first")
+                    return
+                }
+                self.value(value)
+                if is_lost {
+                    self.fail(at, f"nothing could end this value, because it has no variable, and {self.show(type_)} is owned. Store it in a variable first")
+                }
+            }
+            default => {
+                self.value(e)
+                if self.is_owned(self.type_of(e)) && !self.holds_nothing(e) { self.lose(at, self.type_of(e)) }
+            }
+        }
+    }
+
+    /// The value holds the variants on the way to this part, so it has no parts of the others.
+    private fn exclude(self: *Self, e: Typed) {
+        match self.body.at(e).kind {
+            case .VariantPart(inner, variant, _) => {
+                self.exclude(inner)
+                let (root, path) = self.root_of(inner) ?? return
+                let count = (self.c.contents(self.c.shared.without_const(self.type_of(inner))) ?? return).variants.len()
+                self.refine_all((number, cases) => if number == root { self.cases_with(cases, path, variant, count) } else { cases })
+            }
+            case .Part(inner, _) | .Constant(inner) => self.exclude(inner)
+            default => {}
+        }
+    }
+    /// The cases in which a part holds a variant.
+    private fn cases_with(self: *const Self, cases: []const Case, path: Path, variant: u32, count: usize) -> []const Case {
+        var others = List<u32>.init(self.c.a)
+        for i in 0..count { if i != variant { others.push(u32.wrap(i)) } }
+        var kept = List<Case>.init(self.c.a)
+        for excluded in cases {
+            if contains(excluded_in(excluded, path), variant) { continue }
+            var copy = List<(Path, []const u32)>.init(self.c.a)
+            for pair in excluded { if pair.0 != path { copy.push(pair) } }
+            add_in_order(&copy, path, others.items())
+            kept.push(copy.items())
+        }
+        kept.items()
+    }
+
+    /// Takes an owned value out of a place.
+    private fn move_(self: *Self, e: Typed) {
+        let (at, type_) = (self.offset_of(e), self.type_of(e))
+        if let (number, path) = self.root_of(e) {
+            if self.find(number) != .None || self.state == .None { return self.move_part(number, path, e) }
+        }
+        if self.is_in_mixed(e) { return }
+        self.look(e)
+        self.fail(at, f"this would move the value out of its place, but only a local variable can be moved. {self.show(type_)} is owned, so it cannot be copied either")
+    }
+    private fn move_part(self: *Self, number: u32, path: Path, e: Typed) {
+        let (at, type_) = (self.offset_of(e), self.type_of(e))
+        self.use_variable(number, at)
+        match self.find(number) {
+            case .Some(.Known(_)) => {}
+            default => return
+        }
+        let is_reserved = self.uses == .None && self.frames.items().iter().any(frame => {
+            frame.deferred.items().iter().any(effect => effect.kind == .Always && contains(effect.moves, number))
+        })
+        if is_reserved {
+            self.fail(at, f"{self.name_of(number)} cannot be moved, because a `defer` moves it when the block ends")
+            self.set(number, .Unknown)
+        } else if path.len() == 0 { self.set(number, EMPTY) }
+        else if self.is_hidden(number) {
+            self.exclude(e)
+            match self.find(number) {
+                case .Some(.Known(known)) => {
+                    var copy = known
+                    copy.moved = self.with_path(known.moved, path)
+                    self.set(number, .Known(copy))
+                }
+                default => {}
+            }
+        } else {
+            self.fail(at, f"this is a part of {self.name_of(number)}, and only a whole variable can be moved. {self.show(type_)} is owned, so it cannot be copied either")
+        }
+    }
+
+    /// Values that belong to one expression. If a later one leaves the expression, the earlier ones have no owner.
+    private fn all(self: *Self, values: []const Typed) {
+        let before = self.holding.len()
+        for value in values { self.hold(value) }
+        self.release(before)
+    }
+    private fn all_parts(self: *Self, e: Typed, parts: []const (u32, Typed)) {
+        let before = self.holding.len()
+        for (_, value) in parts { self.hold(value) }
+        self.release(before)
+        for (_, value) in parts { if self.refuse_in(e, value) { return } }
+    }
+    private fn hold(self: *Self, value: Typed) {
+        self.value(value)
+        if self.state != .None && self.is_owned(self.type_of(value)) && !self.holds_nothing(value) { self.holding.push(self.type_of(value)) }
+    }
+    private fn release(self: *Self, count: usize) { while self.holding.len() > count { _ = self.holding.pop() } }
+
+    /// Refuses a type that cannot hold an owned value. The checker does this itself, except for `Self` in an interface.
+    private fn refuse_in(self: *Self, whole: Typed, part: Typed) -> bool {
+        if self.is_owned(self.type_of(whole)) || !self.is_owned(self.type_of(part)) { return false }
+        self.fail(self.offset_of(part), f"this needs a type that can be copied, but {self.show(self.type_of(part))} is owned")
+        true
+    }
+
+    // --- Branches ---
+
+    /// Follows the value of a branch, and ends the frame of an arm.
+    private fn visit(self: *Self, frame: ?*const Frame, e: Typed, ending: ?Ending) {
+        if let end = ending { return self.ends(e, end) }
+        self.value(e)
+        if let inner = frame { self.exit_frame(inner, .Success, true, self.offset_of(e)) }
+    }
+    /// The hidden variables that a test looks at.
+    private fn add_roots(self: *const Self, e: Typed, found: *List<u32>) {
+        match self.body.at(e).kind {
+            case .HoldsVariant(place, _) => self.add_roots(place, found)
+            case .Compare(_, a, _) => self.add_roots(a, found)
+            case .ShortCircuit(_, a, b) | .Choose(_, a, b) => {
+                self.add_roots(a, found)
+                self.add_roots(b, found)
+            }
+            default => if let (number, _) = self.root_of(e) {
+                if self.is_hidden(number) && self.find(number) != .None && !contains(found.items(), number) { found.push(number) }
+            }
+        }
+    }
+    private fn branches(self: *Self, e: Typed, ending: ?Ending) {
+        let at = self.offset_of(e)
+        let arms = match self.body.at(e).kind {
+            case .Choose(condition, a, b) => {
+                self.value(condition)
+                let start = self.state
+                self.refine(condition, true)
+                self.visit(.None, a, ending)
+                let first = self.state
+                self.state = start
+                self.refine(condition, false)
+                self.visit(.None, b, ending)
+                return self.join([first, self.state], at, .Paths)
+            }
+            case .Select(arms) => arms
+            default => panic("this has no branches")
+        }
+        // The hidden variables that hold the value for the patterns, if they move it.
+        var subjects = List<u32>.init(self.c.a)
+        for arm in arms {
+            if let test = arm.test { self.add_roots(test, &subjects) }
+            for (_, value) in arm.bindings { self.add_roots(value, &subjects) }
+            for place in arm.apart { self.add_roots(place, &subjects) }
+        }
+        var ends = List<?State>.init(self.c.a)
+        for arm in arms {
+            if self.state == .None { break }
+            let place = self.offset_of(arm.test ?? arm.body)
+            if let test = arm.test { self.value(test) }
+            let start = self.state
+            if let test = arm.test { self.refine(test, true) }
+
+            let frame = self.enter_frame()
+            self.take_apart(arm.apart)
+            for (number, value) in arm.bindings {
+                self.value(value)
+                self.declare(frame, number, self.offset_of(value))
+            }
+            for number in subjects {
+                let type_ = self.left(number) ?? continue
+                self.fail(place, f"the value could hold {self.show(type_)} here, which is owned, and this would lose it. Give it a name in the pattern, and move it")
+                self.set(number, .Unknown)
+            }
+            if let guard = arm.guard {
+                let before = self.state
+                self.value(guard)
+                if self.state != .None && self.state != before {
+                    self.fail(self.offset_of(guard), "a guard cannot move a value, because another arm could still need it")
+                    self.state = before
+                }
+            }
+            self.visit(.Some(frame), arm.body, ending)
+            self.leave_frame()
+
+            ends.push(self.state)
+            self.state = start
+            if arm.guard == .None { if let test = arm.test { self.refine(test, false) } else { self.state = .None } }
+        }
+        self.join(ends.items(), at, .Paths)
+    }
+
+    // --- Statements ---
+
+    private fn statement(self: *Self, frame: *Frame, statement: *const Statement) {
+        match *statement {
+            case .Declare(number, start) => {
+                self.value(start)
+                self.declare(frame, number, self.offset_of(start))
+                self.take_apart(self.variable(number).apart)
+            }
+            case .Store(target, value) => {
+                self.value(value)
+                let (at, type_) = (self.offset_of(target), self.type_of(target))
+                if !self.is_owned(type_) { return self.look(target) }
+                if let (number, path) = self.root_of(target) {
+                    if path.len() == 0 && (self.find(number) != .None || self.state == .None) {
+                        if self.left(number) != .None { self.fail(at, f"{self.name_of(number)} still holds a value, which this would lose. Move it first") }
+                        self.set(number, FULL)
+                        return
+                    }
+                }
+                self.look(target)
+                self.fail(at, f"this would lose the value that is stored here, because {self.show(type_)} is owned")
+            }
+            case .Evaluate(e) => self.evaluate(e)
+            case .Deferred(inner, kind) => self.defer_(frame, inner, kind)
+        }
+    }
+    private fn evaluate(self: *Self, e: Typed) {
+        self.value(e)
+        if self.is_owned(self.type_of(e)) && !self.holds_nothing(e) { self.lose(self.offset_of(e), self.type_of(e)) }
+    }
+    /// Where a deferred statement is.
+    private fn place_of(self: *const Self, e: Typed) -> u32 {
+        match self.body.at(e).kind {
+            case .Sequence(statements, _) if statements.len() > 0 => match statements[0] {
+                case .Declare(_, inner) | .Store(inner, _) | .Evaluate(inner) | .Deferred(inner, _) => self.place_of(inner)
+            }
+            default => self.offset_of(e)
+        }
+    }
+    private fn defer_(self: *Self, frame: *Frame, inner: Typed, kind: DeferKind) {
+        let (before, outer) = (self.state, self.uses)
+        let uses: *List<u32> = self.c.a.create(List<u32>.init(self.c.a))
+        self.uses = .Some(uses)
+        _ = self.enter_frame()
+        self.evaluate(inner)
+        self.leave_frame()
+        var moves = List<u32>.init(self.c.a)
+        for number in uses.items() { if is_moved(self.find(number)) && !is_moved(content_in(before, number)) { moves.push(number) } }
+        for (number, content) in before ?? [] {
+            if self.state == .None || !is_moved(.Some(content)) || is_moved(self.find(number)) { continue }
+            if self.find(number) == .Some(.Unknown) || !self.is_declared(number) { continue }
+            self.fail(self.place_of(inner), f"a deferred statement cannot fill {self.name_of(number)}, because nothing could end the new value")
+        }
+        self.state = before
+        self.uses = outer
+        frame.deferred.push(Effect { uses: uses.items(), moves: moves.items(), kind })
+    }
+
+    /// Whether an expression moves a part of a hidden variable.
+    private fn moves_part(self: *Self, number: u32, e: Typed) -> bool {
+        match self.body.at(e).kind {
+            case .Choose(_, a, b) => self.moves_part(number, a) || self.moves_part(number, b)
+            default => {
+                if !self.is_owned(self.type_of(e)) { return false }
+                let (root, _) = self.root_of(e) ?? return false
+                root == number
+            }
+        }
+    }
+    /// Whether a part comes from a value to which the hidden variable is a pointer.
+    private fn is_behind(self: *const Self, number: u32, e: Typed) -> bool {
+        match self.body.at(e).kind {
+            case .Follow(pointer) => match self.body.at(pointer).kind {
+                case .Local(other) => other == number
+                default => false
+            }
+            case .Part(inner, _) | .VariantPart(inner, _, _) | .Constant(inner) => self.is_behind(number, inner)
+            case .Choose(_, a, b) => self.is_behind(number, a) || self.is_behind(number, b)
+            default => false
+        }
+    }
+    /// The first statement can declare a hidden variable that a `match` divides. A `match` that moves nothing only looks at the value.
+    private fn statements(self: *Self, frame: *Frame, statements: []const Statement, value: Typed) {
+        if statements.len() == 1 {
+            match (statements[0], self.body.at(value).kind) {
+                case (.Declare(number, start), .Select(arms)) if self.is_hidden(number) => {
+                    match self.body.at(start).kind {
+                        case .AddressOf(place) if self.is_owned(self.type_of(place)) => {
+                            self.look(place)
+                            for arm in arms {
+                                for (name, part) in arm.bindings {
+                                    if !self.is_owned(self.type_of(part)) || !self.is_behind(number, part) { continue }
+                                    let at = if self.is_hidden(name) { self.offset_of(part) } else { self.variable(name).start }
+                                    self.fail(at, f"{self.name_of(name)} would move a part of the value, but another name has `&`, and would point to a value that was moved. Use `&` for all owned parts, or for none")
+                                    self.mixed.push(number)
+                                    if let (root, _) = self.root_of(place) { if self.find(root) != .None { self.set(root, .Unknown) } }
+                                    return
+                                }
+                            }
+                            return
+                        }
+                        default => {}
+                    }
+                    if self.is_owned(self.variable(number).type_) && self.is_place(start) {
+                        var is_moving = false
+                        for arm in arms { for (_, part) in arm.bindings { if self.moves_part(number, part) { is_moving = true } } }
+                        if !is_moving { return self.look(start) }
+                    }
+                }
+                default => {}
+            }
+        }
+        for &statement in statements { self.statement(frame, statement) }
+    }
+
+    // --- Values ---
+
+    /// Follows the value of a function. Nothing is known after it, because control leaves the function there.
+    private fn ends(self: *Self, e: Typed, ending: Ending) {
+        let found = self.body.at(e)
+        match found.kind {
+            case .Sequence(statements, value) => {
+                let frame = self.enter_frame()
+                self.statements(frame, statements, value)
+                self.ends(value, ending)
+                self.leave_frame()
+            }
+            case .Choose(_, _, _) | .Select(_) => self.branches(e, .Some(ending))
+            default => {
+                self.value(e)
+                if self.state == .None { return }
+                let can_fail = self.c.shared.outcome(found.type_) != .None
+                let outcome: Outcome = match found.kind {
+                    case .BuildVariant(variant, _) => if variant > 0 && can_fail { .Failure } else { .Success }
+                    default => if can_fail { .Either } else { .Success }
+                }
+                self.finish(outcome, found.offset, ending, self.frames.len())
+                self.state = .None
+            }
+        }
+    }
+
+    /// Follows an expression whose value is used. An owned value moves out of its place.
+    private fn value(self: *Self, e: Typed) {
+        if self.state == .None { return }
+        let found = self.body.at(e)
+        let at = found.offset
+        match found.kind {
+            case .Local(_) | .Global(_) | .Fixed(_) | .Part(_, _) | .PackElement(_, _) | .VariantPart(_, _, _) | .Constant(_) | .Follow(_)
+                | .Element(_, _, _) | .FromJoin(_) | .Temporary(_) => {
+                if self.is_owned(found.type_) && self.is_place(e) { self.move_(e) } else { self.look(e) }
+            }
+            case .Integer(_) | .Float(_) | .Bool(_) | .Text(_) | .Char(_) | .CText(_) | .WideText(_) | .Unit | .FunctionPointer(_) | .SizeOf(_)
+                | .AlignmentOf(_) => {}
+            case .Spread(inner, _) => {
+                // There can be any number of copies, also none, so this is like the body of a loop.
+                let start = self.state
+                self.value(inner)
+                self.join([start, self.state], at, .Copies)
+                // The code after an expansion can be reached, because the pack can be empty.
+                return
+            }
+            case .Uninit => if self.is_owned(found.type_) { self.fail(at, f"{self.show(found.type_)} is owned, so it cannot be `uninit`") }
+            case .AddressOf(place) | .HoldsVariant(place, _) | .VariantNumber(place) | .HoldsType(place, _) => self.look(place)
+            case .Length(inner) | .FirstElement(inner) | .BytesOf(inner) | .Negate(inner, _) | .Not(inner) | .BitNot(inner) | .Convert(inner)
+                | .Fits(inner, _) | .CastAddress(inner) | .PointsTo(inner, _) | .Wrap(inner) | .CheckedCast(inner, _) | .SameBits(inner)
+                | .IntoField(inner, _, _) | .RefersTo(inner, _) | .FromDyn(inner) | .Panic(inner) | .DisplayPanic(inner) => self.value(inner)
+            case .IntoJoin(inner) => {
+                self.value(inner)
+                _ = self.refuse_in(e, inner)
+            }
+            case .IntoDyn(inner) => {
+                self.value(inner)
+                match *self.c.shape(self.type_of(inner)) {
+                    case .Pointer(type_, _) if self.is_owned(type_) => {
+                        for use_ in self.c.slots_of(found.type_) ?? [] {
+                            let args = self.c.shared.types_in(use_.args)
+                            self.check_provided(at, use_.function, self.c.join(self.c.copy([type_]), args[1..]))
+                        }
+                    }
+                    default => {}
+                }
+            }
+            case .Arithmetic(operation) => self.all([operation.left, operation.right])
+            case .Compare(_, a, b) | .Offset(a, b) | .SliceFrom(a, b) => self.all([a, b])
+            case .TakeSlice(parts) => {
+                self.look(parts.whole)
+                let before = self.holding.len()
+                if let start = parts.start { self.hold(start) }
+                if let end = parts.end { self.hold(end) }
+                self.release(before)
+            }
+            case .BuildArray(values) => {
+                self.all(values)
+                for value in values { if self.refuse_in(e, value) { break } }
+            }
+            case .BuildVariant(_, parts) => self.all_parts(e, parts)
+            case .Build(parts) => {
+                self.all_parts(e, parts)
+                // The function of a closure uses `Self` too.
+                if self.known.len() > 0 { self.inner(found.type_) }
+            }
+            case .Call(function, args) => {
+                self.all(args)
+                self.check_call(at, &function)
+            }
+            case .CallValue(callee, args) | .CallPointer(callee, args) => self.all(self.c.join(self.c.copy([callee]), args))
+            case .ShortCircuit(is_and, a, b) => {
+                self.value(a)
+                let start = self.state
+                self.refine(a, is_and)
+                self.value(b)
+                let after = self.state
+                self.state = start
+                self.refine(a, !is_and)
+                self.join([self.state, after], at, .Paths)
+            }
+            case .Sequence(statements, value) => {
+                let frame = self.enter_frame()
+                self.statements(frame, statements, value)
+                self.value(value)
+                self.exit_frame(frame, .Success, true, self.offset_of(value))
+                self.leave_frame()
+            }
+            case .Choose(_, _, _) | .Select(_) => self.branches(e, .None)
+            case .While(number, condition, body) => {
+                let is_endless = match self.body.at(condition).kind {
+                    case .Bool(truth) => truth
+                    default => false
+                }
+                let (loop, start) = (self.start_loop(number), self.state)
+                self.value(condition)
+                let after = if is_endless { .None } else { self.state }
+                self.value(body)
+                self.finish_loop(at, loop, start, after)
+            }
+            case .ForRange(range) => {
+                self.all([range.start, range.end])
+                let (loop, start) = (self.start_loop(range.number), self.state)
+                self.value(range.body)
+                self.finish_loop(at, loop, start, start)
+            }
+            case .Return(value) => self.ends(value, Ending { depth: self.frames.len(), return_at: .Some(at) })
+            case .Break(number) => {
+                let loop = self.loop_with(number)
+                for state in self.leave(self.frames.len(), loop.depth, loop.holding, .Success, at) { loop.breaks.push(state) }
+            }
+            case .Continue(number) => {
+                let loop = self.loop_with(number)
+                for state in self.leave(self.frames.len(), loop.depth, loop.holding, .Success, at) { loop.continues.push(state) }
+            }
+        }
+        if found.type_ == NEVER { self.state = .None }
+    }
+
+    private fn start_loop(self: *Self, number: u32) -> *Loop {
+        let a = self.c.a
+        let loop: *Loop = a.create(Loop { number, depth: self.frames.len(), holding: self.holding.len(), breaks: List.init(a), continues: List.init(a) })
+        self.loops.push(loop)
+        loop
+    }
+    private fn loop_with(self: *const Self, number: u32) -> *Loop {
+        for loop in self.loops { if loop.number == number { return loop } }
+        panic("there is no such loop")
+    }
+    /// `after` is the state in which the loop ends without a `break`.
+    private fn finish_loop(self: *Self, at: u32, loop: *const Loop, start: ?State, after: ?State) {
+        _ = self.loops.pop()
+        var next = List<?State>.init(self.c.a)
+        next.push(start)
+        next.push(self.state)
+        for state in loop.continues { next.push(.Some(state)) }
+        self.join(next.items(), at, .Steps)
+        // After a mistake, the variables that it is about are unknown.
+        let known = self.state
+        var ends = List<?State>.init(self.c.a)
+        ends.push(self.forget(after, known))
+        for state in loop.breaks { ends.push(self.forget(.Some(state), known)) }
+        self.join(ends.items(), at, .Paths)
+    }
+    private fn forget(self: *const Self, state: ?State, known: ?State) -> ?State {
+        let all = state?
+        let copy = self.c.a.create_slice_uninit<(u32, Content)>(all.len())
+        for i in 0..all.len() { copy[i] = (all[i].0, if content_in(known, all[i].0) == .Some(.Unknown) { .Unknown } else { all[i].1 }) }
+        copy
+    }
+
+    // --- Functions ---
+
+    /// Follows the function of a closure, on its own.
+    private fn inner(self: *Self, type_: Type) {
+        let number = match *self.c.shape(type_) {
+            case .Made(made) => match made.function {
+                case .Inner(_, number) => number
+                default => return
+            }
+            default => return
+        }
+        if usize(number) >= self.body.inner.len() { return }
+        let (state, frames, loops, uses, holding) = (self.state, self.frames, self.loops, self.uses, self.holding)
+        self.holding = List.init(self.c.a)
+        self.function(&self.body.inner[usize(number)].code)
+        self.holding = holding
+        self.state = state
+        self.frames = frames
+        self.loops = loops
+        self.uses = uses
+    }
+    private fn start(self: *Self) {
+        self.state = .Some([])
+        self.frames = List.init(self.c.a)
+        self.loops = List.init(self.c.a)
+        self.uses = .None
+    }
+    fn function(self: *Self, code: *const Code) {
+        self.start()
+        let frame = self.enter_frame()
+        for number in code.parameters { self.declare(frame, number, self.offset_of(code.value)) }
+        self.ends(code.value, Ending { depth: 0, return_at: .None })
+        self.leave_frame()
+    }
+    /// The value of a global variable, or of a `const` expression.
+    fn constant(self: *Self, code: *const Code) {
+        self.start()
+        self.value(code.value)
+    }
+
+    /// The first owned type in a type argument, which can be a pack of types.
+    private fn owned_in(self: *Self, arg: Type) -> ?Type {
+        for type_ in self.c.parts_of_pack(arg) { if self.is_owned(type_) { return type_ } }
+        return .None
+    }
+    private fn check_call(self: *Self, at: u32, use_: *const FunctionUse) {
+        let args = self.c.shared.types_in(use_.args)
+        if !args.iter().any(type_ => self.owned_in(type_) != .None) { return }
+        var first: usize = 0
+        match use_.function {
+            case .Declared(id) | .FillsIn(id, _) => {
+                let signature = self.c.ask<SignatureOf>(id) ?? return
+                if signature.is_in_interface {
+                    first = 1
+                    if self.is_owned(args[0]) { self.check_provided(at, use_.function, args) }
+                }
+                for i in first..args.len() {
+                    let type_ = self.owned_in(args[i]) ?? continue
+                    if signature.type_parameters[i - first].is_maybe_owned { continue }
+                    self.fail(at, f"`{self.c.text(id.name)}` needs a type that can be copied, but {self.show(type_)} is owned")
+                    return
+                }
+            }
+            case .Inner(_, number) => for arg in args {
+                let type_ = self.owned_in(arg) ?? continue
+                let name = self.c.text(self.body.inner[usize(number)].name)
+                self.fail(at, f"`{name}` needs a type that can be copied, but {self.show(type_)} is owned")
+                return
+            }
+            default => {}
+        }
+    }
+    /// The function that an interface provides is checked only for types that can be copied, so this checks it for an owned one.
+    private fn check_provided(self: *Self, at: u32, function: FunctionId, given: []const Type) {
+        let id = match function {
+            case .Declared(id) | .FillsIn(id, _) => id
+            default => return
+        }
+        let args = self.c.replace(given, self.known) ?? return
+        let found = (self.c.provided(id, args) ?? return) ?? return
+        let mistake = self.provided_mistake(id, found) ?? return
+        let (name, shown) = (self.c.text(id.name), self.show(found[0]))
+        self.fail(at, f"the interface provides `{name}` only for types that can be copied, but {shown} is owned, so its implementation needs its own `{name}`. In the provided one, {mistake}")
+    }
+    private fn provided_mistake(self: *Self, id: DeclarationId, args: []const Type) -> ?string {
+        let key = self.c.shared.use_(.Declared(id), args)
+        if let known = (*self.provided)[key] { return known }
+        // It can call itself.
+        self.provided.set(key, .None)
+        let body = self.c.ask<BodyOf>(id)?
+        let code = &(*body).code
+        let signature = self.c.ask<SignatureOf>(id)?
+        let parameters = self.c.all_parameters(id)?
+        // The functions with `maybe_owned` are part of the language, and take care of their values themselves.
+        var known = List<(Type, Type)>.init(self.c.a)
+        // The first one is `Self`.
+        for i in 0..args.len() {
+            if i == 0 || !signature.type_parameters[i - 1].is_maybe_owned { known.push((parameters[i], args[i])) }
+        }
+        var pass = start_pass(self.c, body, self.provided, known.items(), true)
+        if let found = *code { pass.function(&found) }
+        self.provided.set(key, pass.first_mistake)
+        pass.first_mistake
+    }
+}
+
+implement Checker {
+    /// The type arguments of a function that an interface provides, if the type uses it. With `via`, they are for the type of the field.
+    /// The inner `.None` means that the type has its own function.
+    private fn provided(self: *Self, id: DeclarationId, args: []const Type) -> ??[]const Type {
+        let block = id.around(self.shared) ?? return .Some(.None)
+        let signature = self.ask<SignatureOf>(id)?
+        let interface_ = self.ask<InterfaceOf>(GlobalId { owner: block.owner, name: block.name })?
+        let count = interface_.parameters.len()
+        let found = self.most_specific(self.find(Named { id: interface_.id, args: args[1..1 + count] }, args[0])?)?
+        if found.len() != 1 { return .Some(.None) }
+        match found[0].reason {
+            case .Declared(header, meanings) => {
+                if let (_, inner) = self.passed_to(header)? {
+                    return self.provided(id, self.join(self.copy([self.replace(inner, meanings)?]), args[1..]))
+                }
+                if header.is_automatic { return .Some(.None) }
+                for function in header.functions {
+                    let fitting = *self.ask<FittingOf>(function)? ?? continue
+                    if fitting.function == id { return .Some(.None) }
+                }
+            }
+            case .BuiltIn => if args.len() == 1 + count { return .Some(.None) }
+            default => return .Some(.None)
+        }
+        return .Some(if signature.has_body { .Some(args) } else { .None })
+    }
+}
+
+/// Checks that every owned value of a declaration ends exactly once. Its code has no mistakes.
+fn find_lost(context: *Context<Shared>, id: DeclarationId) -> ?[]const Mistake {
+    let body = context.ask<BodyOf>(id)?
+    var c = enter_body(context, id)?
+    var provided = HashMap<FunctionUse, ?string>.init(c.a)
+    var pass = start_pass(&c, body, &provided, [], false)
+    if let code = body.code { pass.function(&code) }
+    for (_, code) in body.fills { pass.function(&code) }
+    for &function in body.inner { pass.function(&function.code) }
+    for &code in body.constants { pass.constant(code) }
+    for (_, code) in body.globals { pass.constant(&code) }
+    if c.is_stopped { return .None }
+    c.mistakes.items()
+}

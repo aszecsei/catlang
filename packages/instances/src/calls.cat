@@ -1,24 +1,29 @@
 // The code of a function with its type arguments, in which every call says which function runs.
 
 import model.{
-    Action, Compute, ContentsOf, FunctionUse, GlobalVariable, ImplementationOf, LocalSlot, Lowered, LoweredOf, NEVER, NO_TYPES, Operand
-    PlaceOf, Shared, SignatureOf, SlotsOf, StopReason, Type
+    Action, Compute, ContentsOf, DeclarationId, FunctionUse, GlobalVariable, ImplementationOf, LocalSlot, Lowered, LoweredOf, NEVER, NO_TYPES, Operand
+    PlaceOf, Repeated, Shared, SignatureOf, SlotsOf, StopReason, Type, UNIT
 }
+import fitting.{Fitting, mentions_never}
 import query.{Context}
 import replacing.{Replacer}
+import std.{List}
 import std.iterators
 import std.text
 
 fn find_code(context: *Context<Shared>, use_: FunctionUse) -> ?Lowered {
     let lowered = context.ask<LoweredOf>(use_.function)?
-    var writer = Writing { replacer: Replacer.init(context, use_)?, slots: [], missing: .None }
-    writer.slots = writer.replacer.slots(lowered.slots)?
+    var writer = Writing {
+        replacer: Replacer.init(context, use_)?, old_slots: lowered.slots, slots: List.init(context.allocator), repeats: List.init(context.allocator)
+        missing: .None, has_never: mentions_never(context.shared, use_.args)
+    }
+    writer.add_slots((0, u32.wrap(lowered.slots.len())), lowered.steps ?? [])?
     let steps: ?[]const Action = match missing_function(context, use_)? {
         // Only its address is used. A call stops before.
         case .Some(reason) => .Some(context.allocator.create_slice<Action>(1, .Stop(reason, 0)))
         case .None => match lowered.steps {
             case .Some(steps) => .Some(writer.actions(steps)?)
-            case .None => .None
+            case .None => writer.call_of_table(use_, lowered)?
         }
     }
     let variable: ?GlobalVariable = match lowered.variable {
@@ -28,9 +33,9 @@ fn find_code(context: *Context<Shared>, use_: FunctionUse) -> ?Lowered {
         case .None => .None
     }
     Lowered {
-        name: lowered.name, source: lowered.source, slots: writer.slots, parameter_count: lowered.parameter_count
+        name: lowered.name, source: lowered.source, slots: writer.slots.items(), parameter_count: lowered.parameter_count
         result: writer.replacer.type_(lowered.result)?, steps, linkage: lowered.linkage, is_inline: lowered.is_inline
-        section: lowered.section, variable
+        section: lowered.section, variable, start: lowered.start
     }
 }
 
@@ -48,9 +53,20 @@ fn find_table(context: *Context<Shared>, key: (Type, Type)) -> ?[]const Function
         let types = shared.types_in(slot.args)
         let args = context.allocator.create_slice_uninit<Type>(types.len())
         for j in 0..args.len() { args[j] = if j == 0 { type_ } else { types[j] } }
-        functions[i] = implementation(context, FunctionUse { function: slot.function, args: shared.pack(args) })?
+        let use_ = FunctionUse { function: slot.function, args: shared.pack(args) }
+        functions[i] = match slot.function {
+            case .Declared(id) if takes_value(context, id)? => FunctionUse { function: .Entry(id), args: use_.args }
+            default => implementation(context, use_)?
+        }
     }
     functions
+}
+/// Whether a method takes the value itself, and not a pointer to it.
+private fn takes_value(context: *Context<Shared>, id: DeclarationId) -> ?bool {
+    match *context.shared.shape(context.ask<SignatureOf>(id)?.parameters[0].type_) {
+        case .Pointer(_, _) => false
+        default => true
+    }
 }
 
 /// Whether it is `dyn fn(...)`.
@@ -88,44 +104,160 @@ private fn missing_function(context: *Context<Shared>, use_: FunctionUse) -> ??S
     }
 }
 
+/// The steps of an expansion, which are there once for each element.
+private struct Copies { slots: (u32, u32), first: u32, count: u32 }
+
+private fn find_repeated(steps: []const Action, is_repeated: []bool) -> () {
+    for step in steps {
+        match step {
+            case .Repeat(repeated) => for i in repeated.slots.0..repeated.slots.1 { is_repeated[i] = true }
+            case .If(_, first, second) => {
+                find_repeated(first, is_repeated)
+                find_repeated(second, is_repeated)
+            }
+            case .Block(_, inner) | .Loop(_, inner) => find_repeated(inner, is_repeated)
+            default => {}
+        }
+    }
+}
+
 private struct Writing {
     replacer: Replacer
-    slots: []const LocalSlot
+    old_slots: []const LocalSlot
+    slots: List<LocalSlot>
+    repeats: List<Copies>
     /// Why the call that was just written cannot run.
     missing: ?StopReason
+    /// Whether a type argument mentions `Never`.
+    has_never: bool
 }
 
 implement Writing {
+    /// A slot that only the copies use has the type `()`, because its own type mentions a pack.
+    fn add_slots(self: *Self, range: (u32, u32), steps: []const Action) -> ?() {
+        let is_repeated = self.replacer.a.create_slice<bool>(self.old_slots.len(), false)
+        find_repeated(steps, is_repeated)
+        for i in range.0..range.1 {
+            let slot = self.old_slots[i]
+            let type_ = if is_repeated[i] { UNIT } else { self.replacer.type_(slot.type_)? }
+            self.slots.push(LocalSlot { name: slot.name, type_, is_known: slot.is_known })
+        }
+        return .Some(())
+    }
+    /// Gives each element of a pack its own copy of the steps.
+    private fn repeat(self: *Self, repeated: *const Repeated, copy: *List<Action>) -> ?() {
+        let count = u32.wrap(self.replacer.elements(repeated.decider).len())
+        let first = u32.wrap(self.slots.len())
+        let (start, end) = repeated.slots
+        self.repeats.push(Copies { slots: repeated.slots, first, count })
+        let outer = self.replacer
+        let inside = (i: u32) => outer.for_element(i, repeated.slots, first + i * (end - start))
+        // An expansion in this one adds its own slots after all of these.
+        for i in 0..count {
+            self.replacer = inside(i)
+            self.add_slots(repeated.slots, repeated.steps)?
+        }
+        for i in 0..count {
+            self.replacer = inside(i)
+            self.add_actions(repeated.steps, copy)?
+        }
+        self.replacer = outer
+        return .Some(())
+    }
+    /// The parts of a tuple that ends with an expansion.
+    private fn elements(self: *Self, parts: []const (u32, Operand), decider: Type) -> ?Compute {
+        let (start, value) = parts[parts.len() - 1]
+        var all = List<(u32, Operand)>.init(self.replacer.a)
+        for (i, operand) in parts[..parts.len() - 1] { all.push((i, self.replacer.operand(operand)?)) }
+        for i in 0..u32.wrap(self.replacer.elements(decider).len()) { all.push((start + i, self.value_in(value, i)?)) }
+        if all.len() == 0 { return Compute.Use(.Unit) }
+        if all.len() == 1 { .Use(all[0].1) } else { .Build(all.items()) }
+    }
+    /// The value that a copy of the steps has made.
+    private fn value_in(self: *Self, value: Operand, element: u32) -> ?Operand {
+        match value {
+            // An expansion in another one has copies of its own for each element of that one. The last ones belong to this value.
+            case .Local(slot) => {
+                var i = self.repeats.len()
+                while i > 0 {
+                    i -= 1
+                    let copies = self.repeats[i]
+                    let (start, end) = copies.slots
+                    if slot >= start && slot < end { return Operand.Local(copies.first + element * (end - start) + (slot - start)) }
+                }
+            }
+            default => {}
+        }
+        self.replacer.operand(value)
+    }
+
     fn actions(self: *Self, actions: []const Action) -> ?[]const Action {
-        let copy = self.replacer.a.create_slice_uninit<Action>(actions.len())
-        for i in 0..copy.len() {
-            copy[i] = match actions[i] {
-                case .Set(place, compute, offset) => self.action(.Some(place), compute, offset)?
-                case .Run(compute, offset) => self.action(.None, compute, offset)?
+        var copy = List<Action>.init(self.replacer.a)
+        self.add_actions(actions, &copy)?
+        copy.items()
+    }
+    private fn add_actions(self: *Self, actions: []const Action, copy: *List<Action>) -> ?() {
+        for action in actions {
+            copy.push(match action {
+                case .Repeat(repeated) => {
+                    self.repeat(&repeated, copy)?
+                    continue
+                }
+                case .Set(place, compute, offset) => {
+                    self.action(.Some(place), compute, offset, copy)?
+                    continue
+                }
+                case .Run(compute, offset) => {
+                    self.action(.None, compute, offset, copy)?
+                    continue
+                }
                 case .If(condition, first, second) => {
                     .If(self.replacer.operand(condition)?, self.actions(first)?, self.actions(second)?)
                 }
                 case .Block(label, steps) => .Block(label, self.actions(steps)?)
                 case .Loop(label, steps) => .Loop(label, self.actions(steps)?)
-                case .Return(value) => .Return(self.replacer.operand(value)?)
+                case .Return(value, offset) => .Return(self.replacer.operand(value)?, offset)
                 case .Check(condition, reason, is_kept, offset) => {
                     .Check(self.replacer.operand(condition)?, self.replacer.reason(reason)?, is_kept, offset)
                 }
                 case .Stop(reason, offset) => .Stop(self.replacer.reason(reason)?, offset)
-                case .Leave(_) | .Unreachable => actions[i]
-            }
+                case .Leave(_) | .Unreachable => action
+            })
         }
-        copy
+        return .Some(())
     }
 
-    private fn action(self: *Self, old_place: ?PlaceOf, old: Compute, offset: u32) -> ?Action {
+    private fn action(self: *Self, old_place: ?PlaceOf, old: Compute, offset: u32, copy: *List<Action>) -> ?() {
         self.missing = .None
-        let compute = self.compute(old)?
-        if let reason = self.missing { return Action.Stop(reason, offset) }
-        match old_place {
-            case .Some(place) => .Set(self.replacer.place(place)?, compute, offset)
-            case .None => .Run(compute, offset)
+        let place: ?PlaceOf = match old_place {
+            case .Some(known) => .Some(self.replacer.place(known)?)
+            case .None => .None
         }
+        let compute = self.new_compute(old_place, old)?
+        if let reason = self.missing {
+            copy.push(.Stop(reason, offset))
+            return .Some(())
+        }
+        if self.has_never {
+            let fitting = Fitting {
+                context: self.replacer.context, shared: self.replacer.shared, a: self.replacer.a, slots: &self.slots, offset
+            }
+            return fitting.add(place, compute, copy)
+        }
+        copy.push(match place {
+            case .Some(known) => .Set(known, compute, offset)
+            case .None => .Run(compute, offset)
+        })
+        return .Some(())
+    }
+    private fn new_compute(self: *Self, old_place: ?PlaceOf, old: Compute) -> ?Compute {
+        if let (.Some(place), .Build(parts)) = (old_place, old) {
+            match *self.replacer.shared.shape(place.type_) {
+                case .Tuple(types) => if let decider = self.replacer.shared.decider_of(types) { return self.elements(parts, decider) }
+                default => {}
+            }
+        }
+        self.compute(old)
     }
 
     private fn compute(self: *Self, old: Compute) -> ?Compute {
@@ -152,6 +284,23 @@ implement Writing {
         }
     }
 
+    /// The code of a function of an interface for a `dyn` type, which another table can need.
+    fn call_of_table(self: *Self, use_: FunctionUse, lowered: *const Lowered) -> ??[]const Action {
+        let values = self.replacer.a.create_slice_uninit<Operand>(lowered.parameter_count)
+        for i in 0..values.len() { values[i] = .Local(u32.wrap(i)) }
+        match self.call(use_, values)? {
+            case .CallTable(number, _) => {
+                let result = self.replacer.type_(lowered.result)?
+                let slot = u32.wrap(self.slots.len())
+                self.slots.push(LocalSlot { name: self.replacer.shared.name(""), type_: result })
+                let steps = self.replacer.a.create_slice_uninit<Action>(2)
+                steps[0] = .Set(PlaceOf { base: .Local(slot), path: [], type_: result }, .CallTable(number, values), 0)
+                steps[1] = .Return(.Local(slot), 0)
+                return .Some(.Some(steps))
+            }
+            default => return .Some(.None)
+        }
+    }
     /// A call of a function of an interface goes through the table if `Self` is a `dyn` type.
     private fn call(self: *Self, use_: FunctionUse, operands: []const Operand) -> ?Compute {
         let context = self.replacer.context

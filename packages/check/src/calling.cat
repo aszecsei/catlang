@@ -1,5 +1,6 @@
 // Calls, and `[]` for the types that implement it.
 
+import owning
 import implementing
 import base
 import building
@@ -38,7 +39,7 @@ implement Checker {
                 case .Pointer(inner, _) if self.signature_of_value(inner)? != .None => {
                     return self.fail_at(self.offset_of(callee), "a call does not work through a pointer. Write `(*f)(...)`")
                 }
-                default => return self.fail_at(self.offset_of(callee), f"{self.shared.show(type_)} cannot be called")
+                default => return self.fail_at(self.offset_of(callee), f"{self.shared.show_full(type_)} cannot be called")
             }
         }
         if parameters.len() != args.len() {
@@ -61,11 +62,10 @@ implement Checker {
         // `List<i32>.new()` has its type arguments before the dot, and `list.map<f32>(...)` after the name.
         let has_types = self.kind(written) == Kind.TypeArgumentsValue
         let callee = if has_types { written + 1 } else { written }
-        let stated = if has_types { self.path_arguments(self.part(written, 1))? } else { [] }
+        let stated: ?[]const Type = if has_types { .Some(self.path_arguments(self.part(written, 1))?) } else { .None }
         let kind = self.kind(callee)
         let is_function = self.is_function(callee)?
-        if has_types && stated.len() == 0 { return self.not_yet(written, "a pack") }
-        if stated.len() > 0 && !is_function && kind != Kind.Access
+        if has_types && !is_function && kind != Kind.Access
             && !["size_of", "align_of", "replace", "forget"].iter().any(name => self.is_built_in(callee, name)) {
             return self.fail(callee, "only a generic function or type takes type arguments")
         }
@@ -75,7 +75,7 @@ implement Checker {
         }
         if let type_ = self.type_named(scope, written)? {
             if self.bits_integer(type_)? != .None {
-                return self.convert_to_bits(scope, at, type_, self.one_argument(at, self.shared.show(type_).to_string(self.a), args)?)
+                return self.convert_to_bits(scope, at, type_, self.one_argument(at, self.shared.show_full(type_).to_string(self.a), args)?)
             }
         }
         match kind {
@@ -114,15 +114,16 @@ implement Checker {
 
     /// Calls something that belongs to the language.
     private fn call_built_in(
-        self: *Self, scope: Scope, expected: ?Type, at: u32, callee: u32, name: string, stated: []const Type, args: []const u32
+        self: *Self, scope: Scope, expected: ?Type, at: u32, callee: u32, name: string, stated: ?[]const Type, args: []const u32
     ) -> ?Typed {
         match name {
             case "default" => return self.default_value(at, expected, args)
             case "size_of" | "align_of" => {
-                if stated.len() != 1 || args.len() > 0 {
+                let types = stated ?? []
+                if types.len() != 1 || args.len() > 0 {
                     return self.fail_at(at, f"`{name}` takes one type argument and no other arguments, as in `{name}<i32>()`")
                 }
-                return .Some(self.make(if name == "size_of" { .SizeOf(stated[0]) } else { .AlignmentOf(stated[0]) }, USIZE, at))
+                return .Some(self.make(if name == "size_of" { .SizeOf(types[0]) } else { .AlignmentOf(types[0]) }, USIZE, at))
             }
             case "replace" | "forget" => {
                 let candidates = self.core_candidates(f"core_{name}".to_string(self.a))?
@@ -134,7 +135,7 @@ implement Checker {
                 let count = self.expect(scope, USIZE, args[1])?
                 match self.shape_of(pointer) {
                     case .Pointer(inner, is_const) => .Some(self.make(.SliceFrom(pointer, count), self.shared.slice(inner, is_const), at))
-                    default => self.fail(args[0], f"`slice_from` needs a pointer, but this is {self.shared.show(self.type_of(pointer))}")
+                    default => self.fail(args[0], f"`slice_from` needs a pointer, but this is {self.shared.show_full(self.type_of(pointer))}")
                 }
             }
             case "panic" => return self.panic_value(scope, at, self.one_argument(at, name, args)?)
@@ -149,7 +150,7 @@ implement Checker {
             }
             case "char" => {
                 let value = self.infer(scope, .None, self.one_argument(at, name, args)?)?
-                let shown = self.shared.show(self.type_of(value))
+                let shown = self.shared.show_full(self.type_of(value))
                 match self.shape_of(value) {
                     case .Char | .Never | .Unknown => .Some(value)
                     case .Integer(.U8) => .Some(self.make(.Convert(value), CHAR, at))
@@ -177,7 +178,7 @@ implement Checker {
             if !self.implements("Default", target)? { continue }
             return .Some(self.call(self.shared.use_(.Declared(self.function_in("Default", "default")?), [target]), [], target, at))
         }
-        self.fail_at(at, f"{self.shared.show(type_)} does not implement `Default`")
+        self.fail_at(at, f"{self.shared.show_full(type_)} does not implement `Default`")
     }
 
     /// `T(x)`, which is allowed only if it works for every value of the type of `x`.
@@ -190,7 +191,7 @@ implement Checker {
         var value = self.infer(scope, expected, arg)?
         if wanted != .None { value = self.number_of(value)? }
         let from = self.type_of(value)
-        let shown = self.shared.show(from)
+        let shown = self.shared.show_full(from)
         if from == target || from == NEVER || from == UNKNOWN { return .Some(value) }
         match *self.shape(from) {
             case .Integer(_) | .F32 | .F64 => {
@@ -219,19 +220,19 @@ implement Checker {
         let (from, target) = (self.type_of(value), built_in_type(owner)!)
         if from == NEVER || from == UNKNOWN { return .Some(value) }
         if self.integer_of(from) != .None && self.integer_of(target) != .None { return .Some(self.make(.Wrap(value), target, at)) }
-        self.fail_at(at, f"`wrap` converts between integers, but this is {self.shared.show(from)} to {owner}")
+        self.fail_at(at, f"`wrap` converts between integers, but this is {self.shared.show_full(from)} to {owner}")
     }
 
     // --- Methods ---
 
     /// Calls a method on a value, or on what a pointer refers to.
     private fn call_method(
-        self: *Self, scope: Scope, expected: ?Type, at: u32, value: Typed, name_node: u32, stated: []const Type, args: []const u32
+        self: *Self, scope: Scope, expected: ?Type, at: u32, value: Typed, name_node: u32, stated: ?[]const Type, args: []const u32
     ) -> ?Typed {
         let receiver = self.through_pointer(value)
         let type_ = self.type_of(receiver)
         if type_ == NEVER || type_ == UNKNOWN { return .Some(receiver) }
-        let shown = self.shared.show(type_)
+        let shown = self.shared.show_full(type_)
         let name = self.text_of(name_node)
         let text = self.text(name)
         match self.shape_of(value) {
@@ -246,7 +247,7 @@ implement Checker {
                 if args.len() != 1 { return self.fail_at(at, f"`offset` takes 1 argument, but this call has {args.len()}") }
                 let count = self.infer(scope, .None, args[0])?
                 if self.integer_of(self.type_of(count)) == .None {
-                    return self.fail(args[0], f"`offset` needs an integer, but this is {self.shared.show(self.type_of(count))}")
+                    return self.fail(args[0], f"`offset` needs an integer, but this is {self.shared.show_full(self.type_of(count))}")
                 }
                 return .Some(self.make(.Offset(value, count), self.type_of(value), at))
             }
@@ -271,32 +272,32 @@ implement Checker {
             default => {}
         }
 
-        let found = self.methods_of(type_, name_node)?
-        match *self.shape(type_) {
-            case .Struct(named) => {
-                for field in self.fields_of(type_)? {
-                    if field.name != name { continue }
-                    if found.len() == 0 { return self.call_found(scope, at, self.field(receiver, name_node, at)?, args) }
-                    // The call could also mean the field.
-                    let is_visible = !field.is_private || declarations.can_use_private(self.shared, self.at.owner, named.id.owner)
-                    if is_visible && self.signature_of_value(self.shared.without_const(field.type_))? != .None {
-                        return self.fail_at(at, f"`{text}` could mean the method or the value in the field. Write `(x.{text})(...)` to call the value, or `{shown}.{text}(...)` to call the method")
-                    }
-                }
+        let found = self.methods_on(receiver, name_node)?
+        if let path = self.find_field(type_, name)? {
+            if found.len() == 0 { return self.call_found(scope, at, self.field(receiver, name_node, at)?, args) }
+            // The call could also mean the field.
+            let is_visible = path.iter().all(step => {
+                !step.field.is_private || declarations.can_use_private(self.shared, self.at.owner, step.owner.owner)
+            })
+            let last = self.shared.without_const(path[path.len() - 1].field.type_)
+            if is_visible && self.signature_of_value(last)? != .None {
+                let owner = self.shared.show_full(self.type_of(found[0].1))
+                return self.fail_at(at, f"`{text}` could mean the method or the value in the field. Write `(x.{text})(...)` to call the value, or `{owner}.{text}(...)` to call the method")
             }
-            default => {}
         }
         if found.len() == 0 { return self.fail(name_node, self.why_no_method(type_, name)?) }
-        var methods = List<calls.Candidate>.init(self.a)
-        for c in found { if c.callee.has_self { methods.push(c) } }
+        var methods = List<(calls.Candidate, Typed)>.init(self.a)
+        for (c, owner) in found { if c.callee.has_self { methods.push((c, owner)) } }
         if methods.len() == 0 { return self.fail(name_node, f"`{text}` has no parameter `self`. Call it as `{shown}.{text}(...)`") }
-        let adapted = self.adapt(receiver, methods.items())?
+        let adapted = self.adapt(methods.items())?
         if adapted.len() > 0 { return self.call_overloaded(scope, expected, at, text, adapted, stated, args) }
         match *self.shape(type_) {
             case .Dyn(_, true) => return self.fail_at(at, f"`{text}` can change its value, but this is behind a {shown}")
             default => {}
         }
-        if let reason = self.no_address(receiver)? { return self.fail_at(at, f"`{text}` needs a pointer to this field: {reason}") }
+        for (_, owner) in methods {
+            if let reason = self.no_address(owner)? { return self.fail_at(at, f"`{text}` needs a pointer to this field: {reason}") }
+        }
         if !self.is_place(receiver) {
             return self.fail_at(at, f"`{text}` can change its value, but this one has no variable. Store it with `var` first")
         }
@@ -322,9 +323,12 @@ implement Checker {
                     return f"`{text}` cannot be called through a `dyn` value, because it has another `Self`, no `self`, or type parameters".to_string(self.a)
                 }
             }
+            case .Enum(_) if self.is_owned(type_)? => {
+                return f"{self.shared.show_full(type_)} has no method `{text}`, because it is owned. The methods of `Option` and `Result` need a value that can be copied".to_string(self.a)
+            }
             default => {}
         }
-        f"{self.shared.show(type_)} has no method `{text}`{self.variant_hint(name)}{self.import_hint(type_, name)?}".to_string(self.a)
+        f"{self.shared.show_full(type_)} has no method `{text}`{self.variant_hint(name)}{self.import_hint(type_, name)?}".to_string(self.a)
     }
 
     // --- Indexes ---
@@ -340,13 +344,13 @@ implement Checker {
             let constant = self.candidates_in("IndexConst", type_, "index_const")?
             if elements.len() > 0 && constant.len() == 0 && looked_up.len() == 0 {
                 let reason = if self.is_place(value) { self.obstacle(value) ?? "" } else { "this value has no variable" }
-                return self.fail_at(at, f"{self.shared.show(type_)} does not implement `IndexConst`, so `[]` can change it, but {reason}")
+                return self.fail_at(at, f"{self.shared.show_full(type_)} does not implement `IndexConst`, so `[]` can change it, but {reason}")
             }
             elements = constant
         }
         let all = self.join(elements, looked_up)
-        if all.len() == 0 { return self.fail_at(at, f"{self.shared.show(type_)} has no elements") }
-        let call = self.call_overloaded(scope, expected, at, "[]", self.adapt(value, all)?, [], [index])?
+        if all.len() == 0 { return self.fail_at(at, f"{self.shared.show_full(type_)} has no elements") }
+        let call = self.call_overloaded(scope, expected, at, "[]", self.adapt(value, all)?, .None, [index])?
         match self.shape_of(call) {
             case .Pointer(inner, _) => self.place(.Follow(call), inner, at)
             default => call
@@ -366,13 +370,13 @@ implement Checker {
         let places = self.candidates_in("Index", type_, "index")?
         if places.len() > 0 {
             let index_ = self.adapt(target, places)?
-            let is_stored = self.works(() => self.call_overloaded(scope, .None, at, "[]", set, [], [index, value]))?
-            let is_place = self.works(() => self.call_overloaded(scope, .None, at, "[]", index_, [], [index]))?
+            let is_stored = self.works(() => self.call_overloaded(scope, .None, at, "[]", set, .None, [index, value]))?
+            let is_place = self.works(() => self.call_overloaded(scope, .None, at, "[]", index_, .None, [index]))?
             if is_stored && is_place {
-                return self.fail(node, f"this could mean `set` or `index` of {self.shared.show(type_)}. Call one of them by its name")
+                return self.fail(node, f"this could mean `set` or `index` of {self.shared.show_full(type_)}. Call one of them by its name")
             }
             if is_place { return .Some(.None) }
         }
-        return .Some(.Some(self.call_overloaded(scope, .None, at, "[]", set, [], [index, value])?))
+        return .Some(.Some(self.call_overloaded(scope, .None, at, "[]", set, .None, [index, value])?))
     }
 }

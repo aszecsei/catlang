@@ -46,8 +46,7 @@ implement Checker {
     }
     /// The type of a value that an expression here makes.
     fn made_type(self: *Self, kind: MadeKind, number: u32) -> ?Type {
-        let args = self.in_places(self.enclosing, [])?
-        self.add(.Made(MadeType { kind, function: .Inner(self.at, number), args }))
+        self.add(.Made(MadeType { kind, function: .Inner(self.at, number), args: self.enclosing }))
     }
 
     /// A closure. The types of its parameters and of its result are the ones that the context needs, as far as they are known.
@@ -119,7 +118,7 @@ implement Checker {
         var parameters = List<u32>.init(self.a)
         var statements = List<Statement>.init(self.a)
         if captured.len() > 0 {
-            let own = self.add_variable(self.name("self"), type_, false, at)
+            let own = self.add_hidden("self", type_, false, at)
             parameters.push(own)
             for (i, one) in captured.iter().enumerate() {
                 let part = self.make(.Part(self.read(own, at), i as! u32), self.variables[usize(one.variable)].type_, at)
@@ -174,7 +173,7 @@ implement Checker {
                 if let number = self.local_of(binding) { self.bind(&inside, number, variables[i]) }
                 continue
             }
-            variables[i] = self.add_variable(self.name("_"), types[i], false, at)
+            variables[i] = self.add_hidden("_", types[i], false, at)
             for (variable, part) in self.divide(&inside, false, binding, variables[i], at)? { declared.push(.Declare(variable, part)) }
         }
 

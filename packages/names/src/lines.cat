@@ -13,7 +13,7 @@ fn find_lines(context: *Context<Shared>, id: DeclarationId) -> ?SourceLines {
     let (file, item) = find_item(&work, id.whole()) ?? {
         if work.is_stopped { return .None }
         // Somebody has asked for a declaration that an edit has removed.
-        return SourceLines { path: work.name(""), shown: .None, first: 1, starts: [] }
+        return SourceLines { path: work.name(""), shown: .None, short: work.name(""), first: 1, starts: [] }
     }
     let session = work.ask<CurrentSession>(())?
     let syntax = work.ask<ParsedFile>(file.path)?
@@ -23,10 +23,9 @@ fn find_lines(context: *Context<Shared>, id: DeclarationId) -> ?SourceLines {
     for byte in bytes[..node.start] { if byte == 10 { first += 1 } }
     var starts = List<u32>.init(work.a)
     for (i, byte) in node.text().bytes().iter().enumerate() { if byte == 10 { starts.push(u32.wrap(i + 1)) } }
-    let shown: ?Name = if is_provided(session, context.shared, file.path) { .None } else {
-        .Some(work.name(short_path(session, context.shared, file.path, file.owner.library, work.a)))
-    }
-    SourceLines { path: file.path, shown, first, starts: starts.items() }
+    let short = work.name(short_path(session, context.shared, file.path, file.owner.library, work.a))
+    let shown: ?Name = if is_provided(session, context.shared, file.path) { .None } else { short }
+    SourceLines { path: file.path, shown, short, first, starts: starts.items() }
 }
 
 /// The path of a file that does not depend on where the program and its libraries are.
@@ -36,6 +35,7 @@ fn short_path(session: *const Session, shared: *const Shared, file: Name, librar
         let inner = path_inside(path, shared.text(folder)) ?? path
         if shown == "" { inner } else { f"{shown}/{inner}".to_string(a) }
     }
+    if file == session.core { return "core.cat" }
     let is_in = (folder: Name) => path_inside(path, shared.text(folder)) != .None
     if is_in(session.std_folder) { return below(session.std_folder, "std") }
     for given in session.libraries {

@@ -1,0 +1,11 @@
+import std.{print}
+
+interface Loader { type Settings }
+
+// A literal has the type `i32` here, but `show` needs a value of `Never.Settings`, which is `Never`.
+fn show<L: Loader>(settings: L.Settings) { print("not printed") }
+fn give<L: Loader<Settings = i32>>() {
+    print("before")                 //> before
+    show<L>(1)                      // stops: this needs a value of the type `Never`, which has none
+}
+fn main() { give<Never>() }

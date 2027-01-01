@@ -17,7 +17,7 @@ import work.{Checker, Scope, Typed}
 /// A value in a variable, so that the tests of a pattern can look at it several times.
 struct Matching { declare: Statement, subject: Typed }
 /// What a pattern becomes: its test, and the variables that it declares.
-struct Chosen { test: ?Typed, bindings: []const (u32, Typed) }
+struct Chosen { test: ?Typed, bindings: []const (u32, Typed), apart: []const Typed }
 
 implement Checker {
     /// If a pattern takes a pointer with `&`, the variable holds a pointer to the original value.
@@ -71,7 +71,7 @@ implement Checker {
         if type_ != NEVER && type_ != UNKNOWN && self.always_matches(type_, found.cover)? {
             return self.fail(pattern, f"this pattern always matches. Use `let` instead of `{word} let`")
         }
-        (Chosen { test: found.test, bindings }, scope)
+        (Chosen { test: found.test, bindings, apart: found.apart }, scope)
     }
 
     fn match_value(self: *Self, outer: Scope, expected: ?Type, node: u32) -> ?Typed {
@@ -102,7 +102,7 @@ implement Checker {
             }
             var condition: ?Typed = .None
             if let guard = self.part_of(arm, .Guard) { condition = .Some(self.expect(scope, BOOL, guard + 1)?) } else { earlier.push(found.cover) }
-            arms.push((Chosen { test: found.test, bindings }, condition))
+            arms.push((Chosen { test: found.test, bindings, apart: found.apart }, condition))
             parts.push(self.branch(scope, expected, self.last_part(arm))?)
         }
         if is_known {
@@ -117,7 +117,7 @@ implement Checker {
         let (bodies, result) = self.combined("branch", expected, parts.items())?
         let all = self.a.create_slice_uninit<Arm>(bodies.len())
         for (i, (chosen, guard)) in arms.items().iter().enumerate() {
-            all[i] = Arm { test: chosen.test, bindings: chosen.bindings, guard, body: bodies[i] }
+            all[i] = Arm { test: chosen.test, bindings: chosen.bindings, guard, body: bodies[i], apart: chosen.apart }
         }
         self.finish_matching(&matching, self.make(.Select(all), result, at))
     }

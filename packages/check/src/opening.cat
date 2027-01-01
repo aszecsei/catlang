@@ -33,7 +33,7 @@ implement Checker {
             case .Some(inner) => (inner, Option<Type>.None)
             case .None => {
                 let (inner, error) = self.shared.outcome(type_) ?? {
-                    return self.fail_at(at, f"`{operator}` needs an option or a result, but this is {self.shared.show(type_)}")
+                    return self.fail_at(at, f"`{operator}` needs an option or a result, but this is {self.shared.show_full(type_)}")
                 }
                 (inner, .Some(error))
             }
@@ -83,7 +83,7 @@ implement Checker {
     /// A value that needs a check while the program runs, which `unchecked` leaves out.
     fn check_at_run(self: *Self, scope: Scope, at: u32, condition: Typed, message: string, value: Typed) -> ?Typed {
         if scope.is_unchecked { return .Some(value) }
-        let stop = self.make(.Panic(self.make(.Text(self.name(message)), model.STRING, at)), NEVER, at)
+        let stop = self.make(.Panic(self.make(.Text(self.name(model.readable(message, self.a))), model.STRING, at)), NEVER, at)
         let statement = self.stop_unless(at, condition, stop)?
         self.make(.Sequence(self.copy([.Evaluate(statement)]), value), self.type_of(value), at)
     }
@@ -97,14 +97,14 @@ implement Checker {
         var returned = self.unit(at)
         if let type_ = error { self.returned.push(.Failure(self.type_of(type_), at)) } else { self.returned.push(.NoValue(at)) }
         if let result = self.expected_result {
-            let shown = self.shared.show(result)
+            let shown = self.shared.show_full(result)
             if let value = error {
                 let own = self.type_of(value)
                 let (_, target) = self.shared.outcome(result) ?? {
-                    return self.fail_at(at, f"`?` can return the error {self.shared.show(own)}, but this function returns {shown}")
+                    return self.fail_at(at, f"`?` can return the error {self.shared.show_full(own)}, but this function returns {shown}")
                 }
                 if !self.converts_to(own, target)? {
-                    return self.fail_at(at, f"`?` can return the error {self.shared.show(own)}, but this function returns {shown}")
+                    return self.fail_at(at, f"`?` can return the error {self.shared.show_full(own)}, but this function returns {shown}")
                 }
                 returned = self.build_variant(1, [self.convert(value, target)?], result, at)
             } else {

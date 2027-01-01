@@ -8,6 +8,10 @@ on:
         description: The version of the programs, if it is not the one in Directory.Build.props
         type: string
         default: ""
+      is-release:
+        description: Whether the archives leave out `catc-next`, the compiler in CatLang, which only the nightly release has
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -33,7 +37,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
-        run: python tools/package.py --version "$VERSION"
+        run: python tools/package.py --version "$VERSION" ${{ !inputs.is-release && '--next' || '' }}
       - uses: actions/upload-artifact@v7
         with:
           name: part-${{ matrix.os }}

@@ -1,5 +1,6 @@
 // The code of functions, and the types of their results.
 
+import owning
 import declarations.{place_in_program}
 import joining
 import model
@@ -84,6 +85,7 @@ implement Checker {
         for (i, part) in self.parts(self.part_of(node, .Parameters)!).enumerate() {
             if i >= parameters.len() { break }
             variables[i] = self.add_variable(parameters[i].name, parameters[i].type_, false, self.start_of(part))
+            if parameters[i].is_pack { self.value_packs.push(variables[i]) }
             if let number = self.local_of(part) { self.bind(scope, number, variables[i]) }
         }
         variables
@@ -169,10 +171,11 @@ implement Checker {
                 failures.push(error)
             }
             success = self.common_type(success, inner)? ?? {
-                return self.fail_at(at, f"{name} returns {self.shared.show(inner)} here, but {self.shared.show(success)} elsewhere")
+                return self.fail_at(at, f"{name} returns {self.shared.show_full(inner)} here, but {self.shared.show_full(success)} elsewhere")
             }
         }
         if can_be_missing && self.shared.optional(success) == .None { success = self.shared.option(success) }
+        if failures.len() > 1 { for failure in failures { self.refuse_owned(self.offset_of(body), "a type join", failure)? } }
         if failures.len() == 0 { success } else { self.shared.result(success, self.shared.join(failures.items())) }
     }
 
@@ -383,7 +386,11 @@ implement Checker {
             self.constant_keys.push((node, .None, false))
         }
         for (i, (node, type_)) in nodes.iter().enumerate() {
-            if let value = self.outside(c => c.expect(c.new_scope(), type_, node)) {
+            let check = (c: *Checker) => {
+                c.enclosing = c.parameters
+                c.expect(c.new_scope(), type_, node)
+            }
+            if let value = self.outside(check) {
                 self.constants[i] = Code { parameters: [], result: type_, value }
             }
             if self.is_stopped { return .None }

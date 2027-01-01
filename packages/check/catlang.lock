@@ -53,4 +53,4 @@ used_by = ["check", "evaluate", "instances", "lower", "model", "names"]
 [[package]]
 name = "syntax"
 path = "../syntax"
-used_by = ["check", "model", "names"]
+used_by = ["check", "instances", "model", "names"]

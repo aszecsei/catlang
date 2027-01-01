@@ -1,0 +1,163 @@
+// Finds types without an end. A struct can contain itself through the meaning of a member type, and the meaning of a member type can
+// always lead to another one.
+
+import contents
+import implementing
+import model.{FieldContents, GlobalId, Shape, Type, UNKNOWN}
+import replacing
+import std.{HashSet, List}
+import std.iterators
+import std.text
+import work.{Checker}
+
+private enum Endless {
+    ContainsItself(Type)
+    HasNoMeaning(Type)
+    HasTooManyTypes
+}
+/// A type around another one: its declaration, the type itself, and how many parts it has.
+private struct Around { id: GlobalId, type_: Type, parts: u32 }
+private struct Visit { path: List<Around>, finished: HashSet<Type>, count: u32, is_whole: bool }
+private let MOST_PARTS: u32 = 10000
+
+implement Checker {
+    /// Reports a type that has no size, because its type arguments make it contain itself, or that has a member type without an end.
+    fn require_end(self: *Self, at: u32, type_: Type) -> ?() {
+        let reason = self.why_endless(type_)?
+        if reason == "" { .Some(()) } else { self.fail_at(at, reason) }
+    }
+    /// The text is empty if the type has an end.
+    fn why_endless(self: *Self, type_: Type) -> ?string {
+        match *self.shape(type_) {
+            case .Integer(_) | .Bool | .String | .Unit | .F32 | .F64 | .Char | .Never | .Unknown | .Parameter(_) | .Open(_, _) => return .Some("")
+            default => {}
+        }
+        if let known = self.ends[type_] { return .Some(known) }
+        let reason = self.find_why_endless(type_)?
+        self.ends.set(type_, reason)
+        reason
+    }
+    private fn find_why_endless(self: *Self, type_: Type) -> ?string {
+        if let member = self.endless_member(type_)? { return .Some(self.no_end(member)) }
+        // Whether this happens in generic code can depend on the type arguments.
+        if self.is_generic(type_) { return .Some("") }
+        var visit = self.start_visit()
+        if let found = self.find_endless(&visit, type_)? {
+            return .Some(match found {
+                case .ContainsItself(inner) => {
+                    f"`{self.shared.show_full(inner)}` contains itself, so it would have no fixed size. Store a pointer to it instead".to_string(self.a)
+                }
+                case .HasNoMeaning(member) => self.no_end(member)
+                case .HasTooManyTypes => {
+                    f"{self.shared.show_full(type_)} contains more than {MOST_PARTS} other types, so the compiler does not compute its size".to_string(self.a)
+                }
+            })
+        }
+        var behind = self.start_visit()
+        if let member = self.find_endless_behind(&behind, type_)? { return .Some(self.no_end(member)) }
+        return .Some("")
+    }
+    private fn no_end(self: *const Self, member: Type) -> string {
+        f"the member type `{self.shared.show_full(member)}` has no end, because its meaning always leads to another member type".to_string(self.a)
+    }
+    private fn start_visit(self: *const Self) -> Visit {
+        Visit { path: List.init(self.a), finished: HashSet.init(self.a), count: 0, is_whole: true }
+    }
+
+    /// Finds a member type without an end in a type, also behind a pointer. One that depends on a type parameter does not count, because
+    /// the type arguments can give it an end.
+    private fn endless_member(self: *Self, type_: Type) -> ??Type {
+        if !self.has_member_type(type_) { return .Some(.None) }
+        match *self.shape(type_) {
+            case .Member(member) if !self.is_generic(type_) && !self.contains(type_, inner => inner == UNKNOWN) => {
+                _ = self.member_type(member.of, member.interface_, member.name, member.own)?
+                if self.endless.contains(type_) { return .Some(.Some(type_)) }
+            }
+            default => {}
+        }
+        var inner = List<Type>.init(self.a)
+        replacing.types_in(self.shared, type_, &inner)
+        for part in inner { if let found = self.endless_member(part)? { return .Some(.Some(found)) } }
+        return .Some(.None)
+    }
+    private fn all_fields(self: *Self, type_: Type) -> ?[]const FieldContents {
+        var all = List<FieldContents>.init(self.a)
+        for variant in self.contents(type_)?.variants { for field in variant.fields { all.push(field) } }
+        all.items()
+    }
+
+    /// Finds a struct or an enum in a type that contains itself without a pointer, so that it has no size, or one with a member type that
+    /// has no end. With other type arguments, it can do so without repeating a type, so there are limits.
+    private fn find_endless(self: *Self, visit: *Visit, type_: Type) -> ??Endless {
+        let id = match *self.shape(type_) {
+            case .Tuple(types) | .Join(types) => {
+                for part in types { if let found = self.find_endless(visit, part)? { return .Some(.Some(found)) } }
+                return .Some(.None)
+            }
+            case .Array(inner, _) | .Const(inner) | .Expansion(inner, _) => return self.find_endless(visit, inner)
+            case .Struct(named) | .Enum(named) => named.id
+            default => return .Some(.None)
+        }
+        if visit.finished.contains(type_) { return .Some(.None) }
+        let parts = self.count_parts(type_)
+        // A type such as `???i32` also contains other versions of `Option`, but they become smaller.
+        var (versions, is_repeated) = (u32(0), false)
+        var first: ?Type = .None
+        for around in visit.path {
+            if around.id != id || around.parts > parts { continue }
+            versions += 1
+            if first == .None { first = .Some(around.type_) }
+            is_repeated = is_repeated || around.type_ == type_
+        }
+        visit.count += 1
+        if is_repeated { return .Some(.Some(.ContainsItself(type_))) }
+        if versions >= 64 || parts == MOST_PARTS && versions > 0 { return .Some(.Some(.ContainsItself(first!))) }
+        if visit.count > MOST_PARTS { return .Some(.Some(.HasTooManyTypes)) }
+        let fields = self.all_fields(type_)?
+        for field in fields {
+            if let member = self.endless_member(field.type_)? {
+                // The type of the field became too large, because each version leads to a larger one.
+                return .Some(.Some(if let version = first { .ContainsItself(version) } else { .HasNoMeaning(member) }))
+            }
+        }
+        visit.path.push(Around { id, type_, parts })
+        for field in fields { if let found = self.find_endless(visit, field.type_)? { return .Some(.Some(found)) } }
+        _ = visit.path.pop()
+        visit.finished.add(type_)
+        return .Some(.None)
+    }
+
+    /// Finds a member type without an end in everything that a type leads to, also behind pointers.
+    ///
+    /// A struct can point to larger and larger versions of itself, so this stops after 8 of them. It does not look further then, but a
+    /// program that uses such a type names it, and the compiler checks it there.
+    private fn find_endless_behind(self: *Self, visit: *Visit, type_: Type) -> ??Type {
+        let named = match *self.shape(type_) {
+            case .Struct(named) | .Enum(named) => named
+            default => {
+                var inner = List<Type>.init(self.a)
+                replacing.types_in(self.shared, type_, &inner)
+                for part in inner { if let found = self.find_endless_behind(visit, part)? { return .Some(.Some(found)) } }
+                return .Some(.None)
+            }
+        }
+        if visit.finished.contains(type_) || self.ends_behind.contains(type_) { return .Some(.None) }
+        let parts = self.count_parts(type_)
+        let versions = visit.path.iter().filter(around => around.id == named.id && around.parts <= parts).count()
+        if versions >= 8 || parts == MOST_PARTS || visit.finished.len() >= usize(MOST_PARTS) {
+            visit.is_whole = false
+            return .Some(.None)
+        }
+        visit.finished.add(type_)
+        let fields = self.all_fields(type_)?
+        for field in fields { if let found = self.endless_member(field.type_)? { return .Some(.Some(found)) } }
+        visit.path.push(Around { id: named.id, type_, parts })
+        for arg in named.args { if let found = self.find_endless_behind(visit, arg)? { return .Some(.Some(found)) } }
+        for field in fields { if let found = self.find_endless_behind(visit, field.type_)? { return .Some(.Some(found)) } }
+        _ = visit.path.pop()
+        if visit.path.len() == 0 {
+            if visit.is_whole { for inner in visit.finished { self.ends_behind.add(inner) } } else { self.ends_behind.add(type_) }
+        }
+        return .Some(.None)
+    }
+}

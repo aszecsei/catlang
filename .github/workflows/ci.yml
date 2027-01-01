@@ -13,6 +13,10 @@ on:
         description: The version of the programs, if it is not the one in Directory.Build.props
         type: string
         default: ""
+      is-release:
+        description: Whether the archives leave out `catc-next`, the compiler in CatLang, which only the nightly release has
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,12 +51,14 @@ jobs:
           echo "is-docs=$is_docs" | tee -a "$GITHUB_OUTPUT"
 
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}, ${{ matrix.compiler }})
     needs: changes
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.changes.outputs.is-docs == 'true' && '["ubuntu-latest"]' || '["windows-latest", "ubuntu-latest", "macos-latest"]') }}
+        # The compiler in F#, and the one in CatLang. Together, they need more than half an hour on Windows.
+        compiler: [fsharp, catlang]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -72,9 +78,7 @@ jobs:
           dotnet --version
           clang --version
       - name: Run the tests
-        run: python tools/dev.py test ${{ needs.changes.outputs.is-docs == 'true' && '--docs' || '' }}
-      - name: Run the tests that the compiler in CatLang has to pass
-        run: python tools/dev.py --compiler cat test ${{ needs.changes.outputs.is-docs == 'true' && '--docs' || '' }}
+        run: python tools/dev.py ${{ matrix.compiler == 'catlang' && '--compiler cat' || '' }} test ${{ needs.changes.outputs.is-docs == 'true' && '--docs' || '' }}
 
   package:
     name: Package
@@ -83,6 +87,7 @@ jobs:
     uses: ./.github/workflows/package.yml
     with:
       version: ${{ inputs.version }}
+      is-release: ${{ inputs.is-release || false }}
 
   ci:
     name: CI

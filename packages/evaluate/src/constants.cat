@@ -1,5 +1,6 @@
 // The way of a value from the memory of an evaluation to a `Constant`, and back.
 
+import code.{Code}
 import layout.{Layout, Number, Part}
 import machine.{FUNCTIONS, Machine, load, store, write_u64}
 import memory.{CAN_CHANGE, IS_DEAD, IS_EMPTY, Owner, address_in, block_of, copy, start_of, text_of}
@@ -177,6 +178,15 @@ implement Machine {
     }
 }
 
+/// The variable of a call at a place in its block.
+private fn slot_at(code: *const Code, frame: u64, start: u64) -> ?usize {
+    for (i, (place, layout)) in code.slots.iter().enumerate() {
+        if place < 0 { continue }
+        let first = frame + place as! u64
+        if start >= first && start < first + layout.size { return i }
+    }
+    return .None
+}
 private fn first_element(path: []const AddressPart) -> u64 {
     if path.len() == 0 { return 0 }
     match path[0] {
@@ -188,14 +198,10 @@ private fn first_element(path: []const AddressPart) -> u64 {
 /// Collects the value of a finished evaluation.
 struct Collecting {
     machine: *Machine
-    /// The frame that has the value, and the variables that it can refer to.
-    block: u32
-    start: u64
-    slots: []const (i32, *const Layout)
     a: dyn Allocator
     storage: List<(Type, Constant)>
-    /// The slots that are in `storage`.
-    kept: HashMap<usize, u32>
+    /// The variables that are in `storage`, by the block of their call and their number.
+    kept: HashMap<(u32, usize), u32>
 }
 
 private struct PathStep { part: AddressPart, rest: ?*const PathStep }
@@ -301,8 +307,7 @@ implement Collecting {
         if number == 0 { return Address { base: .Number(start), path: [] } }
         if target.alignment == 0 { return no_memory(target) }
         if number >= machine.memory.blocks.len() || machine.memory.block(number).flags & IS_DEAD != 0 {
-            machine.refuse("it uses a variable of a function that has returned")
-            return .None
+            panic("a value refers to memory that has been freed")
         }
         let block = machine.memory.block(number)
         var first: u64 = 0
@@ -318,18 +323,18 @@ implement Collecting {
                 let name = machine.shared.name(text)
                 return Address { base: if is_wide { .WideText(name) } else { .Text(name) }, path }
             }
-            case .Calls => {
-                let slot = self.slot_at(number, start) ?? {
-                    machine.refuse("it uses a variable of a function that has returned")
+            case .Call(code, frame) => {
+                let slot = slot_at(code, frame, start) ?? {
+                    machine.refuse("it works with an address")
                     return .None
                 }
-                first = self.start + self.slots[slot].0 as! u64
-                layout = self.slots[slot].1
-                AddressBase.Storage(self.keep(slot)?)
+                first = frame + code.slots[slot].0 as! u64
+                layout = code.slots[slot].1
+                AddressBase.Storage(self.keep(number, slot, layout, first)?)
             }
-            case .Heap => panic("no evaluation during compilation has a heap")
+            case .Calls | .Heap => panic("no evaluation during compilation has an address of this memory")
         }
-        if let .Calls = block.owner {} else { layout = machine.layouts.of(block.type_)? }
+        if let .Call(_, _) = block.owner {} else { layout = machine.layouts.of(block.type_)? }
         var path = List<AddressPart>.init(self.a)
         if !self.find_path(layout, number, first, start, target, &path) {
             machine.refuse("it works with an address")
@@ -337,25 +342,14 @@ implement Collecting {
         }
         Address { base, path: path.items() }
     }
-    private fn slot_at(self: *const Self, block: u32, start: u64) -> ?usize {
-        if block != self.block { return .None }
-        for i in 0..self.slots.len() {
-            let (place, layout) = self.slots[i]
-            if place < 0 { continue }
-            let first = self.start + place as! u64
-            if start >= first && start < first + layout.size { return i }
-        }
-        return .None
-    }
     /// The index of a variable in `Evaluated.storage`.
-    private fn keep(self: *Self, slot: usize) -> ?u32 {
-        if let known = self.kept[slot] { return known }
+    private fn keep(self: *Self, block: u32, slot: usize, layout: *const Layout, start: u64) -> ?u32 {
+        if let known = self.kept[(block, slot)] { return known }
         let index = u32.wrap(self.storage.len())
-        let (place, layout) = self.slots[slot]
         // The value can refer to itself.
-        self.kept.set(slot, index)
+        self.kept.set((block, slot), index)
         self.storage.push((layout.type_, .Uninit))
-        let value = self.take(layout, self.block, self.start + place as! u64)?
+        let value = self.take(layout, block, start)?
         self.storage[index] = (layout.type_, value)
         index
     }
@@ -422,6 +416,21 @@ implement Collecting {
         _ = path.pop()
         false
     }
+}
+
+/// What a finished evaluation gives, and the memory that the value needs for itself. `.None` if the evaluation has failed.
+fn constant_of(machine: *Machine, a: dyn Allocator, scratch: dyn Allocator) -> ?(Constant, []const (Type, Constant)) {
+    let place = match machine.outcome {
+        case .Finished(place) => place
+        default => return .None
+    }
+    let frame = machine.frames[0]
+    var collecting = Collecting { machine, a, storage: List<(Type, Constant)>.init(scratch), kept: HashMap.init(scratch) }
+    // A constant operand is before the start of the frame.
+    let value = collecting.take(frame.code.result, frame.block, frame.start +% u64.wrap(i64(place)))?
+    let storage = a.create_slice_uninit<(Type, Constant)>(collecting.storage.len())
+    for i in 0..storage.len() { storage[i] = collecting.storage[i] }
+    (value, storage)
 }
 
 /// The address of something that nobody reads. It is not 0.

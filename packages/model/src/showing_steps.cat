@@ -67,8 +67,12 @@ implement StepWriter {
                 f"loop {label}\n".display(out)
                 return self.steps(inner, depth + 1)
             }
+            case .Repeat(repeated) => {
+                f"for each of {self.shared.show(repeated.decider)}\n".display(out)
+                return self.steps(repeated.steps, depth + 1)
+            }
             case .Leave(label) => f"leave {label}".display(out)
-            case .Return(value) => {
+            case .Return(value, _) => {
                 out.write("return ")
                 self.operand(value)
             }
@@ -122,6 +126,7 @@ implement StepWriter {
         for part in place.path {
             match part {
                 case .Field(field) => f".{field}".display(out)
+                case .Listed(field, _, is_element) => f".{if is_element { "..." } else { "" }}{field}".display(out)
                 case .VariantField(variant, field) => f".{variant}.{field}".display(out)
                 case .Joined(type_) => f".({shared.show(type_)})".display(out)
                 case .Element(index) => {

@@ -1,0 +1,23 @@
+import std.{print}
+
+struct Id { number: i32 }
+interface Read {
+    fn read(self: *const Self) -> i32
+    fn next(self) -> i32
+}
+implement Read for Id {
+    fn read(self: *const Self) -> i32 { self.number }
+    fn next(self) -> i32 { self.number + 1 }
+}
+
+// Functions that do not change the field can be passed on to one that is `const`.
+struct Enemy { embed id: const Id }
+implement Read for Enemy via id
+
+fn main() {
+    let enemy = Enemy { id: Id { number: 5 } }
+    print(enemy.read())             //> 5
+    print(enemy.next())             //> 6
+    let other: dyn const Read = &enemy
+    print(other.read())             //> 5
+}

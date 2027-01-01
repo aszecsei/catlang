@@ -64,17 +64,108 @@ fn find_own_parameters(context: *Context<Shared>, id: DeclarationId) -> ?[]const
         }
         i += nodes[i].size
     }
-    parameter_types(context.shared, id, names, context.allocator)[..count]
+    parameter_types(context, id, names)?[..count]
 }
 
 /// All type parameters that a declaration declares, also those of the functions in its body.
-fn parameter_types(shared: *Shared, id: DeclarationId, names: *const Resolution, a: dyn Allocator) -> []const Type {
+fn parameter_types(context: *Context<Shared>, id: DeclarationId, names: *const Resolution) -> ?[]const Type {
+    let (shared, a) = (context.shared, context.allocator)
     let types = a.create_slice_uninit<Type>(names.parameters.len())
     for i in 0..types.len() {
         let number = names.outer_count + (i as! u32)
         types[i] = shared.add(.Parameter(ParameterId { owner: id, number, name: names.parameters[i].name }))
     }
-    types
+    if !has_pack(names) { return .Some(types) }
+    let links = links_of(context, id, names)?
+    let first = usize(names.outer_count)
+    let all = a.create_slice_uninit<Type>(types.len())
+    for i in 0..types.len() {
+        all[i] = match links.deciders[first + i] {
+            case .Some(number) if number >= first => shared.whole_pack(types[i], types[number - first])
+            case .Some(number) => shared.whole_pack(types[i], shared.pack_parts(links.outer[number])!.0)
+            case .None => types[i]
+        }
+    }
+    all
+}
+fn has_pack(names: *const Resolution) -> bool {
+    let nodes = names.tree.nodes
+    for i in 1..nodes.len() { if nodes[i].kind == Kind.Ellipsis && nodes[i - 1].kind == Kind.TypeParameter { return true } }
+    false
+}
+
+/// Which packs belong together, because the requirement of one mentions the other.
+struct Links {
+    /// For each type parameter that is a pack, the number of the one that decides the number of elements.
+    deciders: []?usize
+    /// The type parameters of the block around the declaration.
+    outer: []const Type
+    /// Where a requirement mentions a pack whose number of elements can be different, and the number of the other pack.
+    conflict: ?(u32, usize)
+}
+fn links_of(context: *Context<Shared>, id: DeclarationId, names: *const Resolution) -> ?Links {
+    let (shared, a) = (context.shared, context.allocator)
+    let outer: []const Type = match id.around(shared) {
+        case .Some(block) => *context.ask<OwnParameters>(block)?
+        case .None => []
+    }
+    let first = usize(names.outer_count)
+    let deciders = a.create_slice<?usize>(first + names.parameters.len(), .None)
+    for i in 0..outer.len() {
+        let (_, decider) = shared.pack_parts(outer[i]) ?? continue
+        for j in 0..outer.len() { if let (own, _) = shared.pack_parts(outer[j]) { if own == decider { deciders[i] = .Some(j) } } }
+    }
+    var links = Links { deciders, outer, conflict: .None }
+    let nodes = names.tree.nodes
+    for i in 0..nodes.len() { if nodes[i].kind == Kind.TypeParameters { links.add(names, i) } }
+    links
+}
+implement Links {
+    /// The type parameters in one list can mention each other, and the ones around them.
+    private fn add(self: *Self, names: *const Resolution, list: usize) {
+        let nodes = names.tree.nodes
+        let end = list + nodes[list].size
+        var least: ?usize = .None
+        var i = list + 1
+        while i < end {
+            if let .Target(.TypeParameter(number)) = nodes[i].value {
+                if least == .None { least = .Some(usize(number)) }
+                if nodes[i].size > 1 && nodes[i + 1].kind == Kind.Ellipsis { self.deciders[number] = .Some(usize(number)) }
+            }
+            i += nodes[i].size
+        }
+        i = list + 1
+        while i < end {
+            if let .Target(.TypeParameter(number)) = nodes[i].value {
+                if self.deciders[number] != .None { self.link(names, usize(number), i, least!) }
+            }
+            i += nodes[i].size
+        }
+    }
+    private fn link(self: *Self, names: *const Resolution, number: usize, parameter: usize, least: usize) {
+        let nodes = names.tree.nodes
+        var i = parameter + 1
+        while i < parameter + nodes[parameter].size {
+            // In an expansion, a name stands for a whole pack.
+            if nodes[i].kind == Kind.ExpansionType {
+                i += nodes[i].size
+                continue
+            }
+            if let .Target(.TypeParameter(other)) = nodes[i].value {
+                if let (.Some(a), .Some(b)) = (self.deciders[number], self.deciders[other]) {
+                    if a < least && b < least && a != b && self.conflict == .None {
+                        var first = a
+                        for j in 0..least { if self.deciders[j] == .Some(a) { first = j } }
+                        self.conflict = .Some((u32.wrap(i), first))
+                    } else if a != b {
+                        let (kept, replaced) = if a < b { (a, b) } else { (b, a) }
+                        for &decider in self.deciders { if *decider == .Some(replaced) { *decider = .Some(kept) } }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
 }
 
 fn declared_members(context: *Context<Shared>, block: DeclarationId) -> ?([]const DeclaredMember, []const DeclarationId) {

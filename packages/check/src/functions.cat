@@ -1,10 +1,12 @@
 // What a name in an expression can mean besides a variable: types, interfaces, and functions.
 
+import owning
 import contents
 import converting
 import operators
 import statements
 import blocks
+import blocks.{takes_pack}
 import solver
 import base.{Name}
 import bodies
@@ -51,7 +53,7 @@ implement Checker {
                 let list = self.part(node, 1)
                 if self.kind(node + 1) == Kind.Access { return self.member_type_named(scope, node + 1, .Some(list)) }
                 if self.kind(node + 1) != Kind.NameValue || !self.is_declared_type(node + 1)? { return .Some(.None) }
-                return .Some(.Some(self.named_type(node + 1, self.value(node + 1), self.path_arguments(list)?)?))
+                return .Some(.Some(self.named_type(node + 1, self.value(node + 1), .Some(self.path_arguments(list)?))?))
             }
             case .NameValue => {}
             default => return .Some(.None)
@@ -72,7 +74,7 @@ implement Checker {
             }
             default => return .Some(.None)
         }
-        return .Some(.Some(self.named_type(node, self.value(node), [])?))
+        return .Some(.Some(self.named_type(node, self.value(node), .None)?))
     }
     private fn is_declared_type(self: *Self, node: u32) -> ?bool {
         match self.value(node) {
@@ -131,11 +133,12 @@ implement Checker {
                 target = .Some(own)
             } else { target = .Some(self.ask<HeaderOf>(block)?.target) }
         }
-        for parameter in signature.type_parameters { parameters.push(self.add(.Parameter(parameter.id))) }
+        for &parameter in signature.type_parameters { parameters.push(self.shared.parameter(parameter)) }
         let whole = Callee {
             function: .Declared(id), id, name: id.name, is_private: signature.is_private, parameters: parameters.items()
             own_count: signature.type_parameters.len() - usize(signature.outer_count), values: self.parameter_types(signature)
             result: signature.result, has_self: signature.has_self, target, takes_more: signature.linkage == .FromC(true), local: .None
+            takes_pack: takes_pack(signature), is_params: signature.parameters.len() > 0 && signature.parameters[signature.parameters.len() - 1].is_params
         }
         let found = self.with_defaults(whole, signature.parameters, n => .FillsIn(id, n))
         self.callees.set(id, found)
@@ -165,32 +168,8 @@ implement Checker {
     }
     /// The type arguments of a function, as a `FunctionUse` has them.
     fn arguments_of(self: *Self, callee: *const Callee, meanings: Meanings) -> ?[]const Type {
-        if callee.local == .None { return self.replace(callee.parameters, meanings) }
-        self.in_places(callee.parameters, meanings)
+        self.replace(callee.parameters, meanings)
     }
-    /// Type arguments for something inside of a declaration. Each one is at the number of its type parameter.
-    fn in_places(self: *Self, parameters: []const Type, meanings: Meanings) -> ?[]const Type {
-        var has_self: usize = 0
-        var count: usize = 0
-        for parameter in parameters {
-            match *self.shape(parameter) {
-                case .Parameter(id) if id.number == model.SELF => { has_self = 1 }
-                case .Parameter(id) => if usize(id.number) + 1 > count { count = usize(id.number) + 1 }
-                default => {}
-            }
-        }
-        let args = self.a.create_slice<Type>(has_self + count, UNIT)
-        for parameter in parameters {
-            let type_ = self.replace(parameter, meanings)?
-            match *self.shape(parameter) {
-                case .Parameter(id) if id.number == model.SELF => { args[0] = type_ }
-                case .Parameter(id) => { args[has_self + usize(id.number)] = type_ }
-                default => {}
-            }
-        }
-        args
-    }
-
     /// The functions in a block that a name means.
     fn local_functions(self: *const Self, node: u32) -> ?*const LocalFunctions {
         let number = self.local_of(node)?
@@ -264,6 +243,7 @@ implement Checker {
     fn is_function_value(self: *Self, scope: Scope, given: u32) -> ?bool {
         let node = self.strip(given)
         match self.kind(node) {
+            case .Expansion => return .Some(self.with_element(node, scope.closure, () => self.is_function_value(scope, node + 1))?.0)
             case .Closure => return .Some(true)
             case .TypeArgumentsValue => {
                 return .Some(self.type_named(scope, node)? == .None && self.is_function_value(scope, node + 1)?)
@@ -291,6 +271,7 @@ implement Checker {
     fn needs_context(self: *Self, scope: Scope, given: u32) -> ?bool {
         let node = self.strip(given)
         match self.kind(node) {
+            case .Expansion => return .Some(self.with_element(node, scope.closure, () => self.needs_context(scope, node + 1))?.0)
             case .Literal if self.kind(node + 1) == Kind.Uninit => return .Some(true)
             case .Array if self.count(node) == 0 => return .Some(true)
             case .Call if self.is_built_in(node + 1, "default") && self.count(self.part(node, 1)) == 0 => return .Some(true)
@@ -307,6 +288,7 @@ implement Checker {
     fn is_flexible(self: *Self, scope: Scope, given: u32) -> ?bool {
         let node = self.strip(given)
         match self.kind(node) {
+            case .Expansion => return .Some(self.with_element(node, scope.closure, () => self.is_flexible(scope, node + 1))?.0)
             case .Tuple => {
                 for part in self.parts(node) { if self.is_flexible(scope, part)? { return .Some(true) } }
                 return .Some(false)
@@ -412,7 +394,7 @@ implement Checker {
             case .Inner(id, number) if made.kind != .Formatted => {
                 if id == self.at && usize(number) < self.made.len() {
                     let one = self.made[usize(number)]
-                    let meanings = self.meanings_in_places(one.parameters, made.args)
+                    let meanings = self.meanings(one.parameters, made.args)
                     if let callee = one.callee {
                         let result = self.result_of(callee, 0)?
                         return .Some(.Some((self.replace(callee.values, meanings)?, self.replace(result, meanings)?)))
@@ -426,30 +408,12 @@ implement Checker {
                 let own = inner.code.parameters[if inner.captures.len() > 0 { 1 } else { 0 }..]
                 let types = self.a.create_slice_uninit<Type>(own.len())
                 for i in 0..own.len() { types[i] = self.shared.without_const(body.variables[usize(own[i])].type_) }
-                let meanings = self.meanings(self.all_parameters(id)?, made.args)
+                let meanings = self.meanings(inner.parameters, made.args)
                 return .Some(.Some((self.replace(types, meanings)?, self.replace(inner.code.result, meanings)?)))
             }
             default => {}
         }
         return .Some(.None)
-    }
-    /// The reverse of `in_places`.
-    private fn meanings_in_places(self: *const Self, parameters: []const Type, args: []const Type) -> Meanings {
-        var has_self: usize = 0
-        for parameter in parameters { if self.number_of_parameter(parameter) == model.SELF { has_self = 1 } }
-        var pairs = List<(Type, Type)>.init(self.a)
-        for parameter in parameters {
-            let number = self.number_of_parameter(parameter)
-            let place = if number == model.SELF { 0 } else { has_self + usize(number) }
-            if place < args.len() { pairs.push((parameter, args[place])) }
-        }
-        pairs.items()
-    }
-    private fn number_of_parameter(self: *const Self, type_: Type) -> u32 {
-        match *self.shape(type_) {
-            case .Parameter(id) => id.number
-            default => 0
-        }
     }
     fn known_types(self: *const Self, types: []const Type) -> []const ?Type {
         let known = self.a.create_slice_uninit<?Type>(types.len())
@@ -466,11 +430,17 @@ implement Checker {
         let is_name = self.kind(callee_node) == Kind.NameValue
         let name_node = if is_name { callee_node } else { self.part(callee_node, 1) }
         let name = self.text(self.text_of(name_node))
-        let candidates = if is_name { self.named_candidates(callee_node)? } else { self.qualified_candidates(scope, callee_node + 1, name_node)? }
+        let found = if is_name { self.named_candidates(callee_node)? } else { self.qualified_candidates(scope, callee_node + 1, name_node)? }
+        var usable = List<Candidate>.init(self.a)
+        for candidate in found { if !candidate.callee.takes_pack { usable.push(candidate) } }
+        let candidates = usable.items()
+        if candidates.len() == 0 && found.len() > 0 {
+            return self.fail(node, f"`{name}` takes any number of arguments, so it is not a value. Write a closure that calls it, as in `x => {name}(x)`")
+        }
 
         var fitting = List<(Candidate, Meanings, bool)>.init(self.a)
         for candidate in candidates {
-            if let (meanings, is_exact) = self.fit(candidate, if is_stated { .Some(stated) } else { .None }, expected)? {
+            if let (meanings, is_exact) = self.fit(at, name, candidate, if is_stated { .Some(stated) } else { .None }, expected)? {
                 fitting.push((candidate, meanings, is_exact))
             }
         }
@@ -490,7 +460,7 @@ implement Checker {
             if is_same {
                 var ids = List<model.ModuleId>.init(self.a)
                 for one in fitting { ids.push(one.0.callee.id.owner) }
-                if let i = self.nearest(ids.items()) {
+                if let i = self.nearest(at, name, ids.items()) {
                     let one = fitting[i]
                     fitting.clear()
                     fitting.push(one)
@@ -518,14 +488,21 @@ implement Checker {
     }
     /// The type arguments with which a function has the expected parameters, and whether it has exactly these. It can also only read what
     /// they could change.
-    private fn fit(self: *Self, given: Candidate, stated: ?[]const Type, expected: ?[]const ?Type) -> ??(Meanings, bool) {
-        let c = self.opened(given)
+    private fn fit(
+        self: *Self, at: u32, name: string, given: Candidate, stated: ?[]const Type, expected: ?[]const ?Type
+    ) -> ??(Meanings, bool) {
+        var c = self.opened(given)
         let callee = c.callee
-        if let types = stated { if types.len() != callee.own_count { return .Some(.None) } }
+        var written: Meanings = []
+        if let types = stated {
+            let has_pack = callee.parameters.iter().skip(callee.parameters.len() - callee.own_count).any(own => self.shared.pack_parts(own) != .None)
+            if !has_pack && types.len() != callee.own_count { return .Some(.None) }
+            c = self.with_stated(c, types)?
+            written = self.stated_pairs(at, name, &c, types)?
+        }
         if let types = expected { if types.len() != callee.values.len() { return .Some(.None) } }
         let parameters = self.replace(callee.values, c.bound)?
-        let own = self.replace(callee.parameters[callee.parameters.len() - callee.own_count..], c.bound)?
-        var solver = Solver.init(self, c.bound, c.open, if let types = stated { self.meanings(own, types) } else { [] })
+        var solver = Solver.init(self, c.bound, c.open, written)
         var conditions = List<Condition>.init(self.a)
         if let types = expected {
             for i in 0..types.len() { if let type_ = types[i] { conditions.push(.Expected(parameters[i], type_)) } }
@@ -546,13 +523,13 @@ implement Checker {
                 if !only_reads { return .Some(.None) }
             }
         }
-        if !solver.is_complete() || solver.unmet()? != .None { return .Some(.None) }
+        if !solver.is_complete() || !solver.is_met()? { return .Some(.None) }
         return .Some(.Some((all, is_exact)))
     }
 
     /// Selects between functions that fit equally well. The one of the module that contains the call wins, or of the nearest module
     /// around it.
-    fn nearest(self: *const Self, owners: []const model.ModuleId) -> ?usize {
+    fn nearest(self: *Self, at: u32, name: string, owners: []const model.ModuleId) -> ?usize {
         var path = self.text(self.at.owner.path).bytes()
         var found: ?usize = .None
         while found == .None {
@@ -566,6 +543,18 @@ implement Checker {
             while length > 0 && path[length] != 46 { length -= 1 }
             path = path[..length]
         }
+        let own = owners[found?]
+        var (others, named) = ("", List<model.ModuleId>.init(self.a))
+        for owner in owners {
+            if owner == own || named.iter().any(other => other == owner) { continue }
+            named.push(owner)
+            others = f"{others}{if others == "" { "" } else { " and " }}{self.shown_module(owner)}".to_string(self.a)
+        }
+        self.warn_at(at, f"`{name}` could also be the one from {others}. This uses the one from {self.shown_module(own)}, which is nearer")
         found
+    }
+    private fn shown_module(self: *const Self, id: model.ModuleId) -> string {
+        let path = self.text(id.path)
+        if path == "core.cat" { "the language" } else { f"the module `{path}`".to_string(self.a) }
     }
 }

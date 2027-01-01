@@ -1,5 +1,7 @@
 // The thorough checks: everything that can be wrong in a declaration besides its body.
 
+import owning
+import owning.{Receiving}
 import calls
 import blocks
 import numbers
@@ -13,13 +15,14 @@ import bodies
 import bodies.{enter_body}
 import building
 import contents
+import declarations.{has_pack, links_of}
 import declaring
 import functions
 import implementing
 import implementing.{Match}
 import model.{
-    Bound, Contents, DeclarationId, FunctionId, GlobalId, GlobalKind, Mistake, Named, NEVER, Shape, Shared, Signature, SignatureOf, Type
-    UNKNOWN
+    Bound, Contents, DeclarationId, FunctionId, GlobalId, GlobalKind, Mistake, Named, NEVER, PlaceOfModule, ResolutionOf, ResolvedNode, Shape
+    Shared, Signature, SignatureOf, TableOf, Type, UNKNOWN, readable
 }
 import queries.{
     BoundsOf, DeclaredAs, DeclaredInterface, DeclaredMember, FittingOf, Header, HeaderOf, ImplementationsOf, InterfaceOf, MemberMeaning
@@ -34,6 +37,7 @@ import std.{List}
 import std.iterators
 import std.text
 import syntax.{Kind}
+import tests.{kind_of_test}
 import using
 import work.{Checker, Meanings}
 
@@ -48,6 +52,7 @@ implement Checker {
         let kind = self.kind(0)
         let annotations = self.check_annotations(0)
         if self.is_stopped || annotations == .None { return .None }
+        self.check_packs()?
         match kind {
             case .StructItem | .EnumItem | .BitsItem | .ExternUnionItem => {
                 for parameter in self.parameters { self.check_requirements(parameter)? }
@@ -57,12 +62,15 @@ implement Checker {
             case .TypeItem => {
                 self.step = .Signatures
                 for parameter in self.parameters { self.check_requirements(parameter)? }
+                let unknown = self.a.create_slice_uninit<Type>(self.parameters.len())
+                for i in 0..unknown.len() { unknown[i] = self.element_parameter(self.parameters[i]) }
+                self.unknown_parameters = unknown
                 _ = self.resolve(self.parts(0).find(part => self.kind(part).is_type())!)?
                 return .Some(())
             }
             case .InterfaceItem => self.check_interface()
             case .ImplementItem => {
-                self.step = .Signatures
+                if self.names_type_as_interface()? { self.step = .Declarations } else { self.step = .Signatures }
                 for parameter in self.parameters { self.check_requirements(parameter)? }
                 let header = self.read_header()?
                 self.self_type = .Some(header.target)
@@ -74,6 +82,43 @@ implement Checker {
             case .ExternItem => self.check_extern()
             default => .Some(())
         }
+    }
+
+    /// Whether a block is for something that is no interface.
+    private fn names_type_as_interface(self: *Self) -> ?bool {
+        let first = self.parts(0).find(part => self.kind(part).is_type())!
+        if first == self.target_node() { return .Some(false) }
+        match self.value(first) {
+            case .Target(.Global(id)) => .Some(self.ask<DeclaredAs>(id)?.kind != GlobalKind.Interface)
+            default => .Some(false)
+        }
+    }
+
+    // --- Packs ---
+
+    /// Checks the packs that this declaration declares. Only functions and blocks can have any packs.
+    private fn check_packs(self: *Self) -> ?() {
+        let what = match self.kind(0) {
+            case .StructItem | .EnumItem | .BitsItem | .ExternUnionItem | .TypeItem => "a type"
+            case .InterfaceItem => "an interface"
+            case .MemberTypeItem => "a member type"
+            default => {
+                if !has_pack(self.names) { return .Some(()) }
+                let (node, number) = links_of(self.context, self.at, self.names)?.conflict ?? return .Some(())
+                let (first, second) = (self.text(self.parameter_name(number as! u32)), self.text(self.text_of(node)))
+                return self.fail(node, f"`{first}` and `{second}` can have different numbers of elements")
+            }
+        }
+        let list = self.part_of(0, .TypeParameters) ?? return .Some(())
+        for (i, part) in self.parts(list).enumerate() {
+            if self.part_of(part, .Ellipsis) == .None { continue }
+            let at = self.names.spans[self.part_of(part, .Ellipsis)!].end
+            if what != "a type" { return self.fail_at(at, f"{what} cannot have a pack") }
+            if i + 1 != self.count(list) {
+                return self.fail_at(at, f"{what} can have only one pack, as its last type parameter, because its type arguments are written in a single list")
+            }
+        }
+        return .Some(())
     }
 
     // --- Annotations ---
@@ -99,6 +144,9 @@ implement Checker {
         if self.kind(node) != Kind.FunctionItem || earlier.len() == 0 { return .Some(()) }
         let has_body = self.part_of(node, .Block) != .None
         let first = self.part_of(node, .Annotation)!
+        // The annotation that does not go with the one before it.
+        var later = self.parts(node).filter(part => self.kind(part) == Kind.Annotation).skip(1)
+        let second = later.next() ?? first
         var others = List<string>.init(self.a)
         var tests: usize = 0
         for name in earlier {
@@ -111,16 +159,29 @@ implement Checker {
             }
         }
         if others.len() > 0 && !has_body { return self.fail(first, f"`@{others[0]}` needs a function with a body") }
-        if others.len() > 1 { return self.fail(first, "a function has only one of `@inline`, `@noinline`, and `@shared`") }
-        if tests > 1 { return self.fail(first, "a function has only one of `@test`, `@setup`, and `@teardown`") }
+        if others.len() > 1 { return self.fail(second, "a function has only one of `@inline`, `@noinline`, and `@shared`") }
+        if tests > 1 { return self.fail(second, "a function has only one of `@test`, `@setup`, and `@teardown`") }
         if tests == 1 {
             let kind = earlier.items().iter().find(name => is_in(name, ["test", "setup", "teardown"]))!
             let what = if kind == "test" { "a test".to_string(self.a) } else { f"a function with `@{kind}`".to_string(self.a) }
             let at = self.name_start()?
             if self.part_of(0, .TypeParameters) != .None { return self.fail_at(at, f"{what} has no type parameters") }
             if self.count(self.part_of(0, .Parameters)!) > 0 { return self.fail_at(at, f"{what} has no parameters") }
+            if kind != "test" && self.is_second(kind)? {
+                let annotation = self.parts(node).find(part => self.kind(part) == Kind.Annotation && self.text(self.text_of(part)) == kind)!
+                return self.fail(annotation, f"this module already has a function with `@{kind}`")
+            }
         }
         return .Some(())
+    }
+    /// Whether an earlier function of the module has the annotation too, which is `@setup` or `@teardown`.
+    private fn is_second(self: *Self, kind: string) -> ?bool {
+        let place = (*self.ask<PlaceOfModule>((self.at.owner, false))?)?
+        for item in self.ask<TableOf>(place.file)?.modules[place.index].items {
+            if item.id == self.at { break }
+            if item.block == 0 && kind_of_test(self.context, item.id)? == kind { return true }
+        }
+        false
     }
     private fn check_annotation(self: *Self, node: u32, name: string, allowed: []const string, earlier: []const string) -> ?() {
         if !is_in(name, ANNOTATIONS[..]) { return self.fail(node, f"there is no annotation `@{name}`") }
@@ -146,10 +207,10 @@ implement Checker {
             }
         }
         if conditions.len() > 0 && name != "link" {
-            return self.fail(conditions[0], f"only `@link` can have a condition, not `@{name}`")
+            return self.fail(conditions[0] + 1, f"only `@link` can have a condition, not `@{name}`")
         }
         if conditions.len() > 1 {
-            return self.fail(conditions[1], "an annotation has only one `if:`. Join the conditions with `&&` or `||`")
+            return self.fail(conditions[1] + 1, "an annotation has only one `if:`. Join the conditions with `&&` or `||`")
         }
         if options.len() > 0 {
             let option = self.text(self.text_of(options[0] + 1))
@@ -162,7 +223,12 @@ implement Checker {
         let kind: ?Kind = if args.len() == 1 { self.kind(args[0] + 1) } else { .None }
         let text = if args.len() != 1 { "" } else if kind == Kind.String { self.string_text(args[0] + 1) } else { self.text(self.text_of(args[0] + 1)) }
         match name {
-            case "layout" => if text != "c" { return self.fail(node, "the only layout is `@layout(c)`") }
+            case "layout" => {
+                if text != "c" { return self.fail(node, "the only layout is `@layout(c)`") }
+                if options.len() > 0 && self.part_of(0, .TypeParameters) != .None {
+                    return self.fail(options[0], "a packed struct has no type parameters")
+                }
+            }
             case "align" => {
                 let number = if kind == Kind.Int { self.integer_text(args[0] + 1).to_u64() ?? 0 } else { 0 }
                 if number == 0 || number > 65536 || number & (number - 1) != 0 {
@@ -197,6 +263,7 @@ implement Checker {
         let id = GlobalId { owner: self.at.owner, name: self.at.name }
         let is_union = self.kind(0) == Kind.ExternUnionItem
         let list = self.part_of(0, .Fields)
+        self.check_owned_fields(id, is_union)?
         if is_union && (list == .None || self.count(list!) == 0) { return self.fail_at(self.name_start()?, "a union needs at least one field") }
         if self.kind(0) == Kind.EnumItem || self.kind(0) == Kind.BitsItem || !self.is_c_struct(id)? { return .Some(()) }
         let type_ = self.add(.Struct(Named { id, args: self.parameters }))
@@ -214,8 +281,41 @@ implement Checker {
             }
             self.check_for_c(self.start_of(field), element)?
             if self.contents(type_)?.pack == .None { continue }
+            let name = self.part_of(field, .Name)!
             if let other = self.aligned_in(element)? {
-                return self.fail(field, f"a packed struct cannot contain `{other}`, which has `@align`")
+                return self.fail(name, f"a packed struct cannot contain `{other}`, which has `@align`")
+            }
+            // The methods of the embedded struct need a pointer to it.
+            if fields[i].is_embedded && self.alignment_of(element)? > self.contents(type_)?.pack! {
+                let shown = self.shared.show_full(element)
+                return self.fail(name, f"{shown} cannot be embedded here, because its address may not be aligned in a packed struct")
+            }
+        }
+        return .Some(())
+    }
+    /// Only owned structs can have fields that are owned.
+    private fn check_owned_fields(self: *Self, id: GlobalId, is_union: bool) -> ?() {
+        let type_ = self.add(if self.kind(0) == Kind.EnumItem { .Enum(Named { id, args: self.parameters }) } else { .Struct(Named { id, args: self.parameters }) })
+        let variants = self.contents(type_)?.variants
+        if self.kind(0) == Kind.EnumItem {
+            let list = self.part_of(0, .Variants) ?? return .Some(())
+            for (i, node) in self.parts(list).enumerate() {
+                if i >= variants.len() { break }
+                let at = self.start_of(self.part_of(node, .Name)!)
+                for field in variants[i].fields { self.refuse_owned(at, "a variant", field.type_)? }
+            }
+            return .Some(())
+        }
+        let list = self.part_of(0, .Fields) ?? return .Some(())
+        if variants.len() == 0 { return .Some(()) }
+        for (i, node) in self.parts(list).enumerate() {
+            if i >= variants[0].fields.len() { break }
+            let found = variants[0].fields[i].type_
+            let at = self.start_of(self.parts(node).find(part => self.kind(part).is_type())!)
+            if is_union { self.refuse_owned(at, "a union", found)? }
+            else if self.is_owned(found)? && !self.is_declared_owned(id)? {
+                let shown = self.shared.show_full(self.shared.without_const(found))
+                return self.fail_at(at, f"{shown} is owned, so `{self.text(id.name)}` must be declared with `owned struct` to hold it")
             }
         }
         return .Some(())
@@ -241,9 +341,9 @@ implement Checker {
         let list = self.part_of(0, .Requirements)
         let id = GlobalId { owner: self.at.owner, name: self.at.name }
         let bounds = self.resolve_requirements(list)?.bounds
-        for bound in bounds {
+        for (i, bound) in bounds.iter().enumerate() {
             if bound.interface_.id == self.shared.function_interface() {
-                return self.fail(list!, "an interface cannot require a function type, because only functions and closures implement one")
+                return self.fail(self.part(list!, i), "an interface cannot require a function type, because only functions and closures implement one")
             }
         }
         var seen = List<GlobalId>.init(self.a)
@@ -273,7 +373,17 @@ implement Checker {
             self.step = .Interfaces
             for parameter in self.parameters { self.check_requirements(parameter)? }
             if written != .None { return self.fail_at(at, "an interface only names a member type. Each implementation states which type it is") }
+            if self.ask<RequirementsOf>(self.at)?.is_circle { return self.fail_at(at, f"what `{name}` requires depends on itself") }
             _ = self.resolve_requirements(list)?
+            for parameter in *self.ask<queries.OwnParameters>(self.at)? {
+                for bound in self.stated_for(parameter)? {
+                    var types = List<Type>.init(self.a)
+                    replacing.types_of_bound(&bound, &types)
+                    if !types.iter().any(type_ => self.contains(type_, inner => self.is_member_of_self(inner))) { continue }
+                    let shown = self.shared.show_full(parameter)
+                    return self.fail_at(at, f"what `{shown}` requires cannot mention `{name}`, because `{shown}` belongs to it")
+                }
+            }
             return .Some(())
         }
         self.step = .Signatures
@@ -291,7 +401,7 @@ implement Checker {
         let own = self.ask<queries.OwnParameters>(self.at)?
         if written == .None || list != .None {
             var all = ""
-            for (i, type_) in own.iter().enumerate() { all = f"{all}{if i == 0 { "" } else { ", " }}{self.shared.show(type_)}".to_string(self.a) }
+            for (i, type_) in own.iter().enumerate() { all = f"{all}{if i == 0 { "" } else { ", " }}{self.shared.show_full(type_)}".to_string(self.a) }
             let whole = if own.len() == 0 { name } else { f"{name}<{all}>".to_string(self.a) }
             return self.fail_at(at, f"an implementation states the type, as in `type {whole} = i32`")
         }
@@ -300,7 +410,18 @@ implement Checker {
             return self.fail_at(at, f"`{name}` has {count} in `{shown}`, but {own.len()} here")
         }
         let meaning = self.resolve_variable(written!)?
+        self.refuse_owned_argument(self.start_of(written!), name, meaning)?
         self.check_member_type(header, bound.interface_, &declared, *own, meaning)
+    }
+    /// Whether a type is the member type that this declaration declares in an interface.
+    private fn is_member_of_self(self: *const Self, type_: Type) -> bool {
+        match *self.shape(type_) {
+            case .Member(member) => {
+                let interface_ = self.around!
+                member.of == interface_.self_type && member.interface_.id == interface_.id && member.name == self.at.name
+            }
+            default => false
+        }
     }
     /// Checks that a member type of an implementation fits the interface, for every type argument that a use could have.
     private fn check_member_type(
@@ -311,7 +432,7 @@ implement Checker {
         for (i, parameter) in own.iter().enumerate() {
             for required in self.required_of(parameter)? {
                 if self.meets(self.replace(required, meanings)?, any[i])? { continue }
-                let (shown, needed) = (self.shared.show(parameter), self.shared.show(required))
+                let (shown, needed) = (self.shared.show_full(parameter), self.shared.show_full(required))
                 return self.fail_at(self.name_start()?, f"`{shown}` requires `{needed}` here, but not in `{self.text(named.id.name)}`")
             }
         }
@@ -319,8 +440,13 @@ implement Checker {
         let member = self.add(.Member(model.MemberType { of: header.target, interface_: named, name: declared.id.name, own: any }))
         for required in self.required_of(member)? {
             if self.meets(required, type_)? { continue }
-            let (shown, needed) = (self.shared.show(type_), self.shared.show(required))
-            return self.fail_at(self.name_start()?, f"`{self.text(declared.id.name)}` must implement `{needed}`, but {shown} does not")
+            let (shown, needed) = (self.shared.show_full(type_), self.shared.show_full(required))
+            // The mistake is about the whole block, which is another declaration.
+            let block = self.at.around(self.shared)!
+            let names = self.ask<ResolutionOf>(block)?
+            let message = readable(f"`{self.text(declared.id.name)}` must implement `{needed}`, but {shown} does not".to_string(self.a), self.a)
+            self.mistakes.push(Mistake { step: self.step, place: .Declaration(block, names.spans[target_in(names.tree.nodes)].start), message })
+            return .None
         }
         return .Some(())
     }
@@ -336,21 +462,24 @@ implement Checker {
     private fn check_block(self: *Self, header: *const Header) -> ?() {
         var solver = Solver.init(self, [], header.parameters)
         solver.learn([.Expected(header.target, header.target)])?
-        let shown = self.shared.show(header.target)
+        let shown = self.shared.show_full(header.target)
         for parameter in header.parameters {
             let node = self.node_of(parameter)
-            let name = self.shared.show(parameter)
+            let name = self.shared.show_full(self.element_parameter(parameter))
             if let inner = self.hidden_in([header.target], parameter) {
-                return self.fail(node, f"`{name}` appears only in the member type `{self.shared.show(inner)}`, so a call could not tell what it is")
+                return self.fail(node, f"`{name}` appears only in the member type `{self.shared.show_full(inner)}`, so a call could not tell what it is")
             }
             if solver.meaning(parameter) == .None {
+                if self.shared.pack_parts(parameter) != .None {
+                    return self.fail(node, f"nothing in {shown} decides the pack `{name}`. A tuple does not, because its one element could be a tuple as well")
+                }
                 return self.fail(node, f"`{name}` does not appear in {shown}, so a call could not tell what it is")
             }
         }
         return .Some(())
     }
     private fn node_of(self: *const Self, parameter: Type) -> u32 {
-        match *self.shape(parameter) {
+        match *self.shape(self.element_parameter(parameter)) {
             case .Parameter(id) => resolving.parameter_node(self, id.number) ?? 0
             default => 0
         }
@@ -364,25 +493,44 @@ implement Checker {
         let interface_ = self.ask<InterfaceOf>(bound.interface_.id)?
         let name = self.text(interface_.id.name)
         let target = header.target
-        let (shown, shown_bound) = (self.shared.show(target), self.shared.show(bound))
-        if self.part_of(0, .ViaField) != .None { return self.not_yet(0, "`via`") }
+        let (shown, shown_bound) = (self.shared.show_full(target), self.shared.show_full(bound))
+        if let node = self.part_of(0, .ViaField) {
+            if self.is_owned(target)? && (name == "Free" || self.passes_value(interface_)?) {
+                return self.fail(node, f"a function of `{name}` takes `self`, and `via` would pass only a part of the value. {shown} is owned, so the rest would be lost")
+            }
+        }
+        match *self.shape(target) {
+            case .Dyn(_, _) if name == "Free" => {
+                return self.fail_at(at, f"{shown} cannot implement `Free`, because it refers to a value that belongs to something else")
+            }
+            default => {}
+        }
+
+        for member in header.members {
+            if self.ask<MemberMeaning>(member.id)?.is_circle { return self.fail_at(at, "a member type depends on itself") }
+        }
 
         // --- The type parameters ---
 
         let all = self.join(self.copy([target]), bound.interface_.args)
         for parameter in header.parameters {
             let hidden = self.hidden_in(all, parameter)
-            let text = self.shared.show(parameter)
+            let text = self.shared.show_full(self.element_parameter(parameter))
+            let is_pack = self.shared.pack_parts(parameter) != .None
             if let inner = self.hidden_in([target], parameter) {
                 let place = if hidden == .None { f"in {shown}, ".to_string(self.a) } else { "" }
-                return self.fail_at(at, f"{place}`{text}` appears only in the member type `{self.shared.show(inner)}`, so a use could not tell what it is")
+                return self.fail_at(at, f"{place}`{text}` appears only in the member type `{self.shared.show_full(inner)}`, so a use could not tell what it is")
             }
-            if hidden == .None && all.iter().any(type_ => self.mentions(type_, [parameter])) { continue }
+            // A tuple does not decide a pack.
+            if hidden == .None && all.iter().any(type_ => if is_pack { self.is_visible(parameter, type_) } else { self.mentions(type_, [parameter]) }) { continue }
             var solver = Solver.init(self, [], header.parameters)
             for type_ in all { solver.learn([.Expected(type_, type_)])? }
             if solver.meaning(parameter) != .None { continue }
+            if is_pack {
+                return self.fail_at(at, f"nothing decides the pack `{text}` in {shown}. A tuple does not, because its one element could be a tuple as well. Use a struct with the pack")
+            }
             if let inner = hidden {
-                return self.fail_at(at, f"`{text}` appears only in the member type `{self.shared.show(inner)}`, so a use could not tell what it is")
+                return self.fail_at(at, f"`{text}` appears only in the member type `{self.shared.show_full(inner)}`, so a use could not tell what it is")
             }
             return self.fail_at(at, f"`{text}` does not appear in {shown} or `{shown_bound}`, so a use could not tell what it is")
         }
@@ -404,7 +552,7 @@ implement Checker {
         for required in self.with_required(target, bound)?[1..] {
             if self.meets(required, target)? { continue }
             let reason = self.unmet_reason(required, target)?
-            return self.fail_at(at, f"`{name}` requires `{self.shared.show(required)}`, but {shown} does not implement it{reason}")
+            return self.fail_at(at, f"`{name}` requires `{self.shared.show_full(required)}`, but {shown} does not implement it{reason}")
         }
         // Every pair is looked at once.
         for block in *self.ask<ImplementationsOf>(interface_.id)? {
@@ -423,6 +571,7 @@ implement Checker {
         // --- What is in the block ---
 
         if header.is_automatic { return self.check_automatic(name, target, bound, at) }
+        if let node = self.part_of(0, .ViaField) { return self.check_passed(interface_, header, bound, node) }
         for declared in interface_.members {
             if header.members.iter().any(member => member.id.name == declared.id.name) { continue }
             return self.fail_at(at, f"this implementation of `{name}` does not state the type `{self.text(declared.id.name)}`")
@@ -437,6 +586,40 @@ implement Checker {
         for function in interface_.functions {
             if self.ask<SignatureOf>(function)?.has_body || found.items().iter().any(other => other == function) { continue }
             return self.fail_at(at, f"this implementation of `{name}` has no function `{self.text(function.name)}`")
+        }
+        return .Some(())
+    }
+    /// Checks an implementation with `via`.
+    private fn check_passed(self: *Self, interface_: *const DeclaredInterface, header: *const Header, bound: Bound, node: u32) -> ?() {
+        let text = self.text(self.text_of(node))
+        let shown = self.shared.show_full(header.target)
+        let (number, inner) = self.passed_to(header)? ?? {
+            match *self.shape(header.target) {
+                case .Struct(named) => {
+                    if self.fields_of(header.target)?.iter().any(field => .Some(field.name) == header.field) {
+                        return self.fail(node, f"`{text}` is not marked with `embed`")
+                    }
+                    return self.fail(node, f"`{self.text(named.id.name)}` has no field `{text}`")
+                }
+                default => return self.fail(node, f"{shown} has no fields")
+            }
+        }
+        if !self.meets(bound, inner)? {
+            return self.fail(node, f"the type of `{text}` ({self.shared.show_full(inner)}) does not implement `{self.shared.show_full(bound)}`")
+        }
+        if let reason = self.misfit_of(header.target, inner, bound.interface_)? {
+            return self.fail(node, f"the member types of `{text}` do not fit here, because {reason}")
+        }
+        let is_const = match *self.shape(self.fields_of(header.target)?[usize(number)].type_) {
+            case .Const(_) => true
+            default => false
+        }
+        for function in interface_.functions {
+            let signature = self.ask<SignatureOf>(function)?
+            let why = if !signature.has_self || self.has_other_self(signature, interface_.self_type)? { "it has another `Self` or no `self`" }
+                else if is_const && self.receives(signature) == .Pointer { "it takes a `*Self`, and the field is `const`" }
+                else { continue }
+            return self.fail(node, f"`{self.text(function.name)}` cannot be passed on to `{text}`, because {why}")
         }
         return .Some(())
     }
@@ -463,7 +646,7 @@ implement Checker {
         match *self.shape(target) {
             case .Struct(_) | .Enum(_) => {}
             default => {
-                return self.fail_at(at, f"an implementation without a body is for a struct or an enum, but this is {self.shared.show(target)}")
+                return self.fail_at(at, f"an implementation without a body is for a struct or an enum, but this is {self.shared.show_full(target)}")
             }
         }
         let contents = self.contents(target)?
@@ -482,13 +665,13 @@ implement Checker {
             }
             default => {}
         }
-        if name == "Free" { return .Some(()) }
+        if name == "Free" { return self.check_automatic_free(target, at) }
         for (i, variant) in contents.variants.iter().enumerate() {
             if name == "Default" && i > 0 { break }
             for field in variant.fields {
                 if name == "Default" && field.default_ != .None { continue }
                 if self.meets(bound, self.shared.without_const(field.type_))? { continue }
-                let (text, type_) = (self.text(field.name), self.shared.show(field.type_))
+                let (text, type_) = (self.text(field.name), self.shared.show_full(field.type_))
                 return self.fail_at(at, f"`{name}` cannot be automatic here, because the type of `{text}` ({type_}) does not implement it")
             }
         }
@@ -505,14 +688,15 @@ implement Checker {
                 let (f, g) = (self.ask<SignatureOf>(other_id)?, self.ask<SignatureOf>(id)?)
                 let (own, others) = (self.own_parameters(f), self.own_parameters(g))
                 if own.len() != others.len() || f.has_self != g.has_self || f.parameters.len() != g.parameters.len() { continue }
+                if blocks.takes_pack(f) != blocks.takes_pack(g) { continue }
                 let first = self.parameter_types(f)
                 let second = self.replace(self.parameter_types(g), self.meanings(others, own))?
                 if self.replace(first, meanings)? != self.replace(second, meanings)? { continue }
                 var reason = ""
                 for j in 0..first.len() {
                     if let (a, b) = self.difference(first[j], second[j]) {
-                        let same = self.shared.show(self.replace(a, meanings)?)
-                        reason = f", because `{self.shared.show(a)}` and `{self.shared.show(b)}` are both {same}".to_string(self.a)
+                        let same = self.shared.show_full(self.replace(a, meanings)?)
+                        reason = f", because `{self.shared.show_full(a)}` and `{self.shared.show_full(b)}` are both {same}".to_string(self.a)
                         break
                     }
                 }
@@ -588,6 +772,10 @@ implement Checker {
             self.step = .Bodies
             return self.fail_at(at, f"`@shared` is for generic functions, and `{name}` has no type parameters")
         }
+        if signature.is_shared && signature.type_parameters.iter().any(parameter => parameter.decider != .None) {
+            self.step = .Bodies
+            return self.fail_at(at, f"`{name}` has a pack, so it cannot be `@shared`. The number of its parameters differs between its copies")
+        }
         return .Some(())
     }
 
@@ -597,6 +785,14 @@ implement Checker {
             case .None => return .Some(())
         }
         if text != "C" { return self.fail(0, f"the only language after `extern` is \"C\", but this is \"{text}\"") }
+        self.step = .Bodies
+        for part in self.parts(0) {
+            if self.kind(part) != Kind.Annotation { continue }
+            if let condition = self.part_of(part, .AnnotationCondition) {
+                _ = self.known_value("condition", self.last_part(condition))
+                if self.is_stopped { return .None }
+            }
+        }
         return .Some(())
     }
 }
@@ -608,4 +804,14 @@ fn find_mistakes(context: *Context<Shared>, id: DeclarationId) -> ?[]const Mista
     _ = c.check_declaration()
     if c.is_stopped { return .None }
     c.mistakes.items()
+}
+
+/// The type that a block is for. The interface comes before it.
+private fn target_in(nodes: []const ResolvedNode) -> usize {
+    var (found, next): (usize, usize) = (0, 1)
+    while next < nodes.len() {
+        if nodes[next].kind.is_type() { found = next }
+        next += nodes[next].size
+    }
+    found
 }

@@ -3,7 +3,7 @@
 import arguments.{Arguments, Dump}
 import driver.{Opened, open}
 import model.{
-    BodyOf, CodeOf, LoweredOf, ParsedFile, PartsOfProgram, ResolvedTreeOf, SignatureOf, SourceFile, TableOf, write_steps
+    BodyOf, CodeOf, KeptCodeOf, LoweredOf, ParsedFile, PartsOfProgram, ResolvedTreeOf, SignatureOf, SourceFile, TableOf, write_steps
 }
 import names.{Findings, PlacedMistake, PlacedUse, is_provided, short_path}
 import report.{report}
@@ -40,9 +40,10 @@ fn checked<F: fn(*const Opened, *const Findings) -> i32>(path: string, arguments
         }
         let mistakes = if needs_types { program.mistakes(findings.mistakes) } else { findings.mistakes }
         if mistakes.len() > 0 {
-            output.show_mistakes(&findings, mistakes)
+            output.show_mistakes("error", &findings, mistakes)
             return 1
         }
+        if needs_types { output.show_mistakes("warning", &findings, program.warnings()) }
         body(program, &findings)
     }) ?? 1
 }
@@ -51,7 +52,7 @@ fn checked<F: fn(*const Opened, *const Findings) -> i32>(path: string, arguments
 private struct Output { program: *const Opened }
 
 implement Output {
-    private fn show_mistakes(self: *const Self, findings: *const Findings, found: []const PlacedMistake) {
+    private fn show_mistakes(self: *const Self, kind: string, findings: *const Findings, found: []const PlacedMistake) {
         var first: usize = 0
         while first < found.len() {
             let file = found[first].file
@@ -61,7 +62,7 @@ implement Output {
                 mistakes.push(Mistake { position, message })
                 first += 1
             }
-            report(self.program.shown_path(findings.files[file]), self.tree(findings.files[file]).text, mistakes.items())
+            report(kind, self.program.shown_path(findings.files[file]), self.tree(findings.files[file]).text, mistakes.items())
         }
     }
     private fn tree(self: *const Self, file: SourceFile) -> *const SyntaxTree { &self.program.reading.ask<ParsedFile>(file.path)!.tree }
@@ -143,7 +144,8 @@ implement Output {
         var out = StringBuilder.init(a)
         for use_ in reading.ask<PartsOfProgram>(())!.functions {
             f"{shared.show(use_)}\n".display(&out)
-            write_steps(shared, reading.ask<CodeOf>(use_)!, &out)
+            let kept = reading.ask<KeptCodeOf>(use_)!
+            write_steps(shared, if let &part = *kept { part } else { reading.ask<CodeOf>(use_)! }, &out)
         }
         stdout().write(out.text())
     }

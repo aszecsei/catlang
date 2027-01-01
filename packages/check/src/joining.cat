@@ -42,7 +42,7 @@ implement Checker {
         var common = NEVER
         for value in values {
             common = self.common_type(common, self.type_of(value))? ?? {
-                let (shown, other) = (self.shared.show(self.type_of(value)), self.shared.show(common))
+                let (shown, other) = (self.shared.show_full(self.type_of(value)), self.shared.show_full(common))
                 return self.fail_at(self.offset_of(value), f"this {what} is {shown}, but another one is {other}")
             }
         }
@@ -263,7 +263,7 @@ implement Checker {
         let (arm, inner) = self.failing_arm(scope, &matching, condition + 1, "if")?
         let (values, type_) = self.both(scope, inner, expected, at, body, otherwise)?
         let arms = [
-            Arm { test: arm.test, bindings: arm.bindings, guard: .None, body: values[0] },
+            Arm { test: arm.test, bindings: arm.bindings, guard: .None, body: values[0], apart: arm.apart },
             Arm { test: .None, bindings: [], guard: .None, body: values[1] }
         ]
         self.finish_matching(&matching, self.make(.Select(self.copy(arms[..])), type_, at))

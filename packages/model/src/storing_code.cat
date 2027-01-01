@@ -10,7 +10,7 @@ import typed.{
     Arm, Body, Code, DeferKind, Expression, ExpressionKind, InnerFunction, Operation, Operator, Overflow, RangeLoop, SliceParts
     Statement, Variable
 }
-import values.{Address, AddressBase, AddressPart, CheckedProgram, Constant, Evaluated, Failure, ProgramParts, Size}
+import values.{Address, AddressBase, AddressPart, CheckedProgram, Constant, Evaluated, Failure, ProgramParts, ProgramTest, Size, TestFrame, TestFunction}
 import ids.{Shared}
 import query.{Stored}
 import std.{StringBuilder}
@@ -48,6 +48,7 @@ implement Stored<Shared> for TypeParameter {
         self.id.write(shared, out)
         self.bounds.write(shared, out)
         self.is_maybe_owned.write(shared, out)
+        self.decider.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TypeParameter { return .None }
 }
@@ -56,6 +57,8 @@ implement Stored<Shared> for Parameter {
         self.name.write(shared, out)
         self.type_.write(shared, out)
         self.has_default.write(shared, out)
+        self.is_pack.write(shared, out)
+        self.is_params.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Parameter { return .None }
 }
@@ -97,6 +100,7 @@ implement Stored<Shared> for FieldContents {
         self.type_.write(shared, out)
         self.is_private.write(shared, out)
         self.default_.write(shared, out)
+        self.is_embedded.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FieldContents { return .None }
 }
@@ -165,6 +169,8 @@ implement Stored<Shared> for Variable {
         self.type_.write(shared, out)
         self.can_change.write(shared, out)
         self.start.write(shared, out)
+        self.is_hidden.write(shared, out)
+        self.apart.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Variable { return .None }
 }
@@ -231,6 +237,16 @@ implement Stored<Shared> for ExpressionKind {
             }
             case .Part(a, b) => {
                 out.write_u8(12)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .Spread(a, b) => {
+                out.write_u8(70)
+                a.write(shared, out)
+                b.write(shared, out)
+            }
+            case .PackElement(a, b) => {
+                out.write_u8(71)
                 a.write(shared, out)
                 b.write(shared, out)
             }
@@ -515,6 +531,7 @@ implement Stored<Shared> for Arm {
         self.bindings.write(shared, out)
         self.guard.write(shared, out)
         self.body.write(shared, out)
+        self.apart.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Arm { return .None }
 }
@@ -562,6 +579,7 @@ implement Stored<Shared> for InnerFunction {
         self.offset.write(shared, out)
         self.captures.write(shared, out)
         self.code.write(shared, out)
+        self.parameters.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?InnerFunction { return .None }
 }
@@ -575,6 +593,7 @@ implement Stored<Shared> for Body {
         self.constants.write(shared, out)
         self.globals.write(shared, out)
         self.mistakes.write(shared, out)
+        self.warnings.write(shared, out)
         self.circle.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Body { return .None }
@@ -586,6 +605,7 @@ implement Stored<Shared> for LocalSlot {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.name.write(shared, out)
         self.type_.write(shared, out)
+        out.write_bool(self.is_known)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?LocalSlot { return .None }
 }
@@ -691,6 +711,12 @@ implement Stored<Shared> for PlacePart {
                 out.write_u8(3)
                 a.write(shared, out)
             }
+            case .Listed(a, b, c) => {
+                out.write_u8(4)
+                a.write(shared, out)
+                b.write(shared, out)
+                c.write(shared, out)
+            }
         }
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?PlacePart { return .None }
@@ -757,9 +783,10 @@ implement Stored<Shared> for Action {
                 out.write_u8(5)
                 a.write(shared, out)
             }
-            case .Return(a) => {
+            case .Return(a, b) => {
                 out.write_u8(6)
                 a.write(shared, out)
+                b.write(shared, out)
             }
             case .Check(a, b, c, d) => {
                 out.write_u8(7)
@@ -774,6 +801,12 @@ implement Stored<Shared> for Action {
                 b.write(shared, out)
             }
             case .Unreachable => out.write_u8(9)
+            case .Repeat(repeated) => {
+                out.write_u8(10)
+                repeated.decider.write(shared, out)
+                repeated.slots.write(shared, out)
+                repeated.steps.write(shared, out)
+            }
         }
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Action { return .None }
@@ -960,6 +993,7 @@ implement Stored<Shared> for Lowered {
         self.is_inline.write(shared, out)
         self.section.write(shared, out)
         self.variable.write(shared, out)
+        self.start.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Lowered { return .None }
 }
@@ -1125,6 +1159,27 @@ implement Stored<Shared> for ProgramParts {
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ProgramParts { return .None }
 }
+implement Stored<Shared> for TestFunction {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.id.write(shared, out)
+        out.write_text(self.name)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TestFunction { return .None }
+}
+implement Stored<Shared> for TestFrame {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.setup.write(shared, out)
+        self.teardown.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TestFrame { return .None }
+}
+implement Stored<Shared> for ProgramTest {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.test.write(shared, out)
+        self.frames.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ProgramTest { return .None }
+}
 implement Stored<Shared> for Size {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.size.write(shared, out)
@@ -1135,6 +1190,7 @@ implement Stored<Shared> for Size {
 implement Stored<Shared> for CheckedProgram {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.mistakes.write(shared, out)
+        self.warnings.write(shared, out)
         self.main.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?CheckedProgram { return .None }

@@ -38,4 +38,4 @@ used_by = ["c_output", "instances", "model"]
 [[package]]
 name = "syntax"
 path = "../syntax"
-used_by = ["model"]
+used_by = ["instances", "model"]

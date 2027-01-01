@@ -2,7 +2,7 @@
 
 The command line of the new compiler. It reads the arguments and the files, and writes the messages. Everything that knows CatLang is in the packages that it uses.
 
-It is not finished. It compiles and runs everything in `tests/1-basics` and `tests/2-data`, and much of the other folders. [`check`](../check) has a list of what is missing. In particular, it does not find wrong uses of owned values, and it cannot make a program of tests. [compiler/README.md](../../compiler/README.md) describes the compiler in F#, which makes every release.
+It knows the whole language, and passes all programs in `tests/`. [compiler/README.md](../../compiler/README.md) describes the compiler in F#, which is still the one that `purr`, the editors, and every release use. The nightly release also has this one, as `catc-next`. It computes everything again each time, and has no language server.
 
 ```text
 python tools/dev.py --compiler cat catc parse game.cat                  reports the mistakes in the syntax
@@ -17,7 +17,9 @@ python tools/dev.py --compiler cat test                                 runs the
 
 `--dump outline` prints what other declarations can see, and `--dump text` the text of the tree. The last one is always the text of the file, which `test_syntax.py` checks.
 
-`check` has all options of the compiler in F#. It finds `std`, `math`, and the file `core/core.cat` next to itself, where `tools/dev.py` puts them.
+The commands and options are those of the compiler in F#, except for `interpret`, the files of `parse`, and `--dump`. All commands for a program go through [`driver`](../driver). `interpret` cannot run tests, call functions of C, or start threads, as the README of [`evaluate`](../evaluate) explains.
+
+The program finds `std`, `math`, and the folder `core` next to itself, where `tools/dev.py` puts them. `--version` prints the file `version.txt` from there.
 
 | `check --dump` | What it prints |
 | --- | --- |
@@ -27,5 +29,3 @@ python tools/dev.py --compiler cat test                                 runs the
 | `instances` | the steps of everything that the program needs, with its type arguments |
 
 The first two lines need no types, so they only report the mistakes in names.
-
-`build`, `run`, and `emit-c` have the options of the compiler in F#, too. All commands for a program go through [`driver`](../driver). `interpret` cannot call functions of C or start threads, as the README of [`evaluate`](../evaluate) explains.

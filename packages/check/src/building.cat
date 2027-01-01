@@ -64,11 +64,16 @@ implement Checker {
         self.variables.push(Variable { name, type_, can_change, start })
         (self.variables.len() - 1) as! u32
     }
+    /// A variable that the program does not name.
+    fn add_hidden(self: *Self, name: string, type_: Type, can_change: bool, start: u32) -> u32 {
+        self.variables.push(Variable { name: self.name(name), type_, can_change, start, is_hidden: true })
+        (self.variables.len() - 1) as! u32
+    }
     fn read(self: *Self, variable: u32, offset: u32) -> Typed { self.make(.Local(variable), self.variables[usize(variable)].type_, offset) }
     /// A hidden variable with a value: what declares it, and an expression that reads it.
     fn hold(self: *Self, name: string, value: Typed) -> (Statement, Typed) {
         let offset = self.offset_of(value)
-        let variable = self.add_variable(self.name(name), self.type_of(value), false, offset)
+        let variable = self.add_hidden(name, self.type_of(value), false, offset)
         (.Declare(variable, value), self.read(variable, offset))
     }
 
@@ -104,7 +109,7 @@ implement Checker {
     fn is_place(self: *const Self, e: Typed) -> bool {
         match self.kind_of(e) {
             case .Local(_) | .Global(_) | .Fixed(_) | .Follow(_) | .Temporary(_) => true
-            case .Part(inner, _) | .VariantPart(inner, _, _) | .Constant(inner) => self.is_place(inner)
+            case .Part(inner, _) | .VariantPart(inner, _, _) | .Constant(inner) | .PackElement(inner, _) => self.is_place(inner)
             case .FromJoin(inner) => self.is_place(inner) && !self.is_join(self.type_of(e))
             case .Element(whole, _, _) => match self.shape_of(whole) {
                 case .Slice(_, _) => true
@@ -125,7 +130,7 @@ implement Checker {
             case .Local(number) => if self.variables[usize(number)].can_change { .CanBeChanged } else { .FixedVariable(number) }
             case .Global(_) | .Fixed(_) => if self.can_change_global(e) { .CanBeChanged } else { .FixedGlobal(e) }
             case .Constant(inner) => .ConstantPart(self.type_of(inner))
-            case .Part(inner, _) | .VariantPart(inner, _, _) | .FromJoin(inner) => self.permission(inner)
+            case .Part(inner, _) | .VariantPart(inner, _, _) | .FromJoin(inner) | .PackElement(inner, _) => self.permission(inner)
             case .Follow(pointer) => match self.shape_of(pointer) {
                 case .Pointer(_, true) => .BehindConst(self.type_of(pointer))
                 default => .CanBeChanged
@@ -158,8 +163,8 @@ implement Checker {
                 case .Global(id) => f"`{self.text(id.name)}` is fixed. Declare it with `global var` to change it".to_string(self.a)
                 default => "this is the value of a `const` expression, so it cannot be changed"
             }
-            case .BehindConst(type_) => f"this is behind a {shared.show(type_)}, so it cannot be changed".to_string(self.a)
-            case .ConstantPart(type_) => f"this has the type const {shared.show(type_)}, so it cannot be changed".to_string(self.a)
+            case .BehindConst(type_) => f"this is behind a {shared.show_full(type_)}, so it cannot be changed".to_string(self.a)
+            case .ConstantPart(type_) => f"this has the type const {shared.show_full(type_)}, so it cannot be changed".to_string(self.a)
         }
         return .Some(text)
     }
@@ -183,7 +188,7 @@ implement Checker {
         }
         let (pack, owner) = self.smallest_pack(e)? ?? return .Some(.None)
         if self.alignment_of(self.type_of(e))? <= pack { return .Some(.None) }
-        let text = f"its address may not be aligned for {self.shared.show(self.type_of(e))}, because `{self.name_of_struct(owner)}` is packed. Copy it to a variable first"
+        let text = f"its address may not be aligned for {self.shared.show_full(self.type_of(e))}, because `{self.name_of_struct(owner)}` is packed. Copy it to a variable first"
         return .Some(.Some(text.to_string(self.a)))
     }
     fn name_of_struct(self: *const Self, type_: Type) -> string {

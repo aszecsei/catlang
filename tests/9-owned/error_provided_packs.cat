@@ -1,0 +1,31 @@
+interface Release {
+    fn release(self)
+    fn twice(self) { use_all(self) }
+    fn with_number(self) { use_all(1, self) }
+    fn in_closure(self) {
+        let f = (value: Self) => use_all(value)
+        f(self)
+    }
+    fn as_part(self) { use_all((1, self)) }
+    fn without_self(self) {
+        use_all(1, "two")
+        self.release()
+    }
+}
+fn use_all<...Ts>(values: ...Ts) {}
+
+owned struct Sound { id: i32 }
+implement Release for Sound { fn release(self) { let Sound { id: _ } = self } }
+struct File { id: i32 }
+implement Release for File { fn release(self) {} }
+
+// An owned value in a pack could be used twice, like one of a type parameter without `...`.
+fn main() {
+    Sound { id: 1 }.twice()         // error: In the provided one, `use_all` needs a type that can be copied, but Self is owned
+    Sound { id: 2 }.with_number()   // error: In the provided one, `use_all` needs a type that can be copied, but Self is owned
+    Sound { id: 3 }.in_closure()    // error: the interface provides `in_closure` only for types that can be copied
+    Sound { id: 4 }.as_part()       // error: In the provided one, `use_all` needs a type that can be copied, but (i32, Self) is owned
+    Sound { id: 5 }.without_self()
+    File { id: 7 }.twice()
+    File { id: 8 }.with_number()
+}

@@ -590,12 +590,13 @@ implement Stored<Shared> for SourceLines {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.path.write(shared, out)
         self.shown.write(shared, out)
+        self.short.write(shared, out)
         out.write_u32(self.first)
         self.starts.write(shared, out)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?SourceLines {
         SourceLines {
-            path: Name.read(from, shared, a)?, shown: read_name(from, shared, a)?, first: from.read_u32()?
+            path: Name.read(from, shared, a)?, shown: read_name(from, shared, a)?, short: Name.read(from, shared, a)?, first: from.read_u32()?
             starts: read_list<u32>(from, shared, a)?
         }
     }

@@ -33,6 +33,8 @@ jobs:
   ci:
     needs: check
     uses: ./.github/workflows/ci.yml
+    with:
+      is-release: true
 
   draft:
     name: Draft

@@ -12,6 +12,7 @@ import building
 import converting
 import declaring
 import finishing
+import globals
 import model.{
     BOOL, Body, BodyOf, Code, Constant, DeclarationId, Failure, FunctionUse, IntKind, LinesOf, NO_TYPES, Place, ResolutionOf, Shape, Type, USIZE
     ValueOf, integer_type, value_with_name
@@ -54,7 +55,7 @@ implement Checker {
     /// Why a value is not known, and the line. The inner `.None` means that the mistake has been reported somewhere else.
     fn reason_of(self: *Self, use_: FunctionUse, failure: *const Failure, own: u32) -> ??string {
         if failure.reason == "" { return .Some(.None) }
-        var cause = failure.cause
+        var (cause, reason) = (failure.cause, failure.reason)
         if failure.circle.len() > 0 {
             match value_with_name(use_, failure.circle).function {
                 case .StartOf(id) => {
@@ -67,11 +68,12 @@ implement Checker {
                         next += names.tree.nodes[next].size
                     }
                     cause = .Declaration(declaration, names.spans[last].start)
+                    reason = f"the starting value of `{self.shown_global(id)?}` depends on itself".to_string(self.a)
                 }
                 default => {}
             }
         }
-        return .Some(.Some(f"{failure.reason}{self.line_of(cause, own)?}".to_string(self.a)))
+        return .Some(.Some(f"{reason}{self.line_of(cause, own)?}".to_string(self.a)))
     }
     fn part_id(self: *const Self, node: u32) -> DeclarationId {
         var id = self.at
@@ -86,7 +88,7 @@ implement Checker {
                 let lines = self.ask<LinesOf>(id)?
                 let line = lines.line(offset)
                 if self.ask<LinesOf>(self.at)?.path == lines.path { return .Some(f" (line {line})".to_string(self.a)) }
-                return .Some(f" ({self.text(lines.shown ?? lines.path)}, line {line})".to_string(self.a))
+                return .Some(f" ({self.text(lines.short)}, line {line})".to_string(self.a))
             }
             // The value itself.
             default => .Some(f" (line {self.ask<LinesOf>(self.at)?.line(own)})".to_string(self.a))
@@ -137,7 +139,7 @@ implement Checker {
         match *self.shape(type_) {
             case .Integer(_) | .Unknown | .Never => return .Some(value)
             case .Struct(named) if named.id == self.core("Range") && self.integer_of(named.args[0]) != .None => return .Some(value)
-            default => self.fail(node, f"a position is an integer or a range of integers, but this is {self.shared.show(type_)}")
+            default => self.fail(node, f"a position is an integer or a range of integers, but this is {self.shared.show_full(type_)}")
         }
     }
     /// The body of a part, whose value is the first of the `const` expressions.

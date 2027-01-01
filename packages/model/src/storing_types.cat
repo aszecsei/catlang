@@ -145,6 +145,10 @@ implement Stored<Shared> for Shape {
                 made.args.write(shared, out)
             }
             case .Pack(types) => list(23, types)
+            case .Expansion(type_, decider) => {
+                inner(24, type_)
+                decider.write(shared, out)
+            }
         }
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Shape {
@@ -179,6 +183,7 @@ implement Stored<Shared> for Shape {
                 kind: MadeKind.read(from, shared, a)?, function: FunctionId.read(from, shared, a)?, args: many()?
             })
             case 23 => .Pack(many()?)
+            case 24 => .Expansion(one()?, one()?)
             default => return .None
         }
         shape
@@ -216,11 +221,30 @@ implement Stored<Shared> for FunctionId {
                 id.write(shared, out)
                 out.write_u32(number)
             }
+            case .ConditionOf(id, number) => {
+                out.write_u8(11)
+                id.write(shared, out)
+                out.write_u32(number)
+            }
             case .Through(type_) => {
                 out.write_u8(6)
                 type_.write(shared, out)
             }
             case .Main => out.write_u8(7)
+            case .Test(id) => {
+                out.write_u8(10)
+                id.write(shared, out)
+            }
+            case .Entry(id) => {
+                out.write_u8(9)
+                id.write(shared, out)
+            }
+            case .Passed(id, type_, field) => {
+                out.write_u8(8)
+                id.write(shared, out)
+                type_.write(shared, out)
+                out.write_u32(field)
+            }
         }
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FunctionId {
@@ -234,6 +258,10 @@ implement Stored<Shared> for FunctionId {
             case 5 => .ConstantOf(id()?, from.read_u32()?)
             case 6 => .Through(Type.read(from, shared, a)?)
             case 7 => .Main
+            case 8 => .Passed(id()?, Type.read(from, shared, a)?, from.read_u32()?)
+            case 9 => .Entry(id()?)
+            case 10 => .Test(id()?)
+            case 11 => .ConditionOf(id()?, from.read_u32()?)
             default => return .None
         }
         function

@@ -2,6 +2,7 @@
 
 import calling
 import resolving
+import resolving.{quantity}
 import methods
 import base.{Name}
 import building
@@ -101,16 +102,67 @@ implement Checker {
             if self.kind(part).is_type() { written = .Some(self.resolve(part)?) } else { start = .Some(part) }
         }
         let value = if let type_ = written { self.expect_start(*scope, type_, start!)? } else { self.infer_start(*scope, .None, start!)? }
-        if self.kind(binding) == Kind.NameBinding {
-            let variable = self.add_variable(self.text_of(binding), written ?? self.type_of(value), can_change, self.start_of(binding))
+        if self.kind(binding) == Kind.TupleBinding && self.kind(self.last_part(binding)) == Kind.PackBinding { return self.local_with_pack(scope, can_change, binding, value, result) }
+        self.declare(scope, can_change, binding, value, written ?? self.type_of(value), result)
+    }
+    private fn declare(
+        self: *Self, scope: *Scope, can_change: bool, binding: u32, value: Typed, type_: Type, result: *List<Statement>
+    ) -> ?() {
+        if self.kind(binding) == Kind.NameBinding || self.kind(binding) == Kind.PackBinding {
+            let variable = self.add_variable(self.text_of(binding), type_, can_change, self.start_of(binding))
             result.push(.Declare(variable, value))
+            if self.kind(binding) == Kind.PackBinding && type_ != NEVER { self.value_packs.push(variable) }
             if let number = self.local_of(binding) { self.bind(scope, number, variable) }
             return .Some(())
         }
-        let whole = self.add_variable(self.name("_"), self.type_of(value), false, self.offset_of(value))
+        let whole = self.add_hidden("_", self.type_of(value), false, self.offset_of(value))
         result.push(.Declare(whole, value))
         for (variable, part) in self.divide(scope, can_change, binding, whole, self.offset_of(value))? { result.push(.Declare(variable, part)) }
         return .Some(())
+    }
+    /// `let (id, ...values) = row`, which makes a value pack from the end of a tuple.
+    private fn local_with_pack(
+        self: *Self, scope: *Scope, can_change: bool, binding: u32, value: Typed, result: *List<Statement>
+    ) -> ?() {
+        let type_ = self.type_of(value)
+        let at = self.offset_of(value)
+        let last = self.last_part(binding)
+        let count = self.count(binding) - 1
+        if type_ == NEVER || type_ == UNKNOWN {
+            let whole = self.add_hidden("_", NEVER, false, at)
+            result.push(.Declare(whole, self.convert(value, NEVER)?))
+            for node in binding..self.after(binding) {
+                if self.kind(node) != Kind.NameBinding && self.kind(node) != Kind.PackBinding { continue }
+                self.declare(scope, can_change, node, self.read(whole, at), NEVER, result)?
+            }
+            return .Some(())
+        }
+        let shown = self.shared.show_full(type_)
+        let (name, pack) = (self.text(self.text_of(last)), self.last_name_start(last))
+        let types = match *self.shape(type_) {
+            case .Tuple(types) => types
+            default => return self.fail_at(pack, f"`...{name}` needs a tuple type that ends with an expansion, but this is {shown}")
+        }
+        let (element, decider) = match *self.shape(types[types.len() - 1]) {
+            case .Expansion(element, decider) => (element, decider)
+            default => return self.fail_at(pack, f"{shown} has a known number of elements, which have positions already. `...{name}` needs a tuple type that ends with an expansion")
+        }
+        if types.len() != count + 1 {
+            let (elements, names) = (quantity(types.len() - 1, "element", self.a), quantity(count, "name", self.a))
+            return self.fail_at(pack, f"{shown} has {elements} before its expansion, but this has {names} before `...{name}`")
+        }
+        let whole = self.add_hidden("_", type_, false, at)
+        result.push(.Declare(whole, value))
+        for (i, part) in self.parts(binding).enumerate() {
+            if i == count { break }
+            self.declare(scope, can_change, part, self.place(.Part(self.read(whole, at), i as! u32), types[i], at), types[i], result)?
+        }
+        let start = self.start_of(last)
+        let inner = self.shared.without_const(element)
+        let copy = self.make(.Spread(self.place(.PackElement(self.read(whole, start), count as! u32), element, start), decider), inner, start)
+        let list = [self.add(.Expansion(inner, decider))]
+        let values = self.build([copy], self.shared.tuple(list[..]), start)
+        self.declare(scope, can_change, last, values, self.type_of(values), result)
     }
 
     // --- Blocks ---
@@ -138,7 +190,7 @@ implement Checker {
         let value = self.infer(scope, .None, node)?
         let type_ = self.type_of(value)
         if type_ == UNIT || type_ == NEVER || type_ == UNKNOWN { return .Some(value) }
-        self.fail(node, f"the value of this statement ({self.shared.show(type_)}) is not used. Write `_ = ...` to discard it")
+        self.fail(node, f"the value of this statement ({self.shared.show_full(type_)}) is not used. Write `_ = ...` to discard it")
     }
 
     // --- Assignments ---
@@ -201,7 +253,7 @@ implement Checker {
                 if self.candidates_in("Lookup", self.type_of(whole), "lookup")?.len() > 0 {
                     // `a[k] += v` means `a[k] = a[k] + v`, and `a[k]` is an option.
                     if let op = operator { _ = self.binary(scope, .None, self.start_of(target), op, .Node(target), value)? }
-                    return self.fail(target, f"{self.shared.show(self.type_of(whole))} does not implement `Store`, so its elements can only be read")
+                    return self.fail(target, f"{self.shared.show_full(self.type_of(whole))} does not implement `Store`, so its elements can only be read")
                 }
             }
             return self.fail(target, "this value has no variable, so changing it would have no effect")

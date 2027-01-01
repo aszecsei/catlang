@@ -1,5 +1,6 @@
 // What the types mean that a program writes.
 
+import owning
 import expressions
 import model
 import queries
@@ -13,6 +14,7 @@ import model.{
 import numbers
 import queries.{
     Alias, AliasOf, BoundsOf, DeclaredAs, DeclaredInterface, DeclaredMember, Header, HeaderOf, InterfaceOf, OwnParameters, Requirements
+    TypeUse
     RequirementsOf
 }
 import query.{Context}
@@ -23,13 +25,14 @@ import std.iterators
 import std.sorting
 import std.text
 import syntax.{Kind}
+import endless
 import using
-import work.{Checker, Meanings, start_checker}
+import work.{Captures, Checker, Expanding, Meanings, start_checker}
 
 /// Starts with a declaration. `Self` and the type parameters mean what they mean inside of it.
 fn enter(context: *Context<Shared>, at: DeclarationId) -> ?Checker {
     var c = start_checker(context, at)?
-    let own = parameter_types(context.shared, at, c.names, c.a)
+    let own = parameter_types(context, at, c.names)?
     c.parameters = own
     let block = at.around(context.shared) ?? {
         if c.kind(0) == Kind.InterfaceItem {
@@ -69,7 +72,7 @@ fn built_in_type(name: string) -> ?Type {
 
 /// How many of something, as in `1 type argument`.
 fn quantity(count: usize, what: string, a: dyn Allocator) -> string {
-    f"{if count == 0 { "no" } else { f"{count}".to_string(a) }} {what}{if count == 1 { "" } else { "s" }}".to_string(a)
+    f"{count} {what}{if count == 1 { "" } else { "s" }}".to_string(a)
 }
 
 implement Checker {
@@ -77,11 +80,11 @@ implement Checker {
     fn resolve(self: *Self, node: u32) -> ?Type {
         match self.kind(node) {
             case .PathType => {
-                let args = self.part_of(node, .TypeArguments)
-                let owner = self.named_type(node, self.value(node), match args {
-                    case .Some(list) => self.path_arguments(list)?
-                    case .None => []
-                })?
+                let args: ?[]const Type = match self.part_of(node, .TypeArguments) {
+                    case .Some(list) => .Some(self.path_arguments(list)?)
+                    case .None => .None
+                }
+                let owner = self.named_type(node, self.value(node), args)?
                 self.members_named(owner, node)
             }
             case .SelfType => {
@@ -96,14 +99,13 @@ implement Checker {
             case .GroupType => self.resolve(node + 1)
             case .TupleType => {
                 if self.count(node) == 0 { return .Some(UNIT) }
-                var types = List<Type>.init(self.a)
-                for part in self.parts(node) {
-                    if self.kind(part) == Kind.ExpansionType { return self.not_yet(part, "a pack") }
-                    types.push(self.resolve(part)?)
+                let types = self.a.create_slice_uninit<Type>(self.count(node))
+                for (i, part) in self.parts(node).enumerate() {
+                    types[i] = if self.kind(part) == Kind.ExpansionType { self.expansion_type(part, i + 1 == types.len())? } else { self.resolve(part)? }
                 }
-                self.add(.Tuple(types.items()))
+                self.shared.tuple(types)
             }
-            case .ExpansionType => self.not_yet(node, "a pack")
+            case .ExpansionType => self.expansion_type(node, true)
             case .PointerType => {
                 let (inner, is_const) = self.target_of(node + 1)?
                 self.add(.Pointer(inner, is_const))
@@ -114,6 +116,7 @@ implement Checker {
             }
             case .ArrayType => {
                 let element = self.resolve(self.part(node, 1))?
+                self.refuse_owned(self.start_of(self.part(node, 1)), "an array", element)?
                 let length = self.known_number("length", .USize, node + 1)?
                 match length.to_u64() {
                     case .Some(n) if n <= 2147483647 => self.add(.Array(element, n))
@@ -144,6 +147,7 @@ implement Checker {
             case .JoinType => {
                 var types = List<Type>.init(self.a)
                 for part in self.parts(node) { types.push(self.resolve(part)?) }
+                for (i, part) in self.parts(node).enumerate() { self.refuse_owned(self.start_of(part), "a type join", types[i])? }
                 self.shared.join(types.items())
             }
             default => self.fail(node, "this is not a type")
@@ -152,8 +156,103 @@ implement Checker {
     /// The type of a parameter, a result, or something else that is only copied, so that an outer `const` adds nothing.
     fn resolve_variable(self: *Self, node: u32) -> ?Type { self.shared.without_const(self.resolve(node)?) }
 
-    /// Something that the next milestones add.
-    fn not_yet<T>(self: *Self, node: u32, what: string) -> ?T { self.fail(node, f"{what} is not supported by this compiler yet") }
+    // --- Packs ---
+
+    /// `...T` at the end of a list.
+    fn expansion_type(self: *Self, node: u32, is_last: bool) -> ?Type {
+        if !is_last { return self.fail(node, "an expansion must be the last element of its list") }
+        let (type_, decider) = self.repeat(node, .None, () => self.resolve(node + 1))?
+        // Generic code could neither move the elements one by one nor end them.
+        self.refuse_owned(self.start_of(node), "an expansion", type_)?
+        self.add(.Expansion(type_, decider))
+    }
+    /// Checks what an expansion repeats. One check stands for all of the elements. Also gives the pack that decides their number.
+    fn repeat<T, F: fn() -> ?T>(self: *Self, node: u32, within: ?*Captures, check: F) -> ?(T, Type) {
+        if let outer = self.expansion { if !outer.is_requirement { return self.fail(node, "an expansion cannot contain another expansion") } }
+        let (value, current) = self.with_element(node, within, check)?
+        if current.mentioned.len() == 0 { return self.fail(node, "this expansion mentions no pack") }
+        let (first, decider) = current.mentioned[0]
+        for (other, own) in current.mentioned {
+            if own != decider { return self.fail(node, f"`{self.text(first)}` and `{self.text(other)}` can have different numbers of elements") }
+        }
+        (value, decider)
+    }
+    /// Checks the code in an expansion, where the name of a pack stands for one element.
+    fn with_element<T, F: fn() -> ?T>(self: *Self, node: u32, within: ?*Captures, check: F) -> ?(T, *Expanding) {
+        let current: *Expanding = self.a.create(Expanding { within, mentioned: List.init(self.a), is_requirement: false })
+        let (outer, enclosing) = (self.expansion, self.enclosing)
+        // What is copied for each element, such as a closure, depends on the types of the element.
+        self.enclosing = self.join(enclosing, self.elements_in(node + 1))
+        self.expansion = .Some(current)
+        let found = check()
+        self.expansion = outer
+        self.enclosing = enclosing
+        (found?, current)
+    }
+    /// The type parameters for one element of each pack that belongs together with one in the code of a node.
+    private fn elements_in(self: *const Self, node: u32) -> []const Type {
+        var deciders = List<Type>.init(self.a)
+        for inner in node..self.after(node) { if let decider = self.decider_named(inner) { deciders.push(decider) } }
+        var elements = List<Type>.init(self.a)
+        for parameter in self.enclosing {
+            let (element, decider) = self.shared.pack_parts(parameter) ?? continue
+            if deciders.items().iter().any(other => other == decider) { elements.push(element) }
+        }
+        elements.items()
+    }
+    /// What decides the number of elements of the pack that a node names.
+    fn decider_named(self: *const Self, node: u32) -> ?Type {
+        match self.value(node) {
+            case .Target(.TypeParameter(number)) => if let (_, decider) = self.shared.pack_parts(self.parameters[number]) { decider } else { return .None }
+            case .Target(.Local(number)) => {
+                let variable = self.locals[number].variable?
+                if !self.value_packs.items().iter().any(other => other == variable) { return .None }
+                self.pack_of_variable(variable)?.1
+            }
+            default => return .None
+        }
+    }
+    /// The type of the elements of a value pack, and what decides their number.
+    fn pack_of_variable(self: *const Self, variable: u32) -> ?(Type, Type) {
+        match *self.shape(self.variables[usize(variable)].type_) {
+            case .Tuple(types) => match *self.shape(types[types.len() - 1]) {
+                case .Expansion(inner, decider) => (inner, decider)
+                default => return .None
+            }
+            default => return .None
+        }
+    }
+    /// The meaning of the name of a type parameter. The name of a pack is one element in an expansion.
+    private fn parameter_named(self: *Self, node: u32, parameter: Type) -> ?Type {
+        let (element, decider) = self.shared.pack_parts(parameter) ?? return .Some(parameter)
+        let name = self.text_of(node)
+        let current = self.expansion ?? {
+            return self.fail(node, f"`{self.text(name)}` is a pack, so it is not a type. Use it in an expansion, such as `(...{self.text(name)})`")
+        }
+        current.mentioned.push((name, decider))
+        element
+    }
+    /// Puts the type arguments for a pack together.
+    private fn group_arguments(self: *Self, node: u32, name: string, parameters: []const Type, given: ?[]const Type) -> ?[]const Type {
+        let args = given ?? []
+        let has_expansion = self.shared.has_expansion(args)
+        if parameters.len() == 0 || self.shared.pack_parts(parameters[parameters.len() - 1]) == .None {
+            if has_expansion { return self.fail(node, f"`{name}` has no pack, so an expansion cannot give its type arguments") }
+            self.require_count(node, name, parameters.len(), args.len())?
+            return args
+        }
+        let count = parameters.len() - 1
+        if given == .None {
+            var example = ""
+            for i in 0..count { example = f"{example}{if i == 0 { "" } else { ", " }}i32".to_string(self.a) }
+            return self.fail(node, f"`{name}` needs type arguments. With an empty pack, it is `{name}<{example}>`")
+        }
+        if args.len() < count || has_expansion && args.len() == count {
+            if has_expansion { return self.fail(node, f"an expansion can only be in the place of the pack of `{name}`") }
+            return self.fail(node, f"`{name}` needs at least {quantity(count, "type argument", self.a)}, but this has {args.len()}")
+        }
+        self.join(self.copy(args[..count]), self.copy([self.shared.pack(args[count..])]))
+    }
 
     /// The type behind a pointer or in a slice, and whether it is constant.
     private fn target_of(self: *Self, node: u32) -> ?(Type, bool) {
@@ -228,18 +327,19 @@ implement Checker {
     /// The types in `<...>`.
     fn path_arguments(self: *Self, list: u32) -> ?[]const Type {
         var types = List<Type>.init(self.a)
+        let last = if self.count(list) == 0 { list } else { self.last_part(list) }
         for part in self.parts(list) {
             if self.kind(part) == Kind.MemberArgument {
-                return self.fail(list, "`Item = T` is only allowed in what a type parameter requires")
+                // This is the name before the list.
+                return self.fail(list - 1, "`Item = T` is only allowed in what a type parameter requires")
             }
-            types.push(self.type_argument(part)?)
+            types.push(self.type_argument(part, part == last)?)
         }
         types.items()
     }
-    fn type_argument(self: *Self, node: u32) -> ?Type {
-        if self.kind(node) == Kind.ExpansionType { return self.not_yet(node, "a pack") }
-        let type_ = self.resolve(node)?
-        match *self.shape(type_) {
+    fn type_argument(self: *Self, node: u32, is_last: bool = true) -> ?Type {
+        let type_ = if self.kind(node) == Kind.ExpansionType { self.expansion_type(node, is_last)? } else { self.resolve(node)? }
+        match *self.shape(self.shared.element_of(type_)) {
             case .Const(_) => {
                 self.fail(node, "a type argument cannot be `const`. Put `const` where the type is used, as in `[]const T`")
             }
@@ -248,7 +348,8 @@ implement Checker {
     }
 
     /// What a name means as a type, with its type arguments.
-    fn named_type(self: *Self, node: u32, value: Value, args: []const Type) -> ?Type {
+    fn named_type(self: *Self, node: u32, value: Value, given: ?[]const Type) -> ?Type {
+        let args = given ?? []
         let target = match value {
             case .Target(target) => target
             default => return self.fail(node, "this is not a type")
@@ -257,7 +358,7 @@ implement Checker {
             case .TypeParameter(number) => {
                 if number < self.hidden_parameters { return self.refuse_dependent(node, self.text(self.text_of(node))) }
                 self.require_count(node, self.text(self.text_of(node)), 0, args.len())?
-                return .Some(self.parameters[number])
+                return self.parameter_named(node, self.parameters[number])
             }
             case .BuiltIn(name) => {
                 let type_ = built_in_type(self.text(name)) ?? return self.fail(node, f"there is no type `{self.text(name)}`")
@@ -274,10 +375,16 @@ implement Checker {
         match declared.kind {
             case .Struct | .Bits | .Enum => {
                 let parameters = *self.ask<OwnParameters>(declared.ids[0])?
-                self.require_count(node, name, parameters.len(), args.len())?
-                let named = Named { id, args }
-                if self.is_thorough { self.check_use(self.start_of(node), name, parameters, args)? }
-                self.add(if declared.kind == .Enum { .Enum(named) } else { .Struct(named) })
+                let types = self.group_arguments(node, name, parameters, given)?
+                let named = Named { id, args: types }
+                let type_ = self.add(if declared.kind == .Enum { .Enum(named) } else { .Struct(named) })
+                if types.len() > 0 {
+                    self.check_use(self.start_of(node), &TypeUse {
+                        name: id.name, declared: parameters, args: types, can_be_owned: id == self.core("Option") || id == self.core("Result")
+                    })?
+                    if self.is_thorough { self.require_end(self.start_of(node), type_)? }
+                }
+                type_
             }
             case .Alias => {
                 let alias = self.ask<AliasOf>(id)?
@@ -285,9 +392,14 @@ implement Checker {
                     if self.is_thorough { return self.fail(node, f"the type `{name}` refers to itself") }
                     return .Some(UNKNOWN)
                 }
-                self.require_count(node, name, alias.parameters.len(), args.len())?
-                if self.is_thorough { self.check_use(self.start_of(node), name, alias.parameters, args)? }
-                self.replace(alias.meaning, self.meanings(alias.parameters, args))
+                let types = self.group_arguments(node, name, alias.parameters, given)?
+                let meanings = self.meanings(alias.parameters, types)
+                self.check_use(self.start_of(node), &TypeUse { name: id.name, declared: alias.parameters, args: types, can_be_owned: true })?
+                self.check_alias_uses(self.start_of(node), name, alias.uses, meanings)?
+                let meaning = self.replace(alias.meaning, meanings)?
+                self.refuse_owned_inside(self.start_of(node), meaning)?
+                if self.is_thorough { self.require_end(self.start_of(node), meaning)? }
+                meaning
             }
             case .Interface => {
                 self.fail(node, f"`{name}` is an interface, not the type of a value. Write `dyn {name}`, or use a type parameter that requires it")
@@ -352,16 +464,16 @@ implement Checker {
             }
         }
         if found.len() > 1 {
-            return self.fail(part, f"{self.shared.show(type_)} has several member types `{self.text(name)}`, because it implements several interfaces with one")
+            return self.fail(part, f"{self.shared.show_full(type_)} has several member types `{self.text(name)}`, because it implements several interfaces with one")
         }
         if found.len() == 0 {
             if type_ == NEVER && is_declared { return .Some(NEVER) }
-            return self.fail(part, f"{self.shared.show(type_)} has no member type `{self.text(name)}`")
+            return self.fail(part, f"{self.shared.show_full(type_)} has no member type `{self.text(name)}`")
         }
         let (interface_, is_open) = found[0]
         if is_open {
-            let shown = self.shared.show(Bound { interface_, members: [] })
-            return self.fail(part, f"{self.shared.show(type_)} implements `{shown}` for more than one type, so it is not known here which `{self.text(name)}` this is")
+            let shown = self.shared.show_full(Bound { interface_, members: [] })
+            return self.fail(part, f"{self.shared.show_full(type_)} implements `{shown}` for more than one type, so it is not known here which `{self.text(name)}` this is")
         }
         self.member_with(part, name, type_, interface_, list)
     }
@@ -374,12 +486,14 @@ implement Checker {
         }
         let declared = self.declared_member(interface_.id, name)?
         self.require_count(part, self.text(name), declared.parameters.len(), args.len())?
-        if self.is_thorough && args.len() > 0 && !self.states(type_, interface_, name, args)? {
+        if args.len() > 0 && !self.states(type_, interface_, name, args)? {
             let owner = self.ask<InterfaceOf>(interface_.id)?
-            let meanings = self.join([(owner.self_type, type_)], self.meanings(owner.parameters, interface_.args))
-            self.check_use(self.start_of(part), self.text(name), declared.parameters, args, meanings)?
+            let outer = self.join(self.copy([(owner.self_type, type_)]), self.meanings(owner.parameters, interface_.args))
+            self.check_use(self.start_of(part), &TypeUse { name, declared: declared.parameters, args, outer, is_member: true })?
         }
-        self.member_type(type_, interface_, name, args)
+        let meaning = self.member_type(type_, interface_, name, args)?
+        if self.is_thorough { self.require_end(self.start_of(part), meaning)? }
+        meaning
     }
     /// The declaration of a member type in an interface that has it.
     fn declared_member(self: *Self, id: GlobalId, name: Name) -> ?DeclaredMember {
@@ -421,7 +535,15 @@ implement Checker {
         var args = List<Type>.init(self.a)
         var members = List<MemberValue>.init(self.a)
         if let list = self.part_of(node, .TypeArguments) {
-            for part in self.parts(list) { if self.kind(part) != Kind.MemberArgument { args.push(self.type_argument(part)?) } }
+            for part in self.parts(list) {
+                if self.kind(part) == Kind.MemberArgument { continue }
+                let arg = self.type_argument(part)?
+                self.refuse_owned_argument(self.start_of(part), name, arg)?
+                args.push(arg)
+            }
+            if self.shared.has_expansion(args.items()) {
+                return self.fail(node, f"`{name}` has no pack, so an expansion cannot give its type arguments")
+            }
             if args.len() != interface_.parameters.len() { return self.wrong_count(node, name, interface_, args.len()) }
             for part in self.parts(list) {
                 if self.kind(part) != Kind.MemberArgument { continue }
@@ -436,11 +558,25 @@ implement Checker {
                 }
                 let declared = self.declared_member(id, member)?
                 self.require_count(named, self.text(member), declared.parameters.len(), own.len())?
+                if self.is_thorough && own.len() > 0 {
+                    // `Self` is missing, because the type is not known here.
+                    let outer = self.meanings(interface_.parameters, args.items())
+                    let before = self.unknown_parameters
+                    self.unknown_parameters = self.join(before, self.copy([interface_.self_type]))
+                    let result = self.check_use(self.start_of(named), &TypeUse {
+                        name: member, declared: declared.parameters, args: own, outer, is_member: true
+                    })
+                    self.unknown_parameters = before
+                    result?
+                }
                 let value = MemberValue { name: member, own, type_: self.type_argument(self.after(named))? }
                 for other in members {
-                    if other.name == member && other.own == own {
-                        return self.fail(named, f"the member type `{self.text(member)}` is stated twice")
+                    if other.name != member || other.own != own { continue }
+                    var shown = self.text(member)
+                    for (i, arg) in own.iter().enumerate() {
+                        shown = f"{shown}{if i == 0 { "<" } else { ", " }}{self.shared.show_full(arg)}".to_string(self.a)
                     }
+                    return self.fail(named, f"the member type `{shown}{if own.len() > 0 { ">" } else { "" }}` is stated twice")
                 }
                 members.push(value)
             }
@@ -459,6 +595,16 @@ implement Checker {
         Bound { interface_: Named { id: self.shared.function_interface(), args }, members: [] }
     }
 
+    /// What a type parameter requires. For a pack, the name of another one stands for the element at the same position.
+    fn requirements_of(self: *Self, node: u32) -> ?Requirements {
+        let list = self.part_of(node, .Requirements)
+        if self.part_of(node, .Ellipsis) == .None { return self.resolve_requirements(list) }
+        let outer = self.expansion
+        self.expansion = .Some(self.a.create(Expanding { within: .None, mentioned: List.init(self.a), is_requirement: true }))
+        let found = self.resolve_requirements(list)
+        self.expansion = outer
+        found
+    }
     /// The requirements in a node, without the mark `maybe_owned`.
     fn resolve_requirements(self: *Self, list: ?u32) -> ?Requirements {
         var bounds = List<Bound>.init(self.a)
@@ -466,6 +612,9 @@ implement Checker {
         if let node = list {
             for part in self.parts(node) {
                 if self.kind(part) == Kind.PathType && self.text(self.text_of(part)) == "maybe_owned" {
+                    if self.text(self.at.owner.path) != "core.cat" {
+                        return self.fail(part, "only the functions of the language can use `maybe_owned` for now")
+                    }
                     is_maybe_owned = true
                 } else { bounds.push(self.resolve_bound(part)?) }
             }
@@ -489,7 +638,7 @@ fn parameter_node(c: *const Checker, number: u32) -> ?u32 {
 fn find_bounds(context: *Context<Shared>, key: (DeclarationId, u32)) -> ?Requirements {
     var c = enter(context, key.0)?
     let node = parameter_node(&c, key.1) ?? return .Some(NOTHING)
-    let found = c.resolve_requirements(c.part_of(node, .Requirements))
+    let found = c.requirements_of(node)
     if c.is_stopped { .None } else { .Some(found ?? NOTHING) }
 }
 
@@ -503,7 +652,9 @@ fn find_alias(context: *Context<Shared>, id: GlobalId) -> ?Alias {
     let declaration = context.ask<DeclaredAs>(id)?.ids[0]
     var c = enter(context, declaration)?
     let node = c.parts(0).find(part => c.kind(part).is_type())!
+    var uses = List<TypeUse>.init(c.a)
+    c.alias_uses = .Some(&uses)
     let meaning = c.resolve(node)
     if c.is_stopped { return .None }
-    Alias { parameters: c.parameters, meaning: meaning ?? UNKNOWN, is_circle: false }
+    Alias { parameters: c.parameters, meaning: meaning ?? UNKNOWN, is_circle: false, uses: uses.items() }
 }

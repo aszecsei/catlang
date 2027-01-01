@@ -1,0 +1,25 @@
+import std.{print}
+
+// The left side decides these conditions, but they are not known as a whole, because `flag` can change.
+global var flag = false
+let FIXED = true
+
+fn say(text: string) -> bool {
+    print(text)
+    true
+}
+
+fn main() {
+    if false && flag { print("wrong") }
+    if true && (false && flag) { print("wrong") } else { print("nested") }          //> nested
+    if (false && flag) && flag { print("wrong") }
+    if (false && flag) == false { print("compared") }                               //> compared
+    if !(true || (flag && true)) { print("wrong") } else { print("negated") }       //> negated
+    if (true || flag) && flag { print("wrong") } else { print("still false") }      //> still false
+    flag = true
+    if (true || flag) && flag { print("now true") }                                 //> now true
+    if (true || flag) && (flag && FIXED) { print("both") }                          //> both
+    if (false && flag) || say("right side") { print("called") }
+    //> right side
+    //> called
+}

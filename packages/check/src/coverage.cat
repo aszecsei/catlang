@@ -241,7 +241,7 @@ implement Checker {
                     case .Join(types) => {
                         match parts[0] {
                             case .Built(.Variant(_), _) => return self.write_example(types[i], parts[0], out)
-                            default => f"_: {self.shared.show(types[i])}".display(out)
+                            default => f"_: {self.shared.show_full(types[i])}".display(out)
                         }
                         return .Some(())
                     }

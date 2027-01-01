@@ -44,6 +44,8 @@ struct SourceLines {
     /// The full path, and the one that a running program shows. The libraries of the compiler have no second one.
     path: Name
     shown: ?Name
+    /// The second one for a message of the compiler, such as `std/hardware.cat`. The libraries have one here, too.
+    short: Name
     /// The line with the start of the declaration.
     first: u32
     /// How many bytes after the start of the declaration each other line starts.

@@ -1,10 +1,11 @@
 """Make the files that people download from the releases on GitHub.
 
-Usage: python tools/package.py [--version VERSION] [--to FOLDER]
+Usage: python tools/package.py [--version VERSION] [--next] [--to FOLDER]
        python tools/package.py --extension [--to FOLDER]
        python tools/package.py --show-version
     Without --extension, this makes an archive with `catc`, `purr`, `std`, and `math` for this computer, such as
     catlang-linux-x64.tar.gz, and tries it. The archive contains .NET, so its programs only need Clang
+    --next adds the compiler in CatLang as `catc-next`, for people who want to try it
     --extension makes catlang.vsix, the extension for VS Code. It needs Node.js
     --version replaces the version in Directory.Build.props
     --to chooses the folder. The default is dist
@@ -18,17 +19,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import xml.etree.ElementTree as xml
 from pathlib import Path
 
+from compilers import CATLANG, add_files, own_version
 from install import PROGRAMS, ROOT, Problem, package_extension, run
 
 SYSTEMS = {"win32": ("windows", "win"), "linux": ("linux", "linux"), "darwin": ("macos", "osx")}
 PROCESSORS = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}
-
-
-def own_version():
-    return xml.parse(ROOT / "Directory.Build.props").findtext(".//Version")
 
 
 def add_licenses(folder, runtime):
@@ -43,7 +40,16 @@ def add_licenses(folder, runtime):
     shutil.copy(source / "THIRD-PARTY-NOTICES.TXT", folder / "licenses/dotnet-third-party.txt")
 
 
-def try_archive(archive, version):
+def add_next(folder, version):
+    """Builds the compiler in CatLang with the programs in the folder, and adds it to them. It shares `std` and `math` with them."""
+    suffix = ".exe" if os.name == "nt" else ""
+    made = folder / f"catc-next{suffix}"
+    run("building the compiler in CatLang", folder / f"purr{suffix}", "build", "--release", "--locked", folder=ROOT / "packages/catc")
+    shutil.copy(CATLANG, made)
+    add_files(folder, version, ["core"])
+
+
+def try_archive(archive, version, has_next):
     """Unpacks the archive, and makes a program with it, as somebody without .NET would."""
     with tempfile.TemporaryDirectory(prefix="catlang try ", ignore_cleanup_errors=True) as temporary:
         folder = Path(temporary).resolve()
@@ -63,9 +69,13 @@ def try_archive(archive, version):
         expect("", purr, "new", "cats")
         expect("Hello from cats\n", purr, "run", place=folder / "cats")
         expect("", purr, "test", place=folder / "cats")
+        if has_next:
+            new = folder / "catlang/catc-next"
+            expect(f"catc {version} (", new, "--version")
+            expect("Hello from cats\n", new, "run", folder / "cats/src/main.cat")
 
 
-def package(version, target):
+def package(version, target, has_next):
     system, short = SYSTEMS[sys.platform]
     processor = PROCESSORS[platform.machine().lower()]
     runtime = f"{short}-{processor}"
@@ -74,15 +84,18 @@ def package(version, target):
         run("building the compiler", "dotnet", "publish", ROOT / "purr/purr.fsproj", "-c", "Release", "-r", runtime, "--self-contained",
             "-p:PublishReadyToRun=true", f"-p:Version={version}", "--artifacts-path", Path(temporary) / "build", "-o", folder)
         add_licenses(folder, runtime)
+        if has_next:
+            add_next(folder, version)
         kind = "zip" if system == "windows" else "gztar"
         archive = Path(shutil.make_archive(str(target / f"catlang-{system}-{processor}"), kind, temporary, "catlang"))
-    try_archive(archive, version)
+    try_archive(archive, version, has_next)
     return archive
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage=argparse.SUPPRESS)
     parser.add_argument("--version", help=argparse.SUPPRESS)
+    parser.add_argument("--next", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--to", type=Path, default=ROOT / "dist", help=argparse.SUPPRESS)
     parser.add_argument("--extension", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--show-version", action="store_true", help=argparse.SUPPRESS)
@@ -97,7 +110,7 @@ def main():
             made = target / "catlang.vsix"
             package_extension(made)
         else:
-            made = package(given.version or own_version(), target)
+            made = package(given.version or own_version(), target, given.next)
         print(f"{made} ({made.stat().st_size / 1e6:.0f} MB)")
         return 0
     except Problem as problem:

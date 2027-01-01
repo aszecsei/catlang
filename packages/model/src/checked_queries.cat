@@ -13,7 +13,7 @@ import showing
 import storing_types
 import typed.{Body}
 import types.{FunctionUse, FunctionId, Type, UNKNOWN}
-import values.{CheckedProgram, Evaluated, Failure, ProgramParts, Size}
+import values.{CheckedProgram, Evaluated, Failure, ProgramParts, ProgramTest, Size}
 
 // --- check ---
 
@@ -87,12 +87,48 @@ implement Query<Shared> for KnownType {
     fn show_key(key: *const Type, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
 }
 
+/// Why a type has no size or a member type without a meaning, because something in it leads to more types without end. An empty text means
+/// that this is not so.
+struct WhyEndless {}
+implement Query<Shared> for WhyEndless {
+    type Key = Type
+    type Value = string
+    fn info() -> QueryInfo { QueryInfo { number: 109, name: "end of type" } }
+    fn show_key(key: *const Type, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+}
+/// Why `ImplementationOf` has no function.
+struct WhyMissing {}
+implement Query<Shared> for WhyMissing {
+    type Key = FunctionUse
+    type Value = string
+    fn info() -> QueryInfo { QueryInfo { number: 131, name: "missing implementation" } }
+    fn show_key(key: *const FunctionUse, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+}
+
 /// The body of `FunctionId.Main`.
 struct MainBody {}
 implement Query<Shared> for MainBody {
     type Key = ()
     type Value = Body
     fn info() -> QueryInfo { QueryInfo { number: 107, name: "start" } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+
+/// The body of `FunctionId.Test`.
+struct TestBody {}
+implement Query<Shared> for TestBody {
+    type Key = DeclarationId
+    type Value = Body
+    fn info() -> QueryInfo { QueryInfo { number: 133, name: "start of test" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// The tests that a program of tests can run.
+struct TestsOfProgram {}
+implement Query<Shared> for TestsOfProgram {
+    type Key = ()
+    type Value = []const ProgramTest
+    fn info() -> QueryInfo { QueryInfo { number: 134, name: "tests" } }
     fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
 }
 
@@ -156,6 +192,16 @@ fn value_with_name(key: FunctionUse, circle: []const FunctionUse) -> FunctionUse
     if let .StartOf(_) = key.function { return key }
     for member in circle { if let .StartOf(_) = member.function { return member } }
     key
+}
+
+/// The code of a function without what a known condition excludes, as it is in the finished program. `.None` if this is all of it. An
+/// evaluation at compile time uses all of `CodeOf`, because a condition can need the function that it is in.
+struct KeptCodeOf {}
+implement Query<Shared> for KeptCodeOf {
+    type Key = FunctionUse
+    type Value = ?Lowered
+    fn info() -> QueryInfo { QueryInfo { number: 301, name: "kept code" } }
+    fn show_key(key: *const FunctionUse, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
 }
 
 // --- instances ---

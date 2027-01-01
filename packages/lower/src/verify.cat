@@ -50,12 +50,14 @@ implement Check {
                     _ = self.inside(label, inner)
                     is_over = !leaves(inner, label)
                 }
+                // There can be no element, so control can always come to what follows.
+                case .Repeat(repeated) => { _ = self.steps(repeated.steps) }
                 case .Leave(label) => {
                     let is_open = self.labels.iter().any(other => other == label)
                     if !is_open { self.fail(f"nothing around a `Leave` has the label {label}") }
                     is_over = true
                 }
-                case .Return(value) => {
+                case .Return(value, _) => {
                     self.operand(value)
                     if let .Unit = value {
                         let result = self.lowered.result
@@ -139,6 +141,7 @@ private fn leaves(steps: []const Action, label: u32) -> bool {
         case .Leave(other) => other == label
         case .If(_, then, otherwise) => leaves(then, label) || leaves(otherwise, label)
         case .Block(_, inner) | .Loop(_, inner) => leaves(inner, label)
+        case .Repeat(repeated) => leaves(repeated.steps, label)
         default => false
     })
 }

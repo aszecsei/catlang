@@ -10,9 +10,10 @@ import model.{
     ParameterId, Resolution
     ResolutionOf, ResolvedNode, SELF, Session, Shape, Shared, Step, Type, Value, Variable
 }
+import model.{readable}
 import query.{Context, Query}
-import queries.{DeclaredInterface, Header}
-import std.{HashMap, List}
+import queries.{DeclaredInterface, Header, TypeUse}
+import std.{HashMap, HashSet, List}
 import std.iterators
 import std.text
 import syntax.{Kind}
@@ -24,7 +25,29 @@ type Meanings = []const (Type, Type)
 type Typed = Id<Expression>
 
 /// A type parameter that has to be found. It requires the same as another one, with other types in it.
-struct OpenParameter { like: Type, meanings: Meanings }
+struct OpenParameter {
+    like: Type
+    meanings: Meanings
+    /// The index of the element, if it stands for an element of a pack whose number of elements is known.
+    element: ?usize = .None
+}
+/// Copies of type parameters.
+struct Copies {
+    /// What each of them stands for, after everything that was known before.
+    meanings: Meanings
+    /// The same without what was known, in the order of the type parameters.
+    types: []const Type
+    /// All new type parameters. A pack whose number of elements is known has one for each.
+    opened: []const Type
+}
+/// An expansion that is being checked, or what a pack requires, where its name stands for one element.
+struct Expanding {
+    /// The closure around it.
+    within: ?*Captures
+    /// The names of the packs that it uses, each with what decides the number of elements.
+    mentioned: List<(Name, Type)>
+    is_requirement: bool
+}
 
 struct Checker {
     context: *Context<Shared>
@@ -48,6 +71,8 @@ struct Checker {
 
     step: Step
     mistakes: List<Mistake>
+    /// What is not a mistake, but might not be what the programmer means.
+    warnings: List<Mistake>
     is_stopped: bool
 
     opens: List<OpenParameter>
@@ -67,6 +92,15 @@ struct Checker {
     /// Whether `replace` also looks for the meanings of member types that mention no type parameter.
     finds_members: bool
     contents_of: HashMap<Type, *const Contents>
+    /// The member types whose meaning leads to others without end.
+    endless: HashSet<Type>
+    /// Why a type has no end, or an empty text, and the types for which everything that they lead to has one.
+    ends: HashMap<Type, string>
+    ends_behind: HashSet<Type>
+    /// The types that the meaning of an alias uses, while it is found.
+    alias_uses: ?*List<TypeUse>
+    /// Type parameters that can mean anything, because this is the declaration of an alias.
+    unknown_parameters: []const Type
 
     // --- Code ---
     expressions: List<Expression>
@@ -101,6 +135,11 @@ struct Checker {
     hidden_parameters: u32
     /// The type parameters that the code can use. First comes the `Self` of an interface.
     enclosing: []const Type
+    expansion: ?*Expanding
+    /// The variables that are value packs.
+    value_packs: List<u32>
+    /// The expansions that are arguments for a value pack.
+    pack_arguments: List<u32>
     /// The global variables that can change, as far as the code has used them, and the variables that are copies in a closure.
     changing: List<GlobalId>
     copies: List<u32>
@@ -170,6 +209,10 @@ struct Callee {
     /// What the block around it is for.
     target: ?Type
     takes_more: bool
+    /// Whether the last parameter is a value pack.
+    takes_pack: bool
+    /// Whether the last parameter has `params`.
+    is_params: bool
     /// Set for a function in a block.
     local: ?*LocalFunction
 }
@@ -227,13 +270,15 @@ fn start_checker(context: *Context<Shared>, at: DeclarationId) -> ?Checker {
     Checker {
         context, shared: context.shared, a, session: context.ask<CurrentSession>(())?, at, names: context.ask<ResolutionOf>(at.whole())?
         parameters: [], self_type: .None, block: .None, around: .None, is_thorough: false, step: .Signatures, mistakes: List.init(a)
+        warnings: List.init(a)
         is_stopped: false, opens: List.init(a), stand_ins: HashMap.init(a), any_arguments: HashMap.init(a), required: HashMap.init(a)
         callees: HashMap.init(a), inferring: a.create(start_inferring(false, a))
         local_functions: HashMap.init(a), unfinished: List.init(a), searches: List.init(a), joins: List.init(a), is_endless: false, replacing: 0
         replaced: 0, has_no_end: false, finds_members: false
-        contents_of: HashMap.init(a), expressions: List.init(a), variables: List.init(a), locals: [], inner: List.init(a)
+        contents_of: HashMap.init(a), endless: HashSet.init(a), ends: HashMap.init(a), ends_behind: HashSet.init(a), alias_uses: .None
+        unknown_parameters: [], expressions: List.init(a), variables: List.init(a), locals: [], inner: List.init(a)
         constants: List.init(a), constant_keys: List.init(a), kept_constants: 0, expected_result: .None, returned: List.init(a), known: HashMap.init(a)
-        made: List.init(a), ignored: [], hides_self: false, hidden_parameters: 0, enclosing: []
+        made: List.init(a), ignored: [], hides_self: false, hidden_parameters: 0, enclosing: [], expansion: .None, value_packs: List.init(a), pack_arguments: List.init(a)
         changing: List.init(a), copies: List.init(a), next_scope: 1, next_loop: 0
     }
 }
@@ -282,25 +327,48 @@ implement Checker {
             case .None => self.name("")
         }
     }
-    private fn parameter_name(self: *const Self, number: u32) -> Name {
-        match *self.shape(self.parameters[number]) {
+    fn parameter_name(self: *const Self, number: u32) -> Name {
+        match *self.shape(self.element_parameter(self.parameters[number])) {
             case .Parameter(id) => id.name
             default => self.name("")
         }
     }
-    /// A message about an annotation points to its name, after the `@`.
-    fn start_of(self: *const Self, node: u32) -> u32 {
+    /// The type parameter itself, or the one for an element of a pack.
+    fn element_parameter(self: *const Self, parameter: Type) -> Type {
+        if let (element, _) = self.shared.pack_parts(parameter) { element } else { parameter }
+    }
+    /// Where a message about a node points to. For something in parentheses, this is the first of them, and for an annotation the name after
+    /// the `@`.
+    fn start_of(self: *const Self, given: u32) -> u32 {
+        var node = given
+        while node > 0 {
+            match self.kind(node - 1) {
+                case .Group | .GroupPattern | .GroupType => { node -= 1 }
+                default => break
+            }
+        }
         self.names.spans[node].start + if self.kind(node) == Kind.Annotation { 1 } else { 0 }
+    }
+    /// Where the last name in a node starts, as in `...xs` and `shop.LIMIT`.
+    fn last_name_start(self: *const Self, node: u32) -> u32 {
+        var name = self.text_of(node)
+        for part in self.parts(node) { if self.kind(part) == Kind.Name { name = self.text_of(part) } }
+        self.names.spans[node].end - u32.wrap(self.text(name).bytes().len())
     }
 
     // --- Mistakes ---
 
     fn report(self: *Self, node: u32, message: dyn const Display) { self.report_at(self.start_of(node), message) }
     fn report_at(self: *Self, offset: u32, message: dyn const Display) {
-        let text = message.to_string(self.a)
+        let text = readable(message.to_string(self.a), self.a)
         // An expression can be checked several times.
         for other in self.mistakes { if other.place == .Declaration(self.at.whole(), offset) && other.message == text { return } }
         self.mistakes.push(Mistake { step: self.step, place: .Declaration(self.at.whole(), offset), message: text })
+    }
+    fn warn_at(self: *Self, offset: u32, message: dyn const Display) {
+        let text = readable(message.to_string(self.a), self.a)
+        for other in self.warnings { if other.place == .Declaration(self.at.whole(), offset) && other.message == text { return } }
+        self.warnings.push(Mistake { step: self.step, place: .Declaration(self.at.whole(), offset), message: text })
     }
     fn fail<T>(self: *Self, node: u32, message: dyn const Display) -> ?T {
         self.report(node, message)
@@ -315,11 +383,13 @@ implement Checker {
     fn attempt<T, F: fn() -> ?T>(self: *Self, action: F) -> ??T {
         // A mistake that is known already would not be added.
         let before = self.mistakes
+        let warnings = self.warnings.len()
         self.mistakes = List.init(self.a)
         let result = action()
         let has_mistakes = self.mistakes.len() > 0
         self.mistakes = before
         if self.is_stopped { return .None }
+        if has_mistakes || result == .None { while self.warnings.len() > warnings { _ = self.warnings.pop() } }
         return .Some(if has_mistakes { .None } else { result })
     }
     /// Whether something has no mistake.

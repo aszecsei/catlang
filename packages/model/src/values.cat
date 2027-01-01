@@ -82,12 +82,24 @@ struct ProgramParts {
     mistakes: []const Mistake
 }
 
+/// A function with `@test`, `@setup`, or `@teardown`. `FunctionId.Test` runs it.
+struct TestFunction { id: DeclarationId, name: string }
+/// The functions of one module that run before and after each of its tests.
+struct TestFrame { setup: ?TestFunction, teardown: ?TestFunction }
+struct ProgramTest {
+    test: TestFunction
+    /// The ones of the outermost module come first.
+    frames: []const TestFrame
+}
+
 /// In bytes.
 struct Size { size: u64, alignment: u64 }
 
 /// What is wrong in the types and the bodies of a program.
 struct CheckedProgram {
     mistakes: []const Mistake
+    /// What might not be what the programmer means. They are shown only if there are no mistakes.
+    warnings: []const Mistake = []
     /// The `main` of the program.
     main: ?DeclarationId
 }

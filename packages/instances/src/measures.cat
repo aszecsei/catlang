@@ -25,6 +25,10 @@ implement Measures {
         var result = Measure { depth: 0, count: 1, longest: 0, is_unknown: false }
         match *self.shared.shape(type_) {
             case .Parameter(_) | .Open(_, _) | .Unknown => { result.is_unknown = true }
+            case .Expansion(inner, _) => {
+                result.is_unknown = true
+                self.add(&result, inner)
+            }
             case .Member(member) => {
                 result.is_unknown = true
                 self.add(&result, member.of)

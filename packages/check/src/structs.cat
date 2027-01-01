@@ -1,5 +1,6 @@
 // Values of structs, and their fields.
 
+import owning
 import base.{Name}
 import building
 import calls
@@ -19,6 +20,9 @@ import syntax.{Kind}
 import using
 import variants
 import work.{Checker, Scope, Typed}
+
+/// A field on the way to another one, in the struct that has it.
+struct FieldStep { owner: model.GlobalId, number: u32, field: FieldContents }
 
 implement Checker {
     fn struct_value(self: *Self, scope: Scope, is_start: bool, expected: ?Type, node: u32) -> ?Typed {
@@ -59,6 +63,7 @@ implement Checker {
         if parameters.len() > 0 {
             let pairs = self.field_pairs(self.fields_of(type_)?, fields)
             type_ = self.replace(type_, self.solve(scope, at, [], parameters, [], pairs, .Some(type_), expected, name)?)?
+            self.refuse_owned_arguments(at, name, type_)?
         }
         let layout = self.fields_of(type_)?
         match self.contents(type_)?.form {
@@ -90,7 +95,26 @@ implement Checker {
         self.fail_at(at, f"`{self.text(field.name)}` is private to {place}")
     }
 
-    /// `value.name`, where the value can be a pointer.
+    /// The way to a field: one step if it belongs to the struct, and more if it comes from an embedded struct. The inner `.None` means
+    /// that there is none.
+    fn find_field(self: *Self, type_: Type, name: Name) -> ??[]const FieldStep {
+        let owner = match *self.shape(type_) {
+            case .Struct(named) => named.id
+            default => return .Some(.None)
+        }
+        let fields = self.fields_of(type_)?
+        for (i, field) in fields.iter().enumerate() {
+            if field.name == name { return .Some(.Some(self.copy([FieldStep { owner, number: u32.wrap(i), field }]))) }
+        }
+        for (i, field) in fields.iter().enumerate() {
+            if !field.is_embedded { continue }
+            let rest = self.find_field(self.shared.without_const(field.type_), name)? ?? continue
+            return .Some(.Some(self.join(self.copy([FieldStep { owner, number: u32.wrap(i), field }]), rest)))
+        }
+        return .Some(.None)
+    }
+
+    /// `value.name`, where the value can be a pointer, and the field can come from an embedded struct.
     fn field(self: *Self, given: Typed, name_node: u32, at: u32) -> ?Typed {
         let value = self.through_pointer(given)
         let type_ = self.type_of(value)
@@ -99,17 +123,20 @@ implement Checker {
         match *self.shape(type_) {
             case .Never | .Unknown => return .Some(value)
             case .Struct(named) => {
-                for (i, field) in self.fields_of(type_)?.iter().enumerate() {
-                    if field.name != name { continue }
-                    self.check_field(named.id, &field, self.start_of(name_node))?
-                    return .Some(self.place(.Part(value, i as! u32), field.type_, at))
+                if let path = self.find_field(type_, name)? {
+                    var place = value
+                    for step in path {
+                        self.check_field(step.owner, &step.field, self.start_of(name_node))?
+                        place = self.place(.Part(place, step.number), step.field.type_, at)
+                    }
+                    return .Some(place)
                 }
                 if self.has_method(type_, name)? {
-                    return self.fail(name_node, f"`{text}` is a method. Call it, or write `{self.shared.show(type_)}.{text}` to use it as a value")
+                    return self.fail(name_node, f"`{text}` is a method. Call it, or write `{self.shared.show_full(type_)}.{text}` to use it as a value")
                 }
                 self.fail(name_node, f"`{self.text(named.id.name)}` has no field `{text}`{self.variant_hint(name)}")
             }
-            default => self.fail(name_node, f"{self.shared.show(type_)} has no field `{text}`{self.variant_hint(name)}")
+            default => self.fail(name_node, f"{self.shared.show_full(type_)} has no field `{text}`{self.variant_hint(name)}")
         }
     }
     /// Explains a mistake that is easy to make: a block that ends with a variant on a line of its own.

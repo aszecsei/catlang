@@ -93,6 +93,8 @@ struct Header {
     target: Type
     /// Whether the compiler writes the functions.
     is_automatic: bool
+    /// The embedded field after `via`, whose type has the functions.
+    field: ?Name = .None
     members: []const DeclaredMember
     functions: []const DeclarationId
 }
@@ -105,13 +107,20 @@ implement Query<Shared> for HeaderOf {
 }
 
 /// The type that a block states for a member type of an interface.
+struct StatedType {
+    type_: Type
+    /// Whether it depends on itself, which is a mistake.
+    is_circle: bool
+}
 struct MemberMeaning {}
 implement Query<Shared> for MemberMeaning {
     type Key = DeclarationId
-    type Value = Type
+    type Value = StatedType
     fn info() -> QueryInfo { QueryInfo { number: 125, name: "member type" } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
-    fn in_circle(key: DeclarationId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Type { UNKNOWN }
+    fn in_circle(key: DeclarationId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?StatedType {
+        StatedType { type_: UNKNOWN, is_circle: true }
+    }
 }
 
 /// All blocks of the program that implement an interface.
@@ -169,6 +178,19 @@ struct Alias {
     parameters: []const Type
     meaning: Type
     is_circle: bool
+    /// The types with type arguments in its meaning. What their declarations require is checked where the program uses the alias.
+    uses: []const TypeUse = []
+}
+/// A type with type arguments, as the program writes it.
+struct TypeUse {
+    name: Name
+    declared: []const Type
+    args: []const Type
+    /// For a member type, what `Self` and the type parameters of its interface mean.
+    outer: []const (Type, Type) = []
+    is_member: bool = false
+    /// Whether the type arguments can be owned. For an alias, its meaning says this.
+    can_be_owned: bool = false
 }
 struct AliasOf {}
 implement Query<Shared> for AliasOf {
@@ -266,6 +288,15 @@ implement Query<Shared> for UsableModules {
     type Value = []const ModuleId
     fn info() -> QueryInfo { QueryInfo { number: 130, name: "usable modules" } }
     fn show_key(key: *const ModuleId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// The owned values of a declaration that are lost, or used after they were moved. Its code has no other mistakes.
+struct LostIn {}
+implement Query<Shared> for LostIn {
+    type Key = DeclarationId
+    type Value = []const Mistake
+    fn info() -> QueryInfo { QueryInfo { number: 132, name: "owned values" } }
+    fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }
 
 /// The mistakes in everything of a declaration except for its body.

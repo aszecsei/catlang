@@ -10,7 +10,7 @@ import memory.{
     text_of, wide_units
 }
 import model.{
-    CodeOf, CurrentSession, DeclarationId, FunctionId, FunctionUse, GlobalId, LinesOf, NO_TYPES, Operator, Place, Shared
+    CodeOf, CurrentSession, DeclarationId, FunctionId, FunctionUse, GlobalId, LinesOf, Lowered, NO_TYPES, Operator, Place, Shared
     TableFor, Type, UNIT, ValueOf
 }
 import natives
@@ -318,8 +318,7 @@ implement Machine {
         if self.memory.block(number).flags & IS_EMPTY != 0 { if !self.load_value(number) { return .None } }
         let block = self.memory.block(number)
         if block.flags & IS_DEAD != 0 {
-            if self.is_compiling { self.refuse("it uses a variable of a function that has returned") }
-            else { self.stop_for_memory("this memory was used after it was freed", number) }
+            self.stop_for_memory("this memory was used after it was freed", number)
             return .None
         }
         if block.flags & CAN_CHANGE != 0 {
@@ -376,6 +375,13 @@ implement Machine {
         let no_arguments = const [i32(0)]
         if self.call(number, self.nothing_here(), &no_arguments[0], 0) { self.execute() }
     }
+    /// Runs steps that are not the ones of `CodeOf`. `.None` if the evaluation has to end.
+    fn run_steps(self: *Self, use_: FunctionUse, lowered: *const Lowered) -> ?() {
+        let code = self.a.create(translate(self, use_, lowered, true)?)
+        self.functions[self.function_number(use_)].code = .Some(code)
+        self.run(use_)
+        return .Some(())
+    }
     private fn nothing_here(self: *Self) -> *u8 { self.memory.block(0).data }
 
     /// Begins a call. `caller` is the frame with the arguments. Gives `false` if the evaluation ends.
@@ -409,7 +415,7 @@ implement Machine {
         let before = code.constants.len()
         var (block, start) = (u32(0), u64(before + 15) / 16 * 16)
         if self.is_compiling && code.gives_address {
-            block = self.memory.add(start + code.frame_size, .Calls, UNIT)
+            block = self.memory.add(start + code.frame_size, .Call(code, start), UNIT)
         } else {
             start += (self.top + 15) / 16 * 16
             if self.stacks.len() == 0 || start + code.frame_size > self.memory.block(self.stacks[self.stack]).size {
@@ -474,7 +480,12 @@ implement Machine {
                 self.copy_marks(caller.block, moved(caller.start, frame.result), frame.block, moved(frame.start, from), size)
             }
         }
-        if self.is_compiling && frame.code.gives_address { self.memory.end(frame.block) }
+        if self.is_compiling && frame.code.gives_address && self.memory.end_call(frame.block) {
+            var roots = List<u32>.init(self.a)
+            for other in self.frames { roots.push(other.block) }
+            for block in self.stacks { roots.push(block) }
+            self.memory.free_old_calls(roots.items())
+        }
         self.stack = frame.old_stack
         self.top = frame.old_top
         true

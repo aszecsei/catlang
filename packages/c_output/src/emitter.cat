@@ -115,7 +115,8 @@ implement Emitter {
     /// The module of a function, as the start of its name.
     private fn path_of(self: *const Self, function: FunctionId) -> string {
         let owner = match function {
-            case .Declared(id) | .FillsIn(id, _) | .Inner(id, _) | .Automatic(id, _) | .ConstantOf(id, _) => id.owner
+            case .Declared(id) | .Entry(id) | .FillsIn(id, _) | .Inner(id, _) | .Automatic(id, _) | .Passed(id, _, _) | .ConstantOf(id, _)
+                | .ConditionOf(id, _) | .Test(id) => id.owner
             case .StartOf(id) => id.owner
             case .Through(_) | .Main => return ""
         }

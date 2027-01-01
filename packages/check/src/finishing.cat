@@ -45,6 +45,8 @@ implement Moving {
         self.variables.push(self.c.variables[usize(number)])
         let new = (self.variables.len() - 1) as! u32
         self.variable_numbers[usize(number)] = .Some(new)
+        // They read the variable.
+        self.variables[usize(new)].apart = self.all(self.variables[usize(new)].apart)
         new
     }
     private fn constant(self: *Self, number: u32) -> u32 {
@@ -90,7 +92,7 @@ implement Moving {
             bindings[i] = (self.variable(arm.bindings[i].0), value)
         }
         let guard = self.maybe(arm.guard)
-        Arm { test, bindings, guard, body: self.expression(arm.body) }
+        Arm { test, bindings, guard, body: self.expression(arm.body), apart: self.all(arm.apart) }
     }
     private fn code(self: *Self, code: Code) -> Code {
         let parameters = self.c.a.create_slice_uninit<u32>(code.parameters.len())
@@ -109,6 +111,8 @@ implement Moving {
             case .Local(number) => .Local(self.variable(number))
             case .Fixed(number) => .Fixed(self.constant(number))
             case .Part(inner, i) => .Part(self.expression(inner), i)
+            case .Spread(inner, decider) => .Spread(self.expression(inner), decider)
+            case .PackElement(inner, i) => .PackElement(self.expression(inner), i)
             case .VariantPart(inner, v, i) => .VariantPart(self.expression(inner), v, i)
             case .HoldsVariant(inner, v) => .HoldsVariant(self.expression(inner), v)
             case .VariantNumber(inner) => .VariantNumber(self.expression(inner))
@@ -268,7 +272,10 @@ implement Checker {
         }
         while let number = moving.waiting.pop() {
             let old = self.inner[usize(number)]
-            inner[usize(number)] = InnerFunction { name: old.name, offset: old.offset, captures: old.captures, code: moving.code(old.code) }
+            inner[usize(number)] = InnerFunction {
+                name: old.name, offset: old.offset, captures: old.captures, code: moving.code(old.code)
+                parameters: self.made[usize(number)].parameters
+            }
         }
         let unused = Code { parameters: [], result: UNIT, value: moving.expression(nothing) }
         for i in 0..inner.len() {
@@ -278,7 +285,7 @@ implement Checker {
         for i in 0..constants.len() { constants[i] = moving.constants[i]! }
         Body {
             expressions: moving.expressions.items(), variables: moving.variables.items(), code: whole, fills: new_fills, inner, constants
-            globals: new_globals, mistakes: []
+            globals: new_globals, mistakes: [], warnings: self.warnings.items()
         }
     }
 }

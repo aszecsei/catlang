@@ -20,7 +20,7 @@ private fn define_display(draft: *Draft) -> Type {
         set(5, shared.pointer(U8, false), .AddressOf(slot(2, U8, draft.path([.Element(integer(0, USIZE))])))),
         set(6, STRING, .Call(digits, draft.args([.Local(4), integer(10), .Local(5)]))),
         .Run(.Call(write, draft.args([.Local(6), .Bool(true)])), 0),
-        .Run(.Call(write, draft.args([.Text(shared.name(">")), .Bool(true)])), 0), .Return(.Unit)
+        .Run(.Call(write, draft.args([.Text(shared.name(">")), .Bool(true)])), 0), .Return(.Unit, 0)
     ])
     let functions = draft.a.create_slice<FunctionUse>(1, show)
     draft.tables.set(shared.table_key(I32, display), functions)
@@ -54,7 +54,7 @@ fn displays_why_it_stops() {
         equal(draft.value("A"), "it stops with \"<-5>\" (in A at 25)")
         let work = draft.function("work")
         draft.define(work, slots[..], 0, UNIT, panic_steps(draft, display))
-        draft.define(MAIN, [], 0, UNIT, [.Run(.Call(work, []), 0), .Return(.Unit)])
+        draft.define(MAIN, [], 0, UNIT, [.Run(.Call(work, []), 0), .Return(.Unit, 0)])
         equal(draft.run(), "main:3: stopped: <-5>\nexit code 2")
         draft.session.is_release = true
         equal(draft.run(), "stopped: <-5>\nexit code 2")
@@ -97,10 +97,10 @@ fn gives_an_exit_code() {
     with_draft(draft => {
         let write = draft.define_core("core_write", [STRING, BOOL], UNIT)
         let count = at(.Global(draft.global_id("count")), I32)
-        draft.define_global("count", true, [], I32, [.Return(integer(40))])
+        draft.define_global("count", true, [], I32, [.Return(integer(40), 0)])
         draft.define(MAIN, [I32], 0, I32, [
             .Run(.Call(write, draft.args([.Text(draft.shared.name("hello\n")), .Bool(false)])), 0), set(0, I32, .Read(count)),
-            .Set(count, .Binary(.Add, .Local(0), integer(2)), 0), set(0, I32, .Read(count)), .Return(.Local(0))
+            .Set(count, .Binary(.Add, .Local(0), integer(2)), 0), set(0, I32, .Read(count)), .Return(.Local(0), 0)
         ])
         equal(draft.run(), "hello\nexit code 42")
     })
@@ -123,14 +123,14 @@ fn watches_the_heap() {
         let run = (steps: []const Action, expected: string) => {
             let work = draft.function("work")
             draft.define(work, [draft.option(bytes), bytes, numbers, U64], 0, UNIT, steps)
-            draft.define(MAIN, [], 0, UNIT, [.Run(.Call(work, []), 0), .Return(.Unit)])
+            draft.define(MAIN, [], 0, UNIT, [.Run(.Call(work, []), 0), .Return(.Unit, 0)])
             equal(draft.run(), expected)
         }
-        run([begin[0], begin[1], begin[2], begin[3], begin[4], free_it, .Return(.Unit)], "exit code 0")
-        run([begin[0], .Return(.Unit)], "main:2: leaked: 1 allocation, 8 bytes in total\nexit code 0")
-        run([begin[0], begin[1], begin[2], free_it, begin[4], .Return(.Unit)],
+        run([begin[0], begin[1], begin[2], begin[3], begin[4], free_it, .Return(.Unit, 0)], "exit code 0")
+        run([begin[0], .Return(.Unit, 0)], "main:2: leaked: 1 allocation, 8 bytes in total\nexit code 0")
+        run([begin[0], begin[1], begin[2], free_it, begin[4], .Return(.Unit, 0)],
             "main:2: stopped: this memory was used after it was freed; it was allocated at main:2 and freed at main:3\nexit code 2")
-        run([begin[0], begin[1], free_it, free_it, .Return(.Unit)],
+        run([begin[0], begin[1], free_it, free_it, .Return(.Unit, 0)],
             "main:3: stopped: this memory was already freed; it was allocated at main:2 and freed at main:3\nexit code 2")
     })
 }

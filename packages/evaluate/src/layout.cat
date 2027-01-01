@@ -103,7 +103,7 @@ implement Layouts {
                 Layout { type_, size, alignment: max(one.alignment, 1), form, has_address: one.has_address, some: 0 }
             }
             case .Tuple(_) | .Struct(_) | .Enum(_) | .Join(_) | .Made(_) => self.of_contents(type_)?
-            case .Parameter(_) | .Open(_, _) | .Member(_) | .Pack(_) => {
+            case .Parameter(_) | .Open(_, _) | .Member(_) | .Expansion(_, _) | .Pack(_) => {
                 panic(f"no value has the type `{self.shared.show(type_)}`")
             }
         }

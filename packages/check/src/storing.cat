@@ -3,7 +3,10 @@
 import base.{Decoder, Encoder}
 import model.{Shared}
 import query.{Stored}
-import queries.{Alias, Blocks, Declared, DeclaredInterface, DeclaredMember, Fitting, Header, Inferred, InferredMember, Requirements, TypeInfo}
+import queries.{
+    Alias, Blocks, Declared, DeclaredInterface, DeclaredMember, Fitting, Header, Inferred, InferredMember, Requirements, StatedType, TypeInfo
+    TypeUse
+}
 
 implement Stored<Shared> for Declared {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -32,6 +35,23 @@ implement Stored<Shared> for DeclaredMember {
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeclaredMember { return .None }
 }
+implement Stored<Shared> for StatedType {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.type_.write(shared, out)
+        self.is_circle.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?StatedType { return .None }
+}
+implement Stored<Shared> for TypeUse {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.name.write(shared, out)
+        self.declared.write(shared, out)
+        self.args.write(shared, out)
+        self.outer.write(shared, out)
+        self.is_member.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TypeUse { return .None }
+}
 implement Stored<Shared> for Requirements {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.bounds.write(shared, out)
@@ -47,6 +67,7 @@ implement Stored<Shared> for Header {
         self.bound.write(shared, out)
         self.target.write(shared, out)
         self.is_automatic.write(shared, out)
+        self.field.write(shared, out)
         self.members.write(shared, out)
         self.functions.write(shared, out)
     }

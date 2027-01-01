@@ -1,0 +1,91 @@
+// The tests of a program, and what runs before and after each of them.
+
+import bodies.{body_with, enter_body}
+import model.{
+    Body, CurrentRoots, DeclarationId, ModuleTable, ProgramTest, ResolvedTreeOf, Shared, TableOf, TestFrame, TestFunction, WholeProgram
+}
+import programs
+import query.{Context}
+import std.{List}
+import std.iterators
+import std.text
+import syntax.{Kind}
+
+/// `test`, `setup`, or `teardown`, if a function has this annotation.
+fn kind_of_test(context: *Context<Shared>, id: DeclarationId) -> ??string {
+    let shared = context.shared
+    if shared.text(id.block) != "" { return .Some(.None) }
+    let nodes = context.ask<ResolvedTreeOf>(id)?.nodes
+    if nodes.len() == 0 || nodes[0].kind != Kind.FunctionItem { return .Some(.None) }
+    var next: usize = 1
+    while next < nodes.len() {
+        if nodes[next].kind == Kind.Annotation {
+            match nodes[next].value {
+                case .Text(name) => {
+                    let text = shared.text(name)
+                    if text == "test" || text == "setup" || text == "teardown" { return .Some(.Some(text)) }
+                }
+                default => {}
+            }
+        }
+        next += nodes[next].size
+    }
+    return .Some(.None)
+}
+
+/// The call of a test, or of what runs before or after one. A failure becomes the exit code.
+fn find_test_body(context: *Context<Shared>, id: DeclarationId) -> ?Body {
+    let kind = kind_of_test(context, id)? ?? return .Some(body_with([]))
+    var c = enter_body(context, id)?
+    let name = context.shared.text(id.name)
+    c.start_body(f"{if kind == "test" { "the test " } else { "" }}`{name}`")
+}
+
+/// The tests of the program itself, and of the library that `--tests-of` names.
+fn find_tests(context: *Context<Shared>, _: ()) -> ?[]const ProgramTest {
+    let shared = context.shared
+    let tested = context.ask<CurrentRoots>(())?.tested
+    var tests = List<ProgramTest>.init(context.allocator)
+    for file in context.ask<WholeProgram>(())?.files {
+        let library = file.owner.library
+        if library != shared.name("") && tested != library { continue }
+        let modules = context.ask<TableOf>(file)?.modules
+        for (i, module_) in modules.iter().enumerate() {
+            var frames: ?[]const TestFrame = .None
+            for item in module_.items {
+                if item.block != 0 { continue }
+                if kind_of_test(context, item.id)? != "test" { continue }
+                let around = frames ?? find_frames(context, modules, i)?
+                frames = around
+                tests.push(ProgramTest { test: named(context, item.id), frames: around })
+            }
+        }
+    }
+    tests.items()
+}
+
+/// The functions around the tests of a module. The ones of the outermost module come first.
+private fn find_frames(context: *Context<Shared>, modules: []const ModuleTable, index: usize) -> ?[]const TestFrame {
+    var frames = List<TestFrame>.init(context.allocator)
+    var next: ?usize = index
+    while let i = next {
+        var frame = TestFrame { setup: .None, teardown: .None }
+        for item in modules[i].items {
+            if item.block != 0 { continue }
+            match kind_of_test(context, item.id)? {
+                case .Some("setup") => { frame.setup = named(context, item.id) }
+                case .Some("teardown") => { frame.teardown = named(context, item.id) }
+                default => {}
+            }
+        }
+        if frame.setup != .None || frame.teardown != .None { frames.insert(0, frame) }
+        next = modules[i].around.map(around => usize(around))
+    }
+    frames.items()
+}
+
+/// Its name has the path of its module, such as `enemies.tests.grows`.
+private fn named(context: *Context<Shared>, id: DeclarationId) -> TestFunction {
+    let shared = context.shared
+    TestFunction { id, name: f"{shared.text(id.owner.path)}.{shared.text(id.name)}".to_string(context.allocator) }
+}

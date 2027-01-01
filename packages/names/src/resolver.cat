@@ -70,9 +70,8 @@ fn find_resolution(context: *Context<Shared>, id: DeclarationId) -> ?Resolution 
     let root = source.tree.root()
     match root.kind() {
         // Everything else needs the types, so the mistakes in them come first.
-        case .StructItem | .EnumItem | .BitsItem | .ExternUnionItem | .InterfaceItem | .MemberTypeItem => {
-            resolver.late_step = .Declarations
-        }
+        case .StructItem | .EnumItem | .BitsItem | .ExternUnionItem => { resolver.late_step = .Declarations }
+        case .InterfaceItem | .MemberTypeItem => { resolver.late_step = .Interfaces }
         case .GlobalItem => { resolver.late_step = .Bodies }
         case .FunctionItem if source.is_in_interface => { resolver.late_step = .Interfaces }
         default => {}
@@ -316,7 +315,7 @@ implement Resolver {
                 self.late_step = step
                 is_first = false
             } else if child.kind() == Kind.ViaField {
-                self.leaf(.ViaField, .Text(self.name(child.name()!)), child)
+                self.leaf(.ViaField, .Text(self.name(child.name()!)), child.name()!)
             } else if child.kind() == Kind.Members {
                 // Without braces, the compiler writes the functions.
                 self.leaf(.Members, .None, child)
@@ -735,7 +734,13 @@ implement Resolver {
             case .IfValue => self.node(kind, .None, e, r => {
                 r.scope(r => {
                     r.condition(e)?
-                    r.block(e.child(.Block)!)
+                    // The condition can be a block too.
+                    var body = e
+                    for child in e.children() {
+                        if child.kind() == Kind.Else { break }
+                        body = child
+                    }
+                    r.block(body)
                 })?
                 var is_after = false
                 for child in e.children() {
@@ -755,7 +760,7 @@ implement Resolver {
             })
             case .WhileLoop => self.node(kind, .None, e, r => r.scope(r => {
                 r.condition(e)?
-                r.in_loop(e, r => r.block(e.child(.Block)!))
+                r.in_loop(e, r => r.block(last_child(e)))
             }))
             case .ForLoop => self.for_loop(e)
             case .BreakValue | .ContinueValue => {

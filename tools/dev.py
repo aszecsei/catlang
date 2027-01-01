@@ -29,35 +29,13 @@ EXTENSION = ROOT / "editors/vscode"
 # The suites that a change in docs/ can break. For a pull request that changes nothing else, CI runs only these.
 DOCUMENT_SUITES = {"grammar", "documents"}
 
-# The folders in tests/ that the compiler in CatLang passes completely.
-FOLDERS = ["1-basics/", "2-data/"]
-# The test programs in the other folders whose mistakes are only about names.
-NAME_PROGRAMS = """
-    4-generics/error_type_parameters.cat
-    5-interfaces/error_duplicate_parameters.cat 5-interfaces/error_formatted_braces.cat
-    5-interfaces/error_member_type_parameters_modules.cat 6-programs/error_alias_interface.cat
-    6-programs/error_alias_parameters.cat 6-programs/error_condition_circle 6-programs/error_constant_patterns_only
-    6-programs/error_conditional_modules.cat 6-programs/error_exports 6-programs/error_global_pattern_names.cat
-    6-programs/error_global_pattern_types.cat
-    6-programs/error_library_module 6-programs/error_library_module_names 6-programs/error_link_condition.cat
-    6-programs/error_modules 6-programs/error_only_places.cat 6-programs/error_platform_code
-    6-programs/error_thread_variable_condition.cat 6-programs/error_unlisted_library 9-owned/error_maybe_owned.cat
-    9-owned/error_reserved.cat
-""".split()
-# More programs in the other folders, which the interpreter runs as well: joins, calls through tables, and functions of `Never`.
-OTHER_PROGRAMS = """
-    4-generics/join_parts.cat 4-generics/joins.cat 5-interfaces/discarded_results.cat 5-interfaces/stop_never.cat
-    5-interfaces/stop_never_provided.cat
-""".split()
-# These need functions of C, which the interpreter cannot call.
-C_PROGRAMS = ["7-library/numbers.cat"]
-# What the compiler in CatLang has to pass, in the form of `suites`. A part of the test programs can be a suite of its own, as in
-# ("basics", ["run_tests.py", "--no-build", "1-basics"]). This list only grows, until it has everything that `suites` gives.
-# "syntax" and "names" compare the two compilers, and the interpreter is only in this one, so they are only here.
-CATLANG_SUITES = [("grammar", ["check_grammar.py"]), ("documents", ["check_docs.py", "--syntax"]), ("syntax", ["test_syntax.py"]),
-                  ("names", ["test_names.py"]),
-                  ("test programs", ["run_tests.py", "--no-build", *FOLDERS, *NAME_PROGRAMS, *OTHER_PROGRAMS, *C_PROGRAMS]),
-                  ("interpreter", ["run_tests.py", "--no-build", "--interpret", *FOLDERS, *OTHER_PROGRAMS])]
+# What the compiler in CatLang has to pass, in the form of `suites`. This list only grows, until it has everything that `suites` gives.
+# The server for editors, and `purr` with its packages, still have the compiler in F#. "syntax", "names", and "messages"
+# compare the two compilers, and the interpreter is only in this one, so they are only here. `test_purr.py` checks the examples with the other one.
+CATLANG_SUITES = [("grammar", ["check_grammar.py"]), ("documents", ["check_docs.py"]), ("syntax", ["test_syntax.py"]),
+                  ("names", ["test_names.py"]), ("messages", ["test_messages.py"]), ("test programs", ["run_tests.py", "--no-build"]),
+                  ("interpreter", ["run_tests.py", "--no-build", "--interpret"]), ("tools", ["test_tools.py"]),
+                  ("examples", ["test_examples.py"]), *([("terminal", ["test_terminal.py"])] if sys.platform != "darwin" else [])]
 
 
 def suites(is_all):
@@ -86,13 +64,7 @@ def build():
         done = subprocess.run(["dotnet", str(PURR), "build", "--release"], cwd=ROOT / "packages/catc")
         if done.returncode:
             sys.exit(done.returncode)
-        # The compiler looks for these next to itself.
-        folder = compilers.CATLANG.parent
-        for name, source in [("std", ROOT / "std"), ("math", ROOT / "math"), ("core", ROOT / "compiler/runtime")]:
-            shutil.rmtree(folder / name, ignore_errors=True)
-            # A program needs the C files of the runtime as well.
-            shutil.copytree(source, folder / name,
-                            ignore=lambda _, names: [n for n in names if "." in n and not n.endswith((".cat", ".c", ".h"))])
+        compilers.add_files(compilers.CATLANG.parent, compilers.own_version())
 
 
 def is_catlang():

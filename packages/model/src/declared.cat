@@ -1,7 +1,7 @@
 // What the rest of the program sees of a declaration. An edit in a body does not change any of this.
 
 import base.{BigInt, Name}
-import ids.{DeclarationId, GlobalId}
+import ids.{DeclarationId, GlobalId, Shared}
 import types.{Bound, FunctionUse, IntKind, ParameterId, Type}
 
 /// A type parameter with what it requires.
@@ -10,12 +10,26 @@ struct TypeParameter {
     bounds: []const Bound
     /// `maybe_owned`
     is_maybe_owned: bool
+    /// Set for a pack: the type parameter of the one that decides the number of elements.
+    decider: ?Type = .None
+}
+
+implement Shared {
+    /// The type that stands for a type parameter.
+    fn parameter(self: *Self, parameter: *const TypeParameter) -> Type {
+        let type_ = self.add(.Parameter(parameter.id))
+        if let decider = parameter.decider { self.whole_pack(type_, decider) } else { type_ }
+    }
 }
 
 struct Parameter {
     name: Name
     type_: Type
     has_default: bool
+    /// A value pack. Its type is the tuple of its elements.
+    is_pack: bool = false
+    /// It is marked with `params`, so a call can give the elements of the slice as arguments of their own.
+    is_params: bool = false
 }
 
 /// What a function has to do with C.
@@ -47,8 +61,8 @@ struct Signature {
     is_inline: ?bool
     is_shared: bool
     section: ?Name
-    /// The libraries in `@link` of the `extern` block around it.
-    libraries: []const Name
+    /// The libraries in `@link` of the `extern` block around it, each with its condition: a `FunctionId.ConstantOf`.
+    libraries: []const (Name, ?FunctionUse)
 }
 
 struct FieldContents {
@@ -57,6 +71,8 @@ struct FieldContents {
     is_private: bool
     /// A function without parameters that gives the default value: a `FunctionId.ConstantOf` of the declaration of the type.
     default_: ?FunctionUse
+    /// Whether the struct around it shares the fields and the methods of its value.
+    is_embedded: bool = false
 }
 struct VariantContents {
     name: Name

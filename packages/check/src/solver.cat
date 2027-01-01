@@ -3,6 +3,7 @@
 //
 // `.None` always means that the query has to stop, and never that something does not fit.
 
+import owning
 import functions
 import converting
 import implementing
@@ -47,6 +48,8 @@ private enum WhenNever { Decides, Remembers, Nothing }
 
 /// What a solver knew at some point.
 struct SolverState {
+    private wanted: []const Type
+    private packs: []const (Type, Type)
     private found: []const (Type, Type)
     private owners: []const (Type, Type)
     private groups: usize
@@ -55,6 +58,8 @@ struct SolverState {
 
 /// The conditions come in groups. What an earlier group decides counts more than what a later one says, because the arguments of a
 /// call come before its context, and literals come after that. In a group, the order does not matter.
+///
+/// Once the number of elements of a pack is known, the pack becomes a list of new type parameters, which are wanted too.
 struct Solver {
     c: *Checker
     /// Other type parameters that the patterns or the requirements can contain, with their meaning.
@@ -69,13 +74,15 @@ struct Solver {
     private owners: Meanings
     /// The patterns with a member type.
     private families: List<Type>
+    /// The packs with a known number of elements, and the type parameters for these.
+    private packs: List<(Type, Type)>
 }
 
 implement Solver {
     fn init(c: *Checker, outer: Meanings, wanted: []const Type, stated: Meanings = []) -> Solver {
         var solver = Solver {
             c, outer, wanted, stated, found: List.init(c.a), groups: List.init(c.a), never: List.init(c.a), owners: []
-            families: List.init(c.a)
+            families: List.init(c.a), packs: List.init(c.a)
         }
         solver.restart()
         solver.owners = c.copy(solver.found.items())
@@ -84,6 +91,46 @@ implement Solver {
     private fn restart(self: *Self) {
         self.found.clear()
         for pair in self.stated { self.found.push(pair) }
+        for pair in self.packs { self.found.push(pair) }
+    }
+    /// What was found so far.
+    fn state(self: *const Self) -> ?Meanings {
+        let found = self.c.copy(self.found.items())
+        if self.packs.len() == 0 { return .Some(found) }
+        let state = self.c.a.create_slice_uninit<(Type, Type)>(found.len())
+        for (i, (parameter, type_)) in found.iter().enumerate() {
+            state[i] = (parameter, if self.c.shared.pack_parts(parameter) == .None { type_ } else { self.c.replace(type_, found)? })
+        }
+        state
+    }
+    /// The same without the packs that have elements with an unknown type.
+    fn known(self: *const Self) -> ?Meanings {
+        let state = self.state()?
+        if self.packs.len() == 0 { return .Some(state) }
+        var known = List<(Type, Type)>.init(self.c.a)
+        for pair in state { if self.c.shared.pack_parts(pair.0) == .None || !self.is_open(pair.1) { known.push(pair) } }
+        known.items()
+    }
+
+    /// Whether the number of elements of a pack has to be found.
+    private fn is_unknown_pack(self: *const Self, decider: Type) -> bool {
+        self.wanted.iter().any(type_ => self.c.is_pack_of(type_, decider) && self.meaning(type_) == .None)
+    }
+    /// Writes the packs with a known number of elements as their elements.
+    private fn open_packs(self: *const Self, type_: Type) -> ?Type {
+        if self.packs.len() == 0 { return .Some(type_) }
+        self.c.replace(type_, self.c.copy(self.packs.items()))
+    }
+    /// Decides that a pack, and all packs that belong together with it, have as many elements as `types`.
+    private fn decide(self: *Self, decider: Type, types: []const Type) {
+        var members = List<Type>.init(self.c.a)
+        for type_ in self.wanted { if self.c.is_pack_of(type_, decider) { members.push(type_) } }
+        let new = self.c.elements_of(members.items(), types)
+        self.wanted = self.c.join(self.wanted, new.opened)
+        for pair in new.meanings {
+            self.packs.push(pair)
+            self.set(pair.0, pair.1)
+        }
     }
 
     fn is_wanted(self: *const Self, type_: Type) -> bool { self.wanted.iter().any(other => other == type_) }
@@ -111,10 +158,10 @@ implement Solver {
         self.meaning(type_) == .None && self.never.iter().any(other => other == type_)
     }
     /// A type with everything that is known now.
-    fn now(self: *const Self, type_: Type) -> ?Type { self.c.replace(type_, self.c.copy(self.found.items())) }
+    fn now(self: *const Self, type_: Type) -> ?Type { self.c.replace(self.open_packs(type_)?, self.state()?) }
     /// The meanings of `outer` and of what was found.
     fn all(self: *const Self) -> ?Meanings {
-        let found = self.c.copy(self.found.items())
+        let found = self.state()?
         var all = List<(Type, Type)>.init(self.c.a)
         for pair in found { all.push(pair) }
         for (parameter, type_) in self.outer {
@@ -125,7 +172,8 @@ implement Solver {
 
     /// Replaces the member types in a type whose owner is among `types`. Their type arguments stay open, so that they can still be
     /// found.
-    private fn expand(self: *Self, types: Meanings, type_: Type) -> ?Type {
+    private fn expand(self: *Self, types: Meanings, given: Type) -> ?Type {
+        let type_ = self.open_packs(given)?
         if types.len() == 0 || !self.c.has_member_type(type_) { return .Some(type_) }
         var owners = List<(Type, Type)>.init(self.c.a)
         var others = List<(Type, Type)>.init(self.c.a)
@@ -151,7 +199,8 @@ implement Solver {
     /// Compares a pattern with a type.
     private fn learn(self: *Self, never: WhenNever, pattern: Type, actual: Type) -> ?() {
         let c = self.c
-        if self.is_wanted(pattern) {
+        // Whole packs are compared element by element.
+        if self.is_wanted(pattern) && c.shared.pack_parts(pattern) == .None {
             if actual == NEVER {
                 match never {
                     case .Decides => if self.meaning(pattern) == .None { self.set(pattern, NEVER) }
@@ -178,8 +227,31 @@ implement Solver {
                 case .Array(a, _) => return self.learn(never, p, a)
                 default => {}
             }
-            case .Tuple(ps) => match target {
-                case .Tuple(types) => return self.learn_all(never, ps, types)
+            case .Tuple(ps) => {
+                // It could mean several elements, or one that is a tuple, so it never decides a pack.
+                if let decider = c.shared.decider_of(ps) { if self.is_unknown_pack(decider) { return .Some(()) } }
+                match target {
+                    case .Tuple(types) => return self.learn_all(never, ps, types)
+                    default => {}
+                }
+            }
+            case .Expansion(p, _) => match target {
+                case .Expansion(a, _) => return self.learn(never, p, a)
+                default => {}
+            }
+            case .Pack(ps) => match target {
+                case .Pack(types) => {
+                    if let decider = c.shared.decider_of(ps) {
+                        let count = ps.len() - 1
+                        if self.is_unknown_pack(decider) && types.len() >= count && !c.shared.has_expansion(types[..count]) {
+                            self.decide(decider, types[count..])
+                        }
+                    }
+                    match *c.shape(self.open_packs(pattern)?) {
+                        case .Pack(now) => return self.learn_all(never, now, types)
+                        default => {}
+                    }
+                }
                 default => {}
             }
             case .CFunction(ps, p) => match target {
@@ -213,7 +285,7 @@ implement Solver {
                     self.learn_all(never, p.interface_.args, a.interface_.args)?
                     for member in p.members {
                         if member.own.iter().any(type_ => self.is_open(type_)) { continue }
-                        let own = c.replace(member.own, c.copy(self.found.items()))?
+                        let own = c.replace(member.own, self.state()?)?
                         if let type_ = c.stated_in(&a, member.name, own) { self.learn(never, member.type_, type_)? }
                     }
                 }
@@ -243,7 +315,7 @@ implement Solver {
         let id = pattern.interface_.id
         var chosen: ?implementing.Match = .None
         if !pattern.interface_.args.iter().any(arg => c.mentions(arg, missing)) {
-            let wanted = c.replace(pattern.interface_, c.copy(self.found.items()))?
+            let wanted = c.replace(pattern.interface_, self.state()?)?
             let found = c.most_specific(c.find(wanted, type_)?)?
             if found.len() == 1 { chosen = .Some(found[0]) }
         }
@@ -256,7 +328,7 @@ implement Solver {
         // The type arguments of a member type have to be known first.
         for member in pattern.members {
             if member.own.iter().any(own => self.is_open(own)) { continue }
-            let own = c.replace(member.own, c.copy(self.found.items()))?
+            let own = c.replace(member.own, self.state()?)?
             let match_ = chosen!
             if let meaning = c.member_in(&match_, id, member.name, own)? { self.learn(.Nothing, member.type_, meaning)? }
         }
@@ -267,7 +339,7 @@ implement Solver {
     private fn learn_from_requirements(self: *Self) -> ?() {
         let c = self.c
         let missing = self.missing()
-        let found = c.copy(self.found.items())
+        let found = self.state()?
         var known = List<(Type, Type)>.init(c.a)
         for pair in found { if self.is_wanted(pair.0) { known.push(pair) } }
         // A type that contains a type parameter to find says nothing about it yet.
@@ -286,7 +358,7 @@ implement Solver {
         return .Some(())
     }
     /// What was found, and then the others as they are.
-    private fn with_outer(self: *Self) -> ?Meanings { self.c.join(self.c.copy(self.found.items()), self.outer) }
+    private fn with_outer(self: *Self) -> ?Meanings { self.c.join(self.state()?, self.outer) }
 
     private fn learn_group(self: *Self, group: []const Condition) -> ?() {
         let c = self.c
@@ -337,7 +409,7 @@ implement Solver {
             for i in 0..count {
                 for condition in self.groups[i] {
                     let (pattern, type_) = condition.types() ?? continue
-                    let now = self.expand(self.c.copy(self.found.items()), pattern)?
+                    let now = self.expand(self.state()?, pattern)?
                     if self.is_open(now) { self.learn(condition.when_never(), now, type_)? }
                 }
             }
@@ -348,7 +420,7 @@ implement Solver {
 
     /// Whether a member type has another meaning now, because its owner is known.
     private fn has_changed(self: *Self) -> ?bool {
-        let types = self.c.copy(self.found.items())
+        let types = self.state()?
         for family in self.families.items() {
             if self.expand(types, family)? != self.expand(self.owners, family)? { return .Some(true) }
         }
@@ -376,7 +448,7 @@ implement Solver {
         // An earlier condition can have decided something else than it does with this meaning, so all of them start again.
         while left > 0 && self.families.len() > 0 && self.has_changed()? {
             left -= 1
-            self.owners = self.c.copy(self.found.items())
+            self.owners = self.state()?
             self.restart()
             for i in 0..self.groups.len() {
                 self.learn_group(self.groups[i])?
@@ -417,7 +489,7 @@ implement Solver {
     fn unmet(self: *Self) -> ??(Type, Bound, Type) {
         let c = self.c
         let missing = self.missing()
-        let types = c.copy(self.found.items())
+        let types = self.state()?
         for parameter in self.wanted {
             let type_ = find_meaning(parameter, types) ?? continue
             for stated in c.stated_for(parameter)? {
@@ -430,13 +502,24 @@ implement Solver {
         return .Some(.None)
     }
 
+    /// Whether the types that are found so far are what the type parameters require.
+    fn is_met(self: *Self) -> ?bool {
+        for (parameter, type_) in self.found.items() {
+            if self.c.is_owned(type_)? && !self.c.is_maybe_owned(parameter)? { return .Some(false) }
+        }
+        return .Some(self.unmet()? == .None)
+    }
+
     fn save(self: *const Self) -> SolverState {
         SolverState {
+            wanted: self.wanted, packs: self.c.copy(self.packs.items())
             found: self.c.copy(self.found.items()), owners: self.owners, groups: self.groups.len(), families: self.families.len()
         }
     }
     /// Goes back to an earlier state, to try something else.
     fn restore(self: *Self, state: SolverState) {
+        self.wanted = state.wanted
+        while self.packs.len() > state.packs.len() { _ = self.packs.pop() }
         self.found.clear()
         for pair in state.found { self.found.push(pair) }
         self.owners = state.owners

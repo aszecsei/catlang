@@ -1,5 +1,6 @@
 // Values of enums, and the contents that structs and enums take.
 
+import owning
 import structs
 import base.{Name}
 import building
@@ -55,14 +56,14 @@ implement Checker {
         var found = List<Type>.init(self.a)
         self.add_enums_with(type_, name, &found)?
         if found.len() > 1 {
-            return self.fail(node, f"several types in {self.shared.show(type_)} have a variant `{text}`. Write the name of the enum before it")
+            return self.fail(node, f"several types in {self.shared.show_full(type_)} have a variant `{text}`. Write the name of the enum before it")
         }
         if found.len() == 1 { return self.variant_value(scope, node, found[0], expected, node, given) }
         let inner = self.innermost(type_)
         match *self.shape(inner) {
             // This reports that the variant does not exist.
             case .Enum(_) => self.variant_value(scope, node, inner, expected, node, given)
-            default => self.fail(node, f"expected {self.shared.show(type_)}, so `.{text}` cannot be a variant here")
+            default => self.fail(node, f"expected {self.shared.show_full(type_)}, so `.{text}` cannot be a variant here")
         }
     }
 
@@ -100,6 +101,9 @@ implement Checker {
         if parameters.len() > 0 {
             let found = self.solve(scope, at, [], parameters, [], self.variant_pairs(&variant, given), .Some(type_), expected, full)?
             type_ = self.replace(type_, found)?
+            if self.shared.optional(type_) == .None && self.shared.outcome(type_) == .None {
+                self.refuse_owned_arguments(at, self.name_of_struct(given_type), type_)?
+            }
             variant = self.contents(type_)?.variants[i]
         }
 

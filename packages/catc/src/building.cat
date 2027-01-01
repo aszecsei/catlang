@@ -15,9 +15,9 @@ import std.text
 private fn ready<F: fn(*const Opened) -> i32>(path: string, arguments: *const Arguments, body: F) -> i32 {
     checked(path, arguments, (program, _) => {
         // Their mistakes can be found without starting them.
-        if arguments.options.has_tests {
-            print_error("this compiler cannot make a program of tests yet")
-            return 1
+        let platform = &arguments.options.platform
+        if arguments.options.has_tests && !platform.has_system {
+            return fail(f"the platform `{platform.name}` has no operating system, and tests need one to start")
         }
         body(program)
     })
@@ -45,6 +45,7 @@ fn run_program(path: string, arguments: *const Arguments, words: []const string)
 
 /// Runs a program without compiling it.
 fn interpret(path: string, arguments: *const Arguments) -> i32 {
+    if arguments.options.has_tests { return fail("`interpret` cannot run tests") }
     ready(path, arguments, program => program.interpret(stdout(), stderr()))
 }
 

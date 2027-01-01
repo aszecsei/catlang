@@ -1,0 +1,31 @@
+import std.{print}
+
+owned struct Sound { id: i32 }
+owned struct Level { embed music: Sound, other: Sound }
+
+interface Release { fn release(self) }
+implement Release for Sound {
+    fn release(self) {
+        let Sound { id } = self
+        print(id)
+    }
+}
+implement Release for Level {
+    fn release(self) {
+        let Level { music, other } = self
+        music.release()
+        other.release()
+    }
+}
+
+// Only the functions of the interface itself are passed on. `Level` has its own `release`.
+interface Loud: Release { fn volume<T>(self: *const Self, unit: T) -> (i32, T) }
+implement Loud for Sound { fn volume<T>(self: *const Self, unit: T) -> (i32, T) { (self.id * 10, unit) } }
+implement Loud for Level via music
+
+fn main() {
+    let level = Level { music: Sound { id: 1 }, other: Sound { id: 2 } }
+    let (volume, unit) = level.volume("dB")
+    print(f"{volume} {unit}")       //> 10 dB
+    level.release()                 //> 1
+}                                   //> 2

@@ -1,11 +1,11 @@
 // Finds the code for each kind of function.
 
 import automatic.{write_automatic}
-import base.{Name}
+import base.{Id, Name}
 import expressions.{Lowering}
 import model.{
-    Body, BodyOf, Code, CodeOf, Compute, DeclarationId, FunctionId, FunctionUse, GlobalId, LocalSlot, Lowered, MainBody, NEVER
-    Operand, PlaceOfModule, Shared, SignatureOf, TableOf, Type, UNIT, UNKNOWN, code_with_mistake
+    BOOL, Body, BodyOf, Code, CodeOf, Compute, DeclarationId, FunctionId, FunctionUse, GlobalId, LocalSlot, Lowered, MainBody, NEVER
+    Operand, PlaceOfModule, ResultOf, Shared, SignatureOf, SourceOf, TableOf, TestBody, Type, UNIT, UNKNOWN, code_with_mistake
 }
 import places
 import query.{Context}
@@ -31,14 +31,21 @@ fn find_lowered(context: *Context<Shared>, function: FunctionId) -> ?Lowered {
         }
         case .Inner(id, number) => {
             let body = context.ask<BodyOf>(id)?
-            if number < body.inner.len() { writer.from_code(body, .Some(id), body.inner[number].name, &body.inner[number].code)? }
-            else { code_with_mistake(id.name, .Some(id), UNKNOWN) }
+            if number < body.inner.len() {
+                var inner = writer.from_code(body, .Some(id), body.inner[number].name, &body.inner[number].code)?
+                inner.start = body.inner[number].offset
+                inner
+            } else { code_with_mistake(id.name, .Some(id), UNKNOWN) }
         }
         case .ConstantOf(id, number) => {
             let body = context.ask<BodyOf>(id)?
             let name = context.shared.name("constant")
             if number < body.constants.len() { writer.from_code(body, .Some(id), name, &body.constants[number])? }
             else { code_with_mistake(name, .Some(id), UNKNOWN) }
+        }
+        case .ConditionOf(id, number) => {
+            let code = Code { parameters: [], result: BOOL, value: Id.from_number(number) }
+            writer.from_code(context.ask<BodyOf>(id)?, .Some(id), context.shared.name("condition"), &code)?
         }
         case .StartOf(id) => writer.start_of(id)?
         case .Main => {
@@ -49,8 +56,17 @@ fn find_lowered(context: *Context<Shared>, function: FunctionId) -> ?Lowered {
                 case .None => code_with_mistake(name, .None, UNIT)
             }
         }
+        case .Test(id) => {
+            let body = context.ask<TestBody>(id)?
+            match body.code {
+                case .Some(code) => writer.from_code(body, .None, id.name, &code)?
+                case .None => code_with_mistake(id.name, .None, UNIT)
+            }
+        }
         case .Through(type_) => writer.through(type_)?
+        case .Entry(id) => writer.entry(id)?
         case .Automatic(id, type_) => write_automatic(context, &arena, id, type_)?
+        case .Passed(id, type_, field) => write_automatic(context, &arena, id, type_, .Some(field))?
     }
     if DEBUG { verify(context.shared, function, &lowered) }
     lowered
@@ -89,6 +105,9 @@ implement Writing {
             lowered.slots = slots
             lowered.parameter_count = u32.wrap(slots.len())
         }
+        if signature.has_body {
+            if let name = self.context.ask<SourceOf>(id)?.tree.root().name() { lowered.start = u32.wrap(name.start) }
+        }
         lowered.linkage = signature.linkage
         lowered.is_inline = signature.is_inline
         lowered.section = signature.section
@@ -119,6 +138,25 @@ implement Writing {
             for item in table.items { if item.element == entry.item { return .Some(.Some(item.id)) } }
         }
         return .Some(.None)
+    }
+
+    /// Calls the function with the value behind its first argument.
+    fn entry(self: *const Self, id: DeclarationId) -> ?Lowered {
+        let shared = self.shared
+        let signature = self.context.ask<SignatureOf>(id)?
+        let result = *self.context.ask<ResultOf>(id)?
+        var steps = Steps.init(shared, self.context.allocator, self.scratch)
+        let type_ = signature.parameters[0].type_
+        let args = self.context.allocator.create_slice_uninit<Operand>(signature.parameters.len())
+        for (i, parameter) in signature.parameters.iter().enumerate() {
+            args[i] = .Local(steps.add_slot(parameter.name, if i == 0 { shared.pointer(type_, true) } else { parameter.type_ }))
+        }
+        args[0] = steps.keep(type_, .Read(steps.target(args[0], type_)), 0)
+        let types = self.context.allocator.create_slice_uninit<Type>(signature.type_parameters.len() + 1)
+        types[0] = type_
+        for (i, parameter) in signature.type_parameters.iter().enumerate() { types[i + 1] = shared.parameter(&parameter) }
+        steps.finish_call(.Call(shared.use_(.Declared(id), types), args), result)
+        finished(&steps, id.name, .None, args.len(), result)
     }
 
     /// Calls a value of the type, which it gets as a pointer.
@@ -170,10 +208,10 @@ implement Steps {
     fn finish_call(self: *Self, call: Compute, result: Type) {
         if result == UNIT || result == NEVER {
             self.add(.Run(call, 0))
-            self.add(if result == UNIT { .Return(.Unit) } else { .Unreachable })
+            self.add(if result == UNIT { .Return(.Unit, 0) } else { .Unreachable })
         } else {
             let value = self.keep(result, call, 0)
-            self.add(.Return(value))
+            self.add(.Return(value, 0))
         }
     }
 }

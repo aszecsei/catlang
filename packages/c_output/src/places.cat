@@ -101,6 +101,7 @@ implement Emitter {
         }
         for part in place.path {
             at = match part {
+                case .Listed(_, _, _) => panic("this code is not for one copy of a function")
                 case .Field(index) => self.field(at, index)
                 case .VariantField(variant, index) => self.variant_field(at, variant, index)
                 case .Element(index) => self.element(at, self.operand(index))

@@ -14,6 +14,10 @@ struct Variable {
     type_: Type
     can_change: bool
     start: u32
+    /// Whether the program does not name it.
+    is_hidden: bool = false
+    /// The owned structs that the pattern of a declaration takes apart, if this holds the whole value.
+    apart: []const Id<Expression> = []
 }
 
 /// How an operation with integers treats a result that does not fit.
@@ -57,6 +61,11 @@ enum ExpressionKind {
     Fixed(u32)
     /// An element of a tuple, or a field of a struct, a `bits` type, or of what a closure captures.
     Part(Id<Expression>, u32)
+    /// Only as the last part of a `Build`: a value for each element of a pack. The second part decides how many there are.
+    Spread(Id<Expression>, Type)
+    /// Only inside of a `Spread`: the element of a tuple that the expansion in its type gives for this copy. The number is the index of
+    /// the first one.
+    PackElement(Id<Expression>, u32)
     /// A part of a variant: the value, the variant, and the field. The value has to hold the variant.
     VariantPart(Id<Expression>, u32, u32)
     HoldsVariant(Id<Expression>, u32)
@@ -178,6 +187,8 @@ struct Arm {
     bindings: []const (u32, Id<Expression>)
     guard: ?Id<Expression>
     body: Id<Expression>
+    /// The owned structs that the pattern takes apart, so that only their fields are left.
+    apart: []const Id<Expression> = []
 }
 
 enum Statement {
@@ -213,8 +224,9 @@ struct InnerFunction {
     /// What a value of the closure contains. A function without this takes no value of the closure. Otherwise the first parameter is
     /// that value, or for a formatted literal a pointer to it.
     captures: []const (Name, Type)
-    /// The own type parameters of a function in a body are in its `Signature`. All others have those of the code around it.
     code: Code
+    /// The type parameters that it can use, in the order of the type arguments in a `FunctionUse`.
+    parameters: []const Type = []
 }
 
 /// The code of a declaration. All parts of it share the expressions and the variables.
@@ -230,6 +242,8 @@ struct Body {
     /// What the declaration declares if it is one of global variables. Each value is code without parameters.
     globals: []const (GlobalVariable, Code)
     mistakes: []const Mistake
+    /// What might not be what the programmer means.
+    warnings: []const Mistake = []
     /// The values that need this body and that it needs itself. It then has nothing else, and the package `check` finds the mistake.
     circle: []const FunctionUse = []
 }

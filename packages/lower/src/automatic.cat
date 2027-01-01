@@ -7,7 +7,7 @@ import base.{BigInt}
 import functions.{finished}
 import model.{
     BOOL, Compute, Contents, ContentsOf, DeclarationId, F64, FunctionId, FunctionUse, I64, ImplementationOf, KnownType, Lowered
-    Operand, PlaceOf, PlacePart, Shared, SignatureOf, STRING, Type, U32, U64, UNIT, USIZE, integer_type
+    Operand, PlaceOf, PlacePart, ResultOf, Shared, SignatureOf, STRING, Type, U32, U64, UNIT, USIZE, integer_type
 }
 import places.{core_id, whole_number}
 import query.{Context}
@@ -51,7 +51,10 @@ private struct Automatic {
     is_stopped: bool
 }
 
-fn write_automatic(context: *Context<Shared>, scratch: dyn Allocator, id: DeclarationId, type_: Type) -> ?Lowered {
+/// With a field, the function calls the one of the value in the field.
+fn write_automatic(
+    context: *Context<Shared>, scratch: dyn Allocator, id: DeclarationId, type_: Type, field: ?u32 = .None
+) -> ?Lowered {
     let shared = context.shared
     let signature = context.ask<SignatureOf>(id)?
     let replacing = Replacing { shared, with: type_, a: scratch }
@@ -59,14 +62,18 @@ fn write_automatic(context: *Context<Shared>, scratch: dyn Allocator, id: Declar
     for parameter in signature.parameters {
         _ = steps.add_slot(parameter.name, *context.ask<KnownType>(replacing.replace(parameter.type_))?)
     }
-    let others = signature.type_parameters.iter().map(parameter => shared.add(.Parameter(parameter.id))).to_list(scratch).items()
-    let result = *context.ask<KnownType>(replacing.replace(signature.result ?? UNIT))?
+    let others = signature.type_parameters.iter().map(parameter => shared.parameter(&parameter)).to_list(scratch).items()
+    let declared = signature.result ?? *context.ask<ResultOf>(id)?
+    let result = *context.ask<KnownType>(replacing.replace(declared))?
     var work = Automatic {
         context, shared, a: scratch, steps, id, type_, others, result, parameter_count: u32.wrap(signature.parameters.len())
         is_stopped: false
     }
     let is_core = id.owner == shared.core("Equal").owner
-    work.write(if is_core { shared.text(id.block) } else { "" })
+    match field {
+        case .Some(number) => work.pass_on_field(number)
+        case .None => work.write(if is_core { shared.text(id.block) } else { "" })
+    }
     if work.is_stopped { return .None }
     finished(&work.steps, id.name, .None, signature.parameters.len(), result)
 }
@@ -209,7 +216,7 @@ implement Automatic {
     private fn helper(self: *const Self, name: string, args: []const Type) -> FunctionUse {
         FunctionUse { function: .Declared(core_id(self.shared, "", name)), args: self.shared.pack(args) }
     }
-    private fn give(self: *Self, value: Operand) { self.steps.add(.Return(value)) }
+    private fn give(self: *Self, value: Operand) { self.steps.add(.Return(value, 0)) }
 
     /// Does something for the variant that a value holds, if the variant carries something.
     private fn by_variant<F: fn(usize) -> ()>(self: *Self, place: PlaceOf, variants: []const Variant, body: F) {
@@ -605,6 +612,19 @@ implement Automatic {
             self.steps.finish_call(.Call(self.same_for(type_), self.arguments(first)), self.result)
             if !is_last { self.steps.add_if(holds, self.steps.end(), NOTHING) }
         }
+    }
+
+    private fn pass_on_field(self: *Self, number: u32) {
+        let pointer = self.pointer_kind()
+        let whole = if pointer == .None { self.steps.place_of(0) } else { self.behind(0) }
+        let contents = self.contents(self.type_) ?? return
+        let type_ = self.shared.without_const(contents.variants[0].fields[number].type_)
+        let part = self.steps.part(whole, .Field(number), type_)
+        let first = match pointer {
+            case .Some(is_const) => self.keep(self.shared.pointer(type_, is_const), .AddressOf(part))
+            case .None => self.read(part)
+        }
+        self.steps.finish_call(.Call(self.same_for(type_), self.arguments(first)), self.result)
     }
 
     /// An array calls the function of a slice.

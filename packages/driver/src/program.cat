@@ -78,6 +78,11 @@ implement Opened {
         place_mistakes(self.reading, [], self.reading.ask<PartsOfProgram>(())!.mistakes, self.a)!
     }
 
+    /// What might not be what the programmer means, in a program without mistakes.
+    fn warnings(self: *const Self) -> []const PlacedMistake {
+        place_mistakes(self.reading, [], self.reading.ask<ProgramCheck>(())!.warnings, self.a)!
+    }
+
     // The program has to be without mistakes for what follows.
 
     /// Runs the program without compiling it, and gives its exit code.
