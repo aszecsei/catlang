@@ -6,48 +6,42 @@ import std.{List}
 import std.iterators
 import work.{Checker, Meanings, find_meaning}
 
+/// Whether a type inside of a type passes a test, one level deep. This needs no memory, because types are searched all the time.
+private fn any_type_in<F: fn(Type) -> bool>(shared: *const Shared, type_: Type, test: F) -> bool {
+    match *shared.shape(type_) {
+        case .Tuple(types) | .Join(types) | .Pack(types) => types.iter().any(test)
+        case .Pointer(inner, _) | .Slice(inner, _) => test(inner)
+        case .Array(inner, _) => test(inner)
+        case .Const(inner) | .Expansion(inner, _) => test(inner)
+        case .Struct(named) | .Enum(named) => named.args.iter().any(test)
+        case .Member(member) => test(member.of) || member.interface_.args.iter().any(test) || member.own.iter().any(test)
+        case .Dyn(bound, _) => any_type_of_bound(&bound, test)
+        case .CFunction(types, result) => types.iter().any(test) || test(result)
+        case .Made(made) => made.args.iter().any(test)
+        default => false
+    }
+}
+private fn any_type_of_bound<F: fn(Type) -> bool>(bound: *const Bound, test: F) -> bool {
+    bound.interface_.args.iter().any(test) || bound.members.iter().any(member => member.own.iter().any(test) || test(member.type_))
+}
 /// Every type inside of a type, one level deep.
 fn types_in(shared: *const Shared, type_: Type, found: *List<Type>) {
-    match *shared.shape(type_) {
-        case .Tuple(types) | .Join(types) | .Pack(types) => add_all(found, types)
-        case .Pointer(inner, _) | .Slice(inner, _) => found.push(inner)
-        case .Array(inner, _) => found.push(inner)
-        case .Const(inner) | .Expansion(inner, _) => found.push(inner)
-        case .Struct(named) | .Enum(named) => add_all(found, named.args)
-        case .Member(member) => {
-            found.push(member.of)
-            add_all(found, member.interface_.args)
-            add_all(found, member.own)
-        }
-        case .Dyn(bound, _) => types_of_bound(&bound, found)
-        case .CFunction(types, result) => {
-            add_all(found, types)
-            found.push(result)
-        }
-        case .Made(made) => add_all(found, made.args)
-        default => {}
-    }
+    _ = any_type_in(shared, type_, inner => {
+        found.push(inner)
+        false
+    })
 }
 fn types_of_bound(bound: *const Bound, found: *List<Type>) {
-    add_all(found, bound.interface_.args)
-    for member in bound.members {
-        add_all(found, member.own)
-        found.push(member.type_)
-    }
+    _ = any_type_of_bound(bound, inner => {
+        found.push(inner)
+        false
+    })
 }
-private fn add_all(found: *List<Type>, types: []const Type) { for type_ in types { found.push(type_) } }
 
 implement Checker {
     /// Whether a type or a type inside of it passes a test.
     fn contains<F: fn(Type) -> bool>(self: *const Self, type_: Type, test: F) -> bool {
-        var rest = List<Type>.init()
-        defer rest.free()
-        rest.push(type_)
-        while let next = rest.pop() {
-            if test(next) { return true }
-            types_in(self.shared, next, &rest)
-        }
-        false
+        test(type_) || any_type_in(self.shared, type_, inner => self.contains(inner, test))
     }
     fn is_parameter(self: *const Self, type_: Type) -> bool {
         match *self.shape(type_) {
@@ -69,11 +63,7 @@ implement Checker {
         if let (_, own) = self.shared.pack_parts(parameter) { own == decider } else { false }
     }
     fn bound_mentions(self: *const Self, bound: *const Bound, wanted: []const Type) -> bool {
-        var types = List<Type>.init()
-        defer types.free()
-        types_of_bound(bound, &types)
-        for type_ in types { if self.mentions(type_, wanted) { return true } }
-        false
+        any_type_of_bound(bound, type_ => self.mentions(type_, wanted))
     }
     /// Whether the type depends on a type parameter.
     fn is_generic(self: *const Self, type_: Type) -> bool {
@@ -86,11 +76,7 @@ implement Checker {
         })
     }
     fn bound_has_member_type(self: *const Self, bound: *const Bound) -> bool {
-        var types = List<Type>.init()
-        defer types.free()
-        types_of_bound(bound, &types)
-        for type_ in types { if self.has_member_type(type_) { return true } }
-        false
+        any_type_of_bound(bound, type_ => self.has_member_type(type_))
     }
     /// The number of parts of a type. It stops at 10000, because a type can double with each step.
     fn count_parts(self: *const Self, type_: Type) -> u32 {
@@ -102,11 +88,7 @@ implement Checker {
     private fn count_down(self: *const Self, type_: Type, left: *u32) -> bool {
         if *left == 0 { return true }
         *left -= 1
-        var inner = List<Type>.init()
-        defer inner.free()
-        types_in(self.shared, type_, &inner)
-        for part in inner { if self.count_down(part, left) { return true } }
-        *left == 0
+        any_type_in(self.shared, type_, part => self.count_down(part, left)) || *left == 0
     }
 
     /// Whether a type parameter can be found from a type, which is not the case if only a member type mentions it. A tuple does not
@@ -119,11 +101,7 @@ implement Checker {
             case .Tuple(types) => return types.iter().any(part => self.is_visible(parameter, self.shared.element_of(part)))
             default => {}
         }
-        var inner = List<Type>.init()
-        defer inner.free()
-        types_in(self.shared, type_, &inner)
-        for part in inner { if self.is_visible(parameter, part) { return true } }
-        false
+        any_type_in(self.shared, type_, part => self.is_visible(parameter, part))
     }
 
     // --- Replacing ---

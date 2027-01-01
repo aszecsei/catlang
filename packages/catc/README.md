@@ -4,6 +4,8 @@ The command line of the new compiler. It reads the arguments and the files, and 
 
 It knows the whole language, and passes all programs in `tests/`. [compiler/README.md](../../compiler/README.md) describes the compiler in F#, which is still the one that `purr`, the editors, and every release use. The nightly release also has this one, as `catc-next`. It computes everything again each time, and has no language server.
 
+The compiler compiles itself. `--compiler cat` uses the result, as [compiler/README.md](../../compiler/README.md#the-compiler-compiles-itself) explains. `--compiler cat-debug` uses a debug build of it, which also finds mistakes in how the compiler uses memory.
+
 ```text
 python tools/dev.py --compiler cat catc parse game.cat                  reports the mistakes in the syntax
 python tools/dev.py --compiler cat catc parse game.cat --dump syntax    also prints the tree

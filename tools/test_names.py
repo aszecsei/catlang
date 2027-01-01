@@ -23,12 +23,12 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import bootstrap
 import compilers
 from compilers import ROOT
 from run_tests import marked
 
-PROGRAM = compilers.CATLANG
-PURR = ROOT / "purr/bin/Release/net10.0/purr.dll"
+PROGRAM = compilers.TESTED
 FAILURES = ROOT / "build/names-failures"
 SECONDS = 120
 KEYWORDS = """as bits break case const continue defer dyn else embed enum errdefer export extern false fn for global if implement import in
@@ -187,7 +187,7 @@ def packages(folder):
     """Each package of the repository, and the program of its tests."""
     for manifest in sorted([*ROOT.glob("packages/*/catlang.toml"), *ROOT.glob("examples/**/catlang.toml")]):
         name = manifest.parent.relative_to(ROOT).as_posix()
-        done = subprocess.run(["dotnet", str(PURR), "describe"], cwd=manifest.parent, capture_output=True, check=True)
+        done = subprocess.run(["dotnet", str(bootstrap.PURR), "describe"], cwd=manifest.parent, capture_output=True, check=True)
         package = json.loads(done.stdout)
         platform = package.get("platform") or {}
         for kind, path in [("forProgram", package["source"]), ("forTests", package["tests"])]:
@@ -257,10 +257,7 @@ def main():
     args = parser.parse_args()
     if args.debug:
         global PROGRAM
-        subprocess.run(["dotnet", str(PURR), "build", "--check-overflow"], cwd=ROOT / "packages/catc", check=True)
-        PROGRAM = PROGRAM.parent.parent / "debug" / PROGRAM.name
-        for library in ("std", "math", "core"):
-            shutil.copytree(compilers.CATLANG.parent / library, PROGRAM.parent / library, dirs_exist_ok=True)
+        PROGRAM = bootstrap.build_stage_2(compilers.own_version(), is_debug=True)
     parts = args.parts
     with tempfile.TemporaryDirectory() as folder:
         everything = Path(folder) / "everything.cat"
