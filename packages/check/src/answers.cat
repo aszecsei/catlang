@@ -14,9 +14,9 @@ import model.{
     WhyEndless, WhyMissing
 }
 import ownership.{find_lost}
-import programs.{find_main_body, find_program_check}
+import programs.{find_check_of_file, find_main_body, find_program_check}
 import queries.{
-    AliasOf, AllBlocks, BoundsOf, CheckOf, CircleBody, CircleResults, DeclaredAs, FittingOf, GlobalOf, HeaderOf, ImplementationsOf, InferredOf
+    AliasOf, AllBlocks, BoundsOf, CheckOf, CheckOfFile, CircleBody, CircleResults, DeclaredAs, FittingOf, GlobalOf, HeaderOf, ImplementationsOf, InferredOf
     InterfaceOf, InterfacesWith, LostIn, MemberMeaning, MembersOf, MethodsNamed, OwnParameters, RequirementsOf, TypeInfoOf, UsableModules
 }
 import query.{Engine}
@@ -61,5 +61,6 @@ fn add_queries(engine: *Engine<Shared>) {
     engine.add_query<MainBody>(find_main_body)
     engine.add_query<TestBody>(find_test_body)
     engine.add_query<TestsOfProgram>(find_tests)
+    engine.add_query<CheckOfFile>(find_check_of_file)
     engine.add_query<ProgramCheck>(find_program_check)
 }

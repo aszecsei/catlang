@@ -1,20 +1,17 @@
 // Everything that a program uses. The order depends only on the code of the program.
 
 import base.{Name}
-import measures.{MOST_PARTS, Measures}
+import measures.{MOST_GROWTH, Measures}
 import model.{
-    Action, Address, BodyOf, CodeOf, Compute, Constant, ContentsOf, CurrentSession, DeclarationId, FunctionId, FunctionUse, GlobalId, GlobalKind
-    KeptCodeOf, LinesOf, Lowered, LoweredOf, Mistake, NO_TYPES, Operand, Place, PlaceOf, ProgramParts, Shared, SignatureOf, SourceOf, Step, StopReason, TableFor, TableOf
-    TestFunction, TestsOfProgram, Type, UNIT, ValueOf, WholeProgram, WhyEndless, WhyMissing
+    Address, CodeOf, Constant, ContentsOf, CurrentSetting, DeclarationId, FunctionId, FunctionUse, GlobalId, LinesOf, Mistake, NO_TYPES
+    Place, ProgramParts, Shared, SourceOf, TableFor, TableOf, TestFunction, TestsOfProgram, Type, ValueOf, WholeProgram
 }
+import needs.{Needs, NeedsOf, OutsideOf}
 import query.{Context, Query}
 import std.{HashMap, HashSet, List}
 import std.iterators
 import std.text
-import systems.{SYSTEM, UsedAt, find_system_uses, libraries_of}
-
-/// How often the types of a function can grow on the way to a copy of it.
-private let MOST_GROWTH: u32 = 64
+import systems.{SYSTEM, UsedAt, find_system_uses}
 
 /// A function of the program.
 private struct Found {
@@ -57,14 +54,14 @@ private struct Search {
 
 fn find_parts(context: *Context<Shared>, key: ()) -> ?ProgramParts {
     let a = context.allocator
-    let session = context.ask<CurrentSession>(())?
+    let setting = context.ask<CurrentSetting>(())?
     var search = Search {
         context, shared: context.shared, a, measures: Measures.init(context.shared, a), found: List.init(a), numbers: HashMap.init(a)
         waiting: List.init(a), new: List.init(a), now: .None, place: .Program, use_place: .Program
-        has_system: session.has_system || session.is_test, noted: List.init(a), functions: List.init(a), globals: List.init(a)
+        has_system: setting.has_system || setting.is_test, noted: List.init(a), functions: List.init(a), globals: List.init(a)
         constants: List.init(a), tables: List.init(a), values: HashSet.init(a), known_tables: HashSet.init(a), mistakes: List.init(a)
     }
-    if session.is_test {
+    if setting.is_test {
         for test in *context.ask<TestsOfProgram>(())? {
             for frame in test.frames {
                 for function in [frame.setup, frame.teardown] { if let known = function { search.need_test(known) } }
@@ -129,12 +126,10 @@ implement Search {
                 self.report(self.found[number].place, text)
                 return .Some(())
             }
-            let whole = self.ask<CodeOf>(use_)?
-            let kept = self.ask<KeptCodeOf>(use_)?
-            let code = if let &part = *kept { part } else { whole }
+            let needs = self.ask<NeedsOf>(use_)?
             self.functions.push(use_)
             self.now = number
-            self.add_code(code)?
+            self.add_needs(needs)?
             self.now = .None
             self.wait()
         }
@@ -151,102 +146,37 @@ implement Search {
             }
             if known.contains(id) { continue }
             known.add(id)
-            for mistake in self.ask<BodyOf>(id)?.mistakes { self.mistakes.push(mistake) }
+            for mistake in self.ask<NeedsOf>(use_)?.mistakes {
+                // A result cannot refer to the memory of another one.
+                self.mistakes.push(Mistake { step: mistake.step, place: mistake.place, message: mistake.message.to_string(self.a) })
+            }
         }
         return .Some(())
     }
 
-    private fn add_code(self: *Self, code: *const Lowered) -> ?() {
+    private fn add_needs(self: *Self, needs: *const Needs) -> ?() {
         let found = self.found[self.now!]
-        // The types of a copy come from its use, so a mistake in them is there.
-        let is_copy = self.shared.types_in(found.use_.args).len() > 0
         self.place = found.place
-        if code.steps == .None {
-            let reason = *self.ask<WhyMissing>(found.use_)?
-            if reason != "" {
-                self.report(found.place, reason)
-                return .Some(())
+        if let problem = needs.problem {
+            let place: Place = match needs.source {
+                case .Some(id) if needs.is_own_problem => .Declaration(id, 0)
+                default => found.place
             }
-        }
-        for i in 0..=code.slots.len() {
-            let type_ = if i == code.slots.len() { code.result } else { code.slots[i].type_ }
-            if is_copy {
-                let reason = *self.ask<WhyEndless>(type_)?
-                if reason != "" {
-                    self.report(found.place, reason)
-                    return .Some(())
-                }
-            }
-            if !self.measures.of(type_).is_unknown { continue }
-            let place: Place = match code.source {
-                case .Some(id) => .Declaration(id, 0)
-                case .None => found.place
-            }
-            self.report(place, f"this is a mistake in the compiler: it does not know the type `{self.shared.show(type_)}` in `{self.shared.show(found.use_)}`")
+            self.report(place, problem)
             return .Some(())
         }
-        self.add_steps(code.steps ?? [], code, if is_copy { .None } else { code.source })
-    }
-
-    /// `source` is the declaration of the code if a mistake can be in its steps.
-    private fn add_steps(self: *Self, steps: []const Action, code: *const Lowered, source: ?DeclarationId) -> ?() {
-        for step in steps {
-            match step {
-                case .Set(_, _, offset) | .Run(_, offset) | .Check(_, _, _, offset) | .Stop(_, offset) => {
-                    if let id = source { self.place = .Declaration(id, offset) }
-                    self.use_place = if let id = code.source { .Declaration(id, offset) } else { .Program }
-                }
-                default => {}
-            }
-            match step {
-                case .Set(place, compute, _) => {
-                    self.add_place(place)?
-                    self.add_compute(compute, place.type_, code)?
-                }
-                case .Run(compute, _) => self.add_compute(compute, code.result, code)?
-                case .If(_, first, second) => {
-                    self.add_steps(first, code, source)?
-                    self.add_steps(second, code, source)?
-                }
-                case .Block(_, inner) | .Loop(_, inner) => self.add_steps(inner, code, source)?
-                case .Check(_, reason, _, _) | .Stop(reason, _) => self.add_reason(reason, code)
-                case .Leave(_) | .Return(_, _) | .Unreachable | .Repeat(_) => {}
+        // The types of a copy come from its use, so a mistake in them is there.
+        let is_copy = self.shared.types_in(found.use_.args).len() > 0
+        for (need, offset) in needs.all.iter().map(each => (each.need, each.offset)) {
+            self.use_place = if let id = needs.source { .Declaration(id, offset) } else { .Program }
+            if !is_copy && needs.source != .None { self.place = self.use_place }
+            match need {
+                case .Function(use_) => self.need(use_)
+                case .Value(use_) => self.add_value(use_)?
+                case .Table(content, dyn_type) => self.add_table(content, dyn_type)?
             }
         }
         return .Some(())
-    }
-    /// A function of core.cat writes a message that is not a `string`.
-    private fn add_reason(self: *Self, reason: StopReason, code: *const Lowered) {
-        match reason {
-            case .Value(value) => match *self.shared.shape(self.shared.without_const(type_of(value, code))) {
-                case .Dyn(_, _) => self.need(self.shared.core_function("core_panic"))
-                default => {}
-            }
-            default => {}
-        }
-    }
-    private fn add_place(self: *Self, place: PlaceOf) -> ?() {
-        match place.base {
-            case .Global(id) => self.add_value(FunctionUse { function: .StartOf(id), args: NO_TYPES })
-            case .Fixed(use_) => self.add_value(use_)
-            default => .Some(())
-        }
-    }
-    private fn add_compute(self: *Self, compute: Compute, type_: Type, code: *const Lowered) -> ?() {
-        match compute {
-            case .Read(place) | .AddressOf(place) | .VariantNumber(place) | .HoldsVariant(place, _) | .HoldsType(place, _) => {
-                self.add_place(place)
-            }
-            case .Call(use_, _) | .FunctionPointer(use_) => {
-                self.need(use_)
-                return .Some(())
-            }
-            case .IntoDyn(pointer) => match *self.shared.shape(self.shared.without_const(type_of(pointer, code))) {
-                case .Pointer(content, _) => self.add_table(content, type_)
-                default => panic("only a pointer becomes a `dyn` value")
-            }
-            default => .Some(())
-        }
     }
 
     private fn add_table(self: *Self, content: Type, dyn_type: Type) -> ?() {
@@ -355,9 +285,7 @@ implement Search {
     // --- Types without end ---
 
     private fn is_endless(self: *Self, number: usize) -> bool {
-        let measure = self.measures.of(self.found[number].use_.args)
-        // The list of the type arguments is one of the types inside each other.
-        measure.depth > MOST_GROWTH + 1 || measure.count >= MOST_PARTS || self.has_growing_list(number)
+        self.measures.are_too_large(self.found[number].use_.args) || self.has_growing_list(number)
     }
     /// Whether the longest list in the types of a function has grown again and again on the way to a copy. Generic code cannot make
     /// a list shorter, so this would not end. The types do not become deeper, so their depth does not show it. The longest list does
@@ -414,7 +342,7 @@ implement Search {
     /// A function with `@inline` cannot call itself, even through others.
     private fn check_inline(self: *Self) -> ?() {
         for use_ in self.functions.items() {
-            if self.ask<LoweredOf>(use_.function)?.is_inline != .Some(true) || !self.reaches_itself(self.numbers[use_]!) { continue }
+            if !self.ask<NeedsOf>(use_)?.is_inline || !self.reaches_itself(self.numbers[use_]!) { continue }
             match use_.function {
                 case .Declared(id) => {
                     let name = self.ask<SourceOf>(id)?.tree.root().name()
@@ -445,24 +373,15 @@ implement Search {
         false
     }
 
-    /// The functions that C can call, and the variables in sections, which something outside of the program can need.
     private fn add_outside(self: *Self) -> ?() {
         for file in self.ask<WholeProgram>(())?.files {
-            for module_ in self.ask<TableOf>(file)?.modules {
-                var functions = HashSet<Name>.init(self.a)
-                for entry in module_.entries {
-                    if entry.kind == GlobalKind.Function { functions.add(entry.name) }
-                    if !entry.kind.is_variable() { continue }
-                    let use_ = FunctionUse { function: .StartOf(GlobalId { owner: module_.id, name: entry.name }), args: NO_TYPES }
-                    if let variable = self.ask<LoweredOf>(use_.function)?.variable {
-                        if variable.section != .None { self.add_value(use_)? }
+            for use_ in *self.ask<OutsideOf>(file)? {
+                match use_.function {
+                    case .Declared(id) => {
+                        self.place = .Declaration(id, 0)
+                        self.need(use_)
                     }
-                }
-                for item in module_.items {
-                    if self.shared.text(item.id.block) != "" || !functions.contains(item.id.name) { continue }
-                    if self.ask<SignatureOf>(item.id)?.linkage != .ForC { continue }
-                    self.place = .Declaration(item.id, 0)
-                    self.need(FunctionUse { function: .Declared(item.id), args: NO_TYPES })
+                    default => self.add_value(use_)?
                 }
             }
         }
@@ -473,12 +392,13 @@ implement Search {
     private fn libraries(self: *Self) -> ?[]const Name {
         var names = List<Name>.init(self.a)
         // A program of tests reads the name of a test with a function of system.c.
-        if self.ask<CurrentSession>(())?.is_test { names.push(self.shared.name(SYSTEM)) }
+        if self.ask<CurrentSetting>(())?.is_test { names.push(self.shared.name(SYSTEM)) }
         for file in self.ask<WholeProgram>(())?.files {
             for module_ in self.ask<TableOf>(file)?.modules {
                 for item in module_.items {
-                    if self.numbers[FunctionUse { function: .Declared(item.id), args: NO_TYPES }] == .None { continue }
-                    for name in libraries_of(self.context, item.id)? {
+                    let use_ = FunctionUse { function: .Declared(item.id), args: NO_TYPES }
+                    if self.numbers[use_] == .None { continue }
+                    for name in self.ask<NeedsOf>(use_)?.libraries {
                         if !names.iter().any(other => other == name) { names.push(name) }
                     }
                 }
@@ -486,13 +406,5 @@ implement Search {
         }
         let all: []const Name = names.items()
         all
-    }
-}
-
-private fn type_of(value: Operand, code: *const Lowered) -> Type {
-    match value {
-        case .Local(slot) => code.slots[slot].type_
-        case .Uninit(type_) => type_
-        default => UNIT
     }
 }

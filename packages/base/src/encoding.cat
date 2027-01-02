@@ -4,16 +4,66 @@
 import checksums.{crc32}
 import fast_text.{copy_bytes, find_invalid_utf8, load, load_short, require_little_endian, store, text_from}
 import fingerprint.{Fingerprint, fingerprint_of}
+import std.{HashMap, List}
 import std.math.{max}
 
+/// What has a number that is another one in the next run, and is written as its content.
+enum Numbered: u8 { Names, Types }
+
+/// Lets an encoder write each content only once, and its place among the others after that. The decoder needs one too, and has to read
+/// everything in the same order. The bytes of one value then depend on those before it, so nothing of this is for fingerprints.
+struct Repetitions { private known: [2]List<u32>, private count: [2]u32 }
+
+implement Repetitions {
+    fn init(a: dyn Allocator = default()) -> Repetitions {
+        Repetitions { known: [List<u32>.init(a), List<u32>.init(a)], count: [0, 0] }
+    }
+}
+implement Free for Repetitions { fn free(self) { for known in self.known { known.free() } } }
+
 /// Bytes that grow at their end.
-struct Encoder { private storage: []u8, private length: usize, private allocator: dyn Allocator }
+struct Encoder {
+    private storage: []u8
+    private length: usize
+    private repetitions: ?*Repetitions
+    private large: HashMap<u32, u32>
+    private allocator: dyn Allocator
+}
 
 implement Encoder {
     fn init(a: dyn Allocator = default()) -> Encoder {
         require_little_endian()
-        Encoder { storage: a.create_slice_uninit<u8>(0), length: 0, allocator: a }
+        Encoder { storage: a.create_slice_uninit<u8>(0), length: 0, repetitions: .None, large: HashMap.init(a), allocator: a }
     }
+
+    /// For everything that follows.
+    fn use_repetitions(self: *Self, repetitions: *Repetitions) { self.repetitions = .Some(repetitions) }
+    /// Whether the content with this number was there before, and is complete now. Otherwise it has to follow, and then `remember`.
+    fn write_known(self: *Self, kind: Numbered, number: u32) -> bool {
+        let repetitions = self.repetitions ?? { return false }
+        let known = &repetitions.known[u8(kind)]
+        let place = if number < known.len() { (*known)[number] } else { u32(0) }
+        self.write_u32(place)
+        place != 0
+    }
+    /// To call after the content, which can have other contents inside of it.
+    fn remember(self: *Self, kind: Numbered, number: u32) {
+        let repetitions = self.repetitions ?? { return }
+        let known = &repetitions.known[u8(kind)]
+        while known.len() <= number { known.push(0) }
+        repetitions.count[u8(kind)] += 1
+        (*known)[number] = repetitions.count[u8(kind)]
+    }
+
+    // Without `use_repetitions`, a value has every content in full, because most of them are short. But a large one can be in a value
+    // many times, and inside of others. So only those are written once, and after that as their place among the large ones.
+
+    /// Forgets the large contents of the last value. Each value is then complete, and its bytes depend only on itself.
+    fn start_value(self: *Self) { if self.large.len() > 0 { self.large.clear() } }
+    fn has_repetitions(self: *const Self) -> bool { self.repetitions != .None }
+    fn place_of_large(self: *const Self, number: u32) -> ?u32 { self.large[number] }
+    /// To call after the content, as for `remember`.
+    fn remember_large(self: *Self, number: u32) { self.large.set(number, self.large.len() as! u32) }
 
     /// Dangles when something is added.
     fn bytes(self: *const Self) -> []const u8 { self.storage[..self.length] }
@@ -64,16 +114,47 @@ implement Encoder {
         self.storage = larger
     }
 }
-implement Free for Encoder { fn free(self) { self.allocator.free_slice(self.storage) } }
+implement Free for Encoder {
+    fn free(self) {
+        self.large.free()
+        self.allocator.free_slice(self.storage)
+    }
+}
 
 /// Reads what an `Encoder` wrote, in the same order.
 ///
 /// The bytes can be damaged. A function that finds too few of them, or a value that is not possible, gives `.None`, and so does
 /// every one after it. The reader can therefore read everything first, and ask `is_complete` once at the end.
-struct Decoder { private rest: []const u8, private has_failed: bool }
+struct Decoder { private rest: []const u8, private has_failed: bool, private repetitions: ?*Repetitions, private large: ?*List<u32> }
 
 implement Decoder {
-    fn init(bytes: []const u8) -> Decoder { Decoder { rest: bytes, has_failed: false } }
+    fn init(bytes: []const u8) -> Decoder { Decoder { rest: bytes, has_failed: false, repetitions: .None, large: .None } }
+
+    /// For everything that follows.
+    fn use_repetitions(self: *Self, repetitions: *Repetitions) { self.repetitions = .Some(repetitions) }
+    /// The number of a content that was there before. The inner value is `.None` if it follows, and then `remember` has to come.
+    fn read_known(self: *Self, kind: Numbered) -> ??u32 {
+        let repetitions = self.repetitions ?? { return .Some(.None) }
+        let place: usize = self.read_u32()?
+        if place == 0 { return .Some(.None) }
+        let known = &repetitions.known[u8(kind)]
+        if place > known.len() { return self.fail() }
+        return .Some(.Some((*known)[place - 1]))
+    }
+    fn remember(self: *Self, kind: Numbered, number: u32) {
+        if let repetitions = self.repetitions { repetitions.known[u8(kind)].push(number) }
+    }
+
+    /// The list is for the large contents of one value. Without it, such a value cannot be read.
+    fn use_large(self: *Self, large: *List<u32>) { self.large = .Some(large) }
+    fn has_repetitions(self: *const Self) -> bool { self.repetitions != .None }
+    fn read_large(self: *Self) -> ?u32 {
+        let place: usize = self.read_u32()?
+        let large = self.large ?? return self.fail()
+        if place >= large.len() { return self.fail() }
+        (*large)[place]
+    }
+    fn remember_large(self: *Self, number: u32) { if let large = self.large { large.push(number) } }
 
     /// Whether every value was there, and nothing is left.
     fn is_complete(self: *const Self) -> bool { !self.has_failed && self.rest.len() == 0 }
@@ -84,6 +165,11 @@ implement Decoder {
             case 1 => true
             default => self.fail()
         }
+    }
+    /// The next byte, which is read again after this.
+    fn peek_u8(self: *Self) -> ?u8 {
+        if self.has_failed || self.rest.len() == 0 { return self.fail() }
+        self.rest[0]
     }
     fn read_u8(self: *Self) -> ?u8 { u8.wrap(self.take(1)?) }
     fn read_u16(self: *Self) -> ?u16 { u16.wrap(self.take(2)?) }
@@ -145,6 +231,7 @@ fn unseal(bytes: []const u8) -> ?[]const u8 {
 }
 
 module tests {
+    import interner.{Interner}
     import std.testing.{equal}
 
     private fn write_all(out: *Encoder) {
@@ -190,6 +277,39 @@ module tests {
         out.write_u8(1)
         assert(!read_all(out.bytes()), "there is too much")
         assert(out.fingerprint() != before, "another content has another fingerprint")
+    }
+
+    @test
+    fn repetitions_are_written_once() {
+        var names = Interner.init()
+        defer names.free()
+        let (cat, dog) = (names.intern("a cat"), names.intern("a dog"))
+        var (written, read) = (Repetitions.init(), Repetitions.init())
+        defer written.free()
+        defer read.free()
+        var out = Encoder.init()
+        defer out.free()
+        out.use_repetitions(&written)
+        names.write(dog, &out)
+        names.write(cat, &out)
+        let size = out.bytes().len()
+        for name in [cat, dog, cat] { names.write(name, &out) }
+        equal(out.bytes().len(), size + 12)
+
+        var other = Interner.init()
+        defer other.free()
+        _ = other.intern("something else")
+        var from = Decoder.init(out.bytes())
+        from.use_repetitions(&read)
+        for text in ["a dog", "a cat", "a cat", "a dog", "a cat"] { equal(other.text(other.read(&from)!), text) }
+        assert(from.is_complete(), "everything is read")
+
+        // A place that nothing has been written for.
+        var empty = Repetitions.init()
+        defer empty.free()
+        var damaged = Decoder.init([1, 0, 0, 0])
+        damaged.use_repetitions(&empty)
+        assert(other.read(&damaged) == .None, "there is no such name")
     }
 
     @test

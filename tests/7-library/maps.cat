@@ -51,6 +51,13 @@ fn main() {
     map.clear()
     print(f"{map.len()} {map.contains(1)}")   //> 0 false
 
+    // Space for more entries changes nothing that the map has.
+    map[1] = 10
+    map.reserve(0)
+    map.reserve(1000)
+    for i in 2..1002 { map[i] = i }
+    print(f"{map.len()} {map[1]!} {map[1001]!}")  //> 1001 10 1001
+
     var kinds = HashSet<Kind>.init()
     defer kinds.free()
     kinds.add(.Runner)

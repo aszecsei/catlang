@@ -9,7 +9,7 @@ import std.{GrowingArena}
 import std.text
 
 fn find_value(context: *Context<Shared>, use_: FunctionUse) -> ?Evaluated {
-    var arena = GrowingArena.init()
+    var arena = GrowingArena.init(4096)
     defer arena.free_all()
     var machine = Machine.init(.InQuery(context), context.shared, .None, &arena)?
     defer machine.free_memory()

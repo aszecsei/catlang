@@ -68,3 +68,21 @@ fn a_new_signature_touches_those_who_call_it() {
         "fn price() -> i32 { 3 }"
     ]), 2)
 }
+
+/// The meaning of the alias stays the same, and only what it requires of its type arguments changes.
+@test
+fn a_change_in_what_an_alias_requires_is_found() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let program = [&arena] (alias: string) => lines([
+        "struct Shown<T: Display> { value: ?*T }", "struct Plain {}", "type Number<T> = i32", alias,
+        "fn main() {", "    let n: Count<Plain> = 1", "    _ = n", "}"
+    ], &arena)
+    let changed = program("type Count<T> = Number<Shown<T>>")
+    with_program(changed, &arena, checked => { assert(checked.mistakes() != "", "`Plain` cannot be shown") })
+    with_program(program("type Count<T> = Number<T>"), &arena, checked => {
+        equal(checked.mistakes(), "")
+        checked.change(changed)
+        assert(checked.mistakes() != "", "the mistake is found after the change too")
+    })
+}

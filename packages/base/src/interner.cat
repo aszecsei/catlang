@@ -1,7 +1,9 @@
 // Every name of a program, once. Two names are equal if their numbers are, so nothing compares texts.
 
-import fast_text.{copy_bytes, load, load_short, text_from}
+import encoding.{Decoder, Encoder}
+import fast_text.{copy_bytes, text_from}
 import std.{GrowingArena, Mutex}
+import table.{add_bytes}
 
 /// The number of a text in an `Interner`. It depends on the order in which the texts were added, which can be another one in the
 /// next run or with more threads, so it must never be sorted by, hashed for a file, or written.
@@ -16,26 +18,27 @@ private let FIRST_BLOCK: u32 = 1024
 private let FIRST_BLOCK_BITS: u32 = 10
 private let BLOCK_COUNT: usize = 22
 
-/// Several threads can use it at the same time. Only `intern` and `find` take the lock. An entry never moves, so that `text` can
-/// read it while another thread adds more.
+/// A hash table with the numbers, where 0 is a free slot. Another thread can still search in the one before it, so that stays too.
+private struct Slots { numbers: []Atomic<u32>, before: ?*Slots }
+
+/// Several threads can use it at the same time. Only a new name takes the lock. An entry never moves, so that `text` can read it while
+/// another thread adds more.
 struct Interner {
     private blocks: [BLOCK_COUNT]Atomic<?*Entry>
+    private slots: Atomic<?*Slots>
     private lock: Mutex
     // The lock protects these.
-    private slots: []u32  // a hash table with the numbers, where 0 is a free slot
     private count: u32    // the number 0 is never used, so this is also the highest number
     private memory: GrowingArena
-    private allocator: dyn Allocator
 }
 
 implement Interner {
     fn init(a: dyn Allocator = default()) -> Interner {
         var blocks: [BLOCK_COUNT]Atomic<?*Entry> = uninit
         for &block in blocks { *block = Atomic<?*Entry>.init(.None) }
-        Interner {
-            blocks, lock: Mutex.init(), slots: a.create_slice(FIRST_BLOCK, u32(0)), count: 0
-            memory: GrowingArena.init(65536, a), allocator: a
-        }
+        var memory = GrowingArena.init(65536, a)
+        let slots = new_slots(FIRST_BLOCK, .None, &memory)
+        Interner { blocks, slots: Atomic<?*Slots>.init(.Some(slots)), lock: Mutex.init(), count: 0, memory }
     }
 
     /// The number of different texts.
@@ -44,11 +47,13 @@ implement Interner {
     /// The name with this text, which is copied if it is new.
     fn intern(self: *Self, text: string) -> Name {
         let hash = hash_text(text)
+        if let number = self.position(text, hash) { return Name { number } }
         self.lock.lock()
         defer self.lock.unlock()
+        // Another thread can have added it since.
         if let number = self.position(text, hash) { return Name { number } }
 
-        if (usize(self.count) + 1) * 4 > self.slots.len() * 3 { self.grow() }
+        if (usize(self.count) + 1) * 4 > self.slots.load(.Relaxed)!.numbers.len() * 3 { self.grow() }
         assert(self.count < 0xFFFFF000, "there are too many different names")
         self.count += 1
         let number = self.count
@@ -56,20 +61,27 @@ implement Interner {
         let copy = self.memory.create_slice_uninit<u8>(bytes.len())
         copy_bytes(copy.ptr(), bytes.ptr(), bytes.len())
         *self.new_entry(number) = Entry { text: text_from(copy.ptr(), copy.len()), hash }
-        self.fill_slot(number, hash)
+        fill_slot(self.slots.load(.Relaxed)!, number, hash)
         Name { number }
     }
 
     /// The name with this text, if `intern` was called with it.
-    fn find(self: *Self, text: string) -> ?Name {
-        let hash = hash_text(text)
-        self.lock.lock()
-        defer self.lock.unlock()
-        Name { number: self.position(text, hash)? }
-    }
+    fn find(self: *const Self, text: string) -> ?Name { Name { number: self.position(text, hash_text(text))? } }
 
     /// The text stays valid until the interner is freed.
     fn text(self: *const Self, name: Name) -> string { self.entry(name.number).text }
+
+    fn write(self: *const Self, name: Name, out: *Encoder) {
+        if out.write_known(.Names, name.number) { return }
+        out.write_text(self.text(name))
+        out.remember(.Names, name.number)
+    }
+    fn read(self: *Self, from: *Decoder) -> ?Name {
+        if let number = from.read_known(.Names)? { return Name { number } }
+        let name = self.intern(from.read_text()?)
+        from.remember(.Names, name.number)
+        name
+    }
 
     private fn entry(self: *const Self, number: u32) -> *const Entry {
         let (block, index) = place_of(number)
@@ -87,34 +99,45 @@ implement Interner {
     }
 
     private fn position(self: *const Self, text: string, hash: u64) -> ?u32 {
-        let mask = self.slots.len() - 1
+        let numbers = self.slots.load(.Acquire)!.numbers
+        let mask = numbers.len() - 1
         var i = usize.wrap(hash) & mask
-        while self.slots[i] != 0 {
-            let entry = self.entry(self.slots[i])
-            if entry.hash == hash && entry.text == text { return self.slots[i] }
+        while true {
+            let number = numbers[i].load(.Acquire)
+            if number == 0 { return .None }
+            let entry = self.entry(number)
+            if entry.hash == hash && entry.text == text { return number }
             i = (i + 1) & mask
         }
         return .None
     }
-    private fn fill_slot(self: *Self, number: u32, hash: u64) {
-        let mask = self.slots.len() - 1
-        var i = usize.wrap(hash) & mask
-        while self.slots[i] != 0 { i = (i + 1) & mask }
-        self.slots[i] = number
-    }
     private fn grow(self: *Self) {
-        let old = self.slots
-        self.slots = self.allocator.create_slice(old.len() * 2, u32(0))
-        for number in old { if number != 0 { self.fill_slot(number, self.entry(number).hash) } }
-        self.allocator.free_slice(old)
+        let old = self.slots.load(.Relaxed)!
+        let slots = new_slots(old.numbers.len() * 2, .Some(old), &self.memory)
+        for &slot in old.numbers {
+            let number = slot.load(.Relaxed)
+            if number != 0 { fill_slot(slots, number, self.entry(number).hash) }
+        }
+        self.slots.store(.Some(slots), .Release)
     }
 }
 implement Free for Interner {
     fn free(self) {
         var memory = self.memory
         memory.free_all()
-        self.allocator.free_slice(self.slots)
     }
+}
+
+private fn new_slots(size: usize, before: ?*Slots, a: dyn Allocator) -> *Slots {
+    let numbers = a.create_slice_uninit<Atomic<u32>>(size)
+    for &slot in numbers { *slot = Atomic<u32>.init(0) }
+    a.create(Slots { numbers, before })
+}
+private fn fill_slot(slots: *Slots, number: u32, hash: u64) {
+    let mask = slots.numbers.len() - 1
+    var i = usize.wrap(hash) & mask
+    while slots.numbers[i].load(.Relaxed) != 0 { i = (i + 1) & mask }
+    slots.numbers[i].store(number, .Release)
 }
 
 /// The block of an entry, and its index there.
@@ -126,15 +149,7 @@ private fn place_of(number: u32) -> (usize, usize) {
 }
 
 private fn hash_text(text: string) -> u64 {
-    let FACTOR: u64 = 0x9E3779B97F4A7C15
-    let bytes = text.bytes()
-    var hash = u64(bytes.len()) *% FACTOR
-    var i: usize = 0
-    while bytes.len() - i >= 8 {
-        hash = (hash ^ hash >> 32 ^ load(bytes.ptr().offset(i))) *% FACTOR
-        i += 8
-    }
-    if i < bytes.len() { hash = (hash ^ hash >> 32 ^ load_short(bytes.ptr().offset(i), bytes.len() - i)) *% FACTOR }
+    let hash = add_bytes(0, text.bytes())
     hash ^ hash >> 32
 }
 

@@ -4,10 +4,11 @@ import base.{BigInt, Name}
 import instances
 import jobs.{JobSystem}
 import model.{
-    Action, BOOL, BitsPosition, Body, BodyOf, Contents, ContentsOf, CurrentSession, DeclarationId, Evaluated, F64, FieldContents
-    Form, FunctionId, FunctionUse, GlobalId, I32, I64, ImplementationOf, KeptCodeOf, KnownType, LocalSlot, Lowered, LoweredOf, ModuleId
-    NO_TYPES, Named, Operand, ParameterId, PartsOfProgram, PlaceOf, Program, STRING, Session, Shared, Signature, SignatureOf
-    SizeOfType, SlotsOf, Type, TypeParameter, U8, UNIT, ValueOf, VariantContents, WholeProgram, WhyEndless
+    Action, BitsPosition, Body, BodyOf, BOOL, Contents, ContentsOf, CurrentFoundation, CurrentSession, CurrentSetting, DeclarationId, Evaluated, F64
+    FieldContents, Form, FunctionId, FunctionUse, GlobalId, I32, I64, ImplementationOf, KeptCodeOf, KnownType, LocalSlot, Lowered
+    LoweredOf, ModuleId, Named, NO_TYPES, Operand, ParameterId, PartsOfProgram, PlaceOf, Program, Session, Foundation, Setting, Shared
+    Signature, SignatureOf, SizeOfType, SlotsOf, STRING, Type, TypeParameter, U8, UNIT, ValueOf, VariantContents, WholeProgram
+    WhyEndless
 }
 import query.{Context, Engine, Reading}
 import std.{GrowingArena, HashMap, List}
@@ -116,6 +117,8 @@ private fn with_program<P: fn(*Sample), T: fn(*Sample, *const Reading<Shared>)>(
     let own: *const Sample = &sample
     engine.add_input<CurrentSession>()
     let lowered = [&own] (context: *Context<Shared>, key: FunctionId) => own.find_lowered(key)
+    engine.add_query<CurrentFoundation>((context, key) => context.ask<CurrentSession>(())?.setting.foundation)
+    engine.add_query<CurrentSetting>((context, key) => context.ask<CurrentSession>(())?.setting)
     engine.add_query<LoweredOf>(&lowered)
     let signature = [&own] (context: *Context<Shared>, key: DeclarationId) => own.find_signature(key)
     engine.add_query<SignatureOf>(&signature)
@@ -135,9 +138,15 @@ private fn with_program<P: fn(*Sample), T: fn(*Sample, *const Reading<Shared>)>(
         defer edit.free()
         let empty = shared.name("")
         edit.set<CurrentSession>((), Session {
-            folder: empty, file: .None, is_missing: false, imports: .None, shown: empty, libraries: [], std_folder: empty
-            math_folder: empty, core: shared.name("core.cat"), is_test: false, tested: .None, platforms: []
-            long_bits: 32, address_bits, wide_bits: 64, is_release: false, checks_overflow: false, evaluation_steps: 1000
+            setting: Setting {
+                foundation: Foundation {
+                    std_folder: empty, math_folder: empty, core: shared.name("core.cat"), platforms: [], long_bits: 32
+                    address_bits, wide_bits: 64, evaluation_steps: 1000
+                }
+                folder: empty, file: .None, is_missing: false, imports: .None, shown: empty, libraries: [], is_test: false
+                tested: .None
+            }
+            is_release: false, checks_overflow: false
         })
     }
     let reading = engine.read()

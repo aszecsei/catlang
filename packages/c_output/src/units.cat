@@ -1,0 +1,301 @@
+// What belongs to which C unit. A unit has the code of one module, or a part of the copies of its functions with type arguments. A
+// change in one function then changes one unit, and only that one is compiled again.
+
+import base.{Decoder, Encoder, Fingerprint, fingerprint_of}
+import literals.{readable}
+import model.{
+    FunctionId, FunctionUse, ModuleId, NO_TYPES, PartsOfProgram, Shape, Shared, Type
+}
+import query.{Context, Query, QueryInfo, Stored}
+import std.{HashMap, List}
+import std.iterators
+import std.text
+
+/// The copies of the functions of a module are in this many units.
+private let COPY_UNITS: u32 = 4
+
+enum UnitId {
+    /// The runtime, and the `main` of C.
+    Main
+    /// With the number 0, everything in the module without type arguments. The others have the copies, chosen by a fingerprint.
+    Code(ModuleId, u32)
+}
+implement Equal for UnitId
+implement Hash for UnitId
+
+/// The names of what a unit contains. The order does not depend on the rest of the program.
+struct UnitParts {
+    functions: []const FunctionUse
+    /// The global variables and the `const` expressions.
+    values: []const FunctionUse
+    /// As in `ProgramParts`.
+    tables: []const (Type, Type)
+}
+
+/// A declaration in C. Several units have the same one if they use the same thing. In one file, it can be there only once.
+struct Piece { name: string, text: string }
+struct UnitCode {
+    declarations: []const Piece
+    definitions: []const Piece
+    prototypes: []const Piece
+    variables: []const Piece
+    data: string
+    code: string
+}
+
+// --- Queries ---
+
+private fn show_unit(key: *const UnitId, shared: *Shared, out: dyn Writer) { key.name(shared, default()).display(out) }
+
+/// Every unit with its parts, in an order that depends only on the names of the modules.
+struct AllUnits {}
+implement Query<Shared> for AllUnits {
+    type Key = ()
+    type Value = []const (UnitId, UnitParts)
+    fn info() -> QueryInfo { QueryInfo { number: 500, name: "parts of units" } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+struct UnitsOfProgram {}
+implement Query<Shared> for UnitsOfProgram {
+    type Key = ()
+    type Value = []const UnitId
+    fn info() -> QueryInfo { QueryInfo { number: 501, name: "units", is_kept: true } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+struct PartsOfUnit {}
+implement Query<Shared> for PartsOfUnit {
+    type Key = UnitId
+    type Value = UnitParts
+    fn info() -> QueryInfo { QueryInfo { number: 502, name: "parts of unit", is_kept: true } }
+    fn show_key(key: *const UnitId, shared: *Shared, out: dyn Writer) { show_unit(key, shared, out) }
+}
+/// Whether the program has a table, which is the case if one of its values has this `dyn` type.
+struct HasTable {}
+implement Query<Shared> for HasTable {
+    type Key = (Type, Type)
+    type Value = bool
+    fn info() -> QueryInfo { QueryInfo { number: 503, name: "has table", is_kept: true } }
+    fn show_key(key: *const (Type, Type), shared: *Shared, out: dyn Writer) { f"{shared.show(key.0)} as {shared.show(key.1)}".display(out) }
+}
+/// What the code depends on besides the program. As a part of the key, it lets a store keep the code for both a debugger and a quick run.
+struct Form { is_release: bool, has_lines: bool }
+implement Equal for Form
+implement Hash for Form
+
+struct UnitInC {}
+implement Query<Shared> for UnitInC {
+    type Key = (UnitId, Form)
+    type Value = UnitCode
+    fn info() -> QueryInfo { QueryInfo { number: 504, name: "unit in C", is_kept: true } }
+    fn show_key(key: *const (UnitId, Form), shared: *Shared, out: dyn Writer) { show_unit(&key.0, shared, out) }
+}
+
+/// The memory of values that the program can change, because a pointer without `const` leads there. The number is that of the memory in
+/// the value.
+struct ChangingMemory {}
+implement Query<Shared> for ChangingMemory {
+    type Key = ()
+    type Value = []const (FunctionUse, u32)
+    fn info() -> QueryInfo { QueryInfo { number: 505, name: "changing memory", is_kept: true } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+struct ChangingMemoryOf {}
+implement Query<Shared> for ChangingMemoryOf {
+    type Key = FunctionUse
+    type Value = []const u32
+    fn info() -> QueryInfo { QueryInfo { number: 506, name: "changing memory of", is_kept: true } }
+    fn show_key(key: *const FunctionUse, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+}
+
+fn find_all_units(context: *Context<Shared>, key: ()) -> ?[]const (UnitId, UnitParts) {
+    let (shared, a) = (context.shared, context.allocator)
+    let parts = context.ask<PartsOfProgram>(())?
+    var groups = List<Group>.init(a)
+    var numbers = HashMap<UnitId, usize>.init(a)
+    let group_of = [&groups, &numbers] (id: UnitId) => {
+        let number = numbers[id] ?? {
+            numbers.set(id, groups.len())
+            groups.push(Group { id, functions: List.init(a), values: List.init(a), tables: List.init(a) })
+            groups.len() - 1
+        }
+        &groups[number]
+    }
+    for use_ in parts.functions { group_of(unit_of(use_, shared)).functions.push((shared.fingerprint(use_), use_)) }
+    for id in parts.globals {
+        let use_ = FunctionUse { function: .StartOf(id), args: NO_TYPES }
+        group_of(unit_of(use_, shared)).values.push((shared.fingerprint(use_), use_))
+    }
+    for use_ in parts.constants { group_of(unit_of(use_, shared)).values.push((shared.fingerprint(use_), use_)) }
+    for table in parts.tables { group_of(unit_of_table(table, shared)).tables.push((table_fingerprint(table, shared), table)) }
+    _ = group_of(.Main)
+
+    let order = a.create_slice_uninit<(string, usize)>(groups.len())
+    for i in 0..order.len() { order[i] = (groups[i].id.name(shared, a), i) }
+    order.sort_by(entry => entry.0)
+    let all = a.create_slice_uninit<(UnitId, UnitParts)>(order.len())
+    for (i, (_, number)) in order.iter().enumerate() {
+        let group = &groups[number]
+        all[i] = (group.id, UnitParts {
+            functions: in_order(&group.functions, a), values: in_order(&group.values, a), tables: in_order(&group.tables, a)
+        })
+    }
+    all
+}
+private struct Group {
+    id: UnitId
+    functions: List<(Fingerprint, FunctionUse)>
+    values: List<(Fingerprint, FunctionUse)>
+    tables: List<(Fingerprint, (Type, Type))>
+}
+/// The order in which a program uses something depends on all of its code, so the fingerprints give another one.
+private fn in_order<T>(found: *List<(Fingerprint, T)>, a: dyn Allocator) -> []const T {
+    found.items().sort_by(entry => entry.0)
+    let all = a.create_slice_uninit<T>(found.len())
+    for (i, entry) in found.items().iter().enumerate() { all[i] = entry.1 }
+    all
+}
+
+fn find_units(context: *Context<Shared>, key: ()) -> ?[]const UnitId {
+    let all = context.ask<AllUnits>(())?
+    let ids = context.allocator.create_slice_uninit<UnitId>(all.len())
+    for i in 0..ids.len() { ids[i] = (*all)[i].0 }
+    ids
+}
+/// A unit that is not in the program has no parts.
+fn find_parts(context: *Context<Shared>, key: UnitId) -> ?UnitParts {
+    let a = context.allocator
+    for (id, parts) in *context.ask<AllUnits>(())? {
+        if id == key { return UnitParts { functions: copy(parts.functions, a), values: copy(parts.values, a), tables: copy(parts.tables, a) } }
+    }
+    UnitParts { functions: [], values: [], tables: [] }
+}
+private fn copy<T>(items: []const T, a: dyn Allocator) -> []const T {
+    let all = a.create_slice_uninit<T>(items.len())
+    for i in 0..all.len() { all[i] = items[i] }
+    all
+}
+fn find_has_table(context: *Context<Shared>, key: (Type, Type)) -> ?bool {
+    context.ask<PartsOfUnit>(unit_of_table(key, context.shared))?.tables.iter().any(table => table == key)
+}
+
+fn find_changing_of(context: *Context<Shared>, key: FunctionUse) -> ?[]const u32 {
+    var numbers = List<u32>.init(context.allocator)
+    for (use_, number) in *context.ask<ChangingMemory>(())? { if use_ == key { numbers.push(number) } }
+    numbers.items()
+}
+
+// --- The unit of something ---
+
+fn unit_of(use_: FunctionUse, shared: *Shared) -> UnitId {
+    let owner = match use_.function {
+        case .Declared(id) | .Entry(id) | .FillsIn(id, _) | .Inner(id, _) | .Automatic(id, _) | .Passed(id, _, _) | .ConstantOf(id, _)
+            | .ConditionOf(id, _) | .Test(id) => id.owner
+        case .StartOf(id) => id.owner
+        case .Through(_) | .Main => shared.core("fn").owner
+    }
+    let has_types = match use_.function {
+        case .Automatic(_, _) | .Passed(_, _, _) | .Through(_) => true
+        default => use_.args != NO_TYPES
+    }
+    return .Code(owner, if has_types { number_of(shared.fingerprint(use_)) } else { 0 })
+}
+/// The table of a type belongs to the module of the type, and not to the one of the interface. A new type then changes its own module.
+fn unit_of_table(table: (Type, Type), shared: *Shared) -> UnitId {
+    let (owner, has_types) = match *shared.shape(table.0) {
+        case .Struct(named) | .Enum(named) => (named.id.owner, named.args.len() > 0)
+        default => (shared.core("fn").owner, true)
+    }
+    return .Code(owner, if has_types { number_of(table_fingerprint(table, shared)) } else { 0 })
+}
+private fn number_of(fingerprint: Fingerprint) -> u32 { 1 + (fingerprint.low % COPY_UNITS) as! u32 }
+fn table_fingerprint(table: (Type, Type), shared: *Shared) -> Fingerprint {
+    let types = [table.0, table.1]
+    shared.fingerprint(shared.add(.Tuple(types[..])))
+}
+
+implement UnitId {
+    /// For messages, and for the order of the units. No two units of a program have the same one.
+    fn name(self: *const Self, shared: *Shared, a: dyn Allocator) -> string {
+        match *self {
+            // The runtime is the start of the program when all units are in one file, and its `main` the end.
+            case .Main => "~main"
+            case .Code(id, number) => f"{shared.text(id.library)}/{shared.text(id.path)}/{number}".to_string(a)
+        }
+    }
+    /// A name that every system accepts. The fingerprint keeps modules apart whose names differ only in other characters.
+    fn file_name(self: *const Self, shared: *Shared, a: dyn Allocator) -> string {
+        let name = self.name(shared, a)
+        let start = match *self {
+            case .Main => "main"
+            case .Code(id, number) => f"{readable(shared.text(id.path), a)}_{number}".to_string(a)
+        }
+        f"{start}_{fingerprint_of(name.bytes()).low >> 24:010x}.c".to_string(a)
+    }
+}
+
+// --- How they are stored ---
+
+private fn read<T: Stored<Shared>>(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?T { T.read(from, shared, a) }
+
+implement Stored<Shared> for UnitId {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match *self {
+            case .Main => out.write_u8(0)
+            case .Code(id, number) => {
+                out.write_u8(1)
+                id.write(shared, out)
+                out.write_u32(number)
+            }
+        }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?UnitId {
+        match from.read_u8()? {
+            case 0 => .Main
+            case 1 => .Code(ModuleId.read(from, shared, a)?, from.read_u32()?)
+            default => from.fail()
+        }
+    }
+}
+implement Stored<Shared> for Form {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        out.write_bool(self.is_release)
+        out.write_bool(self.has_lines)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Form { Form { is_release: from.read_bool()?, has_lines: from.read_bool()? } }
+}
+implement Stored<Shared> for UnitParts {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.functions.write(shared, out)
+        self.values.write(shared, out)
+        self.tables.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?UnitParts {
+        UnitParts {
+            functions: read<[]const FunctionUse>(from, shared, a)?, values: read<[]const FunctionUse>(from, shared, a)?
+            tables: read<[]const (Type, Type)>(from, shared, a)?
+        }
+    }
+}
+implement Stored<Shared> for Piece {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        out.write_text(self.name)
+        out.write_text(self.text)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Piece {
+        Piece { name: from.read_text()?.to_string(a), text: from.read_text()?.to_string(a) }
+    }
+}
+implement Stored<Shared> for UnitCode {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        for pieces in [self.declarations, self.definitions, self.prototypes, self.variables] { pieces.write(shared, out) }
+        out.write_text(self.data)
+        out.write_text(self.code)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?UnitCode {
+        UnitCode {
+            declarations: read<[]const Piece>(from, shared, a)?, definitions: read<[]const Piece>(from, shared, a)?
+            prototypes: read<[]const Piece>(from, shared, a)?, variables: read<[]const Piece>(from, shared, a)?
+            data: from.read_text()?.to_string(a), code: from.read_text()?.to_string(a)
+        }
+    }
+}

@@ -36,7 +36,7 @@ DOCUMENT_SUITES = {"grammar", "documents"}
 # compare the two compilers, and only this one compiles itself and has an interpreter, so they are only here. `test_purr.py` checks the examples with the other one.
 CATLANG_SUITES = [("self-hosting", ["test_bootstrap.py"]), ("grammar", ["check_grammar.py"]), ("documents", ["check_docs.py"]), ("syntax", ["test_syntax.py"]),
                   ("names", ["test_names.py"]), ("messages", ["test_messages.py"]), ("test programs", ["run_tests.py", "--no-build"]),
-                  ("interpreter", ["run_tests.py", "--no-build", "--interpret"]), ("tools", ["test_tools.py"]),
+                  ("interpreter", ["run_tests.py", "--no-build", "--interpret"]), ("cache", ["test_cache.py"]), ("tools", ["test_tools.py"]),
                   ("examples", ["test_examples.py"]), *([("terminal", ["test_terminal.py"])] if sys.platform != "darwin" else [])]
 
 # These run after the others, one at a time. The first one needs several GB of memory, and the second one sends keys that have to

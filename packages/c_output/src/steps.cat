@@ -1,14 +1,15 @@
 // The functions of a program.
 
-
 import computing
 import emitter.{Emitter, Label}
 import literals.{literal, readable}
 import model.{Action, CodeOf, Compute, FunctionUse, KeptCodeOf, LinesOf, LocalSlot, Lowered, Operand, PlaceOf, StopReason, UNIT}
 import places.{Placed}
+import std.{StringBuilder}
 import std.iterators
 import std.text
 import types.{CType}
+import units.{Piece}
 
 /// The size in bytes of the largest parameter that a function copies, which is that of a `Mat4f`. The copy of a larger array costs more
 /// than reading one element of it.
@@ -17,23 +18,23 @@ private let LARGEST_COPY: u64 = 64
 implement Emitter {
     /// The declaration of a function. One that C knows gets a name of its own here, so that it cannot clash with one in the headers of
     /// the runtime.
-    fn write_prototype(self: *Self, use_: FunctionUse) {
+    fn declare_function(self: *Self, use_: FunctionUse) {
         let code = self.ask<CodeOf>(use_) ?? return
         if code.steps == .None && code.linkage == .OnlyHere { return }
         self.start_function(code)
-        if self.session.has_lines && code.source == .None { self.prototypes.write("__attribute__((nodebug)) ") }
+        var text = StringBuilder.init(self.a)
+        if self.form.has_lines && code.source == .None { text.write("__attribute__((nodebug)) ") }
         // Clang would otherwise copy a small function with a section to the place of the call.
         match code.is_inline {
-            case .Some(true) => self.prototypes.write("__attribute__((always_inline)) ")
-            case .Some(false) => self.prototypes.write("__attribute__((noinline)) ")
-            case .None => { if code.section != .None { self.prototypes.write("__attribute__((noinline)) ") } }
+            case .Some(true) => text.write("__attribute__((always_inline)) ")
+            case .Some(false) => text.write("__attribute__((noinline)) ")
+            case .None => { if code.section != .None { text.write("__attribute__((noinline)) ") } }
         }
-        self.prototypes.write(self.signature(use_, code))
-        if code.linkage != .OnlyHere {
-            f" __asm__(CAT_SYMBOL({literal(self.shared.text(code.name), self.a)}))".display(&self.prototypes)
-        }
-        if let section = code.section { f" __attribute__((section(\"{self.shared.text(section)}\")))".display(&self.prototypes) }
-        self.prototypes.write(";\n")
+        text.write(self.signature(use_, code))
+        if code.linkage != .OnlyHere { f" __asm__(CAT_SYMBOL({literal(self.shared.text(code.name), self.a)}))".display(&text) }
+        if let section = code.section { f" __attribute__((section(\"{self.shared.text(section)}\")))".display(&text) }
+        text.write(";\n")
+        self.prototypes.push(Piece { name: self.function_name(use_), text: text.text() })
     }
 
     private fn start_function(self: *Self, code: *const Lowered) {
@@ -69,7 +70,7 @@ implement Emitter {
             default => false
         }
         if has_more { text = self.keep(f"{text}, ...") }
-        let start = if code.linkage == .OnlyHere { "static " } else { "" }
+        let start = if code.linkage == .OnlyHere { "CAT_DEFINE " } else { "" }
         self.keep(f"{start}{self.c_type(code.result)} {self.function_name(use_)}({if text == "" { "void" } else { text }})")
     }
     /// Whether a function copies a parameter to a variable at its start. Many calling conventions pass a struct as the address of a
@@ -90,7 +91,7 @@ implement Emitter {
         self.expected = ("", 0)
         self.write_line(&self.code, self.keep(f"{self.signature(use_, code)} {{"))
         // Without this, a function of the standard library that calls one of the program would then stop with a line inside of it.
-        if !self.session.is_release && has_place { self.write_line(&self.code, "    CAT_KEEP_WHERE;") }
+        if !self.form.is_release && has_place { self.write_line(&self.code, "    CAT_KEEP_WHERE;") }
 
         let (offset, expected) = (self.offset, self.expected)
         self.body.clear()
@@ -177,7 +178,7 @@ implement Emitter {
                 } else { self.line("return;") }
             }
             case .Check(condition, reason, is_kept, offset) => {
-                if !is_kept && self.session.is_release { return }
+                if !is_kept && self.form.is_release { return }
                 self.offset = offset
                 let stop = self.stop(reason)
                 self.line(f"if (!{self.operand(condition)}) {stop}")
@@ -198,7 +199,7 @@ implement Emitter {
 
     /// Tells the runtime which line is running. Code of core.cat and of the standard library keeps the line that called it.
     private fn mark(self: *Self) {
-        if self.session.is_release { return }
+        if self.form.is_release { return }
         let location = self.location()
         if location == "NULL" || location == self.marked { return }
         self.line(f"cat_where = {location};")
@@ -316,7 +317,7 @@ implement Emitter {
     }
     /// A pattern that is easy to recognize makes it easier to notice a value that nobody has written.
     private fn fill(self: *Self, at: *const Placed) {
-        if !self.session.is_release { self.line(f"memset(&{at.text}, 0xAA, sizeof {at.text});") }
+        if !self.form.is_release { self.line(f"memset(&{at.text}, 0xAA, sizeof {at.text});") }
     }
 }
 

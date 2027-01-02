@@ -1,12 +1,12 @@
 // What the engine does with the results of one query. The engine itself does not know the types of keys and values.
 
-import base.{Decoder, Encoder, Fingerprint}
+import base.{Decoder, Encoder, Fingerprint, Table}
 import circles.{Circle}
 import engine.{Context, Counts}
 import memory.{ResultMemory}
 import nodes.{Node}
 import queries.{Query, QueryInfo}
-import std.{HashMap, List, Mutex}
+import std.{List, Mutex}
 import stored.{Stored}
 
 /// `value` is a `*Q.Value`.
@@ -50,6 +50,8 @@ interface AnyKind<S> {
     fn show_key(self: *const Self, node: *const Node, shared: *S, out: dyn Writer)
     /// The node with the key that `from` has next. `.None` if the bytes are damaged.
     fn read_node(self: *Self, from: *Decoder, shared: *S) -> ?*Node
+    /// Makes space for this many more nodes.
+    fn reserve(self: *Self, count: usize)
 
     /// These are only for a time in which nobody reads.
     fn add_nodes(self: *const Self, nodes: *List<*Node>)
@@ -60,34 +62,29 @@ interface AnyKind<S> {
 struct Kind<S, Q: Query<S>> {
     private query: ?dyn fn(*Context<S>, Q.Key) -> ?Q.Value  // `.None` for an input
     private source: ?dyn fn(Q.Key, *S, dyn Allocator) -> Q.Value  // of an input that nobody has set
-    private lock: Mutex
-    private entries: HashMap<Q.Key, *Entry<Q.Key>>  // the lock protects this
-    private key_memory: ResultMemory                // of the keys that the store had
+    private nodes: Table<Q.Key, Node>
+    private lock: Mutex                             // for adding to `nodes`
+    private memory: ResultMemory                    // of the keys that the store had
     private counted: Tally
     private allocator: dyn Allocator
 }
-
-private struct Entry<K> { node: Node, key: K }
 
 implement<S, Q: Query<S>> Kind<S, Q> {
     fn create(
         query: ?dyn fn(*Context<S>, Q.Key) -> ?Q.Value, source: ?dyn fn(Q.Key, *S, dyn Allocator) -> Q.Value, a: dyn Allocator
     ) -> *Kind<S, Q> {
         a.create(Kind<S, Q> {
-            query, source, lock: Mutex.init(), entries: HashMap<Q.Key, *Entry<Q.Key>>.init(a)
-            key_memory: ResultMemory.init(a), counted: Tally.init(), allocator: a
+            query, source, nodes: Table<Q.Key, Node>.init(a), lock: Mutex.init()
+            memory: ResultMemory.init(a), counted: Tally.init(), allocator: a
         })
     }
 
     fn node_of(self: *Self, key: Q.Key) -> *Node {
+        if let node = self.nodes.find(key) { return node }
         self.lock.lock()
         defer self.lock.unlock()
-        if let entry = self.entries[key] { return &entry.node }
-        let entry = self.allocator.create_uninit<Entry<Q.Key>>()
-        entry.key = key
-        entry.node = Node.init(Q.info().number, self.query == .None, &entry.key as! *const (), self.allocator)
-        self.entries[key] = entry
-        &entry.node
+        // Another thread can have added it since.
+        self.nodes.find(key) ?? self.nodes.add(key, own => Node.init(Q.info().number, self.query == .None, own as! *const (), self.allocator))
     }
 
     fn has_source(self: *const Self) -> bool { self.source != .None }
@@ -95,6 +92,7 @@ implement<S, Q: Query<S>> Kind<S, Q> {
     private fn output_of(self: *const Self, value: Q.Value, shared: *S, memory: *ResultMemory) -> Output {
         var out = Encoder.init(self.allocator)
         defer out.free()
+        out.start_value()
         value.write(shared, &out)
         Output { value: memory.create(value) as! *(), fingerprint: out.fingerprint() }
     }
@@ -118,9 +116,15 @@ implement<S, Q: Query<S>> AnyKind<S> for Kind<S, Q> {
         self.output_of(value, shared, memory)
     }
 
-    fn encode(self: *const Self, value: *(), shared: *S, out: *Encoder) { (value as! *const Q.Value).write(shared, out) }
+    fn encode(self: *const Self, value: *(), shared: *S, out: *Encoder) {
+        out.start_value()
+        (value as! *const Q.Value).write(shared, out)
+    }
     fn decode(self: *const Self, bytes: []const u8, shared: *S, memory: *ResultMemory) -> ?*() {
         var from = Decoder.init(bytes)
+        var large = List<u32>.init(self.allocator)
+        defer large.free()
+        from.use_large(&large)
         let value = Q.Value.read(&from, shared, memory)?
         if !from.is_complete() { return .None }
         memory.create(value) as! *()
@@ -132,22 +136,22 @@ implement<S, Q: Query<S>> AnyKind<S> for Kind<S, Q> {
         Q.show_key(node.key as! *const Q.Key, shared, out)
     }
     fn read_node(self: *Self, from: *Decoder, shared: *S) -> ?*Node {
-        self.node_of(Q.Key.read(from, shared, &self.key_memory)?)
+        self.node_of(Q.Key.read(from, shared, &self.memory)?)
     }
+    fn reserve(self: *Self, count: usize) { self.nodes.reserve(count) }
 
-    fn add_nodes(self: *const Self, nodes: *List<*Node>) { for (_, entry) in self.entries { nodes.push(&entry.node) } }
+    fn add_nodes(self: *const Self, nodes: *List<*Node>) { for node in self.nodes.values() { nodes.push(node) } }
     fn remove_nodes(self: *Self) {
-        for (_, entry) in self.entries {
-            entry.node.memory.free_all()
-            self.allocator.free_slice(entry.node.dependencies)
-            self.allocator.free(entry)
+        for node in self.nodes.values() {
+            node.memory.free_all()
+            if !node.are_dependencies_shared { self.allocator.free_slice(node.dependencies) }
         }
-        self.entries.clear()
-        self.key_memory.free_all()
+        self.nodes.clear()
+        self.memory.free_all()
     }
     fn destroy(self: *Self, a: dyn Allocator) {
         self.remove_nodes()
-        self.entries.free()
+        self.nodes.free()
         a.free(self)
     }
 }

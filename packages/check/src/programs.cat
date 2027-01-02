@@ -12,11 +12,11 @@ import implementing
 import finishing
 import globals
 import model.{
-    Body, BodyOf, CheckedProgram, Code, CurrentSession, DeclarationId, Expression, FunctionUse, GlobalKind, I32, Mistake, NEVER, NO_TYPES, Place
-    ResolutionOf, ResultOf, Shared, SignatureOf, SourceFile, TableOf, TestBody, Type, UNIT, ValueOf, WholeProgram
+    Body, BodyOf, CheckedProgram, Code, CurrentSetting, DeclarationId, Expression, FunctionUse, GlobalKind, I32, Mistake, NEVER, NO_TYPES, Place
+    ResolutionOf, ResultOf, Setting, Shared, SignatureOf, SourceFile, TableOf, TestBody, Type, UNIT, ValueOf, WholeProgram
 }
 import numbers
-import queries.{CheckOf, CircleBody, DeclaredAs, LostIn}
+import queries.{CheckOf, CheckOfFile, CheckStep, CircleBody, DeclaredAs, FileCheck, LostIn}
 import query.{Context}
 import std.{List}
 import std.iterators
@@ -28,13 +28,15 @@ import work.{Checker, Typed}
 /// The files that the user has written. The libraries of the compiler have tests of their own.
 fn own_files(context: *Context<Shared>) -> ?[]const SourceFile {
     let shared = context.shared
-    let session = context.ask<CurrentSession>(())?
+    let setting = context.ask<CurrentSetting>(())?
     var files = List<SourceFile>.init(context.allocator)
     for file in context.ask<WholeProgram>(())?.files {
-        if file.path == session.core || is_inside(shared, file.path, session.std_folder) || is_inside(shared, file.path, session.math_folder) { continue }
-        files.push(file)
+        if is_own(shared, setting, file) { files.push(file) }
     }
     files.items()
+}
+fn is_own(shared: *const Shared, setting: *const Setting, file: SourceFile) -> bool {
+    file.path != setting.core && !is_inside(shared, file.path, setting.std_folder) && !is_inside(shared, file.path, setting.math_folder)
 }
 private fn is_inside(shared: *const Shared, path: Name, folder: Name) -> bool {
     let (inner, outer) = (shared.text(path).bytes(), shared.text(folder).bytes())
@@ -44,13 +46,13 @@ private fn is_inside(shared: *const Shared, path: Name, folder: Name) -> bool {
 /// The functions `main`, of which the program needs one.
 private fn mains_of(context: *Context<Shared>) -> ?[]const DeclarationId {
     let shared = context.shared
-    let session = context.ask<CurrentSession>(())?
+    let setting = context.ask<CurrentSetting>(())?
     let main = shared.name("main")
     let none = shared.name("")
     var found = List<DeclarationId>.init(context.allocator)
     for file in context.ask<WholeProgram>(())?.files {
         if file.owner.library != none { continue }
-        if shared.text(file.path).bytes()[shared.text(session.folder).bytes().len() + 1..].iter().any(byte => byte == 47) { continue }
+        if shared.text(file.path).bytes()[shared.text(setting.folder).bytes().len() + 1..].iter().any(byte => byte == 47) { continue }
         for module_ in context.ask<TableOf>(file)?.modules {
             if module_.around != .None || !module_.entries.iter().any(entry => entry.name == main && entry.kind == GlobalKind.Function) { continue }
             for item in module_.items { if item.block == 0 && item.id.name == main && item.id.block == none { found.push(item.id) } }
@@ -61,12 +63,9 @@ private fn mains_of(context: *Context<Shared>) -> ?[]const DeclarationId {
 
 fn find_program_check(context: *Context<Shared>, _: ()) -> ?CheckedProgram {
     let a = context.allocator
-    var ids = List<DeclarationId>.init(a)
-    for file in own_files(context)? {
-        for module_ in context.ask<TableOf>(file)?.modules { for item in module_.items { ids.push(item.id) } }
-    }
-    var mistakes = List<Mistake>.init(a)
-    for id in ids { for mistake in *context.ask<CheckOf>(id)? { mistakes.push(mistake) } }
+    let files = own_files(context)?
+    var (mistakes, warnings) = (List<Mistake>.init(a), List<Mistake>.init(a))
+    add_step(context, files, .Signatures, &mistakes, &warnings)?
     if mistakes.iter().any(mistake => mistake.step != .Bodies) { return CheckedProgram { mistakes: mistakes.items(), main: .None } }
 
     let mains = mains_of(context)?
@@ -80,25 +79,60 @@ fn find_program_check(context: *Context<Shared>, _: ()) -> ?CheckedProgram {
         }
     }
 
-    var warnings = List<Mistake>.init(a)
-    for id in ids {
-        let body = context.ask<BodyOf>(id)?
-        for warning in body.warnings { warnings.push(warning) }
-        let found = if body.circle.len() > 0 { context.ask<CircleBody>(id)?.mistakes } else { body.mistakes }
-        for mistake in found { mistakes.push(mistake) }
-    }
+    add_step(context, files, .Bodies, &mistakes, &warnings)?
     let main: ?DeclarationId = if mains.len() > 0 { mains[0] } else { .None }
-    if let id = main { for mistake in context.ask<model.MainBody>(())?.mistakes { mistakes.push(mistake) } }
+    if let id = main { for mistake in context.ask<model.MainBody>(())?.mistakes { mistakes.push(copy(mistake, a)) } }
     // Every program checks its tests, also if it does not run them.
-    for id in ids {
-        if kind_of_test(context, id)? != .None { for mistake in context.ask<TestBody>(id)?.mistakes { mistakes.push(mistake) } }
+    add_step(context, files, .Tests, &mistakes, &warnings)?
+    if mistakes.len() == 0 {
+        var has_names = true
+        for file in files { if has_names && context.ask<CheckOfFile>((file, .Names))?.mistakes.len() > 0 { has_names = false } }
+        if has_names {
+            add_step(context, files, .Owned, &mistakes, &warnings)?
+            if mistakes.len() == 0 { add_step(context, files, .Values, &mistakes, &warnings)? }
+        }
     }
-    // Nothing else is said about code with a mistake in its names.
-    var can_go_on = mistakes.len() == 0
-    for id in ids { if can_go_on && context.ask<ResolutionOf>(id)?.mistakes.len() > 0 { can_go_on = false } }
-    if can_go_on { for id in ids { for mistake in *context.ask<LostIn>(id)? { mistakes.push(mistake) } } }
-    if can_go_on && mistakes.len() == 0 { for id in ids { check_values(context, id, &mistakes)? } }
     CheckedProgram { mistakes: mistakes.items(), warnings: warnings.items(), main }
+}
+
+/// A result cannot refer to the memory of another one.
+private fn copy(mistake: Mistake, a: dyn Allocator) -> Mistake {
+    Mistake { step: mistake.step, place: mistake.place, message: mistake.message.to_string(a) }
+}
+
+private fn add_step(
+    context: *Context<Shared>, files: []const SourceFile, step: CheckStep, mistakes: *List<Mistake>, warnings: *List<Mistake>
+) -> ?() {
+    for file in files {
+        let found = context.ask<CheckOfFile>((file, step))?
+        for mistake in found.mistakes { mistakes.push(copy(mistake, context.allocator)) }
+        for warning in found.warnings { warnings.push(copy(warning, context.allocator)) }
+    }
+    return .Some(())
+}
+
+fn find_check_of_file(context: *Context<Shared>, key: (SourceFile, CheckStep)) -> ?FileCheck {
+    let (file, step) = key
+    var (mistakes, warnings) = (List<Mistake>.init(context.allocator), List<Mistake>.init(context.allocator))
+    let add = [&mistakes] (found: []const Mistake) => { for mistake in found { mistakes.push(copy(mistake, context.allocator)) } }
+    for module_ in context.ask<TableOf>(file)?.modules {
+        for item in module_.items {
+            let id = item.id
+            match step {
+                case .Signatures => add(*context.ask<CheckOf>(id)?)
+                case .Bodies => {
+                    let body = context.ask<BodyOf>(id)?
+                    for warning in body.warnings { warnings.push(copy(warning, context.allocator)) }
+                    add(if body.circle.len() > 0 { context.ask<CircleBody>(id)?.mistakes } else { body.mistakes })
+                }
+                case .Tests => if kind_of_test(context, id)? != .None { add(context.ask<TestBody>(id)?.mistakes) }
+                case .Names => add(context.ask<ResolutionOf>(id)?.mistakes)
+                case .Owned => add(*context.ask<LostIn>(id)?)
+                case .Values => check_values(context, id, &mistakes)?
+            }
+        }
+    }
+    FileCheck { mistakes: mistakes.items(), warnings: warnings.items() }
 }
 
 /// Computes every value of a declaration that has to be known during compilation.

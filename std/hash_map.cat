@@ -36,11 +36,18 @@ implement<K: Hash + Equal, V> HashMap<K, V> {
     fn get_ref(self: *const Self, key: K) -> ?*const V { &self.slots[self.position(key)?].value }
 
     fn get_or_add(self: *Self, key: K, value: V) -> *V {
-        if let i = self.position(key) { return &self.slots[i].value }
-        if (self.count + 1) * 4 > self.slots.len() * 3 { self.grow() }
+        let hash = hash_of(&key)
+        if let i = self.position_of(key, hash) { return &self.slots[i].value }
+        if (self.count + 1) * 4 > self.slots.len() * 3 { self.grow(self.slots.len() * 2) }
         self.count += 1
-        let i = self.place(MapSlot { is_used: true, hash: hash_of(&key), key, value })
+        let i = self.place(MapSlot { is_used: true, hash, key, value })
         &self.slots[i].value
+    }
+    /// Makes space for this many more entries, so that adding them does not move the others again and again.
+    fn reserve(self: *Self, count: usize) {
+        var size = max(self.slots.len(), 8)
+        while (self.count + count) * 4 > size * 3 { size *= 2 }
+        if size > self.slots.len() { self.grow(size) }
     }
     fn remove(self: *Self, key: K) -> ?V {
         var gap = self.position(key)?
@@ -73,7 +80,10 @@ implement<K: Hash + Equal, V> HashMap<K, V> {
 
     private fn position(self: *const Self, key: K) -> ?usize {
         if self.count == 0 { return .None }
-        let hash = hash_of(&key)
+        self.position_of(key, hash_of(&key))
+    }
+    private fn position_of(self: *const Self, key: K, hash: u64) -> ?usize {
+        if self.count == 0 { return .None }
         let mask = self.slots.len() - 1
         var i = usize.wrap(hash) & mask
         while self.slots[i].is_used {
@@ -89,9 +99,10 @@ implement<K: Hash + Equal, V> HashMap<K, V> {
         self.slots[i] = slot
         i
     }
-    private fn grow(self: *Self) {
+    /// `size` is a power of two.
+    private fn grow(self: *Self, size: usize) {
         let old = self.slots
-        self.slots = self.allocator.create_slice_uninit<MapSlot<K, V>>(max(old.len() * 2, 8))
+        self.slots = self.allocator.create_slice_uninit<MapSlot<K, V>>(max(size, 8))
         for &slot in self.slots { slot.is_used = false }
         for &slot in old {
             if slot.is_used { _ = self.place(*slot) }

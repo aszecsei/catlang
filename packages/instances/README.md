@@ -11,6 +11,8 @@ Finds what a program consists of: each function once for all type arguments that
 | `SizeOfType` | the size and the alignment, which are the same as in C | `sizes` |
 | `PartsOfProgram` | all functions, variables, constants, tables, and libraries that the program needs | `parts` |
 
+`NeedsOf` in `needs` says what one function needs. The search reads only this, so a change in one function does not make it read the code of the others. `prepare_functions` finds the code of all functions on all processors, before the search goes through them in its order.
+
 They ask for `LoweredOf`, `KeptCodeOf`, `SignatureOf`, `ContentsOf`, `ImplementationOf`, `SlotsOf`, `KnownType`, `ValueOf`, `BodyOf`, and others, which other packages answer.
 
 `PartsOfProgram` also finds the mistakes that only a finished program can have. `systems` finds what needs an operating system on a platform that has none, and `hints` the place where a `const` would help. `fitting` changes the steps of a copy for `Never`, whose member types are `Never` even where the generic code knows another type.

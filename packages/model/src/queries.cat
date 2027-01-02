@@ -1,11 +1,12 @@
 // The questions about files and names. The package `names` has the functions that find the answers.
 
 import base.{Name}
-import files.{FileContents, FileSyntax, FolderContents, ModulePlace, SourceFile}
+import files.{FileContents, FileSyntax, FolderContents, ModulePlace, SourceFile, SyntaxMistake}
 import ids.{DeclarationId, ModuleId, Shared}
+import mistakes.{Mistake}
 import query.{Query, QueryInfo}
 import resolved.{DeclarationSource, Resolution, ResolvedTree, SourceLines}
-import session.{Roots, Session}
+import session.{Choice, Foundation, Roots, Session, Setting}
 import storing
 import syntax.{SyntaxTree}
 import tables.{FileScope, FileTable, Meaning, Member, Program}
@@ -40,12 +41,45 @@ implement Query<Shared> for CurrentSession {
     fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
 }
 
+/// The part of the session that most questions depend on.
+struct CurrentSetting {}
+implement Query<Shared> for CurrentSetting {
+    type Key = ()
+    type Value = Setting
+    fn info() -> QueryInfo { QueryInfo { number: 19, name: "setting", is_kept: true } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+/// The part of the setting that does not depend on the program.
+struct CurrentFoundation {}
+implement Query<Shared> for CurrentFoundation {
+    type Key = ()
+    type Value = Foundation
+    fn info() -> QueryInfo { QueryInfo { number: 21, name: "foundation", is_kept: true } }
+    fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
+}
+struct IsChosen {}
+implement Query<Shared> for IsChosen {
+    type Key = Choice
+    type Value = bool
+    fn info() -> QueryInfo { QueryInfo { number: 20, name: "choice", is_kept: true } }
+    fn show_key(key: *const Choice, shared: *Shared, out: dyn Writer) { f"{u8(*key)}".display(out) }
+}
+
 /// The syntax of a file. The path can also be that of core.cat or of `std.c`, whose texts depend on the session.
 struct ParsedFile {}
 implement Query<Shared> for ParsedFile {
     type Key = Name
     type Value = FileSyntax
-    fn info() -> QueryInfo { QueryInfo { number: 3, name: "syntax" } }
+    fn info() -> QueryInfo { QueryInfo { number: 3, name: "syntax", is_kept: true } }
+    fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
+}
+
+/// Only `FileSyntax.mistakes`, which is empty for almost every file.
+struct SyntaxMistakesIn {}
+implement Query<Shared> for SyntaxMistakesIn {
+    type Key = Name
+    type Value = []const SyntaxMistake
+    fn info() -> QueryInfo { QueryInfo { number: 18, name: "mistakes in syntax", is_kept: true } }
     fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
 }
 
@@ -54,7 +88,7 @@ struct OutlineOf {}
 implement Query<Shared> for OutlineOf {
     type Key = Name
     type Value = SyntaxTree
-    fn info() -> QueryInfo { QueryInfo { number: 4, name: "outline" } }
+    fn info() -> QueryInfo { QueryInfo { number: 4, name: "outline", is_kept: true } }
     fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
 }
 
@@ -63,7 +97,7 @@ struct CurrentRoots {}
 implement Query<Shared> for CurrentRoots {
     type Key = ()
     type Value = Roots
-    fn info() -> QueryInfo { QueryInfo { number: 5, name: "roots" } }
+    fn info() -> QueryInfo { QueryInfo { number: 5, name: "roots", is_kept: true } }
     fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
 }
 
@@ -73,7 +107,7 @@ struct PlainTable {}
 implement Query<Shared> for PlainTable {
     type Key = SourceFile
     type Value = FileTable
-    fn info() -> QueryInfo { QueryInfo { number: 6, name: "plain declarations" } }
+    fn info() -> QueryInfo { QueryInfo { number: 6, name: "plain declarations", is_kept: true } }
     fn show_key(key: *const SourceFile, shared: *Shared, out: dyn Writer) { out.write(shared.text(key.path)) }
 }
 
@@ -82,7 +116,7 @@ struct TableOf {}
 implement Query<Shared> for TableOf {
     type Key = SourceFile
     type Value = FileTable
-    fn info() -> QueryInfo { QueryInfo { number: 7, name: "declarations" } }
+    fn info() -> QueryInfo { QueryInfo { number: 7, name: "declarations", is_kept: true } }
     fn show_key(key: *const SourceFile, shared: *Shared, out: dyn Writer) { out.write(shared.text(key.path)) }
 }
 
@@ -91,7 +125,7 @@ struct PlaceOfModule {}
 implement Query<Shared> for PlaceOfModule {
     type Key = (ModuleId, bool)
     type Value = ?ModulePlace
-    fn info() -> QueryInfo { QueryInfo { number: 8, name: "module" } }
+    fn info() -> QueryInfo { QueryInfo { number: 8, name: "module", is_kept: true } }
     fn show_key(key: *const (ModuleId, bool), shared: *Shared, out: dyn Writer) { key.0.show(shared, out) }
 }
 
@@ -100,7 +134,7 @@ struct ScopeOf {}
 implement Query<Shared> for ScopeOf {
     type Key = SourceFile
     type Value = FileScope
-    fn info() -> QueryInfo { QueryInfo { number: 9, name: "imports" } }
+    fn info() -> QueryInfo { QueryInfo { number: 9, name: "imports", is_kept: true } }
     fn show_key(key: *const SourceFile, shared: *Shared, out: dyn Writer) { out.write(shared.text(key.path)) }
 }
 
@@ -109,7 +143,7 @@ struct MeaningOf {}
 implement Query<Shared> for MeaningOf {
     type Key = (ModuleId, Name)
     type Value = Meaning
-    fn info() -> QueryInfo { QueryInfo { number: 10, name: "meaning" } }
+    fn info() -> QueryInfo { QueryInfo { number: 10, name: "meaning", is_kept: true } }
     fn show_key(key: *const (ModuleId, Name), shared: *Shared, out: dyn Writer) {
         key.0.show(shared, out)
         f", {shared.text(key.1)}".display(out)
@@ -121,7 +155,7 @@ struct MemberOf {}
 implement Query<Shared> for MemberOf {
     type Key = (ModuleId, Name)
     type Value = Member
-    fn info() -> QueryInfo { QueryInfo { number: 11, name: "member" } }
+    fn info() -> QueryInfo { QueryInfo { number: 11, name: "member", is_kept: true } }
     fn show_key(key: *const (ModuleId, Name), shared: *Shared, out: dyn Writer) {
         key.0.show(shared, out)
         f", {shared.text(key.1)}".display(out)
@@ -133,7 +167,7 @@ struct WholeProgram {}
 implement Query<Shared> for WholeProgram {
     type Key = ()
     type Value = Program
-    fn info() -> QueryInfo { QueryInfo { number: 12, name: "program" } }
+    fn info() -> QueryInfo { QueryInfo { number: 12, name: "program", is_kept: true } }
     fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
 }
 
@@ -142,7 +176,7 @@ struct SourceOf {}
 implement Query<Shared> for SourceOf {
     type Key = DeclarationId
     type Value = DeclarationSource
-    fn info() -> QueryInfo { QueryInfo { number: 13, name: "declaration" } }
+    fn info() -> QueryInfo { QueryInfo { number: 13, name: "declaration", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }
 
@@ -151,8 +185,17 @@ struct ResolutionOf {}
 implement Query<Shared> for ResolutionOf {
     type Key = DeclarationId
     type Value = Resolution
-    fn info() -> QueryInfo { QueryInfo { number: 14, name: "names in" } }
+    fn info() -> QueryInfo { QueryInfo { number: 14, name: "names in", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// The mistakes in the names of a file. Almost every file has none, so the whole program can be checked without all of its resolutions.
+struct NameMistakesIn {}
+implement Query<Shared> for NameMistakesIn {
+    type Key = SourceFile
+    type Value = []const Mistake
+    fn info() -> QueryInfo { QueryInfo { number: 17, name: "mistakes in names", is_kept: true } }
+    fn show_key(key: *const SourceFile, shared: *Shared, out: dyn Writer) { out.write(shared.text(key.path)) }
 }
 
 /// Only `Resolution.tree`, which a comment or blank space does not change.
@@ -160,7 +203,7 @@ struct ResolvedTreeOf {}
 implement Query<Shared> for ResolvedTreeOf {
     type Key = DeclarationId
     type Value = ResolvedTree
-    fn info() -> QueryInfo { QueryInfo { number: 15, name: "resolved tree" } }
+    fn info() -> QueryInfo { QueryInfo { number: 15, name: "resolved tree", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }
 
@@ -169,6 +212,6 @@ struct LinesOf {}
 implement Query<Shared> for LinesOf {
     type Key = DeclarationId
     type Value = SourceLines
-    fn info() -> QueryInfo { QueryInfo { number: 16, name: "lines" } }
+    fn info() -> QueryInfo { QueryInfo { number: 16, name: "lines", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }

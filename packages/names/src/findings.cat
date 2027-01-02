@@ -2,10 +2,10 @@
 
 import base.{Name}
 import model.{
-    DeclarationId, Local, Mistake, ParsedFile, Place, PlaceOfModule, Resolution, ResolutionOf, ScopeOf, Shared, SourceFile
-    Step, TableOf, Target, Use, WholeProgram
+    DeclarationId, Local, Mistake, NameMistakesIn, ParsedFile, Place, PlaceOfModule, Resolution, ResolutionOf, ScopeOf, Shared, SourceFile
+    Step, SyntaxMistake, SyntaxMistakesIn, TableOf, Target, Use, WholeProgram
 }
-import query.{Reading}
+import query.{Context, Reading}
 import std.{HashMap, List}
 import std.sorting
 import syntax.{Kind}
@@ -19,7 +19,6 @@ struct Findings {
     files: []const SourceFile
     /// Only those that no others hide, in the order of the files.
     mistakes: []const PlacedMistake
-    uses: []const PlacedUse
 }
 
 private struct Collector {
@@ -39,11 +38,49 @@ fn find_names(reading: *const Reading<Shared>, a: dyn Allocator) -> ?Findings {
         for module_ in reading.ask<TableOf>(file)?.modules { for item in module_.items { declarations.push(item.id) } }
     }
     // All processors can work on this.
-    if !reading.ask_all<ResolutionOf>(declarations.items()) { return .None }
+    if !reading.prepare_all<ResolutionOf>(declarations.items()) { return .None }
 
     collector.add_mistakes(program.mistakes)?
-    for (i, file) in program.files.iter().enumerate() { collector.add_file(i, file)? }
+    for (i, file) in program.files.iter().enumerate() {
+        for mistake in *reading.ask<SyntaxMistakesIn>(file.path)? {
+            collector.mistakes.push(PlacedMistake {
+                file: i, position: usize(mistake.position), step: .Paths, message: mistake.message
+            })
+        }
+        collector.add_mistakes(*reading.ask<NameMistakesIn>(file)?)?
+    }
     collector.finish(program.files)
+}
+/// What each name in the whole program means, in the order of the files.
+fn find_uses(reading: *const Reading<Shared>, a: dyn Allocator) -> ?[]const PlacedUse {
+    let files = reading.ask<WholeProgram>(())?.files
+    var collector = Collector.init(reading, files, a)
+    for (i, file) in files.iter().enumerate() { collector.add_file(i, file)? }
+    collector.sorted_uses()
+}
+
+fn find_syntax_mistakes(context: *Context<Shared>, file: Name) -> ?[]const SyntaxMistake {
+    let mistakes = context.ask<ParsedFile>(file)?.mistakes
+    let copy = context.allocator.create_slice_uninit<SyntaxMistake>(mistakes.len())
+    for i in 0..copy.len() { copy[i] = SyntaxMistake { position: mistakes[i].position, message: mistakes[i].message.to_string(context.allocator) } }
+    copy
+}
+
+fn find_mistakes_in(context: *Context<Shared>, file: SourceFile) -> ?[]const Mistake {
+    var found = List<Mistake>.init(context.allocator)
+    let table = context.ask<TableOf>(file)?
+    let add = [&found] (mistakes: []const Mistake) => {
+        for mistake in mistakes {
+            found.push(Mistake { step: mistake.step, place: mistake.place, message: mistake.message.to_string(context.allocator) })
+        }
+    }
+    add(table.mistakes)
+    add(context.ask<ScopeOf>(file)?.mistakes)
+    for module_ in table.modules {
+        for item in module_.items { add(context.ask<ResolutionOf>(item.id)?.mistakes) }
+    }
+    let all: []const Mistake = found.items()
+    all
 }
 
 /// Adds mistakes that other packages have found to the ones in `Findings`, which then are again only those that no others hide.
@@ -65,34 +102,18 @@ implement Collector {
     }
 
     private fn add_file(self: *Self, index: usize, file: SourceFile) -> ?() {
-        for mistake in self.reading.ask<ParsedFile>(file.path)?.mistakes {
-            self.mistakes.push(PlacedMistake {
-                file: index, position: usize(mistake.position), step: .Paths, message: mistake.message
-            })
-        }
         let table = self.reading.ask<TableOf>(file)?
-        self.add_mistakes(table.mistakes)?
         self.add_uses(table.uses)?
-        let scope = self.reading.ask<ScopeOf>(file)?
-        self.add_mistakes(scope.mistakes)?
-        self.add_uses(scope.uses)?
+        self.add_uses(self.reading.ask<ScopeOf>(file)?.uses)?
         for module_ in table.modules { for item in module_.items { self.add_declaration(index, item.id)? } }
         return .Some(())
     }
 
     private fn add_declaration(self: *Self, file: usize, id: DeclarationId) -> ?() {
         let resolution = self.reading.ask<ResolutionOf>(id)?
-        if resolution.uses.len() == 0 && resolution.mistakes.len() == 0 { return .Some(()) }
+        if resolution.uses.len() == 0 { return .Some(()) }
         let start = self.start_of(id)?
         let outer = self.outer_parameters(id, resolution)?
-        for mistake in resolution.mistakes {
-            // An import that is wrong has the mistake, and not the name that needs it.
-            let (at, position) = match mistake.place {
-                case .Declaration(_, offset) => (file, start + offset)
-                default => self.place_of(mistake.place)?
-            }
-            self.mistakes.push(PlacedMistake { file: at, position, step: mistake.step, message: mistake.message })
-        }
         for use_ in resolution.uses {
             let local: ?usize = match use_.target {
                 case .Local(number) => start + resolution.locals[number].start
@@ -183,7 +204,10 @@ implement Collector {
             }
             if !is_known { shown.push(mistake) }
         }
+        Findings { files, mistakes: shown.items() }
+    }
 
+    private fn sorted_uses(self: *Self) -> []const PlacedUse {
         let uses = self.uses.items()
         uses.sort_by(use_ => (use_.file, use_.position))
         var count: usize = 0
@@ -192,7 +216,7 @@ implement Collector {
             uses[count] = uses[i]
             count += 1
         }
-        Findings { files, mistakes: shown.items(), uses: uses[..count] }
+        uses[..count]
     }
 }
 

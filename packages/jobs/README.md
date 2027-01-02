@@ -58,6 +58,8 @@ let jobs = JobSystem.init(4, &locked)
 defer jobs.free()
 ```
 
+`PieceAllocator` is for many threads that need many small pieces of memory. Each thread cuts them from a block of its own, so the threads do not wait for each other. All blocks stay until the allocator is freed.
+
 ## Speed
 
 A program in `catlang-experiments` measured a picture of the Mandelbrot set, and the cost of a job. These are the results on one computer with 32 logical processors and Windows, before the package was copied into this repository:

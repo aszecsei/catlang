@@ -5,18 +5,19 @@ import c_output
 import instances
 import jobs.{JobSystem}
 import model.{
-    Action, BOOL, Body, BodyOf, CodeInC, Compute, Contents, ContentsOf, CurrentSession, DeclarationId, Evaluated, FieldContents
-    FileContents, FileText, FolderContents, FolderEntries, Form, FunctionId, FunctionUse, GlobalId, I32, ImplementationOf
-    KeptCodeOf, KnownType, LinesOf, LocalSlot, Lowered, LoweredOf, ModuleId, NO_TYPES, Named, Operand, Operator, Parameter, ParameterId, PlaceBase
-    PlaceOf, PlacePart, Program, Session, Shared, Signature, SignatureOf, SlotsOf, SourceFile, SourceLines, TableOf, Type
-    TypeParameter, UNIT, ValueOf, VariantContents, WholeProgram, WhyEndless
+    Action, Body, BodyOf, BOOL, Compute, Contents, ContentsOf, CurrentFoundation, CurrentSession, CurrentSetting, DeclarationId, Evaluated
+    FieldContents, FileContents, FileText, FolderContents, FolderEntries, Form, FunctionId, FunctionUse, GlobalId, I32
+    ImplementationOf, KeptCodeOf, KnownType, LinesOf, LocalSlot, Lowered, LoweredOf, ModuleId, Named, NO_TYPES, Operand, Operator
+    Parameter, ParameterId, PlaceBase, PlaceOf, PlacePart, Program, Session, Foundation, Setting, Shared, Signature, SignatureOf, SlotsOf
+    SourceFile, SourceLines, TableOf, Type, TypeParameter, UNIT, ValueOf, VariantContents, WholeProgram, WhyEndless
 }
 import query.{Context, Engine}
 import std.{
-    HashMap, List, delete_file, file_exists, full_path, join_paths, parent_folder, program_path, read_file, read_process, replace_file, temp_folder, unix_time
+    HashMap, List, delete_file, file_exists, full_path, join_paths, parent_folder, program_path, read_file, read_process, replace_file, temp_folder
 }
 import std.build.{is_platform}
 import std.c
+import std.crypto.{SecureRandom}
 import std.iterators
 import std.text
 
@@ -132,6 +133,8 @@ implement Sample {
         }
         engine.add_input_from<FileText>(&read_text)
         engine.add_input<CurrentSession>()
+        engine.add_query<CurrentFoundation>((context, key) => context.ask<CurrentSession>(())?.setting.foundation)
+        engine.add_query<CurrentSetting>((context, key) => context.ask<CurrentSession>(())?.setting)
         let lowered = [&sample] (context: *Context<Shared>, key: FunctionId) => sample.find_lowered(key)
         engine.add_query<LoweredOf>(&lowered)
         let signature = [&sample] (context: *Context<Shared>, key: DeclarationId) => sample.find_signature(key)
@@ -157,16 +160,29 @@ implement Sample {
             defer edit.free()
             let empty = shared.name("")
             edit.set<CurrentSession>((), Session {
-                folder: empty, file: .None, is_missing: false, imports: .None, shown: empty, libraries: [], std_folder: empty
-                math_folder: empty, core: shared.name("core.cat"), is_test: false, tested: .None, platforms: []
-                long_bits: u32.wrap(size_of<c.long>() * 8), address_bits: 64, wide_bits: 64, is_release, checks_overflow: false
-                evaluation_steps: 1000, has_lines
+                setting: Setting {
+                    foundation: Foundation {
+                        std_folder: empty, math_folder: empty, core: shared.name("core.cat"), platforms: []
+                        long_bits: u32.wrap(size_of<c.long>() * 8), address_bits: 64, wide_bits: 64, evaluation_steps: 1000
+                    }
+                    folder: empty, file: .None, is_missing: false, imports: .None, shown: empty, libraries: []
+                    is_test: false, tested: .None
+                }
+                is_release, checks_overflow: false, has_lines
             })
         }
         let reading = engine.read()
         defer reading.free()
-        let text = reading.ask<CodeInC>(())!.to_string(a)
-        compile(text, if is_release { "-O2" } else { "-O0" }, a)
+        let text = c_output.program_in_c(&reading, shared, a)!
+        let outcome = compile([text], if is_release { "-O2" } else { "-O0" }, a)
+        if is_release { return outcome }
+        // The same program from a file for each unit.
+        let files = c_output.files_in_c(&reading, shared, a)!
+        let texts = a.create_slice_uninit<string>(files.len())
+        for (i, file) in files.iter().enumerate() { texts[i] = file.text }
+        let other = compile(texts, "-O0", a)
+        assert(other.code == outcome.code && other.output == outcome.output && other.errors == outcome.errors, "several files do the same")
+        outcome
     }
 }
 
@@ -181,21 +197,28 @@ private fn source_folder(a: dyn Allocator) -> string {
     folder
 }
 
-private fn compile(text: string, level: string, a: dyn Allocator) -> Outcome {
+private fn compile(texts: []const string, level: string, a: dyn Allocator) -> Outcome {
     let folder = temp_folder(a)!
-    let start = join_paths(folder, f"c_output-{unix_time()}-{u64(text.bytes().len())}-{level}".to_string(a), a)
-    let (source, program) = (f"{start}.c".to_string(a), f"{start}.exe".to_string(a))
-    replace_file(source, text.bytes())!
+    var random = SecureRandom {}
+    let start = join_paths(folder, f"c_output-{random.next_bits():016x}".to_string(a), a)
+    let program = f"{start}.exe".to_string(a)
+    var sources = List<string>.init(a)
+    for (i, text) in texts.iter().enumerate() {
+        let source = f"{start}-{i}.c".to_string(a)
+        replace_file(source, text.bytes())!
+        sources.push(source)
+    }
     var options = List<string>.init(a)
-    for option in ["-std=c17", "-w", "-ffp-contract=off", "-fno-strict-aliasing", level, source, "-o", program] { options.push(option) }
+    for option in ["-std=c17", "-w", "-ffp-contract=off", "-fno-strict-aliasing", level, "-o", program] { options.push(option) }
+    for source in sources { options.push(source) }
     if is_platform("windows") { options.push("-llegacy_stdio_definitions") } else { options.push("-lm") }
     let compiled = read_process("clang", options.items(), "", a)!
     let messages = string.from_utf8(compiled.errors)!
-    assert(compiled.exit_code == 0, f"Clang does not accept {source}: {messages}")
+    assert(compiled.exit_code == 0, f"Clang does not accept {sources[0]}: {messages}")
     let done = read_process(program, [], "", a)!
-    _ = delete_file(source)
+    for source in sources { _ = delete_file(source) }
     _ = delete_file(program)
-    Outcome { code: done.exit_code, output: string.from_utf8(done.output)!, errors: string.from_utf8(done.errors)!, text }
+    Outcome { code: done.exit_code, output: string.from_utf8(done.output)!, errors: string.from_utf8(done.errors)!, text: texts[0] }
 }
 
 /// Steps that are written one after another.

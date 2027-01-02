@@ -1,7 +1,8 @@
 """Measure how fast the compiler is, with the program that make_program.py writes and with a small one.
 
-The first table has the cases of the speed budgets. The compiler in F# keeps nothing between two runs, so an unchanged program takes
-as long as a new one. Clang and the linker are measured on their own, because a budget is only for `catc` itself. Nothing else
+The table of the generated program has the cases of the speed budgets. The compiler in F# keeps nothing between two runs, so an
+unchanged program takes as long as a new one. The one in CatLang has a cache, and is measured with and without it. It has no server
+for editors. Clang and the linker are measured on their own, because a budget is only for `catc` itself. Nothing else
 should run at the same time. It takes about a minute and a half.
 
 Usage: python tools/dev.py [--compiler cat] measure [--lines 30000] [--repeat 3]
@@ -18,11 +19,13 @@ import time
 from pathlib import Path
 
 import make_program
-from compilers import ROOT, command
+from compilers import IS_CATLANG, ROOT, command
 from lsp_client import Client
 
 IS_WINDOWS = os.name == "nt"
 SMALL = ROOT / "examples/snake/src"
+# For a run that starts from nothing.
+COLD = ["--no-cache"] if IS_CATLANG else []
 
 
 def largest_memory(process):
@@ -59,6 +62,19 @@ def run(*args):
     return seconds, memory
 
 
+def first_message(*args):
+    """The seconds until a compiler reports the first mistake, and its memory."""
+    started = time.perf_counter()
+    process = subprocess.Popen([str(arg) for arg in args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    message = process.stderr.readline()
+    seconds = time.perf_counter() - started
+    process.stderr.read()
+    memory = largest_memory(process)
+    if b": error: " not in message:
+        sys.exit(f"{' '.join(map(str, args))}\ndid not report a mistake first: {message!r}")
+    return seconds, memory
+
+
 def replace(path, pattern, text):
     """Replaces the one place that a pattern describes."""
     code, count = re.subn(pattern, text, path.read_text(encoding="utf-8"))
@@ -82,18 +98,31 @@ def measure(program, folder, repeat):
     output = folder / "program.c"
     rows = {}
 
-    def add(name, *args):
-        seconds, memory = run(*args)
+    def add(name, *args, start=run):
+        seconds, memory = start(*args)
         times, most = rows.get(name, ([], 0))
         rows[name] = [*times, seconds], max(most, memory)
 
     catc = command()
     run(*catc, "check", program)
     for i in range(repeat):
+        if IS_CATLANG:
+            add("without a cache, check", *catc, "check", program, *COLD)
+            add("without a cache, C code", *catc, "emit-c", program, "-g", "-o", output, *COLD)
+            add("without a cache, C code, one thread", *catc, "emit-c", program, "-g", "-o", output, *COLD, "--threads", 1)
+            # The compiler keeps no answer about files that were changed a moment ago.
+            time.sleep(2.1)
+            run(*catc, "check", program)
         add("nothing changed, check", *catc, "check", program)
+        if IS_CATLANG:
+            run(*catc, "emit-c", program, "-g", "-o", output)
         add("nothing changed, C code", *catc, "emit-c", program, "-g", "-o", output)
         replace(part, r"case \.Empty => \d+\n", f"case .Empty => {i}\n")
         add("one body changed, check", *catc, "check", program)
+        add("one body changed, C code", *catc, "emit-c", program, "-g", "-o", output)
+        replace(part, r"case \.Empty => \d+\n", f'case .Empty => "{i}"\n')
+        add("mistake in one body, first message", *catc, "check", program, start=first_message)
+        replace(part, r'case \.Empty => "\d+"\n', f"case .Empty => {i}\n")
         replace(part, rf"fn mix_{n}\(value: u64.*?\) -> u64", f"fn mix_{n}(value: u64, extra: u64 = {i}) -> u64")
         add("one signature changed, check", *catc, "check", program)
     return [(name, *row) for name, row in rows.items()], output
@@ -103,7 +132,7 @@ def measure_clang(source, folder, repeat):
     """What Clang does with the C code of a build with lines for a debugger, and of a release build."""
     options = ["-std=c17", "-w", "-ffp-contract=off", "-fno-strict-aliasing"]
     release = folder / "release.c"
-    run(*command(), "emit-c", folder / "program", "--release", "-o", release)
+    run(*command(), "emit-c", folder / "program", "--release", "-o", release, *COLD)
     debug = [run("clang", *options, "-O0", "-g", "-c", source, "-o", folder / "debug.o")[0] for _ in range(repeat)]
     libraries = [] if IS_WINDOWS else ["-lm", "-pthread"]
     link = [run("clang", "-g", folder / "debug.o", "-o", folder / "debug.exe", *libraries)[0] for _ in range(repeat)]
@@ -154,7 +183,7 @@ def measure_aliases(folder, repeat):
     for name, text in alias_programs():
         path = folder / "aliases.cat"
         path.write_text(text, encoding="utf-8", newline="\n")
-        runs = [run(*command(), "check", path) for _ in range(repeat)]
+        runs = [run(*command(), "check", path, *COLD) for _ in range(repeat)]
         rows.append((name, [seconds for seconds, _ in runs], max(memory for _, memory in runs)))
     return rows
 
@@ -172,13 +201,15 @@ def main():
         print(f"{platform.system()} {platform.machine()}, {os.cpu_count()} processors, {command()[-1]}")
         # The first run of a program also reads it from the disk.
         run(*command(), "check", SMALL)
-        small = [run(*command(), "check", SMALL) for _ in range(args.repeat)]
+        small = [run(*command(), "check", SMALL, *COLD) for _ in range(args.repeat)]
         show(f"{SMALL.relative_to(ROOT).as_posix()}, {sum(p.read_text(encoding='utf-8').count(chr(10)) for p in SMALL.rglob('*.cat'))} lines",
              [("check", [seconds for seconds, _ in small], max(memory for _, memory in small))])
         show("types that are nested deeply through aliases, check", measure_aliases(folder, args.repeat))
         rows, source = measure(folder / "program", folder, args.repeat)
         show(f"the generated program, {lines} lines", rows)
         show("Clang and the linker, for the generated program", measure_clang(source, folder, args.repeat))
+        if IS_CATLANG:
+            return
         show("the editor, with a file of 2,000 lines in the generated program", measure_editor(folder / "program", args.repeat))
         make_program.make(folder / "one", make_program.LARGE)
         show("the editor, with a program of only this file", measure_editor(folder / "one", args.repeat))

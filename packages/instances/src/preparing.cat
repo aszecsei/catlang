@@ -1,0 +1,38 @@
+// Finds the code of all functions in a program at the same time. The search in parts.cat then goes through it in its order.
+
+import measures.{Measures}
+import model.{FunctionId, FunctionUse, NO_TYPES, Shared}
+import needs.{NeedsOf}
+import query.{Reading}
+import std.{HashMap, HashSet, List}
+
+/// A function whose copies need ever larger ones has no last copy. The search finds such a mistake in time, so this only has to end.
+private let MOST_COPIES: usize = 200
+
+/// For a program of `main`, without mistakes. `a` should be an arena. `.None` if somebody wants to edit.
+fn prepare_functions(reading: *const Reading<Shared>, shared: *Shared, a: dyn Allocator) -> ?() {
+    var (seen, copies) = (HashSet<FunctionUse>.init(a), HashMap<FunctionId, usize>.init(a))
+    var measures = Measures.init(shared, a)
+    var next = List<FunctionUse>.init(a)
+    next.push(FunctionUse { function: .Main, args: NO_TYPES })
+    while next.len() > 0 {
+        // What is known from an earlier run leads to other known functions, or to very few new ones.
+        let uses = reading.new_keys<NeedsOf>(next.items(), a)
+        if !reading.prepare_all<NeedsOf>(uses) { return .None }
+        next.clear()
+        for use_ in uses {
+            for need in reading.ask<NeedsOf>(use_)?.all {
+                let other = match need.need {
+                    case .Function(other) => other
+                    default => continue
+                }
+                if seen.contains(other) { continue }
+                seen.add(other)
+                let count = copies.get_or_add(other.function, 0)
+                *count += 1
+                if *count <= MOST_COPIES && !measures.are_too_large(other.args) { next.push(other) }
+            }
+        }
+    }
+    return .Some(())
+}

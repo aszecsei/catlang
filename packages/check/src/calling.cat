@@ -11,9 +11,7 @@ import expressions
 import declarations
 import functions
 import methods
-import model.{
-    BOOL, CHAR, I32, IntKind, NEVER, Shape, Type, U8, UNKNOWN, USIZE
-}
+import model.{BOOL, CHAR, I32, IntKind, IsChosen, NEVER, Shape, Type, U8, UNKNOWN, USIZE}
 import opening
 import operators
 import queries
@@ -145,7 +143,7 @@ implement Checker {
                 // It is evaluated only if the condition is false.
                 let stop = self.panic_value(scope, at, args[1])?
                 // It is still checked for mistakes in a release build.
-                if name == "debug_assert" && self.session.is_release { return .Some(self.unit(at)) }
+                if name == "debug_assert" && *self.ask<IsChosen>(.Release)? { return .Some(self.unit(at)) }
                 self.stop_unless(at, condition, stop)
             }
             case "char" => {

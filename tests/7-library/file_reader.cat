@@ -1,0 +1,33 @@
+// options: -- {temp}
+import std.{FileReader, IoError, args, join_paths, print, write_file}
+
+fn main() -> Result<(), IoError> {
+    let a: dyn Allocator = default()
+    var words = args()
+    let path = join_paths(words.next()!, "numbers.bin")
+    defer a.free_slice(path.bytes())
+    let bytes = a.create_slice_uninit<u8>(100000)
+    defer a.free_slice(bytes)
+    for i in 0..bytes.len() { bytes[i] = u8.wrap(i / 256) }
+    write_file(path, bytes)?
+
+    var file = FileReader.open(path)?
+    defer file.free()
+    var buffer: [4]u8 = default()
+    print(f"{file.read_at(510, buffer[..])?} {buffer[..]}")    //> 4 [1, 1, 2, 2]
+    print(f"{file.read_at(0, buffer[..2])?} {buffer[..]}")     //> 2 [0, 0, 2, 2]
+    // The end is no error, and the file can still be read after it.
+    print(f"{file.read_at(99998, buffer[..])?} {buffer[..]}")  //> 2 [134, 134, 2, 2]
+    print(file.read_at(100000, buffer[..])?)                   //> 0
+    print(file.read_at(1000000000000, buffer[..])?)            //> 0
+    print(file.read_at(256, buffer[..])?)                      //> 4
+    match file.read_at(u64.MAX, buffer[..]) {
+        case .Ok(_) => print("read")
+        case .Err(_) => print("an error")                      //> an error
+    }
+
+    match FileReader.open("missing.bin") {
+        case .Ok(other) => other.free()
+        case .Err(e) => print(e)                               //> the file does not exist
+    }
+}

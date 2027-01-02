@@ -32,7 +32,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from compilers import command
+from compilers import IS_CATLANG, command
 
 ROOT = Path(__file__).resolve().parent.parent
 SECONDS = 60
@@ -45,8 +45,8 @@ NOT_INTERPRETED = {
     "6-programs/packed_structs", "6-programs/tests_equal.cat", "6-programs/tests_fail.cat", "6-programs/tests_list.cat",
     "6-programs/tests_of_library", "6-programs/tests_run.cat", "6-programs/tests_setup.cat", "6-programs/tests_shows.cat",
     "6-programs/tests_shows_frees.cat", "6-programs/tests_teardown_after_failure.cat", "6-programs/thread_variables", "6-programs/unused_library.cat",
-    "7-library/atomics.cat", "7-library/crypto.cat", "7-library/files.cat", "7-library/input.cat", "7-library/input_last_line.cat",
-    "7-library/move_file.cat", "7-library/numbers.cat", "7-library/processes.cat", "7-library/replace_file.cat", "7-library/system.cat",
+    "7-library/atomics.cat", "7-library/crypto.cat", "7-library/file_reader.cat", "7-library/files.cat", "7-library/input.cat",
+    "7-library/input_last_line.cat", "7-library/move_file.cat", "7-library/numbers.cat", "7-library/processes.cat", "7-library/replace_file.cat", "7-library/system.cat",
     "7-library/terminal_missing.cat", "7-library/thread_not_joined.cat", "7-library/thread_stack.cat", "7-library/thread_variables.cat",
     "7-library/threads.cat",
     "8-math/colors.cat", "8-math/matrices.cat", "8-math/quaternions.cat", "8-math/vectors.cat",
@@ -144,14 +144,16 @@ def test(path):
     options = options[0][1].replace("{dir}", str(path)).split() if options else []
     errors = marked(lines, "error:")
     sources = sorted(path.glob("*.c")) if path.is_dir() else []
-    if sources or "{temp}" in options:
-        with tempfile.TemporaryDirectory() as folder:
-            options = [option.replace("{temp}", folder) for option in options]
-            if sources:
-                build_native(sources, folder)
-                options = ["-L", folder] + options
-            return check(path, lines, options, errors)
-    return check(path, lines, options, errors)
+    # Another program could still use a file there.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as cache:
+        options = [option.replace("{temp}", folder) for option in options]
+        if sources:
+            build_native(sources, folder)
+            options = ["-L", folder] + options
+        if IS_CATLANG:
+            # The results of all programs together would need over 1 GB.
+            options = ["--cache", cache] + options
+        return check(path, lines, options, errors)
 
 
 def check(path, lines, options, errors):

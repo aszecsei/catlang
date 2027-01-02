@@ -2,13 +2,19 @@
 
 import options.{Options}
 import platforms.{Platform, compiler_options, is_mingw, line_options, linker_options, no_console_options}
-import std.{IoError, List, StringBuilder, environment_variable, print_error, read_process, stderr}
+import std.{
+    GrowingArena, IoError, List, StringBuilder, delete_file, environment_variable, file_exists, file_extension, join_paths, print_error
+    read_process, stderr, temp_folder, write_file
+}
+import std.build.{is_platform}
+import std.crypto.{SecureRandom}
 import std.iterators
 import std.text
 
 /// The library in `@link` that stands for the system.c of the compiler.
 private let SYSTEM = "cat_system"
 private let FIRST_LINE = "/* Libraries to link: "
+private let UNITS_LINE = "/* Other units: "
 private let LINE_END = " */"
 
 /// The libraries that the C code of a program needs. `names` are the ones of `@link`.
@@ -31,19 +37,29 @@ fn linked_libraries(platform: *const Platform, names: []const string, a: dyn All
 }
 
 /// The first line of the C code, which names its libraries.
-fn libraries_line(names: []const string, a: dyn Allocator) -> string {
+fn libraries_line(names: []const string, a: dyn Allocator) -> string { line_of(FIRST_LINE, names, a) }
+/// The second line of the first unit, if the program is in several files. It names the others.
+fn units_line(names: []const string, a: dyn Allocator) -> string { line_of(UNITS_LINE, names, a) }
+
+private fn line_of(start: string, names: []const string, a: dyn Allocator) -> string {
     var out = StringBuilder.init(a)
-    out.write(FIRST_LINE)
+    out.write(start)
     for (i, name) in names.iter().enumerate() { f"{if i > 0 { ", " } else { "" }}{name}".display(&out) }
     out.write(LINE_END)
     out.text()
 }
 /// The names in this line. `.None` if the code does not begin with one.
-fn libraries_of(code: string, a: dyn Allocator) -> ?[]const string {
-    let bytes = code.bytes()
+fn libraries_of(code: string, a: dyn Allocator) -> ?[]const string { names_in(code.bytes(), FIRST_LINE, a) }
+/// The names in the second one. `.None` if there is no such line.
+fn units_of(code: string, a: dyn Allocator) -> ?[]const string {
+    let end = code.bytes().iter().enumerate().find(((_, byte)) => byte == 10)?.0
+    names_in(code.bytes()[usize.wrap(end) + 1..], UNITS_LINE, a)
+}
+
+private fn names_in(bytes: []const u8, start: string, a: dyn Allocator) -> ?[]const string {
     var end: usize = 0
     while end < bytes.len() && bytes[end] != 10 && bytes[end] != 13 { end += 1 }
-    let (first, last) = (FIRST_LINE.bytes(), LINE_END.bytes())
+    let (first, last) = (start.bytes(), LINE_END.bytes())
     if end < first.len() || bytes[..first.len()] != first { return .None }
     var found = List<string>.init(a)
     if end >= first.len() + last.len() && bytes[end - last.len()..end] == last {
@@ -63,11 +79,29 @@ struct Linking {
     parts: []const string = []
 }
 
-/// Compiles a file with C code. `names` are the ones of its first line. Gives the exit code, after the messages.
-fn link(linking: Linking, names: []const string, source: string, output: string, a: dyn Allocator) -> i32 {
-    let Linking { options, parts } = linking
+/// The name or the path of Clang.
+fn clang_name(a: dyn Allocator) -> string {
+    let name = environment_variable("CATC_CLANG", a) ?? ""
+    if name == "" { "clang" } else { name }
+}
+
+/// The file that starts as Clang. `.None` if it is not found.
+fn clang_path(a: dyn Allocator) -> ?string {
+    let name = clang_name(a)
+    let end = if is_platform("windows") && file_extension(name) != ".exe" { ".exe" } else { "" }
+    if name.bytes().iter().any(byte => byte == 47 || byte == 92) {
+        return if file_exists(name) { .Some(name) } else { .Some(f"{name}{end}".to_string(a)) }
+    }
+    for folder in (environment_variable("PATH", a) ?? "").split(if is_platform("windows") { ';' } else { ':' }) {
+        let path = join_paths(folder, f"{name}{end}".to_string(a), a)
+        if folder != "" && file_exists(path) { return path }
+    }
+    return .None
+}
+
+/// The options that the compilation of a file and the linking have in common.
+fn compile_options(options: *const Options, a: dyn Allocator) -> []const string {
     let platform = &options.platform
-    let clang = environment_variable("CATC_CLANG", a) ?? "clang"
     var all = List<string>.init(a)
     // -ffp-contract=off: a result must not depend on whether Clang joins two operations into one.
     for option in ["-std=c17", "-w", "-ffp-contract=off", "-fno-strict-aliasing", if options.is_release { "-O2" } else { "-O0" }] {
@@ -77,29 +111,82 @@ fn link(linking: Linking, names: []const string, source: string, output: string,
     linker_options(platform, &options.tools, &all)
     if options.has_lines { line_options(platform, &all) }
     if !options.has_console { no_console_options(platform, &all) }
+    all.items()
+}
+
+/// Makes a program from a file with C code, or from one that is compiled already. `names` are the ones of its first line. Gives the exit
+/// code, after the messages.
+fn link(linking: Linking, names: []const string, source: string, output: string, a: dyn Allocator) -> i32 {
+    link(linking, names, source, output, stderr(), a)
+}
+/// The same, with another place for the messages.
+fn link(linking: Linking, names: []const string, source: string, output: string, errors: dyn Writer, a: dyn Allocator) -> i32 {
+    let Linking { options, parts } = linking
+    var all = List<string>.init(a)
+    for option in compile_options(options, a) { all.push(option) }
     all.push(source)
     for part in parts { all.push(part) }
     all.push("-o")
     all.push(output)
     for folder in options.folders { all.push(f"-L{folder}".to_string(a)) }
     for name in names { all.push(if name == "pthread" { "-pthread" } else { f"-l{name}".to_string(a) }) }
+    start_clang(all.items(), names, errors)
+}
 
-    let done = match read_process(clang, all.items(), "", a) {
+/// The names of the files can be longer than what Windows accepts as the command line of a program. Clang then reads them from a file.
+private let LONGEST_COMMAND: usize = 30000
+
+/// Gives the exit code, after the messages. `names` are the libraries.
+fn start_clang(options: []const string, names: []const string, errors: dyn Writer) -> i32 {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let a: dyn Allocator = &arena
+    var length: usize = 0
+    for option in options { length += option.bytes().len() + 3 }
+    if length <= LONGEST_COMMAND { return start_clang_with(options, names, errors, a) }
+    let folder = match temp_folder(a) {
+        case .Ok(folder) => folder
+        case .Err(error) => {
+            print_error(f"there is no folder for temporary files: {error}")
+            return 1
+        }
+    }
+    var random = SecureRandom {}
+    let file = join_paths(folder, f"catc-{random.next_bits():016x}.txt".to_string(a), a)
+    defer { _ = delete_file(file) }
+    var text = StringBuilder.init(a)
+    for option in options {
+        text.write("\"")
+        for c in option.chars() {
+            if c == '\\' || c == '"' { text.write("\\") }
+            f"{c}".display(&text)
+        }
+        text.write("\"\n")
+    }
+    if let .Err(error) = write_file(file, text.text().bytes()) {
+        print_error(f"{file}: {error}")
+        return 1
+    }
+    start_clang_with([f"@{file}".to_string(a)], names, errors, a)
+}
+private fn start_clang_with(options: []const string, names: []const string, errors: dyn Writer, a: dyn Allocator) -> i32 {
+    let clang = clang_name(a)
+    let done = match read_process(clang, options, "", a) {
         case .Ok(done) => done
         case .Err(_) => {
-            print_error(f"catc needs Clang to build a program, and could not start `{clang}`")
+            f"catc needs Clang to build a program, and could not start `{clang}`\n".display(errors)
             return 1
         }
     }
     // The linker of Visual Studio writes its mistakes to the standard output. Its texts do not have to be UTF-8.
     let (first, second) = (readable(done.output, a), readable(done.errors, a))
-    stderr().write(first)
-    stderr().write(second)
+    errors.write(first)
+    errors.write(second)
     // Some versions of Clang end with the number of the linker's message.
     if done.exit_code == 0 { return 0 }
     for (i, name) in names.iter().enumerate() {
         if names[..i].iter().any(other => other == name) || !is_missing(name, first) && !is_missing(name, second) { continue }
-        print_error(f"the program needs the C library `{name}`, which was not found. `-L` names the folder that contains it, as in `-L path/to/{name}/lib`")
+        f"the program needs the C library `{name}`, which was not found. `-L` names the folder that contains it, as in `-L path/to/{name}/lib`\n".display(errors)
     }
     1
 }
@@ -136,7 +223,7 @@ private fn is_word_byte(byte: u8) -> bool {
 }
 
 module tests {
-    import linking.{is_missing, libraries_line, libraries_of, linked_libraries}
+    import linking.{is_missing, libraries_line, libraries_of, linked_libraries, units_line, units_of}
     import platforms.{Platform}
     import std.{GrowingArena}
     import std.testing.{equal}
@@ -151,6 +238,9 @@ module tests {
         assert(libraries_of(f"{line}\nint x;".to_string(&arena), &arena)! == names, "the same names again")
         assert(libraries_of("/* Libraries to link:  */\n", &arena)!.len() == 0, "no libraries")
         assert(libraries_of("int main(void) {}", &arena) == .None, "another file in C")
+        let units = units_line(["a.c", "b.c"], &arena)
+        assert(units_of(f"{line}\n{units}\nint x;".to_string(&arena), &arena)!.len() == 2, "the other units")
+        assert(units_of(f"{line}\nint x;".to_string(&arena), &arena) == .None, "one unit")
         assert(linked_libraries(&Platform { name: "linux" }, ["cat_system"], &arena).len() == 2, "`m` and `pthread`")
     }
 

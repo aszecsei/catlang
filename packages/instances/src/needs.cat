@@ -1,0 +1,250 @@
+// What one function of a program leads to. The search for everything that a program uses reads only this, so after a change of one
+// function it does not need the code of all others.
+
+import base.{Decoder, Encoder, Name}
+import measures.{Measures}
+import model.{
+    Action, BodyOf, CodeOf, Compute, DeclarationId, FunctionUse, GlobalId, GlobalKind, KeptCodeOf, Lowered, LoweredOf, Mistake, NO_TYPES, Operand, PlaceOf, Shared
+    SignatureOf, SourceFile, StopReason, TableOf, Type, UNIT, WhyEndless, WhyMissing
+}
+import query.{Context, Query, QueryInfo, Stored}
+import std.{HashSet, List}
+import std.text
+import systems.{libraries_of}
+
+enum Need {
+    Function(FunctionUse)
+    /// A global variable or a `const` expression.
+    Value(FunctionUse)
+    /// The type of a value and the `dyn` type that it becomes.
+    Table(Type, Type)
+}
+/// The offset is that of the step in the declaration of the code.
+struct NeedAt { need: Need, offset: u32 }
+
+struct Needs {
+    /// The declaration of the code.
+    source: ?DeclarationId
+    /// Each use, in the order of the steps.
+    all: []const NeedAt
+    /// Why the function cannot be a part of the program. Nothing else is known then.
+    problem: ?string
+    /// Whether the code has the problem, and not the use of the function.
+    is_own_problem: bool
+    /// The ones that the check has found in the declaration. Of a library, only the functions that a program uses are checked.
+    mistakes: []const Mistake
+    is_inline: bool
+    /// Those in `@link`, for a function of C.
+    libraries: []const Name
+}
+
+struct NeedsOf {}
+implement Query<Shared> for NeedsOf {
+    type Key = FunctionUse
+    type Value = Needs
+    fn info() -> QueryInfo { QueryInfo { number: 404, name: "needs", is_kept: true } }
+    fn show_key(key: *const FunctionUse, shared: *Shared, out: dyn Writer) { shared.show(*key).display(out) }
+}
+
+/// The functions in a file that C can call, and the variables in sections, which something outside of the program can need.
+struct OutsideOf {}
+implement Query<Shared> for OutsideOf {
+    type Key = SourceFile
+    type Value = []const FunctionUse
+    fn info() -> QueryInfo { QueryInfo { number: 405, name: "used from outside", is_kept: true } }
+    fn show_key(key: *const SourceFile, shared: *Shared, out: dyn Writer) { out.write(shared.text(key.path)) }
+}
+
+private struct Collector {
+    shared: *Shared
+    code: *const Lowered
+    found: List<NeedAt>
+    offset: u32
+}
+
+fn find_needs(context: *Context<Shared>, use_: FunctionUse) -> ?Needs {
+    let (shared, a) = (context.shared, context.allocator)
+    let whole = context.ask<CodeOf>(use_)?
+    let kept = context.ask<KeptCodeOf>(use_)?
+    let code = if let &part = *kept { part } else { whole }
+    var needs = Needs { source: code.source, all: [], problem: .None, is_own_problem: false, mistakes: [], is_inline: false, libraries: [] }
+    match use_.function {
+        case .Declared(id) | .Inner(id, _) | .ConstantOf(id, _) => { needs.mistakes = copy(context.ask<BodyOf>(id)?.mistakes, shared, a) }
+        default => {}
+    }
+    if let .Declared(id) = use_.function { if use_.args == NO_TYPES { needs.libraries = libraries_of(context, id)? } }
+    needs.is_inline = context.ask<LoweredOf>(use_.function)?.is_inline == .Some(true)
+
+    if code.steps == .None {
+        let reason = *context.ask<WhyMissing>(use_)?
+        if reason != "" {
+            needs.problem = .Some(reason.to_string(a))
+            return needs
+        }
+    }
+    let is_copy = shared.types_in(use_.args).len() > 0
+    var measures = Measures.init(shared, a)
+    for i in 0..=code.slots.len() {
+        let type_ = if i == code.slots.len() { code.result } else { code.slots[i].type_ }
+        if is_copy {
+            let reason = *context.ask<WhyEndless>(type_)?
+            if reason != "" {
+                needs.problem = .Some(reason.to_string(a))
+                return needs
+            }
+        }
+        if !measures.of(type_).is_unknown { continue }
+        needs.problem = .Some(f"this is a mistake in the compiler: it does not know the type `{shared.show(type_)}` in `{shared.show(use_)}`".to_string(a))
+        needs.is_own_problem = true
+        return needs
+    }
+    var collector = Collector { shared, code, found: List.init(a), offset: 0 }
+    collector.add_steps(code.steps ?? [])
+    needs.all = collector.found.items()
+    needs
+}
+/// A result cannot refer to the memory of another one.
+private fn copy(mistakes: []const Mistake, shared: *Shared, a: dyn Allocator) -> []const Mistake {
+    let all = a.create_slice_uninit<Mistake>(mistakes.len())
+    for i in 0..all.len() {
+        all[i] = Mistake { step: mistakes[i].step, place: mistakes[i].place, message: mistakes[i].message.to_string(a) }
+    }
+    all
+}
+
+implement Collector {
+    private fn add(self: *Self, need: Need) { self.found.push(NeedAt { need, offset: self.offset }) }
+
+    private fn add_steps(self: *Self, steps: []const Action) {
+        for step in steps {
+            match step {
+                case .Set(_, _, offset) | .Run(_, offset) | .Check(_, _, _, offset) | .Stop(_, offset) => { self.offset = offset }
+                default => {}
+            }
+            match step {
+                case .Set(place, compute, _) => {
+                    self.add_place(place)
+                    self.add_compute(compute, place.type_)
+                }
+                case .Run(compute, _) => self.add_compute(compute, self.code.result)
+                case .If(_, first, second) => {
+                    self.add_steps(first)
+                    self.add_steps(second)
+                }
+                case .Block(_, inner) | .Loop(_, inner) => self.add_steps(inner)
+                case .Check(_, reason, _, _) | .Stop(reason, _) => self.add_reason(reason)
+                case .Leave(_) | .Return(_, _) | .Unreachable | .Repeat(_) => {}
+            }
+        }
+    }
+    /// A function of core.cat writes a message that is not a `string`.
+    private fn add_reason(self: *Self, reason: StopReason) {
+        match reason {
+            case .Value(value) => match *self.shared.shape(self.shared.without_const(self.type_of(value))) {
+                case .Dyn(_, _) => self.add(.Function(self.shared.core_function("core_panic")))
+                default => {}
+            }
+            default => {}
+        }
+    }
+    private fn add_place(self: *Self, place: PlaceOf) {
+        match place.base {
+            case .Global(id) => self.add(.Value(FunctionUse { function: .StartOf(id), args: NO_TYPES }))
+            case .Fixed(use_) => self.add(.Value(use_))
+            default => {}
+        }
+    }
+    private fn add_compute(self: *Self, compute: Compute, type_: Type) {
+        match compute {
+            case .Read(place) | .AddressOf(place) | .VariantNumber(place) | .HoldsVariant(place, _) | .HoldsType(place, _) => {
+                self.add_place(place)
+            }
+            case .Call(use_, _) | .FunctionPointer(use_) => self.add(.Function(use_))
+            case .IntoDyn(pointer) => match *self.shared.shape(self.shared.without_const(self.type_of(pointer))) {
+                case .Pointer(content, _) => self.add(.Table(content, type_))
+                default => panic("only a pointer becomes a `dyn` value")
+            }
+            default => {}
+        }
+    }
+    private fn type_of(self: *const Self, value: Operand) -> Type {
+        match value {
+            case .Local(slot) => self.code.slots[slot].type_
+            case .Uninit(type_) => type_
+            default => UNIT
+        }
+    }
+}
+
+fn find_outside(context: *Context<Shared>, file: SourceFile) -> ?[]const FunctionUse {
+    let shared = context.shared
+    var found = List<FunctionUse>.init(context.allocator)
+    for module_ in context.ask<TableOf>(file)?.modules {
+        var functions = HashSet<Name>.init(context.allocator)
+        for entry in module_.entries {
+            if entry.kind == GlobalKind.Function { functions.add(entry.name) }
+            if !entry.kind.is_variable() { continue }
+            let use_ = FunctionUse { function: .StartOf(GlobalId { owner: module_.id, name: entry.name }), args: NO_TYPES }
+            if let variable = context.ask<LoweredOf>(use_.function)?.variable { if variable.section != .None { found.push(use_) } }
+        }
+        for item in module_.items {
+            if shared.text(item.id.block) != "" || !functions.contains(item.id.name) { continue }
+            if context.ask<SignatureOf>(item.id)?.linkage != .ForC { continue }
+            found.push(FunctionUse { function: .Declared(item.id), args: NO_TYPES })
+        }
+    }
+    let all: []const FunctionUse = found.items()
+    all
+}
+
+// --- On disk ---
+
+private fn get<T: Stored<Shared>>(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?T { T.read(from, shared, a) }
+
+implement Stored<Shared> for NeedAt {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        match self.need {
+            case .Function(use_) => {
+                out.write_u8(0)
+                use_.write(shared, out)
+            }
+            case .Value(use_) => {
+                out.write_u8(1)
+                use_.write(shared, out)
+            }
+            case .Table(content, dyn_type) => {
+                out.write_u8(2)
+                content.write(shared, out)
+                dyn_type.write(shared, out)
+            }
+        }
+        out.write_u32(self.offset)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?NeedAt {
+        let need: Need = match from.read_u8()? {
+            case 0 => .Function(get<FunctionUse>(from, shared, a)?)
+            case 1 => .Value(get<FunctionUse>(from, shared, a)?)
+            case 2 => .Table(get<Type>(from, shared, a)?, get<Type>(from, shared, a)?)
+            default => return .None
+        }
+        NeedAt { need, offset: from.read_u32()? }
+    }
+}
+implement Stored<Shared> for Needs {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.source.write(shared, out)
+        self.all.write(shared, out)
+        self.problem.write(shared, out)
+        self.is_own_problem.write(shared, out)
+        self.mistakes.write(shared, out)
+        self.is_inline.write(shared, out)
+        self.libraries.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Needs {
+        Needs {
+            source: get<?DeclarationId>(from, shared, a)?, all: get<[]const NeedAt>(from, shared, a)?
+            problem: get<?string>(from, shared, a)?, is_own_problem: from.read_bool()?
+            mistakes: get<[]const Mistake>(from, shared, a)?, is_inline: from.read_bool()?, libraries: get<[]const Name>(from, shared, a)?
+        }
+    }
+}

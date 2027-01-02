@@ -14,6 +14,7 @@ for mistake in findings.mistakes { print(mistake.message) }
 | `add_queries(engine, read_text, read_folder)` | connects the queries of [`model`](../model) to the functions of this package. The two functions give the contents of files and folders, or why nobody can read them, so that tests need no disk |
 | `find_names(reading, a)` | gives the `Findings` in the whole program: its files, its mistakes, and what each name means, with positions in the files |
 | `place_mistakes(reading, known, mistakes, a)` | adds the mistakes of another package to the ones in `Findings`, with their positions in the files. Only those that no others hide are left |
+| `prepare_files`, `prepare_library` | ask many questions at the same time, before others need the answers |
 | `short_path`, `is_provided`, `path_inside` | how messages write the path of a file, and whether it belongs to the compiler |
 
 ## The steps

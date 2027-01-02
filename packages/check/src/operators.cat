@@ -14,8 +14,8 @@ import calls.{Candidate}
 import converting
 import expressions
 import model.{
-    BOOL, Bound, CHAR, DeclarationId, F32, F64, GlobalId, I32, IntKind, NEVER, Named, Operation, Operator, Overflow, STRING, Shape, Type
-    UNIT, UNKNOWN, USIZE, integer_type
+    BOOL, Bound, CHAR, DeclarationId, F32, F64, GlobalId, I32, integer_type, IntKind, IsChosen, Named, NEVER, Operation, Operator
+    Overflow, Shape, STRING, Type, UNIT, UNKNOWN, USIZE
 }
 import opening
 import queries.{InterfaceOf}
@@ -70,10 +70,10 @@ implement Checker {
     }
     fn right_of(self: *const Self, node: u32) -> u32 { self.part(node, self.count(node) - 1) }
 
-    private fn overflow(self: *const Self, scope: Scope, kind: Kind) -> Overflow {
+    private fn overflow(self: *Self, scope: Scope, kind: Kind) -> ?Overflow {
         match kind {
             case .WrapPlus | .WrapMinus | .WrapStar => .Wraps
-            default => if self.session.checks_overflow && !scope.is_unchecked { .Stops } else { .Wraps }
+            default => if !scope.is_unchecked && *self.ask<IsChosen>(.ChecksOverflow)? { .Stops } else { .Wraps }
         }
     }
     private fn arithmetic(self: *Self, kind: Kind, left: Typed, right: Typed, overflow: Overflow, is_checked: bool, at: u32) -> Typed {
@@ -133,7 +133,7 @@ implement Checker {
         }
         if let kind = self.integer_of(type_) {
             if !kind.is_signed() { return self.fail(node, f"{shown} has no negative values, so `-` does not apply to it") }
-            return .Some(self.make(.Negate(value, self.overflow(scope, .Minus)), type_, at))
+            return .Some(self.make(.Negate(value, self.overflow(scope, .Minus)?), type_, at))
         }
         if type_ == F32 || type_ == F64 { return .Some(self.make(.Negate(value, .Wraps), type_, at)) }
         let candidates = self.candidates_in("Neg", type_, "neg")?
@@ -329,7 +329,7 @@ implement Checker {
         if type_ == NEVER || type_ == UNKNOWN { return .Some(x) }
         let is_float = type_ == F32 || type_ == F64
         if self.integer_of(type_) != .None || is_float && interface_ != .None {
-            return .Some(self.arithmetic(operator, x, y, self.overflow(scope, operator), !scope.is_unchecked, at))
+            return .Some(self.arithmetic(operator, x, y, self.overflow(scope, operator)?, !scope.is_unchecked, at))
         }
         match operator {
             case .Ampersand | .Bar | .Caret if self.bits_integer(type_)? != .None => {

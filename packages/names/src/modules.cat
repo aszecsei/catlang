@@ -18,10 +18,10 @@ import work.{Work, last_dot, slice_text}
 fn find_module(context: *Context<Shared>, key: (ModuleId, bool)) -> ?(?ModulePlace) {
     let (id, is_plain) = key
     var work = Work.init(context, is_plain)
-    let session = work.session()?
+    let foundation = work.foundation()?
     let whole = (path: Name) => Option.Some(ModulePlace { file: SourceFile { path, owner: id }, index: 0, others: [] })
-    if work.text(id.library) == CORE { return .Some(whole(session.core)) }
-    if work.text(id.path) == "std.c" { return .Some(whole(c_path(&work, session))) }
+    if work.text(id.library) == CORE { return .Some(whole(foundation.core)) }
+    if work.text(id.path) == "std.c" { return .Some(whole(c_path(&work, foundation))) }
     if let start = work.start_file()? { if start.owner == id { return .Some(whole(start.path)) } }
 
     // The module can be inside of the one before it.
@@ -59,12 +59,12 @@ private fn place_in(table: *const FileTable, file: SourceFile, id: ModuleId) -> 
 implement Work {
     /// The file that the program starts with, unless it is a whole folder.
     fn start_file(self: *Self) -> ?(?SourceFile) {
-        let session = self.session()?
-        let file = session.file ?? return .Some(.None)
+        let setting = self.setting()?
+        let file = setting.file ?? return .Some(.None)
         let stem = slice_text(self.text(file), 0, last_dot(self.text(file)) ?? self.text(file).bytes().len())
-        let path = self.name(self.module_name(session, stem) ?? stem)
+        let path = self.name(self.module_name(&setting.foundation, stem) ?? stem)
         let owner = ModuleId { library: self.name(""), path }
-        return .Some(.Some(SourceFile { path: self.inside(session.folder, self.text(file)), owner }))
+        return .Some(.Some(SourceFile { path: self.inside(setting.folder, self.text(file)), owner }))
     }
 }
 
@@ -81,10 +81,10 @@ fn find_program(context: *Context<Shared>, _: ()) -> ?Program {
 
 implement Finder {
     private fn find_all(self: *Self) -> ?() {
-        let session = self.work.session()?
+        let setting = self.work.setting()?
         let roots = self.work.roots()?
         let program = &roots.all[0]
-        if let start = self.work.start_file()? { self.add(start)? } else if !session.is_missing { self.add_folder(program, [])? }
+        if let start = self.work.start_file()? { self.add(start)? } else if !setting.is_missing { self.add_folder(program, [])? }
         // Its tests can be in modules that nothing imports.
         if let name = roots.tested { self.add_folder(roots.find(name)!, [])? }
         let std = self.work.name("std")
@@ -103,7 +103,7 @@ implement Finder {
             next += 1
         }
         // Nothing that every file can use would be known without this one.
-        for mistake in self.work.ask<ParsedFile>(session.core)?.mistakes {
+        for mistake in self.work.ask<ParsedFile>(setting.core)?.mistakes {
             self.work.report(.Paths, .Program, f"core.cat: {mistake.message}")
         }
         self.check_main(program)
@@ -156,7 +156,7 @@ implement Finder {
 
     /// The function `main` is in one of the modules directly in the folder of the program.
     private fn check_main(self: *Self, program: *const Root) -> ?() {
-        let session = self.work.session()?
+        let setting = self.work.setting()?
         let main = self.work.name("main")
         var count = 0
         for file in self.files {
@@ -174,7 +174,7 @@ implement Finder {
                 }
             }
         }
-        if count == 0 && !session.is_test { self.work.report(.Program, .Program, "the program has no function `main`") }
+        if count == 0 && !setting.is_test { self.work.report(.Program, .Program, "the program has no function `main`") }
         return .Some(())
     }
 }

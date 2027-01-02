@@ -1,14 +1,13 @@
 // Shows mistakes to a person.
 
 import fast_text.{text_from}
-import std.{StringBuilder, print_error}
+import std.{StringBuilder}
+import std.iterators
 import syntax.{Mistake}
 
-/// Writes each mistake or warning with its place, the line of the code, and a marker below it.
-fn report(kind: string, path: string, text: string, mistakes: []const Mistake) {
-    if mistakes.len() == 0 { return }
-    var out = StringBuilder.init()
-    defer out.free()
+/// Gives each mistake or warning with its place, the line of the code, and a marker below it.
+fn report(kind: string, path: string, text: string, mistakes: []const Mistake, a: dyn Allocator) -> string {
+    var out = StringBuilder.init(a)
     // The mistakes have the order of the text, so the lines are counted only once.
     var line: usize = 1
     var start: usize = 0
@@ -23,8 +22,8 @@ fn report(kind: string, path: string, text: string, mistakes: []const Mistake) {
         if i > 0 { out.write("\n") }
         write_mistake(kind, path, bytes, line, start, mistake, &out)
     }
-    // One call for all of them, because the output has no buffer.
-    print_error(out.text())
+    out.write("\n")
+    out.text()
 }
 
 private fn write_mistake(kind: string, path: string, bytes: []const u8, line: usize, start: usize, mistake: Mistake, out: dyn Writer) {

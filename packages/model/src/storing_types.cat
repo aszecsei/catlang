@@ -63,9 +63,50 @@ implement Stored<Shared> for Bound {
     }
 }
 
+/// These are where the number of a shape would be: for a large type that follows, and for one that was in the same value before.
+private let LARGE_TYPE: u8 = 255
+private let SAME_TYPE: u8 = 254
+
 implement Stored<Shared> for Type {
-    fn write(self: *const Self, shared: *Shared, out: *Encoder) { shared.shape(*self).write(shared, out) }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Type { shared.add(Shape.read(from, shared, a)?) }
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        let types = &shared.types
+        if out.has_repetitions() {
+            if types.write_known(*self, out) { return }
+            shared.shape(*self).write(shared, out)
+            types.remember_written(*self, out)
+        } else if types.is_large(*self) {
+            if let place = types.place_of_large(*self, out) {
+                out.write_u8(SAME_TYPE)
+                out.write_u32(place)
+                return
+            }
+            out.write_u8(LARGE_TYPE)
+            shared.shape(*self).write(shared, out)
+            types.remember_large(*self, out)
+        } else { shared.shape(*self).write(shared, out) }
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Type {
+        let types = &shared.types
+        if from.has_repetitions() {
+            if let known = types.read_known(from)? { return known }
+            let type_ = shared.add(Shape.read(from, shared, a)?)
+            types.remember_read(type_, from)
+            return type_
+        }
+        match from.peek_u8()? {
+            case SAME_TYPE => {
+                _ = from.read_u8()
+                types.read_large(from)
+            }
+            case LARGE_TYPE => {
+                _ = from.read_u8()
+                let type_ = shared.add(Shape.read(from, shared, a)?)
+                types.remember_large(type_, from)
+                type_
+            }
+            default => shared.add(Shape.read(from, shared, a)?)
+        }
+    }
 }
 implement Stored<Shared> for Shape {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {

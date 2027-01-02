@@ -1,0 +1,110 @@
+// What the last run has answered, and which files it read. If none of them has changed, the next run gives the same answer without
+// the graph of all results, whose size depends on the program.
+//
+// The size and the time of a file tell whether it has changed. They cannot tell apart two changes at almost the same time, so nothing is
+// kept if a file was changed shortly before the run, or during it.
+
+import base.{Decoder, Encoder, Fingerprint, seal, unseal}
+import std.{FileInfo, IoError, List, create_folder, file_info, read_file, read_folder, replace_file}
+
+private let MAGIC: u32 = 0x4C544143  // "CATL"
+private let VERSION: u32 = 2
+/// Some file systems count in steps of 2 seconds.
+private let SECONDS_BEFORE: i64 = 2
+
+struct Answer {
+    code: i32
+    /// What the run has written to the error output.
+    messages: string
+    /// The path of the program that it has made, or an empty text.
+    product: string
+}
+
+/// What an answer depends on.
+struct Sources {
+    files: []const string
+    folders: []const string
+    /// Files that the run itself has made. They have to be there as it left them.
+    made: []const string
+}
+
+/// The answer to the same question, which `key` stands for, if everything is as it was. `a` should be an arena.
+fn find_last(folder: string, question: string, key: Fingerprint, a: dyn Allocator) -> ?Answer {
+    let bytes = match read_file(path_of(folder, question, a), a) {
+        case .Ok(bytes) => bytes
+        case .Err(_) => return .None
+    }
+    var from = Decoder.init(unseal(bytes)?)
+    if from.read_u32()? != MAGIC || from.read_u32()? != VERSION || from.read_fingerprint()? != key { return .None }
+    let answer = Answer { code: from.read_i32()?, messages: from.read_text()?, product: from.read_text()? }
+    for _ in 0..from.read_length(20)? {
+        let path = from.read_text()?
+        let (size, changed) = (from.read_u64()?, from.read_i64()?)
+        let info = info_of(path)?
+        if info.size != size || info.changed != changed { return .None }
+    }
+    for _ in 0..from.read_length(20)? { if listing_of(from.read_text()?, a) != from.read_fingerprint()? { return .None } }
+    if from.is_complete() { .Some(answer) } else { .None }
+}
+
+/// Keeps an answer, unless one of the files that it depends on is too new. `started` is the time in seconds at which
+/// the run began.
+fn keep_last(
+    folder: string, question: string, key: Fingerprint, answer: Answer, sources: Sources, started: i64, a: dyn Allocator
+) -> Result<(), IoError> {
+    let Sources { files, folders, made } = sources
+    var out = Encoder.init(a)
+    defer out.free()
+    out.write_u32(MAGIC)
+    out.write_u32(VERSION)
+    out.write_fingerprint(key)
+    out.write_i32(answer.code)
+    out.write_text(answer.messages)
+    out.write_text(answer.product)
+    out.write_length(files.len() + made.len())
+    for i in 0..files.len() + made.len() {
+        let is_made = i >= files.len()
+        let path = if is_made { made[i - files.len()] } else { files[i] }
+        let info = info_of(path) ?? { return .Ok(()) }
+        if !is_made && info.changed / 1000000000 >= started - SECONDS_BEFORE { return .Ok(()) }
+        out.write_text(path)
+        out.write_u64(info.size)
+        out.write_i64(info.changed)
+    }
+    out.write_length(folders.len())
+    for path in folders {
+        out.write_text(path)
+        out.write_fingerprint(listing_of(path, a))
+    }
+    seal(&out)
+    create_folder(folder)?
+    replace_file(path_of(folder, question, a), out.bytes())
+}
+private fn path_of(folder: string, question: string, a: dyn Allocator) -> string { f"{folder}/last-{question}".to_string(a) }
+
+private fn info_of(path: string) -> ?FileInfo {
+    match file_info(path) {
+        case .Ok(info) => info
+        case .Err(_) => .None
+    }
+}
+/// What is in a folder. One that does not exist, or that nobody can read, has a listing too.
+private fn listing_of(path: string, a: dyn Allocator) -> Fingerprint {
+    var out = Encoder.init(a)
+    defer out.free()
+    match read_folder(path) {
+        case .Ok(found) => {
+            defer found.free()
+            out.write_bool(true)
+            for entry in found.items() {
+                out.write_text(entry.name)
+                out.write_bool(entry.is_folder)
+            }
+        }
+        case .Err(error) => {
+            out.write_bool(false)
+            out.write_text(error.to_string(a))
+        }
+    }
+    out.fingerprint()
+}

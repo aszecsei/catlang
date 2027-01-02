@@ -2,7 +2,7 @@
 
 import base.{Name}
 import imports.{Module}
-import model.{Entry, GlobalId, GlobalKind, Import, ModuleId, OutlineOf, Place, Target}
+import model.{Entry, GlobalId, GlobalKind, Import, IsChosen, ModuleId, OutlineOf, Place, Target}
 import std.{List}
 import std.iterators
 import std.text
@@ -77,7 +77,7 @@ implement Conditions {
                     if is_right && known.entry.kind == GlobalKind.Function {
                         match self.compute(m, tree, argument!)? {
                             case .Text(name) => {
-                                for platform in self.work.session()?.platforms {
+                                for platform in self.work.foundation()?.platforms {
                                     if self.work.text(platform) == name { return .Some(.Truth(true)) }
                                 }
                                 return .Some(.Truth(false))
@@ -95,11 +95,11 @@ implement Conditions {
     /// The standard library gives other names to what the compiler knows about the build.
     private fn core_constant(self: *Self, m: Module, e: Node) -> ?Constant {
         if e.kind() != Kind.NameValue || self.work.text(m.id().library) != "std" { return .None }
-        let session = self.work.session()?
+        let foundation = self.work.foundation()?
         match e.text() {
-            case "core_platform" => .Some(.Text(self.work.text(session.platforms[0])))
-            case "core_base_platform" => .Some(.Text(self.work.text(session.platforms[session.platforms.len() - 1])))
-            case "core_is_debug" => .Some(.Truth(!session.is_release))
+            case "core_platform" => .Some(.Text(self.work.text(foundation.platforms[0])))
+            case "core_base_platform" => .Some(.Text(self.work.text(foundation.platforms[foundation.platforms.len() - 1])))
+            case "core_is_debug" => .Some(.Truth(!*self.work.ask<IsChosen>(.Release)?))
             default => .None
         }
     }

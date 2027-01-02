@@ -1,3 +1,4 @@
 //! Writes a program in C. Every question about the language is answered before this.
 
 export import answers.{add_queries}
+export import program.{CFile, files_in_c, program_in_c}

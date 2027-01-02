@@ -376,6 +376,14 @@ With `--interpret`, `run_tests.py` runs the test programs without compiling them
 
 If the two compilers disagree about the syntax, [the grammar](../docs/grammar.md) decides. If it says nothing, the answer of the compiler in F# becomes a part of it, with a test. A changed message has to change in both.
 
+#### The cache
+
+Only the compiler in CatLang keeps its results for the next run. [`packages/driver`](../packages/driver#the-cache) describes the folders, and [`packages/query`](../packages/query) how it knows which results are still right.
+
+`test_cache.py` checks that a cache changes nothing but the time. It compares runs with a cache and runs without one, for all test programs, for edits, for random changes, for damaged files, and for many runs at once. It also checks how many results each edit computes again, because these numbers do not depend on the computer. `--minutes 60` tries new random changes for an hour, and the nightly run does this too. A failure shows its seed. Run `catc check --verify-cache` to see which query gave a wrong result.
+
+The suites give the compiler a temporary cache, and not the one of the user. `CATC_CACHE` names another folder.
+
 ### Speed
 
 `python tools/dev.py measure` measures the compiler with a program of 30,000 lines, which `tools/make_program.py` writes. These are the times of the compiler in F#, on a computer with Windows and 32 processors:
@@ -389,9 +397,33 @@ If the two compilers disagree about the syntax, [the grammar](../docs/grammar.md
 | linker | 0.2 s |
 | completion in a file of 2,000 lines, alone and in the large program | 0.36 s and 1.4 s |
 
-The compiler keeps nothing between two runs, so a small change takes as long as a new program.
+The compiler in F# keeps nothing between two runs, so a small change takes as long as a new program.
 
-The script also checks four small programs whose aliases lead to very large types, and shows the time and the memory. No suite has a limit for them, so run it before and after a change to how the compiler in CatLang handles types or aliases. There, each of them takes less than half a second.
+The compiler in CatLang has a cache. `python tools/dev.py --compiler cat measure` measures it with the same program:
+
+| Case | Time |
+| --- | --- |
+| check without a cache | 0.26 s |
+| write the C code without a cache, and with only one thread | 0.33 s and 0.83 s |
+| check, or write the C code into a file, if nothing has changed | 0.01 s |
+| check after a change in one function, and until the first message about a mistake in it | 0.11 s and 0.05 s |
+| write the C code after a change in one function | 0.15 s |
+| check after a change of one signature | 0.12 s |
+
+On one processor, and without a cache, it checks its own source in 1.7 s, and writes the C code for it in 2.2 s. The compiler in F# needs 4.9 s and 6.2 s.
+
+A release build is one C file, because Clang then sees the whole program. These are the times for the source of this compiler, with all processors for several files. The last column is how long the result needs to write its own C code with one thread:
+
+| Release build | Clang and linker | Result |
+| --- | --- | --- |
+| one file | 32 s | 2.13 s |
+| several files | 3 s | 3.94 s |
+| several files, `-flto=thin` | 7 s | 2.24 s |
+| several files, `-flto` | 20 s | 2.31 s |
+
+`-flto=thin` would save most of the time for almost the same result. On Windows, it needs the linker of LLVM, `lld`, which a computer with Clang does not always have. So the compiler does not use it. With `emit-c --release --units <folder>`, a build system can.
+
+The script also checks four small programs whose aliases lead to very large types, and shows the time and the memory. No suite has a limit for them, so run it before and after a change to how the compiler in CatLang handles types or aliases. There, each of them takes less than half a second. A value in the cache has each large type only once, because the same types would otherwise fill hundreds of MB.
 
 ## Releases
 

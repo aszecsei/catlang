@@ -1,5 +1,6 @@
 //! Finds the type of every expression, and all mistakes that depend on types.
 
 export import answers.{add_queries}
+export import preparing.{prepare_check}
 // Only the tests ask this from outside.
 export import queries.{AliasOf}

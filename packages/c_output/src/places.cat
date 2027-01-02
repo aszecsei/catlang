@@ -54,7 +54,7 @@ implement Emitter {
             case .Uninit(type_) => {
                 let name = self.c_type(type_)
                 // A pattern that is easy to recognize makes a mistake easier to notice.
-                let fill = if self.session.is_release { "" } else { " memset(&cat_new, 0xAA, sizeof cat_new);" }
+                let fill = if self.form.is_release { "" } else { " memset(&cat_new, 0xAA, sizeof cat_new);" }
                 self.keep(f"({{ {name} cat_new;{fill} cat_new; }})")
             }
         }

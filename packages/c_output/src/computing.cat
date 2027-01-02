@@ -16,7 +16,7 @@ private let LAST_SURROGATE: u64 = 0xDFFF
 private let LAST_CHAR: u64 = 0x10FFFF
 
 implement Emitter {
-    fn bits_of(self: *const Self, kind: IntKind) -> u32 { kind.bits(self.session.address_bits) }
+    fn bits_of(self: *const Self, kind: IntKind) -> u32 { kind.bits(self.foundation.address_bits) }
     /// The unsigned type in which integer arithmetic is done, because a signed overflow is undefined in C.
     private fn wide(self: *const Self, kind: IntKind) -> string { if self.bits_of(kind) == 64 { "uint64_t" } else { "uint32_t" } }
     private fn limits_of(self: *const Self, kind: IntKind) -> (BigInt, BigInt) {

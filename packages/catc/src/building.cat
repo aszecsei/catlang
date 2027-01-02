@@ -2,18 +2,19 @@
 
 import arguments.{Arguments}
 import check.{checked}
-import driver.{Linking, Opened, libraries_line, libraries_of, link, linked_libraries}
+import driver.{Answer, Linking, Opened, Question, libraries_line, libraries_of, link, linked_libraries, new_product, units_line, units_of}
 import platforms.{Platform}
 import std.{
-    StringBuilder, delete_file, file_exists, file_name, file_stem, folder_exists, full_path, join_paths, print_error, read_file
+    List, StringBuilder, create_folder, delete_file, file_exists, file_info, file_name, file_stem, folder_exists, full_path, join_paths, parent_folder, print_error
+    read_file
     run_process, stderr, stdout, temp_folder, write_file
 }
 import std.crypto.{SecureRandom}
 import std.text
 
 /// Calls `body` with a program that can become C code. Gives the exit code.
-private fn ready<F: fn(*const Opened) -> i32>(path: string, arguments: *const Arguments, body: F) -> i32 {
-    checked(path, arguments, (program, _) => {
+private fn ready<F: fn(*const Opened) -> i32>(path: string, arguments: *const Arguments, question: ?Question, a: dyn Allocator, body: F) -> Answer {
+    checked(path, arguments, question, a, (program, _) => {
         // Their mistakes can be found without starting them.
         let platform = &arguments.options.platform
         if arguments.options.has_tests && !platform.has_system {
@@ -23,66 +24,134 @@ private fn ready<F: fn(*const Opened) -> i32>(path: string, arguments: *const Ar
     })
 }
 
-fn build(path: string, arguments: *const Arguments) -> i32 {
-    ready(path, arguments, program => {
-        let output = arguments.output ?? name_of(path, &arguments.options.platform, program.a)
-        compile(program, arguments, output)
-    })
+fn build(path: string, arguments: *const Arguments, a: dyn Allocator) -> i32 {
+    let output = arguments.output ?? name_of(path, &arguments.options.platform, a)
+    let full = match full_path(output, a) {
+        case .Ok(full) => full
+        case .Err(error) => return fail(f"{output}: {error}")
+    }
+    ready(path, arguments, Question { name: "build", details: full, needs_clang: true }, a, program => {
+        let code = compile(program, arguments, output)
+        keep(program, full, code)
+    }).code
 }
 
-fn run_program(path: string, arguments: *const Arguments, words: []const string) -> i32 {
-    ready(path, arguments, program => {
-        let output = temporary(extension(&arguments.options.platform), program.a) ?? return 1
-        defer { _ = delete_file(output) }
-        let code = compile(program, arguments, output)
-        if code != 0 { return code }
-        match run_process(output, words) {
-            case .Ok(code) => code
-            case .Err(error) => fail(f"{output}: {error}")
+fn run_program(path: string, arguments: *const Arguments, words: []const string, a: dyn Allocator) -> i32 {
+    var is_temporary = false
+    let answer = ready(path, arguments, Question { name: "run", needs_clang: true }, a, [&is_temporary] program => {
+        let end = extension(&arguments.options.platform)
+        let output = match program.folders {
+            case .Some(folders) => new_product(folders.program, end, program.a)
+            case .None => {
+                is_temporary = true
+                temporary(end, program.a) ?? return 1
+            }
         }
+        let code = compile(program, arguments, output)
+        program.report.product = output
+        keep(program, output, code)
     })
+    defer if is_temporary && answer.product != "" { _ = delete_file(answer.product) }
+    if answer.code != 0 { return answer.code }
+    match run_process(answer.product, words) {
+        case .Ok(code) => code
+        case .Err(error) => fail(f"{answer.product}: {error}")
+    }
 }
 
 /// Runs a program without compiling it.
 fn interpret(path: string, arguments: *const Arguments) -> i32 {
     if arguments.options.has_tests { return fail("`interpret` cannot run tests") }
-    ready(path, arguments, program => program.interpret(stdout(), stderr()))
+    ready(path, arguments, .None, default(), program => program.interpret(stdout(), stderr())).code
 }
 
-fn emit(path: string, arguments: *const Arguments) -> i32 {
-    ready(path, arguments, program => {
+fn emit(path: string, arguments: *const Arguments, a: dyn Allocator) -> i32 {
+    // The C code itself is no part of an answer, so only a run that writes files can have the same one again.
+    let question: ?Question = match arguments.units ?? arguments.output {
+        case .Some(place) => if let .Ok(full) = full_path(place, a) { .Some(Question { name: "emit-c", details: full }) } else { .None }
+        case .None => .None
+    }
+    ready(path, arguments, question, a, program => {
         let libraries = linked_libraries(&arguments.options.platform, program.libraries(), program.a)
+        if let folder = arguments.units { return emit_units(program, libraries, folder) }
         let code = f"{libraries_line(libraries, program.a)}\n{program.code()}".to_string(program.a)
         match arguments.output {
-            case .Some(file) => if write(file, code) { 0 } else { 1 }
+            case .Some(file) => if write(file, code) && keep_file(program, file, code) { 0 } else { 1 }
             case .None => {
                 stdout().write(code)
                 0
             }
         }
-    })
+    }).code
 }
 
-/// Makes a program from the C code of `emit`, which is the first file.
+/// Writes a file for each unit. `main.c` names the others, because the folder can have files of an earlier program.
+private fn emit_units(program: *const Opened, libraries: []const string, folder: string) -> i32 {
+    let a = program.a
+    if let .Err(error) = create_folder(folder) { return fail(f"{folder}: {error}") }
+    let files = program.files()
+    let names = a.create_slice_uninit<string>(files.len() - 1)
+    for i in 0..names.len() { names[i] = files[i + 1].name }
+    for (i, file) in files.iter().enumerate() {
+        let text = if i == 0 { f"{libraries_line(libraries, a)}\n{units_line(names, a)}\n{file.text}".to_string(a) } else { file.text }
+        let target = join_paths(folder, file.name, a)
+        if !write_changed(target, text, a) || !keep_file(program, target, text) { return 1 }
+    }
+    0
+}
+/// Records that the run has made a file. Something like `/dev/stdout` does not keep what was written, so it needs it each time.
+private fn keep_file(program: *const Opened, file: string, text: string) -> bool {
+    match (file_info(file), full_path(file, program.a)) {
+        case (.Ok(info), .Ok(full)) => if info.size == text.bytes().len() {
+            program.report.made.push(full)
+            return true
+        }
+        default => {}
+    }
+    program.report.is_uncertain = true
+    true
+}
+/// Leaves a file alone that is right already, so that a build system sees what has changed.
+private fn write_changed(file: string, text: string, a: dyn Allocator) -> bool {
+    if let .Ok(bytes) = read_file(file, a) { if bytes == text.bytes() { return true } }
+    write(file, text)
+}
+
+/// Makes a program from the C code of `emit`, which is the first file, or the folder with the units.
 fn link_code(files: []const string, arguments: *const Arguments, a: dyn Allocator) -> i32 {
-    let source = files[0]
+    let source = if folder_exists(files[0]) { join_paths(files[0], "main.c", a) } else { files[0] }
     if !file_exists(source) { return fail(f"there is no file {source}") }
-    let names = match read_file(source, a) {
-        case .Ok(bytes) => libraries_of(string.from_utf8(bytes) ?? "", a)
+    let code = match read_file(source, a) {
+        case .Ok(bytes) => string.from_utf8(bytes) ?? ""
         case .Err(error) => return fail(f"{source}: {error}")
     }
-    let output = arguments.output ?? f"{file_stem(source)}{extension(&arguments.options.platform)}".to_string(a)
+    let names = libraries_of(code, a)
+    var parts = List<string>.init(a)
+    for name in units_of(code, a) ?? [] { parts.push(join_paths(parent_folder(source), name, a)) }
+    for part in files[1..] { parts.push(part) }
+    let output = arguments.output ?? f"{file_stem(files[0])}{extension(&arguments.options.platform)}".to_string(a)
     match names {
-        case .Some(names) => link(Linking { options: &arguments.options, parts: files[1..] }, names, source, output, a)
+        case .Some(names) => link(Linking { options: &arguments.options, parts: parts.items() }, names, source, output, a)
         case .None => fail(f"{source} does not begin like the C code of `emit-c`")
     }
 }
 
+/// Records what has become of the program at a path. Clang and the linker write their messages themselves, so a run in which they have
+/// failed is not kept. Gives `code`.
+private fn keep(program: *const Opened, path: string, code: i32) -> i32 {
+    if code == 0 { program.report.made.push(path) } else { program.report.is_uncertain = true }
+    code
+}
+
 private fn compile(program: *const Opened, arguments: *const Arguments, output: string) -> i32 {
+    let libraries = linked_libraries(&arguments.options.platform, program.libraries(), program.a)
+    // A library of the user can change without a change in the program.
+    if program.libraries().iter().any(name => name != "cat_system") || arguments.options.folders.len() > 0 { program.report.is_uncertain = true }
+    // Clang can optimize a program better that is one file, and the script of a linker can name its parts.
+    if program.folders != .None && !arguments.options.is_release && arguments.options.platform.has_system { return program.make(libraries, output) }
     let source = temporary(".c", program.a) ?? return 1
     defer { _ = delete_file(source) }
     if !write(source, program.code()) { return 1 }
-    let libraries = linked_libraries(&arguments.options.platform, program.libraries(), program.a)
     link(Linking { options: &arguments.options }, libraries, source, output, program.a)
 }
 

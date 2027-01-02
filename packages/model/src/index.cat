@@ -1,7 +1,7 @@
 //! What the parts of the compiler tell each other: ids, the values of queries, and the queries themselves. It has only data.
 
 export import checked_queries.{
-    BodyOf, CodeInC, CodeOf, ContentsOf, ImplementationOf, KeptCodeOf, KnownType, LoweredOf, MainBody, PartsOfProgram, ProgramCheck, ResultOf
+    BodyOf, CodeOf, ContentsOf, ImplementationOf, KeptCodeOf, KnownType, LoweredOf, MainBody, PartsOfProgram, ProgramCheck, ResultOf
     SignatureOf, SizeOfType, SlotsOf, TableFor, TestBody, TestsOfProgram, ValueOf, WhyEndless, WhyMissing, value_with_name
 }
 export import declared.{
@@ -14,11 +14,11 @@ export import lowered.{
 }
 export import mistakes.{Mistake, Place, Step}
 export import queries.{
-    CurrentRoots, CurrentSession, FileText, FolderEntries, LinesOf, MeaningOf, MemberOf, OutlineOf, ParsedFile, PlaceOfModule
-    PlainTable, ResolutionOf, ResolvedTreeOf, ScopeOf, SourceOf, TableOf, WholeProgram
+    CurrentFoundation, CurrentRoots, CurrentSession, CurrentSetting, FileText, FolderEntries, IsChosen, LinesOf, MeaningOf, MemberOf, NameMistakesIn, OutlineOf, ParsedFile, PlaceOfModule
+    PlainTable, ResolutionOf, ResolvedTreeOf, ScopeOf, SourceOf, SyntaxMistakesIn, TableOf, WholeProgram
 }
 export import resolved.{DeclarationSource, Local, LocalKind, Resolution, ResolvedNode, ResolvedTree, SourceLines, Span, Value}
-export import session.{Library, Root, Roots, Session}
+export import session.{Choice, Foundation, Library, Root, Roots, Session, Setting}
 export import tables.{
     Entry, FileScope, FileTable, Found, GlobalKind, Import, Item, Meaning, Member, ModuleScope, ModuleTable, Program, Target, Use
 }

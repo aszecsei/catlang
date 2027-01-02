@@ -1,7 +1,7 @@
 // Finds the files of modules. What is written for the platform of the program replaces the general files.
 
 import base.{Name}
-import model.{FolderEntries, FolderEntry, ModuleId, Root, Roots, Session}
+import model.{FolderEntries, FolderEntry, Foundation, ModuleId, Root, Roots}
 import std.{List}
 import std.sorting
 import std.text
@@ -30,11 +30,11 @@ implement Work {
 
     /// The folder for a module path, whether it exists or not.
     fn folder_of(self: *Self, root: *const Root, names: []const string) -> ?Name {
-        let session = self.session()?
+        let foundation = self.foundation()?
         var folder = root.folder
         for name in names {
             var special: ?Name = .None
-            for platform in session.platforms {
+            for platform in foundation.platforms {
                 let other = f"{name}.{self.text(platform)}".to_string(self.a)
                 if special == .None && self.has_folder(folder, other)? { special = self.inside(folder, other) }
             }
@@ -45,7 +45,7 @@ implement Work {
 
     /// The files in a folder that contain a module, which should be at most one.
     fn files_of(self: *Self, folder: Name, name: string) -> ?[]const string {
-        for platform in self.session()?.platforms {
+        for platform in self.foundation()?.platforms {
             let found = self.files_named(folder, f"{name}.{self.text(platform)}".to_string(self.a))?
             if found.len() > 0 { return found }
         }
@@ -57,7 +57,7 @@ implement Work {
         if self.has_file(folder, file)? { found.push(file) }
         if !self.has_folder(folder, name)? { return found.items() }
         let inner = self.inside(folder, name)
-        for platform in self.session()?.platforms {
+        for platform in self.foundation()?.platforms {
             let index = f"index.{self.text(platform)}.cat".to_string(self.a)
             if self.has_file(inner, index)? {
                 found.push(f"{name}/{index}".to_string(self.a))
@@ -84,7 +84,7 @@ implement Work {
 
     /// The names of the modules in a folder, first those of its files, and then those of its folders.
     fn modules_in(self: *Self, folder: Name, are_folders: bool, roots: *const Roots) -> ?[]const string {
-        let session = self.session()?
+        let foundation = self.foundation()?
         var names = List<string>.init(self.a)
         for entry in self.entries(folder)? {
             if entry.is_folder != are_folders { continue }
@@ -95,7 +95,7 @@ implement Work {
                 if !ends_with(name, ".cat") { continue }
                 name = slice_text(name, 0, name.bytes().len() - 4)
             }
-            let found = self.module_name(session, name) ?? continue
+            let found = self.module_name(foundation, name) ?? continue
             var is_new = true
             for other in names { if other == found { is_new = false } }
             if is_new { names.push(found) }
@@ -105,11 +105,11 @@ implement Work {
     }
     /// The name of a module, from the name of its file without `.cat`, or of its folder. It is missing if the file is for another
     /// platform, as in `window.linux`.
-    fn module_name(self: *const Self, session: *const Session, name: string) -> ?string {
+    fn module_name(self: *const Self, foundation: *const Foundation, name: string) -> ?string {
         let dot = last_dot(name) ?? return name
         if dot == 0 { return .None }
         let platform = slice_text(name, dot + 1, name.bytes().len())
-        for own in session.platforms { if self.text(own) == platform { return slice_text(name, 0, dot) } }
+        for own in foundation.platforms { if self.text(own) == platform { return slice_text(name, 0, dot) } }
         return .None
     }
 

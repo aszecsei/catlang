@@ -7,25 +7,31 @@
 //
 // The folder belongs to this package. Still, only files with names that it gives are ever deleted.
 //
+// A folder without a graph can start with the one of another folder, the base. The values that come from there stay there, so many
+// folders can share them. Nothing is ever changed in the base.
+//
 // Nothing here is needed for a correct result. Whatever is missing or damaged is computed again.
 
-import base.{Decoder, Encoder, Fingerprint, fingerprint_of, seal, unseal}
+import base.{Decoder, Encoder, Fingerprint, Repetitions, fingerprint_of, seal, unseal}
 import engine.{Engine}
 import kinds.{AnyKind}
 import nodes.{Node, Place}
+import std.math.{min}
 import std.{
-    Duration, FileLock, HashMap, IoError, List, Mutex, Random, RandomSource, create_folder, delete_file, file_info,
+    Duration, FileLock, FileReader, HashMap, IoError, List, Mutex, Random, RandomSource, create_folder, delete_file, file_info,
     folder_exists, join_paths, read_file, read_folder, replace_file, sleep
 }
 
 private let MAGIC: u32 = 0x51544143  // "CATQ"
-private let VERSION: u32 = 1
+private let VERSION: u32 = 3
 
 /// A result that this many runs did not need is left out. More than one is necessary, because a program that checks and a program
 /// that builds need different results.
 private let KEPT_RUNS: usize = 8
 /// With more files than this, or if less than half of the bytes in them are still needed, all values move to one new file.
 private let MOST_PACKS: usize = 16
+/// How many bytes are read at once. Most runs need only a small part of a file, which has values that belong together in one place.
+private let BLOCK_SIZE: usize = 64 * 1024
 /// How long a file stays that the graph does not name, in seconds. Another run can still use it.
 private let KEPT_SECONDS: i64 = 24 * 60 * 60
 /// A graph that has reached this revision is not used any more, so the numbers start again. One run would have to make as many
@@ -41,17 +47,28 @@ private let LEFT_OUT: u32 = 3
 private struct Pack {
     name: u64
     size: u64
-    bytes: ?[]u8  // `.None` until something reads the file
+    is_in_base: bool
+    open: ?OpenPack  // `.None` until something reads the file
     is_lost: bool
+}
+private struct OpenPack {
+    file: *FileReader
+    bytes: []u8      // as many as the file has
+    is_read: []bool  // which blocks of `bytes` are there
+}
+implement Pack {
+    fn init(name: u64, size: u64, is_in_base: bool) -> Pack { Pack { name, size, is_in_base, open: .None, is_lost: false } }
 }
 
 struct ResultStore {
     /// Whether the graph on disk is out of date.
     is_changed: Atomic<bool>
     private folder: ?string
+    private base: ?string
     private identity: Fingerprint
     private runs: [KEPT_RUNS]u32  // the first revision of each of the last runs, the newest one first
     private packs: List<Pack>
+    private dependencies: []*Node // of the nodes that were in the graph
     private lock: Mutex           // for the contents of `packs`
     private allocator: dyn Allocator
 }
@@ -59,20 +76,34 @@ struct ResultStore {
 implement ResultStore {
     fn init(a: dyn Allocator) -> ResultStore {
         ResultStore {
-            is_changed: Atomic<bool>.init(false), folder: .None, identity: Fingerprint { low: 0, high: 0 }, runs: default()
-            packs: List.init(a), lock: Mutex.init(), allocator: a
+            is_changed: Atomic<bool>.init(false), folder: .None, base: .None, identity: Fingerprint { low: 0, high: 0 }, runs: default()
+            packs: List.init(a), dependencies: a.create_slice_uninit<*Node>(0), lock: Mutex.init(), allocator: a
         }
     }
 
     /// Fills an engine that is still empty.
-    fn open<S>(self: *Self, engine: *Engine<S>, folder: string, identity: Fingerprint) -> bool {
+    fn open<S>(self: *Self, engine: *Engine<S>, folder: string, base: ?string, identity: Fingerprint) -> bool {
         self.folder = folder.to_string(self.allocator)
         self.identity = identity
+        if self.open_graph(engine, folder, false) { return true }
+        if let other = base {
+            self.set_base(other)
+            if self.open_graph(engine, other, true) { return true }
+        }
+        false
+    }
+
+    private fn set_base(self: *Self, folder: string) {
+        if let old = self.base { self.allocator.free_slice(old.bytes()) }
+        self.base = folder.to_string(self.allocator)
+    }
+
+    private fn open_graph<S>(self: *Self, engine: *Engine<S>, folder: string, is_base: bool) -> bool {
         let path = join_paths(folder, "graph", self.allocator)
         defer self.allocator.free_slice(path.bytes())
         if let bytes = read_again(path, folder, self.allocator) {
             defer self.allocator.free_slice(bytes)
-            if let graph = unseal(bytes) { if self.read_graph(engine, graph) != .None { return true } }
+            if let graph = unseal(bytes) { if self.read_graph(engine, graph, is_base) != .None { return true } }
         }
 
         // A part of the graph can be there already.
@@ -85,7 +116,7 @@ implement ResultStore {
         false
     }
 
-    private fn read_graph<S>(self: *Self, engine: *Engine<S>, bytes: []const u8) -> ?() {
+    private fn read_graph<S>(self: *Self, engine: *Engine<S>, bytes: []const u8, is_base: bool) -> ?() {
         var from = Decoder.init(bytes)
         if from.read_u32()? != MAGIC || from.read_u32()? != VERSION || from.read_fingerprint()? != self.identity { return .None }
         let last_revision = from.read_u32()?
@@ -98,9 +129,29 @@ implement ResultStore {
             self.runs[i] = from.read_u32()?
             if self.runs[i] != 0 && self.runs[i] >= self.runs[i - 1] { return .None }
         }
-        for _ in 0..from.read_length(16)? {
-            self.packs.push(Pack { name: from.read_u64()?, size: from.read_u64()?, bytes: .None, is_lost: false })
+        let base = from.read_text()?
+        if !is_base && base != "" { self.set_base(base) }
+        for _ in 0..from.read_length(17)? {
+            let (name, size, is_in_base) = (from.read_u64()?, from.read_u64()?, from.read_bool()?)
+            self.packs.push(Pack.init(name, size, is_base || is_in_base))
         }
+
+        for _ in 0..from.read_length(8)? {
+            let number: usize = from.read_u32()?
+            let count: usize = from.read_u32()?
+            // A node has more bytes than this, so a damaged number cannot ask for a huge amount of memory.
+            if number >= engine.kinds.len() || count > bytes.len() / 32 { return .None }
+            engine.kinds[number]?.reserve(count)
+        }
+        var repetitions = Repetitions.init(self.allocator)
+        defer repetitions.free()
+        from.use_repetitions(&repetitions)
+
+        let dependency_count: usize = from.read_u32()?
+        if dependency_count > bytes.len() / 4 { return .None }
+        self.allocator.free_slice(self.dependencies)
+        self.dependencies = self.allocator.create_slice_uninit<*Node>(dependency_count)
+        var rest = self.dependencies
 
         let count = from.read_length(36)?
         let nodes = self.allocator.create_slice_uninit<*Node>(count)
@@ -126,8 +177,12 @@ implement ResultStore {
                 let start = (from.read_u64()? as usize)?
                 node.place = .Some(Place { pack, start, size: (from.read_u64()? as usize)? })
             }
+            let length = from.read_length(4)?
+            if length > rest.len() { return .None }
             self.allocator.free_slice(node.dependencies)
-            node.dependencies = self.allocator.create_slice_uninit<*Node>(from.read_length(4)?)
+            node.dependencies = rest[..length]
+            node.are_dependencies_shared = true
+            rest = rest[length..]
             for &dependency in node.dependencies {
                 let index: usize = from.read_u32()?
                 // A node comes after its dependencies, so there cannot be a circle.
@@ -136,43 +191,59 @@ implement ResultStore {
             }
             nodes[i] = node
         }
-        if !from.is_complete() { return .None }
+        if !from.is_complete() || rest.len() > 0 { return .None }
         return .Some(())
     }
 
     /// The bytes of a value, if they are still there. They stay valid until the next `save`.
     fn read(self: *Self, place: Place, fingerprint: Fingerprint) -> ?[]const u8 {
-        let bytes = self.pack_bytes(place.pack)?
-        if place.start > bytes.len() || place.size > bytes.len() - place.start { return .None }
-        let value = bytes[place.start..place.start + place.size]
+        let value = self.bytes_at(place)?
         if fingerprint_of(value) != fingerprint { return .None }
         value
     }
 
-    private fn pack_bytes(self: *Self, index: usize) -> ?[]const u8 {
+    private fn bytes_at(self: *Self, place: Place) -> ?[]const u8 {
         self.lock.lock()
         defer self.lock.unlock()
-        let pack = &self.packs[index]
-        if pack.is_lost { return .None }
-        if let bytes = pack.bytes { return bytes }
-        let path = self.pack_path(pack.name)
-        defer self.allocator.free_slice(path.bytes())
-        match read_file(path, self.allocator) {
-            case .Ok(bytes) => {
-                pack.bytes = .Some(bytes)
+        let pack = &self.packs[place.pack]
+        if pack.is_lost || u64(place.start) > pack.size || u64(place.size) > pack.size - place.start { return .None }
+        let end = place.start + place.size
+        if pack.open == .None { pack.open = self.open_pack(pack) }
+        if let open = pack.open {
+            if read_blocks(&open, place.start / BLOCK_SIZE, (end + BLOCK_SIZE - 1) / BLOCK_SIZE) {
+                let bytes: []const u8 = open.bytes[place.start..end]
                 return bytes
             }
-            case .Err(_) => {
-                pack.is_lost = true
-                return .None
+        }
+        pack.is_lost = true
+        return .None
+    }
+
+    private fn open_pack(self: *const Self, pack: *const Pack) -> ?OpenPack {
+        let a = self.allocator
+        let path = self.pack_path(pack)
+        defer a.free_slice(path.bytes())
+        // A damaged graph could name any size.
+        let is_right = match file_info(path) {
+            case .Ok(info) => info.size == pack.size
+            case .Err(_) => false
+        }
+        if !is_right { return .None }
+        let size = (pack.size as usize)?
+        match FileReader.open(path) {
+            case .Ok(file) => OpenPack {
+                file: a.create(file), bytes: a.create_slice_uninit<u8>(size)
+                is_read: a.create_slice((size + BLOCK_SIZE - 1) / BLOCK_SIZE, false)
             }
+            case .Err(_) => .None
         }
     }
 
-    private fn pack_path(self: *const Self, name: u64) -> string {
-        let file = pack_file(name, self.allocator)
+    private fn pack_path(self: *const Self, pack: *const Pack) -> string {
+        let file = pack_file(pack.name, self.allocator)
         defer self.allocator.free_slice(file.bytes())
-        join_paths(self.folder!, file, self.allocator)
+        // Without the base, the file is missing, as if somebody had deleted it.
+        join_paths(if pack.is_in_base { self.base ?? self.folder! } else { self.folder! }, file, self.allocator)
     }
 
     /// Only while nobody else uses the engine. If this fails, the folder and the engine are as before.
@@ -203,7 +274,8 @@ implement ResultStore {
             let kind = engine.kind(node.kind)
             if node.is_input || !kind.info().is_kept { continue }
             if let place = node.place {
-                if !is_moving && !self.packs[place.pack].is_lost {
+                let pack = &self.packs[place.pack]
+                if (!is_moving || pack.is_in_base) && !pack.is_lost {
                     places[i] = .Some(Place { pack: numbers[place.pack], start: place.start, size: place.size })
                     continue
                 }
@@ -232,8 +304,8 @@ implement ResultStore {
 
         if known.len() > 0 {
             var random = Random.from_system()
-            let pack = Pack { name: random.next_bits(), size: values.bytes().len(), bytes: .None, is_lost: false }
-            let path = self.pack_path(pack.name)
+            let pack = Pack.init(random.next_bits(), values.bytes().len(), false)
+            let path = self.pack_path(&pack)
             defer a.free_slice(path.bytes())
             replace_file(path, values.bytes())?
             packs.push(pack)
@@ -292,25 +364,28 @@ implement ResultStore {
         for (i, node) in nodes.items().iter().enumerate() { node.mark = i as! u32 + DONE }
     }
 
-    /// Whether all values should move to a new file. Otherwise, this chooses the files that stay.
+    /// Chooses the files that stay. Gives `true` if all values that are not in the base should move to a new file.
     private fn choose_packs(self: *const Self, nodes: []const *Node, packs: *List<Pack>, numbers: []usize) -> bool {
         // `.None` if nothing is in the file. A value can have no bytes, so 0 is something else.
         let used = self.allocator.create_slice<?u64>(self.packs.len(), .None)
         defer self.allocator.free_slice(used)
         for node in nodes { if let place = node.place { used[place.pack] = .Some((used[place.pack] ?? 0) + u64(place.size)) } }
-        var (needed, size) = (u64(0), u64(0))
+        var (needed, size, count) = (u64(0), u64(0), usize(0))
         for (i, pack) in self.packs.items().iter().enumerate() {
             let bytes = used[i] ?? { continue }
-            if pack.is_lost { continue }
+            if pack.is_lost || pack.is_in_base { continue }
             needed += bytes
             size += pack.size
-            numbers[i] = packs.len()
-            packs.push(Pack { name: pack.name, size: pack.size, bytes: .None, is_lost: false })
+            count += 1
         }
         // Results with the same value count more than once, so this moves the values rather too late than too early.
-        if packs.len() < MOST_PACKS && needed >= size / 2 { return false }
-        packs.clear()
-        true
+        let is_moving = count >= MOST_PACKS || needed < size / 2
+        for (i, pack) in self.packs.items().iter().enumerate() {
+            if used[i] == .None || pack.is_lost || is_moving && !pack.is_in_base { continue }
+            numbers[i] = packs.len()
+            packs.push(Pack.init(pack.name, pack.size, pack.is_in_base))
+        }
+        is_moving
     }
 
     private fn write_graph<S>(
@@ -322,11 +397,32 @@ implement ResultStore {
         out.write_u32(engine.revision)
         out.write_u32(engine.fixed_changed_at)
         for run in self.runs[..KEPT_RUNS - 1] { out.write_u32(run) }
+        out.write_text(self.base ?? "")
         out.write_length(packs.len())
         for pack in packs {
             out.write_u64(pack.name)
             out.write_u64(pack.size)
+            out.write_bool(pack.is_in_base)
         }
+        let counts = self.allocator.create_slice(engine.kinds.len(), u32(0))
+        defer self.allocator.free_slice(counts)
+        var dependency_count: usize = 0
+        for node in nodes {
+            counts[node.kind] += 1
+            dependency_count += node.dependencies.len()
+        }
+        var kind_count: usize = 0
+        for count in counts { if count > 0 { kind_count += 1 } }
+        out.write_length(kind_count)
+        for (number, count) in counts.iter().enumerate() {
+            if count == 0 { continue }
+            out.write_u32(number as! u32)
+            out.write_u32(count)
+        }
+        var repetitions = Repetitions.init(self.allocator)
+        defer repetitions.free()
+        out.use_repetitions(&repetitions)
+        out.write_length(dependency_count)
         out.write_length(nodes.len())
         for (i, node) in nodes.iter().enumerate() {
             out.write_u32(node.kind as! u32)
@@ -395,7 +491,12 @@ implement ResultStore {
     }
 
     private fn free_packs(self: *Self) {
-        for pack in self.packs { if let bytes = pack.bytes { self.allocator.free_slice(bytes) } }
+        for pack in self.packs {
+            let open = pack.open ?? { continue }
+            self.allocator.take(open.file).free()
+            self.allocator.free_slice(open.bytes)
+            self.allocator.free_slice(open.is_read)
+        }
         self.packs.free()
     }
 }
@@ -403,8 +504,24 @@ implement Free for ResultStore {
     fn free(self) {
         var store = self
         store.free_packs()
+        store.allocator.free_slice(store.dependencies)
         if let folder = store.folder { store.allocator.free_slice(folder.bytes()) }
+        if let base = store.base { store.allocator.free_slice(base.bytes()) }
     }
+}
+
+/// Whether the blocks from `first` to the one before `end` are there now.
+private fn read_blocks(open: *const OpenPack, first: usize, end: usize) -> bool {
+    for block in first..end {
+        if open.is_read[block] { continue }
+        let part = open.bytes[block * BLOCK_SIZE..min((block + 1) * BLOCK_SIZE, open.bytes.len())]
+        match open.file.read_at(block * BLOCK_SIZE, part) {
+            case .Ok(count) => { if count != part.len() { return false } }
+            case .Err(_) => return false
+        }
+        open.is_read[block] = true
+    }
+    true
 }
 
 /// `.None` if the number is not that of a revision from the first one to `last`.

@@ -446,7 +446,7 @@ implement Checker {
         }
     }
     private fn check_bits_integer(self: *Self, at: u32, name: string, kind: IntKind, count: u32) -> ?() {
-        let size = kind.bits(self.session.address_bits)
+        let size = kind.bits(self.foundation.address_bits)
         if count > size { return self.fail(at, f"{kind.name()} has only {size} bits, but `{name}` has {count}") }
         if kind.is_signed() && count < 2 { return self.fail(at, f"a signed field needs at least 2 bits, but `{name}` has 1") }
         return .Some(())

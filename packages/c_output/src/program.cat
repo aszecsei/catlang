@@ -1,53 +1,124 @@
-// The whole program as one file in C.
+// The units of a program, and the files that they become.
 
 import emitter.{Emitter}
-import model.{CodeOf, CurrentSession, FileText, FunctionUse, NO_TYPES, PartsOfProgram, Shared, TableFor, TestFrame, TestFunction, TestsOfProgram}
 import literals.{literal}
-import query.{Context}
-import std.{GrowingArena, List, StringBuilder}
+import model.{
+    CodeOf, CurrentFoundation, CurrentSession, CurrentSetting, FileText, FunctionUse, NO_TYPES, PartsOfProgram, Shared, TestFrame, TestFunction, TestsOfProgram
+}
+import query.{Context, Reading}
+import std.{GrowingArena, HashSet, List, StringBuilder}
 import std.iterators
 import std.text
 import steps
 import types
+import units.{Form, PartsOfUnit, Piece, UnitCode, UnitId, UnitInC, UnitsOfProgram}
 import values
 
 /// The library in `@link` that stands for system.c.
 private let SYSTEM = "cat_system"
 
-/// The runtime is next to core.cat.
-fn find_c(context: *Context<Shared>, key: ()) -> ?string {
-    let session = context.ask<CurrentSession>(())?
-    let parts = context.ask<PartsOfProgram>(())?
-    let shared = context.shared
+fn find_unit(context: *Context<Shared>, key: (UnitId, Form)) -> ?UnitCode {
+    let (id, form) = key
+    let foundation = context.ask<CurrentFoundation>(())?
+    let parts = context.ask<PartsOfUnit>(id)?
     var arena = GrowingArena.init()
     defer arena.free_all()
-    var out = Emitter.init(context, session, &arena)
-
-    for (content, dyn_type) in parts.tables {
-        let types = [content, dyn_type]
-        let name = f"table_{out.type_hash(shared.add(.Tuple(types[..])))}".to_string(&arena)
-        out.tables.set((content, dyn_type), name)
-    }
-    for use_ in parts.functions { out.write_prototype(use_) }
-    for table in parts.tables {
-        f"static const cat_function {out.tables[table]!}[] = {{ ".display(&out.prototypes)
-        let functions = *context.ask<TableFor>(table)?
-        for (i, use_) in functions.iter().enumerate() {
-            f"{if i > 0 { ", " } else { "" }}(cat_function){out.function_name(use_)}".display(&out.prototypes)
-        }
-        out.prototypes.write(if functions.len() == 0 { "0 };\n" } else { " };\n" })
-    }
-    var values = List<FunctionUse>.init(&arena)
-    for id in parts.globals { values.push(FunctionUse { function: .StartOf(id), args: NO_TYPES }) }
-    for use_ in parts.constants { values.push(use_) }
-    for use_ in values { out.find_changing(use_) }
-    out.write_values(values.items())
+    var out = Emitter.init(context, foundation, form, &arena)
+    for use_ in parts.values { out.write_value(use_) }
+    for table in parts.tables { out.write_table(table) }
     for use_ in parts.functions { out.write_function(use_) }
-    if session.is_test { write_tests(&out) } else { write_main(&out) }
+    if id == .Main { if context.ask<CurrentSetting>(())?.is_test { write_tests(&out) } else { write_main(&out) } }
+    let code = out.finish(context.allocator)
+    if out.is_stopped { .None } else { .Some(code) }
+}
 
+fn find_changing(context: *Context<Shared>, key: ()) -> ?[]const (FunctionUse, u32) {
+    let foundation = context.ask<CurrentFoundation>(())?
+    let parts = context.ask<PartsOfProgram>(())?
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    // Nothing is written here.
+    var out = Emitter.init(context, foundation, Form { is_release: false, has_lines: false }, &arena)
+    var found = List<(FunctionUse, u32)>.init(context.allocator)
+    for id in parts.globals { out.find_changing(FunctionUse { function: .StartOf(id), args: NO_TYPES }, &found) }
+    for use_ in parts.constants { out.find_changing(use_, &found) }
+    if out.is_stopped { .None } else { .Some(found.items()) }
+}
+
+// --- Files ---
+
+/// A file in C that Clang compiles by itself.
+struct CFile { name: string, text: string }
+
+/// The whole program as one file, without what the units declare several times. Only valid for a program without mistakes.
+fn program_in_c(reading: *const Reading<Shared>, shared: *Shared, a: dyn Allocator) -> ?string {
+    let units = *reading.ask<UnitsOfProgram>(())?
+    let form = current_form(reading)?
+    prepare_units(reading, units, form, a)?
+    let codes = a.create_slice_uninit<*const UnitCode>(units.len())
+    for i in 0..codes.len() { codes[i] = reading.ask<UnitInC>((units[i], form))? }
+    var text = StringBuilder.init(a)
+    write_start(reading, shared, true, &text, a)?
+    write_once(codes, code => code.declarations, &text, a)
+    write_once(codes, code => code.definitions, &text, a)
+    write_once(codes, code => code.prototypes, &text, a)
+    write_once(codes, code => code.variables, &text, a)
+    for code in codes { text.write(code.data) }
+    for code in codes { text.write(code.code) }
+    text.text()
+}
+
+private fn current_form(reading: *const Reading<Shared>) -> ?Form {
+    let session = reading.ask<CurrentSession>(())?
+    Form { is_release: session.is_release, has_lines: session.has_lines }
+}
+
+/// Writes them at the same time.
+private fn prepare_units(reading: *const Reading<Shared>, units: []const UnitId, form: Form, a: dyn Allocator) -> ?() {
+    let keys = a.create_slice_uninit<(UnitId, Form)>(units.len())
+    for i in 0..keys.len() { keys[i] = (units[i], form) }
+    if reading.prepare_all<UnitInC>(keys) { .Some(()) } else { .None }
+}
+
+private fn write_once<F: fn(*const UnitCode) -> []const Piece>(codes: []const *const UnitCode, pieces: F, out: *StringBuilder, a: dyn Allocator) {
+    var known = HashSet<string>.init(a)
+    for code in codes {
+        for piece in pieces(code) {
+            if known.contains(piece.name) { continue }
+            known.add(piece.name)
+            out.write(piece.text)
+        }
+    }
+}
+
+/// The program as a file for each unit that has something. The first one has the runtime.
+fn files_in_c(reading: *const Reading<Shared>, shared: *Shared, a: dyn Allocator) -> ?[]const CFile {
+    let form = current_form(reading)?
+    prepare_units(reading, *reading.ask<UnitsOfProgram>(())?, form, a)?
+    var files = List<CFile>.init(a)
+    for is_main in [true, false] {
+        var start = StringBuilder.init(a)
+        f"#define {if is_main { "CAT_MAIN_UNIT" } else { "CAT_UNIT" }} 1\n".display(&start)
+        write_start(reading, shared, is_main, &start, a)?
+        for id in *reading.ask<UnitsOfProgram>(())? {
+            if is_main != (id == .Main) { continue }
+            let code = reading.ask<UnitInC>((id, form))?
+            if code.data == "" && code.code == "" { continue }
+            var text = StringBuilder.init(a)
+            text.write(start.text())
+            for pieces in [code.declarations, code.definitions, code.prototypes, code.variables] { for piece in pieces { text.write(piece.text) } }
+            text.write(code.data)
+            text.write(code.code)
+            files.push(CFile { name: if is_main { "main.c" } else { id.file_name(shared, a) }, text: text.text() })
+        }
+    }
+    files.items()
+}
+
+/// What comes before the units. The runtime is next to core.cat.
+private fn write_start(reading: *const Reading<Shared>, shared: *Shared, has_system: bool, text: *StringBuilder, a: dyn Allocator) -> ?() {
+    let session = reading.ask<CurrentSession>(())?
     let folder = folder_of(shared.text(session.core))
-    let uses_system = parts.libraries.iter().any(name => shared.text(name) == SYSTEM)
-    var text = StringBuilder.init(context.allocator)
     if !session.is_release { text.write("#define CAT_DEBUG 1\n") }
     if !session.has_system { text.write("#define CAT_NO_SYSTEM 1\n") }
     // A debugger steps over the functions of the runtime, whose C code is in no file that it could show.
@@ -55,10 +126,10 @@ fn find_c(context: *Context<Shared>, key: ()) -> ?string {
         text.write("#pragma clang attribute push(__attribute__((nodebug)), apply_to = hasType(functionType))\n")
     }
     for name in ["runtime.c", "system.c"] {
-        if name == "system.c" && !uses_system { continue }
-        let path = f"{folder}{name}".to_string(&arena)
-        let file = context.ask<FileText>(shared.name(path))?
-        if let problem = file.problem { f"#error \"{path} cannot be read: {problem}\"".display(&text) }
+        if name == "system.c" && !(has_system && reading.ask<PartsOfProgram>(())?.libraries.iter().any(name => shared.text(name) == SYSTEM)) { continue }
+        let path = f"{folder}{name}".to_string(a)
+        let file = reading.ask<FileText>(shared.name(path))?
+        if let problem = file.problem { f"#error \"{path} cannot be read: {problem}\"".display(text) }
         text.write(file.text)
         text.write("\n")
     }
@@ -66,11 +137,9 @@ fn find_c(context: *Context<Shared>, key: ()) -> ?string {
     // The compiler used these sizes, also in values that it has computed.
     let (address, long, wide) = (session.address_bits / 8, session.long_bits / 8, session.wide_bits / 8)
     text.write("struct cat_wide { char c; uint64_t n; };\n")
-    f"_Static_assert(sizeof(void *) == {address} && sizeof(size_t) == {address} && sizeof(long) == {long}".display(&text)
-    f" && offsetof(struct cat_wide, n) == {wide}, \"catc has other sizes for this platform\");\n".display(&text)
-    for &part in [&out.declarations, &out.definitions, &out.prototypes, &out.data, &out.code] { text.write((*part).text()) }
-    if out.is_stopped { return .None }
-    text.text()
+    f"_Static_assert(sizeof(void *) == {address} && sizeof(size_t) == {address} && sizeof(long) == {long}".display(text)
+    f" && offsetof(struct cat_wide, n) == {wide}, \"catc has other sizes for this platform\");\n".display(text)
+    return .Some(())
 }
 
 /// The `main` of C starts the runtime, and then the program.
@@ -80,13 +149,13 @@ private fn write_main(out: *Emitter) {
     begin_main(out)
     let has_result = out.has_value(code.result)
     f"    {if has_result { "int result = " } else { "" }}{out.function_name(start)}();\n".display(&out.code)
-    if !out.session.is_release { out.code.write("    cat_report_leaks();\n") }
+    if !out.form.is_release { out.code.write("    cat_report_leaks();\n") }
     f"    return {if has_result { "result" } else { "0" }};\n}}\n".display(&out.code)
 }
 private fn begin_main(out: *Emitter) {
     out.lines = .None
-    let hidden = if out.session.has_lines { "__attribute__((nodebug)) " } else { "" }
-    let has_system = out.session.has_system
+    let hidden = if out.form.has_lines { "__attribute__((nodebug)) " } else { "" }
+    let has_system = out.foundation.has_system
     // The code that starts a computer without an operating system has no arguments to pass on.
     let parameters = if has_system { "int argument_count, char **arguments" } else { "void" }
     let arguments = if has_system { "argument_count, arguments" } else { "0, NULL" }
@@ -106,7 +175,7 @@ private fn write_tests(out: *Emitter) {
     for test in *tests {
         f"    if (strcmp(wanted, {literal(test.test.name, out.a)}) == 0) {{\n        int32_t code = 0;\n".display(&out.code)
         write_test(out, test.test, test.frames)
-        if !out.session.is_release { out.code.write("        if (cat_report_leaks() && code == 0) code = 1;\n") }
+        if !out.form.is_release { out.code.write("        if (cat_report_leaks() && code == 0) code = 1;\n") }
         out.code.write("        return code;\n    }\n")
     }
     out.code.write("    fprintf(stderr, \"there is no test %s\\n\", wanted);\n    return 1;\n}\n")

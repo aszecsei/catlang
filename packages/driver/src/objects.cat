@@ -1,0 +1,152 @@
+// Makes a program from several C files. Clang compiles only those that it has not seen before.
+//
+// An object is stored under a fingerprint of everything that it depends on: the C code, the options, and the version of Clang. All
+// programs share the folder. An object never changes, so it needs no lock.
+
+import base.{Encoder, Fingerprint}
+import c_output.{CFile}
+import jobs.{JobSystem}
+import linking.{Linking, clang_name, compile_options, link, start_clang}
+import options.{Options}
+import std.{
+    Instant, List, StringBuilder, create_folder, delete_file, environment_variable, file_exists, file_info, join_paths, move_file, print_error, read_file, read_process
+    replace_file, stderr, unix_time, write_file
+}
+import std.crypto.{SecureRandom}
+import std.iterators
+import std.text
+
+/// An object that is older than this gets a new date when something uses it. The cleaning of the cache deletes what nothing has used
+/// for a long time.
+private let SECONDS_OF_DATE: i64 = 24 * 60 * 60
+
+/// What `clang --version` says. An empty text if it does not start, which the first use of it reports.
+fn clang_version(a: dyn Allocator) -> string {
+    match read_process(clang_name(a), ["--version"], "", a) {
+        case .Ok(done) => string.from_utf8(done.output) ?? ""
+        case .Err(_) => ""
+    }
+}
+
+/// Everything besides the code that an object depends on. The variables tell Clang where the headers of the system are.
+fn object_key(options: []const string, version: string, a: dyn Allocator) -> Fingerprint {
+    var out = Encoder.init(a)
+    out.write_text(version)
+    for option in options { out.write_text(option) }
+    for name in ["INCLUDE", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] { out.write_text(environment_variable(name, a) ?? "") }
+    out.fingerprint()
+}
+
+private struct Object {
+    path: string
+    exit_code: i32
+    /// Whether another run has made it.
+    is_old: bool
+}
+
+/// Compiles the files and links them. `names` are the libraries. Gives the exit code, after the messages. `folder` has the objects.
+fn make_program(
+    files: []const CFile, names: []const string, options: *const Options, version: string, output: string, folder: string,
+    jobs: *const JobSystem, has_times: bool, a: dyn Allocator
+) -> i32 {
+    if let .Err(error) = create_folder(folder) {
+        print_error(f"{folder}: {error}")
+        return 1
+    }
+    let started = Instant.now()
+    let shared = compile_options(options, a)
+    let key = object_key(shared, version, a)
+    let objects = a.create_slice_uninit<Object>(files.len())
+    // The threads cannot share an arena.
+    let heap: dyn Allocator = default()
+    let compile_all = () => {
+        jobs.parallel_for(0..files.len(), 1, i => { objects[i] = compile(&files[i], shared, key, folder) })
+        var code = 0
+        for object in objects { if code == 0 { code = object.exit_code } }
+        code
+    }
+    let free_paths = () => { for object in objects { heap.free_slice(object.path.bytes()) } }
+    let failed = compile_all()
+    defer free_paths()
+    if failed != 0 { return failed }
+
+    let parts = a.create_slice_uninit<string>(objects.len() - 1)
+    for i in 0..parts.len() { parts[i] = objects[i + 1].path }
+    let compiled = Instant.now()
+    var messages = StringBuilder.init(a)
+    var code = link(Linking { options, parts }, names, objects[0].path, output, &messages, a)
+    if code != 0 && objects.iter().any(object => object.is_old) {
+        // Perhaps an object is damaged. The linker does not say so in a way that is the same everywhere.
+        for object in objects { if object.is_old { _ = delete_file(object.path) } }
+        free_paths()
+        let failed = compile_all()
+        if failed != 0 { return failed }
+        for i in 0..parts.len() { parts[i] = objects[i + 1].path }
+        messages.clear()
+        code = link(Linking { options, parts }, names, objects[0].path, output, &messages, a)
+    }
+    stderr().write(messages.text())
+    if has_times {
+        let linked = Instant.now()
+        print_error(f"Clang {(compiled - started).seconds() * 1000.0:.1} ms, linker {(linked - compiled).seconds() * 1000.0:.1} ms")
+    }
+    code
+}
+
+/// Makes sure that the object of a file is there.
+private fn compile(file: *const CFile, shared: []const string, key: Fingerprint, folder: string) -> Object {
+    let a: dyn Allocator = default()
+    var all = Encoder.init()
+    defer all.free()
+    all.write_fingerprint(key)
+    all.write_text(file.text)
+    let start = f"{folder}/{all.fingerprint()}".to_string(a)
+    defer a.free_slice(start.bytes())
+    let path = f"{start}.o".to_string(a)
+    if let .Ok(info) = file_info(path) {
+        if info.size > 0 {
+            if unix_time() - info.changed / 1000000000 > SECONDS_OF_DATE { renew(path) }
+            return Object { path, exit_code: 0, is_old: true }
+        }
+    }
+
+    // Another run can compile the same code now, so the files have names of their own until they are complete.
+    var random = SecureRandom {}
+    let own = f"{start}.{random.next_bits():016x}".to_string(a)
+    let (source, object) = (f"{own}.c".to_string(a), f"{own}.new".to_string(a))
+    defer {
+        _ = delete_file(source)
+        for text in [own, source, object] { a.free_slice(text.bytes()) }
+    }
+    if let .Err(error) = write_file(source, file.text.bytes()) {
+        print_error(f"{source}: {error}")
+        return Object { path, exit_code: 1, is_old: false }
+    }
+    var options = List<string>.init()
+    defer options.free()
+    for option in shared { options.push(option) }
+    for option in ["-c", source, "-o", object] { options.push(option) }
+    let code = start_clang(options.items(), [], stderr())
+    if code != 0 {
+        _ = delete_file(object)
+        return Object { path, exit_code: code, is_old: false }
+    }
+    if let .Err(error) = move_file(object, path) {
+        _ = delete_file(object)
+        // On Windows, the object of another run can be in use. It has the same contents.
+        if !file_exists(path) {
+            print_error(f"{path}: {error}")
+            return Object { path, exit_code: 1, is_old: false }
+        }
+    }
+    Object { path, exit_code: 0, is_old: false }
+}
+
+/// Gives a file the date of today.
+fn renew(path: string) {
+    let a: dyn Allocator = default()
+    if let .Ok(bytes) = read_file(path) {
+        _ = replace_file(path, bytes)
+        a.free_slice(bytes)
+    }
+}

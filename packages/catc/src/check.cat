@@ -1,20 +1,21 @@
 // `catc check`, and what all commands for a program begin with.
 
 import arguments.{Arguments, Dump}
-import driver.{Opened, open}
+import driver.{Answer, Opened, Question, open}
 import model.{
     BodyOf, CodeOf, KeptCodeOf, LoweredOf, ParsedFile, PartsOfProgram, ResolvedTreeOf, SignatureOf, SourceFile, TableOf, write_steps
 }
 import names.{Findings, PlacedMistake, PlacedUse, is_provided, short_path}
 import report.{report}
-import std.{List, StringBuilder, stdout}
+import std.{List, StringBuilder, stderr, stdout}
 import std.iterators
 import std.text
 import syntax.{Mistake, SyntaxTree}
 
 /// Checks the program at a path, and gives the exit code.
 fn check(path: string, arguments: *const Arguments) -> i32 {
-    checked(path, arguments, (program, findings) => {
+    let question: ?Question = if arguments.dump == .None { .Some(Question { name: "check" }) } else { .None }
+    checked(path, arguments, question, default(), (program, findings) => {
         let output = Output { program }
         match arguments.dump {
             case .Some(.Names) => output.write_names(findings, false)
@@ -25,12 +26,15 @@ fn check(path: string, arguments: *const Arguments) -> i32 {
             case .None => {}
         }
         0
-    })
+    }).code
 }
 
 /// Calls `body` with a program that has no mistakes. Otherwise it shows the mistakes. Gives the exit code.
-fn checked<F: fn(*const Opened, *const Findings) -> i32>(path: string, arguments: *const Arguments, body: F) -> i32 {
-    open(path, &arguments.options, program => {
+/// `question` and `a` are those of `open`.
+fn checked<F: fn(*const Opened, *const Findings) -> i32>(
+    path: string, arguments: *const Arguments, question: ?Question, a: dyn Allocator, body: F
+) -> Answer {
+    open(path, &arguments.options, question, a, program => {
         let output = Output { program }
         let findings = program.names()
         // What names mean does not depend on types, so nobody has to wait for them.
@@ -45,7 +49,7 @@ fn checked<F: fn(*const Opened, *const Findings) -> i32>(path: string, arguments
         }
         if needs_types { output.show_mistakes("warning", &findings, program.warnings()) }
         body(program, &findings)
-    }) ?? 1
+    })
 }
 
 /// Shows what the check has found to a person or to another program.
@@ -62,27 +66,31 @@ implement Output {
                 mistakes.push(Mistake { position, message })
                 first += 1
             }
-            report(kind, self.program.shown_path(findings.files[file]), self.tree(findings.files[file]).text, mistakes.items())
+            let path = self.program.shown_path(findings.files[file])
+            let text = report(kind, path, self.tree(findings.files[file]).text, mistakes.items(), self.program.a)
+            stderr().write(text)
+            self.program.report.messages.write(text)
         }
     }
     private fn tree(self: *const Self, file: SourceFile) -> *const SyntaxTree { &self.program.reading.ask<ParsedFile>(file.path)!.tree }
 
     private fn short_path(self: *const Self, file: SourceFile) -> string {
-        short_path(self.program.session, self.program.shared, file.path, file.owner.library, self.program.a)
+        short_path(&self.program.session.setting, self.program.shared, file.path, file.owner.library, self.program.a)
     }
-    private fn is_provided(self: *const Self, file: SourceFile) -> bool { is_provided(self.program.session, self.program.shared, file.path) }
+    private fn is_provided(self: *const Self, file: SourceFile) -> bool { is_provided(&self.program.session.setting, self.program.shared, file.path) }
 
     private fn write_names(self: *const Self, findings: *const Findings, has_all: bool) {
         var out = StringBuilder.init(self.program.a)
+        let uses = self.program.uses()
         var next: usize = 0
         for (i, file) in findings.files.iter().enumerate() {
             let first = next
-            while next < findings.uses.len() && findings.uses[next].file == i { next += 1 }
+            while next < uses.len() && uses[next].file == i { next += 1 }
             if self.is_provided(file) && !has_all { continue }
             let text = self.tree(file).text
             let lines = Lines.init(text, self.program.a)
             let path = self.short_path(file)
-            for use_ in findings.uses[first..next] {
+            for use_ in uses[first..next] {
                 let name = self.program.shared.text(use_.name)
                 if name == "self" { continue }
                 f"{path}:{lines.at(use_.position)}: {name} = ".display(&out)

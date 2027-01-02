@@ -4,7 +4,7 @@
 // query to stop. `is_over` tells the two apart. The query then returns `.None` only if `is_stopped` is true.
 
 import base.{Name}
-import model.{CurrentSession, Mistake, ModuleId, Place, Session, Shared, SourceFile, Step, Target, Use}
+import model.{CurrentFoundation, CurrentSetting, Foundation, IsChosen, Mistake, ModuleId, Place, Setting, Shared, SourceFile, Step, Target, Use}
 import query.{Context, Query}
 import std.{List}
 import std.text
@@ -42,7 +42,8 @@ implement Work {
         if answer == .None { self.is_stopped = true }
         answer
     }
-    fn session(self: *Self) -> ?*const Session { self.ask<CurrentSession>(()) }
+    fn foundation(self: *Self) -> ?*const Foundation { self.ask<CurrentFoundation>(()) }
+    fn setting(self: *Self) -> ?*const Setting { self.ask<CurrentSetting>(()) }
 
     fn text(self: *const Self, name: Name) -> string { self.shared.text(name) }
     fn name(self: *const Self, text: string) -> Name { self.shared.name(text) }
@@ -79,9 +80,9 @@ implement Work {
 
     /// The end of a message about something that `@only` leaves out.
     fn left_out(self: *Self) -> ?string {
-        let session = self.session()?
-        let build = if session.is_release { "release" } else { "debug" }
-        f". `@only` leaves it out in a {build} build for the platform `{self.text(session.platforms[0])}`".to_string(self.a)
+        let foundation = self.foundation()?
+        let build = if *self.ask<IsChosen>(.Release)? { "release" } else { "debug" }
+        f". `@only` leaves it out in a {build} build for the platform `{self.text(foundation.platforms[0])}`".to_string(self.a)
     }
 }
 

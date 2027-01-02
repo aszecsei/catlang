@@ -10,14 +10,14 @@ import work.{Work}
 
 fn find_roots(context: *Context<Shared>, _: ()) -> ?Roots {
     var work = Work.init(context)
-    let session = work.session()?
+    let setting = work.setting()?
     let (empty, std, math) = (work.name(""), work.name("std"), work.name("math"))
 
     // The libraries get their names in the program, and two that every program has.
-    let given = session.libraries
+    let given = setting.libraries
     let names = work.a.create_slice_uninit<Name>(given.len())
     for i in 0..given.len() { names[i] = given[i].name }
-    if let imports = session.imports { work.separate(session.folder, given, imports, names)? }
+    if let imports = setting.imports { work.separate(setting.folder, given, imports, names)? }
     let renamed = (list: []const (Name, Name)) => {
         let copy = context.allocator.create_slice_uninit<(Name, Name)>(list.len())
         for i in 0..list.len() {
@@ -48,16 +48,16 @@ fn find_roots(context: *Context<Shared>, _: ()) -> ?Roots {
     }
 
     var all = List<Root>.init(work.a)
-    all.push(Root { name: empty, folder: session.folder, imports: imports_of(session.imports), shown: session.shown, can_be_replaced: false })
+    all.push(Root { name: empty, folder: setting.folder, imports: imports_of(setting.imports), shown: setting.shown, can_be_replaced: false })
     for (i, library) in given.iter().enumerate() {
         let imports = imports_of(library.imports)
         all.push(Root { name: names[i], folder: library.folder, imports, shown: library.shown, can_be_replaced: false })
     }
-    all.push(Root { name: std, folder: session.std_folder, imports: everything.items(), shown: std, can_be_replaced: false })
+    all.push(Root { name: std, folder: setting.std_folder, imports: everything.items(), shown: std, can_be_replaced: false })
     if !has_math {
-        all.push(Root { name: math, folder: session.math_folder, imports: everything.items(), shown: math, can_be_replaced: true })
+        all.push(Root { name: math, folder: setting.math_folder, imports: everything.items(), shown: math, can_be_replaced: true })
     }
-    var tested = session.tested
+    var tested = setting.tested
     if let name = tested { for i in 0..given.len() { if given[i].name == name { tested = .Some(names[i]) } } }
     Roots { all: all.items(), tested }
 }

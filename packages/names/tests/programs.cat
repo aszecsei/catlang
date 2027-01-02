@@ -3,10 +3,11 @@
 import base.{Name}
 import jobs.{JobSystem}
 import model.{
-    CurrentSession, FileContents, FileText, FolderContents, FolderEntry, Library, ResolvedTreeOf, Session, Shared, TableOf
+    CurrentSession, FileContents, FileText, FolderContents, FolderEntry, Library, ResolvedTreeOf, Session, Foundation, Setting, Shared
+    TableOf
 }
-import names.{Findings, add_queries, find_names}
-import query.{Engine}
+import names.{Findings, add_queries, find_names, find_uses}
+import query.{Engine, Reading}
 import std.{List, StringBuilder, file_name, parent_folder}
 import std.iterators
 import std.text
@@ -69,18 +70,18 @@ implement Checked {
         edit.set<FileText>(self.shared.name(f"/program/{path}".to_string(self.a)), FileContents { text, problem: .None })
     }
 
-    private fn with_findings<F: fn(*const Findings, *StringBuilder)>(self: *const Self, body: F) -> string {
+    private fn with_findings<F: fn(*const Reading<Shared>, *const Findings, *StringBuilder)>(self: *const Self, body: F) -> string {
         var out = StringBuilder.init(self.a)
         let reading = self.engine.read()
         defer reading.free()
         let findings = find_names(&reading, self.a)!
-        body(&findings, &out)
+        body(&reading, &findings, &out)
         out.text()
     }
 
     /// The mistakes, one in each line, as in `main.cat:3: there is no variable `x``.
     fn mistakes(self: *const Self) -> string {
-        self.with_findings((findings, out) => {
+        self.with_findings((_, findings, out) => {
             for mistake in findings.mistakes {
                 let text = self.engine_text(findings.files[mistake.file].path)
                 f"{file_name(self.shared.text(findings.files[mistake.file].path))}:{line_at(text, mistake.position)}: ".display(out)
@@ -90,8 +91,8 @@ implement Checked {
     }
     /// What each name in main.cat means, one in each line, as in `3: x = line 2`.
     fn meanings(self: *const Self) -> string {
-        self.with_findings((findings, out) => {
-            for use_ in findings.uses {
+        self.with_findings((reading, findings, out) => {
+            for use_ in find_uses(reading, self.a)! {
                 let path = self.shared.text(findings.files[use_.file].path)
                 if path != "/program/main.cat" { continue }
                 let text = self.engine_text(findings.files[use_.file].path)
@@ -165,11 +166,17 @@ fn with_program<F: fn(*const Checked)>(files: *const Files, a: dyn Allocator, bo
         let edit = engine.edit()
         defer edit.free()
         edit.set<CurrentSession>((), Session {
-            folder: shared.name("/program"), file: .None, is_missing: false, imports: .None, shown: shared.name("")
-            libraries: [Library { name: shared.name("lib"), folder: shared.name("/lib"), imports: .None, shown: shared.name("") }]
-            std_folder: shared.name("/std"), math_folder: shared.name("/math"), core: shared.name("/core.cat"), is_test: false
-            tested: .None, platforms: [shared.name("game"), shared.name("linux")], long_bits: 64, address_bits: 64, wide_bits: 64
-            is_release: false, checks_overflow: false, evaluation_steps: 10000000
+            setting: Setting {
+                foundation: Foundation {
+                    std_folder: shared.name("/std"), math_folder: shared.name("/math"), core: shared.name("/core.cat")
+                    platforms: [shared.name("game"), shared.name("linux")], long_bits: 64, address_bits: 64, wide_bits: 64
+                    evaluation_steps: 10000000
+                }
+                folder: shared.name("/program"), file: .None, is_missing: false, imports: .None, shown: shared.name("")
+                libraries: [Library { name: shared.name("lib"), folder: shared.name("/lib"), imports: .None, shown: shared.name("") }]
+                is_test: false, tested: .None
+            }
+            is_release: false, checks_overflow: false
         })
     }
     body(&Checked { engine: &engine, shared: &shared, a })

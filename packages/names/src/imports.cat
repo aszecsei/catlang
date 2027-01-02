@@ -195,7 +195,7 @@ implement Work {
         if names.len() > 0 {
             let last = names[names.len() - 1]
             let folder = self.folder_of(root, names[..names.len() - 1])?
-            for platform in self.session()?.platforms {
+            for platform in self.foundation()?.platforms {
                 if self.has_folder(folder, f"{last}.{self.text(platform)}".to_string(self.a))? { is_folder = true }
             }
             is_folder = is_folder || self.has_folder(folder, last)?
@@ -204,7 +204,7 @@ implement Work {
                 for entry in self.entries(folder)? {
                     let name = self.text(entry.name)
                     if starts_with(name, f"{last}.".to_string(self.a)) && name != f"{last}.cat".to_string(self.a) {
-                        return f" for the platform `{self.text(self.session()?.platforms[0])}`, only `{name}`".to_string(self.a)
+                        return f" for the platform `{self.text(self.foundation()?.platforms[0])}`, only `{name}`".to_string(self.a)
                     }
                 }
             }

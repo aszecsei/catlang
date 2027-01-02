@@ -1,0 +1,95 @@
+// Where the results of a run are, for the next one.
+//
+// The cache of the user has a folder for each program in `programs`, and the compiled C units of all programs in `objects`. A package has
+// the folder of its program somewhere else, which `--cache` names.
+
+import base.{Encoder, Fingerprint}
+import options.{Cache, Options}
+import std.{
+    create_folder, delete_file, environment_variable, file_info, full_path, is_full_path, join_paths, program_path, read_folder, unix_time
+}
+import std.build.{is_platform}
+import std.crypto.{SecureRandom}
+import std.iterators
+import std.text
+
+struct Folders {
+    /// For the results of this program.
+    program: string
+    /// For the objects that Clang has made.
+    objects: string
+    /// The cache that is cleaned from time to time. `.None` if the user has no folder for it.
+    user: ?string
+}
+
+/// The folder for the caches of the user. `CATC_CACHE` names another one.
+fn user_cache(a: dyn Allocator) -> ?string {
+    if let own = environment_variable("CATC_CACHE", a) { if own != "" {
+        return match full_path(own, a) {
+            case .Ok(full) => full
+            case .Err(_) => .None
+        }
+    } }
+    if is_platform("windows") { return join_paths(join_paths(system_folder("LOCALAPPDATA", a)?, "catlang", a), "cache", a) }
+    if let caches = system_folder("XDG_CACHE_HOME", a) { return join_paths(caches, "catlang", a) }
+    join_paths(system_folder("HOME", a)?, ".cache/catlang", a)
+}
+
+/// These variables count only with a full path, as their descriptions say.
+private fn system_folder(variable: string, a: dyn Allocator) -> ?string {
+    let folder = environment_variable(variable, a)?
+    if is_full_path(folder) { folder } else { .None }
+}
+
+/// `.None` if nothing should be kept.
+fn folders_of(path: string, options: *const Options, a: dyn Allocator) -> ?Folders {
+    let user = user_cache(a)
+    let program = match options.cache {
+        case .Off => return .None
+        case .Folder(folder) => folder
+        case .OfUser => {
+            // Another compiler could not use the results, so it has a folder of its own.
+            var out = Encoder.init(a)
+            write_identity(&out)
+            out.write_text(match full_path(path, a) {
+                case .Ok(full) => full
+                case .Err(_) => return .None
+            })
+            f"{user?}/programs/{out.fingerprint()}".to_string(a)
+        }
+    }
+    Folders { program, objects: f"{user ?? program}/objects".to_string(a), user }
+}
+
+/// The results of another compiler mean something else. Each build of it has another time.
+fn write_identity(out: *Encoder) {
+    let path = program_path()
+    out.write_text(path)
+    if let .Ok(info) = file_info(path) {
+        out.write_u64(info.size)
+        out.write_i64(info.changed)
+    }
+}
+fn identity_of(a: dyn Allocator) -> Fingerprint {
+    var out = Encoder.init(a)
+    write_identity(&out)
+    out.fingerprint()
+}
+
+/// How long a program of `run` stays after there is a newer one, in seconds. Another run can be about to start it.
+private let KEPT_SECONDS: i64 = 60
+
+/// The path for a new program that stays in the folder of its results, where the next run finds it. A program that runs cannot be
+/// replaced on Windows, so each one has another name. This deletes the older ones that nobody uses.
+fn new_product(folder: string, end: string, a: dyn Allocator) -> string {
+    if let .Ok(entries) = read_folder(folder, a) {
+        for entry in entries.items() {
+            if entry.is_folder || !entry.name.split('.').any(part => part == "program") { continue }
+            let path = f"{folder}/{entry.name}".to_string(a)
+            if let .Ok(info) = file_info(path) { if unix_time() - info.changed / 1000000000 > KEPT_SECONDS { _ = delete_file(path) } }
+        }
+    }
+    _ = create_folder(folder)
+    var random = SecureRandom {}
+    f"{folder}/{random.next_bits():016x}.program{end}".to_string(a)
+}

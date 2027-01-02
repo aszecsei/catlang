@@ -28,6 +28,7 @@ struct Node {
     is_in_circle: bool            // such a result has no dependencies that tell whether it is still right
     is_set: bool                  // for an input: whether somebody has set it in this run. The store can know others
     dependencies: []*Node         // in the order in which the query first asked for them
+    are_dependencies_shared: bool // whether their memory belongs to the store, which has one slice for all nodes
     memory: ResultMemory          // of the value
     place: ?Place
 
@@ -42,7 +43,8 @@ implement Node {
             circle: Atomic<?*Circle>.init(.None), lock: Mutex.init()
             has_result: false, fingerprint: Fingerprint { low: 0, high: 0 }, changed_at: 0
             is_fixed: false, is_in_circle: false, is_set: false
-            dependencies: a.create_slice_uninit<*Node>(0), memory: ResultMemory.init(a), place: .None, mark: 0
+            dependencies: a.create_slice_uninit<*Node>(0), are_dependencies_shared: false
+            memory: ResultMemory.init(a), place: .None, mark: 0
         }
     }
 }

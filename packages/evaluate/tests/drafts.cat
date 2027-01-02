@@ -4,9 +4,10 @@ import base.{BigInt, Name}
 import evaluate.{add_queries, run_program}
 import jobs.{JobSystem}
 import model.{
-    Action, Address, CodeOf, Compute, Constant, Contents, ContentsOf, CurrentSession, DeclarationId, FieldContents, Form
-    FunctionUse, GlobalId, GlobalVariable, I32, LinesOf, LocalSlot, Lowered, ModuleId, NO_TYPES, Named, Operand, PlaceBase
-    PlaceOf, PlacePart, Session, Shared, Size, SizeOfType, SourceLines, TableFor, Type, UNIT, ValueOf, VariantContents
+    Action, Address, CodeOf, Compute, Constant, Contents, ContentsOf, CurrentFoundation, CurrentSetting, DeclarationId, FieldContents, Form
+    FunctionUse, GlobalId, GlobalVariable, I32, IsChosen, LinesOf, LocalSlot, Lowered, ModuleId, Named, NO_TYPES, Operand
+    PlaceBase, PlaceOf, PlacePart, Session, Foundation, Setting, Shared, Size, SizeOfType, SourceLines, TableFor, Type, UNIT, ValueOf
+    VariantContents
 }
 import query.{Engine}
 import std.{GrowingArena, HashMap, List, StringBuilder, print}
@@ -27,9 +28,15 @@ implement Draft {
     fn init(shared: *Shared, a: dyn Allocator) -> Draft {
         let none = shared.name("")
         let session = Session {
-            folder: none, file: .None, is_missing: false, imports: .None, shown: none, libraries: [], std_folder: none
-            math_folder: none, core: none, is_test: false, tested: .None, platforms: [], long_bits: 32, address_bits: 64
-            wide_bits: 64, is_release: false, checks_overflow: true, evaluation_steps: 100_000_000
+            setting: Setting {
+                foundation: Foundation {
+                    std_folder: none, math_folder: none, core: none, platforms: [], long_bits: 32, address_bits: 64
+                    wide_bits: 64, evaluation_steps: 100_000_000
+                }
+                folder: none, file: .None, is_missing: false, imports: .None, shown: none, libraries: [], is_test: false
+                tested: .None
+            }
+            is_release: false, checks_overflow: true
         }
         Draft { shared, a, codes: HashMap.init(a), contents: HashMap.init(a), tables: HashMap.init(a), session }
     }
@@ -134,7 +141,9 @@ implement Draft {
         engine.add_query<ContentsOf>((context, type_) => .Some(self.contents[type_] ?? panic("these contents are missing")))
         engine.add_query<TableFor>((context, key) => .Some(self.tables[key] ?? panic("this table is missing")))
         engine.add_query<SizeOfType>((context, type_) => .Some(Size { size: 4, alignment: 4 }))
-        engine.add_query<CurrentSession>((context, _) => .Some(self.session))
+        engine.add_query<CurrentFoundation>((context, _) => .Some(self.session.setting.foundation))
+        engine.add_query<CurrentSetting>((context, _) => .Some(self.session.setting))
+        engine.add_query<IsChosen>((context, _) => .Some(self.session.is_release))
         engine.add_query<LinesOf>((context, id) => .Some(SourceLines {
             path: id.owner.path, shown: if self.shared.text(id.owner.path) == "core.cat" { .None } else { .Some(id.owner.path) }
             short: id.owner.path, first: 1, starts: const [10, 20, 30, 40, 50]

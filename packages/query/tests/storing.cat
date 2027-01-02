@@ -378,7 +378,11 @@ private fn places_of_revisions(graph: []const u8, a: dyn Allocator) -> List<usiz
     var places = List<usize>.init(a)
     // The start is 24 bytes long. Then come the last revision, the one of the fixed inputs, and 7 earlier runs.
     for i in usize(0)..9 { places.push(24 + 4 * i) }
-    var next: usize = 64 + 16 * usize(u32_at(graph, 60))
+    // The path of the base, which is empty here, and the files with values.
+    equal(u32_at(graph, 60), 0)
+    var next: usize = 68 + 17 * usize(u32_at(graph, 64))
+    // How many nodes each query has, and how many dependencies there are.
+    next += 4 + 8 * usize(u32_at(graph, next)) + 4
     let count = u32_at(graph, next)
     next += 4
     for _ in 0..count {

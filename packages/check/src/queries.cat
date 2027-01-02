@@ -2,7 +2,7 @@
 
 import base.{Name}
 import model.{
-    Body, Bound, Contents, DeclarationId, GlobalId, GlobalKind, GlobalVariable, Mistake, ModuleId, NEVER, NO_CONTENTS, Shared, Type, UNKNOWN
+    Body, Bound, Contents, DeclarationId, GlobalId, GlobalKind, GlobalVariable, Mistake, ModuleId, NEVER, NO_CONTENTS, Shared, SourceFile, Type, UNKNOWN
 }
 import query.{Circle, Query, QueryInfo}
 import std.{HashSet, List}
@@ -16,7 +16,7 @@ struct DeclaredAs {}
 implement Query<Shared> for DeclaredAs {
     type Key = GlobalId
     type Value = Declared
-    fn info() -> QueryInfo { QueryInfo { number: 110, name: "declarations of" } }
+    fn info() -> QueryInfo { QueryInfo { number: 110, name: "declarations of", is_kept: true } }
     fn show_key(key: *const GlobalId, shared: *Shared, out: dyn Writer) { show_global(key, shared, out) }
 }
 
@@ -25,7 +25,7 @@ struct MembersOf {}
 implement Query<Shared> for MembersOf {
     type Key = DeclarationId
     type Value = []const (DeclarationId, bool)
-    fn info() -> QueryInfo { QueryInfo { number: 111, name: "members" } }
+    fn info() -> QueryInfo { QueryInfo { number: 111, name: "members", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }
 
@@ -46,7 +46,7 @@ struct InterfaceOf {}
 implement Query<Shared> for InterfaceOf {
     type Key = GlobalId
     type Value = DeclaredInterface
-    fn info() -> QueryInfo { QueryInfo { number: 112, name: "interface" } }
+    fn info() -> QueryInfo { QueryInfo { number: 112, name: "interface", is_kept: true } }
     fn show_key(key: *const GlobalId, shared: *Shared, out: dyn Writer) { show_global(key, shared, out) }
 }
 
@@ -55,7 +55,7 @@ struct BoundsOf {}
 implement Query<Shared> for BoundsOf {
     type Key = (DeclarationId, u32)
     type Value = Requirements
-    fn info() -> QueryInfo { QueryInfo { number: 113, name: "requirements of type parameter" } }
+    fn info() -> QueryInfo { QueryInfo { number: 113, name: "requirements of type parameter", is_kept: true } }
     fn show_key(key: *const (DeclarationId, u32), shared: *Shared, out: dyn Writer) {
         key.0.show(shared, out)
         f", {key.1}".display(out)
@@ -77,7 +77,7 @@ struct RequirementsOf {}
 implement Query<Shared> for RequirementsOf {
     type Key = DeclarationId
     type Value = Requirements
-    fn info() -> QueryInfo { QueryInfo { number: 114, name: "requirements" } }
+    fn info() -> QueryInfo { QueryInfo { number: 114, name: "requirements", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
     fn in_circle(key: DeclarationId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Requirements {
         Requirements { bounds: [], is_maybe_owned: false, is_circle: true }
@@ -102,7 +102,7 @@ struct HeaderOf {}
 implement Query<Shared> for HeaderOf {
     type Key = DeclarationId
     type Value = Header
-    fn info() -> QueryInfo { QueryInfo { number: 115, name: "block" } }
+    fn info() -> QueryInfo { QueryInfo { number: 115, name: "block", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }
 
@@ -116,7 +116,7 @@ struct MemberMeaning {}
 implement Query<Shared> for MemberMeaning {
     type Key = DeclarationId
     type Value = StatedType
-    fn info() -> QueryInfo { QueryInfo { number: 125, name: "member type" } }
+    fn info() -> QueryInfo { QueryInfo { number: 125, name: "member type", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
     fn in_circle(key: DeclarationId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?StatedType {
         StatedType { type_: UNKNOWN, is_circle: true }
@@ -128,7 +128,7 @@ struct ImplementationsOf {}
 implement Query<Shared> for ImplementationsOf {
     type Key = GlobalId
     type Value = []const DeclarationId
-    fn info() -> QueryInfo { QueryInfo { number: 116, name: "implementations" } }
+    fn info() -> QueryInfo { QueryInfo { number: 116, name: "implementations", is_kept: true } }
     fn show_key(key: *const GlobalId, shared: *Shared, out: dyn Writer) { show_global(key, shared, out) }
 }
 /// The methods with a name that blocks without an interface declare: the block, and the function.
@@ -136,7 +136,7 @@ struct MethodsNamed {}
 implement Query<Shared> for MethodsNamed {
     type Key = Name
     type Value = []const (DeclarationId, DeclarationId)
-    fn info() -> QueryInfo { QueryInfo { number: 117, name: "methods" } }
+    fn info() -> QueryInfo { QueryInfo { number: 117, name: "methods", is_kept: true } }
     fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
 }
 /// The interfaces that have a function or a member type with a name. The last part is true for a function.
@@ -144,7 +144,7 @@ struct InterfacesWith {}
 implement Query<Shared> for InterfacesWith {
     type Key = Name
     type Value = []const (GlobalId, bool)
-    fn info() -> QueryInfo { QueryInfo { number: 118, name: "interfaces with" } }
+    fn info() -> QueryInfo { QueryInfo { number: 118, name: "interfaces with", is_kept: true } }
     fn show_key(key: *const Name, shared: *Shared, out: dyn Writer) { out.write(shared.text(*key)) }
 }
 
@@ -158,7 +158,7 @@ struct AllBlocks {}
 implement Query<Shared> for AllBlocks {
     type Key = ()
     type Value = Blocks
-    fn info() -> QueryInfo { QueryInfo { number: 119, name: "blocks" } }
+    fn info() -> QueryInfo { QueryInfo { number: 119, name: "blocks", is_kept: true } }
     fn show_key(key: *const (), shared: *Shared, out: dyn Writer) {}
 }
 
@@ -169,7 +169,7 @@ struct FittingOf {}
 implement Query<Shared> for FittingOf {
     type Key = DeclarationId
     type Value = ?Fitting
-    fn info() -> QueryInfo { QueryInfo { number: 126, name: "function of interface" } }
+    fn info() -> QueryInfo { QueryInfo { number: 126, name: "function of interface", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }
 
@@ -216,7 +216,7 @@ struct AliasOf {}
 implement Query<Shared> for AliasOf {
     type Key = GlobalId
     type Value = Alias
-    fn info() -> QueryInfo { QueryInfo { number: 120, name: "alias" } }
+    fn info() -> QueryInfo { QueryInfo { number: 120, name: "alias", is_kept: true } }
     fn show_key(key: *const GlobalId, shared: *Shared, out: dyn Writer) { show_global(key, shared, out) }
     fn in_circle(key: GlobalId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Alias {
         Alias { parameters: [], meaning: UNKNOWN, is_circle: true }
@@ -228,7 +228,7 @@ struct OwnParameters {}
 implement Query<Shared> for OwnParameters {
     type Key = DeclarationId
     type Value = []const Type
-    fn info() -> QueryInfo { QueryInfo { number: 121, name: "type parameters" } }
+    fn info() -> QueryInfo { QueryInfo { number: 121, name: "type parameters", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }
 
@@ -243,7 +243,7 @@ struct TypeInfoOf {}
 implement Query<Shared> for TypeInfoOf {
     type Key = GlobalId
     type Value = TypeInfo
-    fn info() -> QueryInfo { QueryInfo { number: 122, name: "type" } }
+    fn info() -> QueryInfo { QueryInfo { number: 122, name: "type", is_kept: true } }
     fn show_key(key: *const GlobalId, shared: *Shared, out: dyn Writer) { show_global(key, shared, out) }
     fn in_circle(key: GlobalId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?TypeInfo {
         var members = List<GlobalId>.init(a)
@@ -257,7 +257,7 @@ struct GlobalOf {}
 implement Query<Shared> for GlobalOf {
     type Key = GlobalId
     type Value = GlobalVariable
-    fn info() -> QueryInfo { QueryInfo { number: 123, name: "global variable" } }
+    fn info() -> QueryInfo { QueryInfo { number: 123, name: "global variable", is_kept: true } }
     fn show_key(key: *const GlobalId, shared: *Shared, out: dyn Writer) { show_global(key, shared, out) }
 }
 
@@ -273,7 +273,7 @@ struct InferredOf {}
 implement Query<Shared> for InferredOf {
     type Key = DeclarationId
     type Value = Inferred
-    fn info() -> QueryInfo { QueryInfo { number: 127, name: "inferred type" } }
+    fn info() -> QueryInfo { QueryInfo { number: 127, name: "inferred type", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
     fn in_circle(key: DeclarationId, circle: *const Circle, shared: *Shared, a: dyn Allocator) -> ?Inferred {
         var members = List<DeclarationId>.init(a)
@@ -287,7 +287,7 @@ struct CircleResults {}
 implement Query<Shared> for CircleResults {
     type Key = DeclarationId
     type Value = []const InferredMember
-    fn info() -> QueryInfo { QueryInfo { number: 128, name: "inferred types of a circle" } }
+    fn info() -> QueryInfo { QueryInfo { number: 128, name: "inferred types of a circle", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }
 
@@ -296,7 +296,7 @@ struct CircleBody {}
 implement Query<Shared> for CircleBody {
     type Key = DeclarationId
     type Value = Body
-    fn info() -> QueryInfo { QueryInfo { number: 129, name: "body in a circle" } }
+    fn info() -> QueryInfo { QueryInfo { number: 129, name: "body in a circle", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }
 
@@ -306,7 +306,7 @@ struct UsableModules {}
 implement Query<Shared> for UsableModules {
     type Key = ModuleId
     type Value = []const ModuleId
-    fn info() -> QueryInfo { QueryInfo { number: 130, name: "usable modules" } }
+    fn info() -> QueryInfo { QueryInfo { number: 130, name: "usable modules", is_kept: true } }
     fn show_key(key: *const ModuleId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }
 
@@ -315,8 +315,37 @@ struct LostIn {}
 implement Query<Shared> for LostIn {
     type Key = DeclarationId
     type Value = []const Mistake
-    fn info() -> QueryInfo { QueryInfo { number: 132, name: "owned values" } }
+    fn info() -> QueryInfo { QueryInfo { number: 132, name: "owned values", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
+}
+
+/// A part of the check of a file. Each one is only asked for if the ones before it have found no mistakes.
+enum CheckStep: u8 {
+    /// `CheckOf` of each declaration.
+    Signatures
+    Bodies
+    Tests
+    /// Nothing else is said about code with a mistake in its names, which are found before all of this.
+    Names
+    /// `LostIn` of each declaration.
+    Owned
+    /// The values that have to be known during compilation.
+    Values
+}
+implement Equal for CheckStep
+implement Hash for CheckStep
+struct FileCheck { mistakes: []const Mistake, warnings: []const Mistake }
+
+/// What a check has found in the declarations of a file. After a change of one file, the check of the program needs only this from the
+/// others, and not their bodies.
+struct CheckOfFile {}
+implement Query<Shared> for CheckOfFile {
+    type Key = (SourceFile, CheckStep)
+    type Value = FileCheck
+    fn info() -> QueryInfo { QueryInfo { number: 135, name: "check of file", is_kept: true } }
+    fn show_key(key: *const (SourceFile, CheckStep), shared: *Shared, out: dyn Writer) {
+        f"{shared.text(key.0.path)}, step {u8(key.1)}".display(out)
+    }
 }
 
 /// The mistakes in everything of a declaration except for its body.
@@ -324,7 +353,7 @@ struct CheckOf {}
 implement Query<Shared> for CheckOf {
     type Key = DeclarationId
     type Value = []const Mistake
-    fn info() -> QueryInfo { QueryInfo { number: 124, name: "check" } }
+    fn info() -> QueryInfo { QueryInfo { number: 124, name: "check", is_kept: true } }
     fn show_key(key: *const DeclarationId, shared: *Shared, out: dyn Writer) { key.show(shared, out) }
 }
 

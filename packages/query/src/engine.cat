@@ -5,7 +5,7 @@ import kinds.{AnyKind, Kind, Output, Tally}
 import memory.{ResultMemory}
 import nodes.{Node, Place}
 import queries.{Query}
-import std.{Condition, HashSet, Instant, IoError, List, Mutex, StringBuilder, unix_time}
+import std.{Condition, GrowingArena, HashSet, Instant, IoError, List, Mutex, StringBuilder, unix_time}
 import store.{ResultStore}
 import stored.{Stored}
 import waiting
@@ -16,6 +16,8 @@ struct EngineOptions {
     verifies: bool = false
     /// Measures the time of each query.
     measures: bool = false
+    /// Says why a query ran again whose key contains this text. `Engine.reasons` has the answers.
+    explains: ?string = .None
 }
 
 /// How often something happened to the results of a query.
@@ -61,6 +63,7 @@ owned struct Engine<S> {
     old_memory: List<ResultMemory>
     old_dependencies: List<[]*Node>
     mistakes: List<Mistake>
+    reasons: List<string>
 }
 
 implement<S> Engine<S> {
@@ -73,7 +76,7 @@ implement<S> Engine<S> {
             revision: 1, fixed_changed_at: 1, store: ResultStore.init(a)
             lock: Mutex.init(), is_free: Condition.init(), reader_count: 0, is_edited: false, has_new_revision: false
             is_cancelled: Atomic<bool>.init(false)
-            circles: List.init(a), old_memory: List.init(a), old_dependencies: List.init(a), mistakes: List.init(a)
+            circles: List.init(a), old_memory: List.init(a), old_dependencies: List.init(a), mistakes: List.init(a), reasons: List.init(a)
         }
     }
 
@@ -108,10 +111,12 @@ implement<S> Engine<S> {
     /// the first edit. `identity` stands for everything that results depend on besides the inputs, such as the version of the
     /// program. Gives `false` if there is nothing that can be used, which is no mistake.
     ///
-    /// The folder belongs to the engine, which replaces and deletes files there. Nothing else should be in it.
-    fn open_store(self: *Self, folder: string, identity: Fingerprint) -> bool {
+    /// The folder belongs to the engine, which replaces and deletes files there. Nothing else should be in it. If it has nothing
+    /// yet, this uses the results in `base`, the folder of another engine with the same queries and the same identity. The values
+    /// stay there, and whatever is missing later is found again.
+    fn open_store(self: *Self, folder: string, identity: Fingerprint, base: ?string = .None) -> bool {
         assert(self.revision == 1, "the store has to be opened before anything else")
-        self.store.open(self, folder, identity)
+        self.store.open(self, folder, base, identity)
     }
 
     /// Writes the results to the folder of `open_store`. Waits until nobody reads. A failure does no harm to what was there
@@ -167,6 +172,16 @@ implement<S> Engine<S> {
         self.circles.clear()
     }
 
+    /// The keys of an input whose values this run has read or set. Only valid while nobody reads.
+    fn used_keys<Q: Query<S>>(self: *const Self, a: dyn Allocator) -> List<Q.Key> {
+        var nodes = List<*Node>.init(a)
+        defer nodes.free()
+        self.kind(Q.info().number).add_nodes(&nodes)
+        var keys = List<Q.Key>.init(a)
+        for node in nodes { if node.is_set { keys.push(*(node.key as! *const Q.Key)) } }
+        keys
+    }
+
     /// What happened since the engine was made.
     fn counts<Q: Query<S>>(self: *const Self) -> Counts { self.counts(Q.info().number) }
     /// The same for the query with this number. Everything is 0 if there is none.
@@ -177,6 +192,9 @@ implement<S> Engine<S> {
     }
     /// What `EngineOptions.verifies` has found. Only valid while nobody reads.
     fn mistakes(self: *const Self) -> []const Mistake { self.mistakes.items() }
+
+    /// What `EngineOptions.explains` has found, in the order in which the queries ran. Only valid while nobody reads.
+    fn reasons(self: *const Self) -> []const string { self.reasons.items() }
 
     fn kind(self: *const Self, number: usize) -> dyn AnyKind<S> {
         if number >= self.kinds.len() { panic(f"the engine has no query with the number {number}") }
@@ -253,7 +271,10 @@ implement<S> Engine<S> {
         if node.verified_at.load(.Acquire) != self.revision {
             let is_right = self.is_unchanged(&context)
             if context.is_stopped && node.circle.load(.Acquire) == .None { return }
-            if !is_right { return self.run(&context, .None, false) }
+            if !is_right {
+                if let wanted = self.options.explains { self.explain(&context, wanted) }
+                return self.run(&context, .None, false)
+            }
             if self.options.verifies {
                 self.check_stored_value(node)
                 return self.run(&context, .Some(node.fingerprint), false)
@@ -288,7 +309,10 @@ implement<S> Engine<S> {
                 context.is_stopped = true
                 return false
             }
-            if dependency.is_input && !dependency.is_set || dependency.changed_at > since { return false }
+            if dependency.is_input && !dependency.is_set || dependency.changed_at > since {
+                context.reason = .Some(dependency)
+                return false
+            }
         }
         true
     }
@@ -363,13 +387,16 @@ implement<S> Engine<S> {
             node.changed_at = self.revision
             node.place = .None
         }
-        let old = node.dependencies
+        let (old, is_shared) = (node.dependencies, node.are_dependencies_shared)
+        node.are_dependencies_shared = false
         node.dependencies = if is_in_circle {
             self.allocator.create_slice_uninit<*Node>(0)
         } else {
             without_repetitions(context.dependencies.items(), self.allocator)
         }
-        if is_second {
+        if is_shared {
+            // The store frees them at the end.
+        } else if is_second {
             // The owner can be in the middle of the old list.
             self.lock.with(() => { self.old_dependencies.push(old) })
         } else {
@@ -484,6 +511,19 @@ implement<S> Engine<S> {
         text.write(self.name_of(circle.members[0]))
         text.text()
     }
+    private fn explain(self: *Self, context: *Context<S>, wanted: string) {
+        let node = context.node
+        let key = self.show_key(node)
+        defer self.allocator.free_slice(key.bytes())
+        if !contains(key, wanted) { return }
+        let name = self.kind(node.kind).info().name
+        let text = if let reason = context.reason {
+            let other = self.name_of(reason)
+            defer self.allocator.free_slice(other.bytes())
+            f"{name}({key}) ran because {other} has changed".to_string(self.allocator)
+        } else { f"{name}({key}) ran because {if node.has_result { "it is in a circle" } else { "nothing was known about it" }}".to_string(self.allocator) }
+        self.lock.with(() => { self.reasons.push(text) })
+    }
     private fn report(self: *Self, node: *Node, before: Fingerprint, now: Fingerprint) {
         let mistake = Mistake { query: self.kind(node.kind).info().name, key: self.show_key(node), before, now }
         self.lock.with(() => { self.mistakes.push(mistake) })
@@ -494,7 +534,7 @@ implement<S> Engine<S> {
     private fn context_for(self: *Self, node: *Node, parent: ?*Context<S>) -> Context<S> {
         Context {
             shared: self.shared, allocator: self.allocator, engine: self, node, parent
-            dependencies: List.init(self.allocator), is_stopped: false, started: self.start_time(), inner_seconds: 0.0
+            dependencies: List.init(self.allocator), reason: .None, is_stopped: false, started: self.start_time(), inner_seconds: 0.0
         }
     }
     private fn end_context(self: *Self, context: *Context<S>) {
@@ -515,14 +555,22 @@ implement<S> Free for Engine<S> {
         engine.free_old()
         for kind in engine.kinds { if let k = kind { k.destroy(engine.allocator) } }
         for mistake in engine.mistakes { engine.allocator.free_slice(mistake.key.bytes()) }
-        let Engine { kinds, store, circles, old_memory, old_dependencies, mistakes } = engine
+        for reason in engine.reasons { engine.allocator.free_slice(reason.bytes()) }
+        let Engine { kinds, store, circles, old_memory, old_dependencies, mistakes, reasons } = engine
         kinds.free()
         store.free()
         circles.free()
         old_memory.free()
         old_dependencies.free()
         mistakes.free()
+        reasons.free()
     }
+}
+
+private fn contains(text: string, part: string) -> bool {
+    let (all, wanted) = (text.bytes(), part.bytes())
+    for i in 0..all.len() { if i + wanted.len() <= all.len() && all[i..i + wanted.len()] == wanted { return true } }
+    false
 }
 
 private fn is_below<S>(top: ?*Context<S>, node: *Node) -> bool {
@@ -575,6 +623,7 @@ struct Context<S> {
     private node: *Node
     private parent: ?*Context<S>  // the query that asked for this one
     private dependencies: List<*Node>
+    private reason: ?*Node       // the first answer that is another one than in the last run
     private is_stopped: bool
     private started: ?Instant
     private inner_seconds: f64
@@ -615,6 +664,25 @@ implement<S> Reading<S> {
         assert(!is_in_query(), "a query can ask only its `Context`")
         let engine = self.engine
         engine.jobs.parallel_for(0..keys.len(), 1, i => { _ = engine.bring(engine.node_of<Q>(keys[i]), .None, true) })
+        !engine.is_cancelled.load(.Relaxed)
+    }
+    /// Those of the keys about which nothing is known, also not from an earlier run.
+    fn new_keys<Q: Query<S>>(self: *const Self, keys: []const Q.Key, a: dyn Allocator) -> []const Q.Key {
+        var found = List<Q.Key>.init(a)
+        for key in keys { if !self.engine.node_of<Q>(key).has_result { found.push(key) } }
+        found.items()
+    }
+    /// Finds the answers for these, all at the same time. Gives `false` if somebody wants to edit.
+    fn prepare_new<Q: Query<S>>(self: *const Self, keys: []const Q.Key) -> bool {
+        var arena = GrowingArena.init()
+        defer arena.free_all()
+        self.prepare_all<Q>(self.new_keys<Q>(keys, &arena))
+    }
+    /// The same for results whose values are not needed here. A value that is only on disk stays there.
+    fn prepare_all<Q: Query<S>>(self: *const Self, keys: []const Q.Key) -> bool {
+        assert(!is_in_query(), "a query can ask only its `Context`")
+        let engine = self.engine
+        engine.jobs.parallel_for(0..keys.len(), 1, i => { _ = engine.bring(engine.node_of<Q>(keys[i]), .None, false) })
         !engine.is_cancelled.load(.Relaxed)
     }
 }
