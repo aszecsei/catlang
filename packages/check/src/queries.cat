@@ -5,7 +5,7 @@ import model.{
     Body, Bound, Contents, DeclarationId, GlobalId, GlobalKind, GlobalVariable, Mistake, ModuleId, NEVER, NO_CONTENTS, Shared, Type, UNKNOWN
 }
 import query.{Circle, Query, QueryInfo}
-import std.{List}
+import std.{HashSet, List}
 import std.text
 import storing
 
@@ -194,6 +194,24 @@ struct TypeUse {
 }
 implement Equal for TypeUse
 implement Hash for TypeUse
+/// The types with type arguments in the meaning of an alias, while it is found. An alias that occurs twice in it has the same uses twice,
+/// but each of them is here once.
+struct AliasUses { private all: List<TypeUse>, private seen: HashSet<TypeUse> }
+implement AliasUses {
+    fn init(a: dyn Allocator) -> AliasUses { AliasUses { all: List.init(a), seen: HashSet.init(a) } }
+    fn add(self: *Self, use_: TypeUse) {
+        if self.seen.contains(use_) { return }
+        self.seen.add(use_)
+        self.all.push(use_)
+    }
+    fn items(self: *const Self) -> []const TypeUse { self.all.items() }
+}
+implement Free for AliasUses {
+    fn free(self) {
+        self.all.free()
+        self.seen.free()
+    }
+}
 struct AliasOf {}
 implement Query<Shared> for AliasOf {
     type Key = GlobalId

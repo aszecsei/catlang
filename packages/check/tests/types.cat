@@ -1,7 +1,8 @@
 // The types that the checker finds.
 
-import programs.{lines, mistakes_in, variables_in}
+import programs.{lines, mistakes_in, variables_in, with_program}
 import std.{GrowingArena}
+import std.iterators
 import std.testing.{equal}
 
 private fn has_variables(main: []const string, expected: []const string) {
@@ -86,4 +87,30 @@ fn a_wrong_signature_hides_the_mistakes_in_bodies() {
         "fn main() { let a: i32 = true }",
         "fn other(a: Option) { let b: i32 = true }"
     ], ["2:13: `Option` needs 1 type argument, but this has 0"])
+}
+
+@test
+fn an_alias_has_each_use_once() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let program = lines([
+        "struct Box<T> { value: ?*T }",
+        "struct Pair<A, B> { first: ?*A, second: ?*B }",
+        "type Inner<T> = Box<T>",
+        "type Same<T> = Pair<Inner<T>, Inner<T>>",
+        "type Different<A, B> = Pair<Inner<A>, Inner<B>>",
+        "type Wide1<T> = Pair<T, T>",
+        "type Wide2<T> = Pair<Wide1<T>, Wide1<T>>",
+        "type Wide3<T> = Pair<Wide2<T>, Wide2<T>>",
+        "type Wide4<T> = Pair<Wide3<T>, Wide3<T>>",
+        "fn main() {}"
+    ], &arena)
+    with_program(program, &arena, checked => {
+        equal(checked.mistakes(), "")
+        equal(checked.uses_of("Same"), lines(["Inner<T>", "Box<T>", "Pair<Box<T>, Box<T>>"], checked.a))
+        // The type arguments are not the same.
+        equal(checked.uses_of("Different"), lines(["Inner<A>", "Box<A>", "Inner<B>", "Box<B>", "Pair<Box<A>, Box<B>>"], checked.a))
+        // Without this, each of these aliases has more than twice as many as the one before.
+        equal(checked.uses_of("Wide4").bytes().iter().filter(byte => byte == 10).count(), 7)
+    })
 }

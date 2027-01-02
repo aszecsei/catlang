@@ -16,7 +16,7 @@ implement Checker {
     /// Checks that the type arguments of a type implement what its declaration requires. If it is in the meaning of an alias, the
     /// program uses only that one here.
     fn check_use(self: *Self, offset: u32, use_: *const TypeUse, alias: ?string = .None) -> ?() {
-        if let uses = self.alias_uses { uses.push(*use_) }
+        if let uses = self.alias_uses { uses.add(*use_) }
         if !self.is_thorough { return .Some(()) }
         let name = alias ?? self.text(use_.name)
         let reason = if alias == .None { "" } else { f" (because of `{self.text(use_.name)}`)".to_string(self.a) }

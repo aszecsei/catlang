@@ -1,5 +1,5 @@
-// An alias can use another one several times, so a few of them are enough for a type that is nested very deeply. The compiler must not
-// need much longer for each level.
+// An alias can use another one several times, so a few of them are enough for a type that is nested very deeply. `tools/measure.py`
+// measures how long the compiler takes for such types.
 import std.{print}
 
 struct Next<T> { next: ?*T }
