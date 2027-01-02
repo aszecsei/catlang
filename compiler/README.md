@@ -391,6 +391,8 @@ If the two compilers disagree about the syntax, [the grammar](../docs/grammar.md
 
 The compiler keeps nothing between two runs, so a small change takes as long as a new program.
 
+The script also checks four small programs whose aliases lead to very large types, and shows the time and the memory. No suite has a limit for them, so run it before and after a change to how the compiler in CatLang handles types or aliases. There, each of them takes less than half a second.
+
 ## Releases
 
 `tools/package.py` makes the files that people download, and tries them. The archives contain .NET, so `catc` and `purr` run without it:

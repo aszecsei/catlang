@@ -7,7 +7,8 @@ import instances
 import jobs.{JobSystem}
 import lower
 import model.{
-    BodyOf, CurrentSession, FileContents, FileText, FolderContents, FolderEntry, ProgramCheck, Session, Shared, TableOf, WholeProgram
+    BodyOf, CurrentSession, FileContents, FileText, FolderContents, FolderEntry, GlobalId, ProgramCheck, Session, Shared, TableOf
+    WholeProgram
 }
 import names.{add_queries, find_names, place_mistakes}
 import query.{Engine}
@@ -58,6 +59,30 @@ implement Checked {
                     if self.shared.text(item.id.name) != function { continue }
                     for variable in reading.ask<BodyOf>(item.id)!.variables {
                         f"{self.shared.text(variable.name)}: {self.shared.show(variable.type_)}\n".display(&out)
+                    }
+                }
+            }
+        }
+        out.text()
+    }
+
+    /// The uses of types that the checker keeps for an alias, one in each line, as in `List<T>`.
+    fn uses_of(self: *const Self, alias: string) -> string {
+        let reading = self.engine.read()
+        defer reading.free()
+        var out = StringBuilder.init(self.a)
+        for file in reading.ask<WholeProgram>(())!.files {
+            if self.shared.text(file.path) != MAIN { continue }
+            for module_ in reading.ask<TableOf>(file)!.modules {
+                for item in module_.items {
+                    if self.shared.text(item.id.name) != alias { continue }
+                    for use_ in reading.ask<check.AliasOf>(GlobalId { owner: item.id.owner, name: item.id.name })!.uses {
+                        f"{self.shared.text(use_.name)}<".display(&out)
+                        for (i, arg) in use_.args.iter().enumerate() {
+                            if i > 0 { ", ".display(&out) }
+                            self.shared.show(arg).display(&out)
+                        }
+                        ">\n".display(&out)
                     }
                 }
             }

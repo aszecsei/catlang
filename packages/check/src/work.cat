@@ -12,7 +12,7 @@ import model.{
 }
 import model.{readable}
 import query.{Context, Query}
-import queries.{DeclaredInterface, Header, TypeUse}
+import queries.{AliasUses, DeclaredInterface, Header}
 import std.{HashMap, HashSet, List}
 import std.iterators
 import std.text
@@ -98,7 +98,7 @@ struct Checker {
     ends: HashMap<Type, string>
     ends_behind: HashSet<Type>
     /// The types that the meaning of an alias uses, while it is found.
-    alias_uses: ?*List<TypeUse>
+    alias_uses: ?*AliasUses
     /// Type parameters that can mean anything, because this is the declaration of an alias.
     unknown_parameters: []const Type
 

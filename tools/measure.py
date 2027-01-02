@@ -136,6 +136,29 @@ def measure_editor(program, repeat):
     return [("completion after a key", names, 0), ("messages after a key", checks, 0)]
 
 
+def alias_programs():
+    """Programs with aliases that lead to very large types, in which the same parts occur again and again."""
+    box, pair = "struct Box<T> { value: ?*T }", "struct Pair<A, B> { first: ?*A, second: ?*B }"
+    for name, count, struct, first, other, args in [
+            ("512 aliases, each in a struct", 512, box, "Box<T>", "Box<{0}<T>>", "<T>"),
+            ("11 aliases, each twice in itself", 12, box, "Box<T>", "{0}<{0}<T>>", "<T>"),
+            ("16 aliases, each twice side by side", 17, pair, "Pair<T, T>", "Pair<{0}<T>, {0}<T>>", "<T>"),
+            ("1,536 aliases of the same type", 1536, "", "i32", "{0}", "")]:
+        aliases = [f"type A{i}{args} = {other.format(f'A{i - 1}') if i else first}" for i in range(count)]
+        last = f"A{count - 1}{args.replace('T', 'i32')}"
+        yield name, "\n".join([struct, *aliases, "fn main() {", f"    let x: ?*{last} = .None", "    _ = x", "}", ""])
+
+
+def measure_aliases(folder, repeat):
+    rows = []
+    for name, text in alias_programs():
+        path = folder / "aliases.cat"
+        path.write_text(text, encoding="utf-8", newline="\n")
+        runs = [run(*command(), "check", path) for _ in range(repeat)]
+        rows.append((name, [seconds for seconds, _ in runs], max(memory for _, memory in runs)))
+    return rows
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Measure how fast the compiler is.")
@@ -152,6 +175,7 @@ def main():
         small = [run(*command(), "check", SMALL) for _ in range(args.repeat)]
         show(f"{SMALL.relative_to(ROOT).as_posix()}, {sum(p.read_text(encoding='utf-8').count(chr(10)) for p in SMALL.rglob('*.cat'))} lines",
              [("check", [seconds for seconds, _ in small], max(memory for _, memory in small))])
+        show("types that are nested deeply through aliases, check", measure_aliases(folder, args.repeat))
         rows, source = measure(folder / "program", folder, args.repeat)
         show(f"the generated program, {lines} lines", rows)
         show("Clang and the linker, for the generated program", measure_clang(source, folder, args.repeat))

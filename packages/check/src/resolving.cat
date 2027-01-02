@@ -13,12 +13,11 @@ import model.{
 }
 import numbers
 import queries.{
-    Alias, AliasOf, BoundsOf, DeclaredAs, DeclaredInterface, DeclaredMember, Header, HeaderOf, InterfaceOf, OwnParameters, Requirements
-    TypeUse
-    RequirementsOf
+    Alias, AliasOf, AliasUses, BoundsOf, DeclaredAs, DeclaredInterface, DeclaredMember, Header, HeaderOf, InterfaceOf, OwnParameters
+    Requirements, RequirementsOf, TypeUse
 }
 import query.{Context}
-import replacing
+import replacing.{Replaced}
 import signatures
 import std.{List}
 import std.iterators
@@ -395,8 +394,10 @@ implement Checker {
                 let types = self.group_arguments(node, name, alias.parameters, given)?
                 let meanings = self.meanings(alias.parameters, types)
                 self.check_use(self.start_of(node), &TypeUse { name: id.name, declared: alias.parameters, args: types, can_be_owned: true })?
-                self.check_alias_uses(self.start_of(node), name, alias.uses, meanings)?
-                let meaning = self.replace(alias.meaning, meanings)?
+                var finished = Replaced.init()
+                defer finished.free()
+                self.check_alias_uses(self.start_of(node), name, alias.uses, meanings, &finished)?
+                let meaning = self.replace(alias.meaning, meanings, &finished)?
                 self.refuse_owned_inside(self.start_of(node), meaning)?
                 if self.is_thorough { self.require_end(self.start_of(node), meaning)? }
                 meaning
@@ -652,9 +653,11 @@ fn find_alias(context: *Context<Shared>, id: GlobalId) -> ?Alias {
     let declaration = context.ask<DeclaredAs>(id)?.ids[0]
     var c = enter(context, declaration)?
     let node = c.parts(0).find(part => c.kind(part).is_type())!
-    var uses = List<TypeUse>.init(c.a)
+    // The memory of the query stays as long as its answer, so only the finished list is there.
+    var uses = AliasUses.init(default())
+    defer uses.free()
     c.alias_uses = .Some(&uses)
     let meaning = c.resolve(node)
     if c.is_stopped { return .None }
-    Alias { parameters: c.parameters, meaning: meaning ?? UNKNOWN, is_circle: false, uses: uses.items() }
+    Alias { parameters: c.parameters, meaning: meaning ?? UNKNOWN, is_circle: false, uses: c.copy(uses.items()) }
 }

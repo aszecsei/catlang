@@ -188,9 +188,31 @@ fn integer_type(kind: IntKind) -> Type { Type { number: FIRST_INTEGER + u8(kind)
 private let FIRST_BLOCK: usize = 1024
 private let BLOCK_COUNT: usize = 21
 
+/// Whether a type inside of a type passes a test, one level deep. This needs no memory, because types are searched all the time.
+fn any_type_in<F: fn(Type) -> bool>(shape: *const Shape, test: F) -> bool {
+    match *shape {
+        case .Tuple(types) | .Join(types) | .Pack(types) => types.iter().any(test)
+        case .Pointer(inner, _) | .Slice(inner, _) => test(inner)
+        case .Array(inner, _) => test(inner)
+        case .Const(inner) | .Expansion(inner, _) => test(inner)
+        case .Struct(named) | .Enum(named) => named.args.iter().any(test)
+        case .Member(member) => test(member.of) || member.interface_.args.iter().any(test) || member.own.iter().any(test)
+        case .Dyn(bound, _) => any_type_of_bound(&bound, test)
+        case .CFunction(types, result) => types.iter().any(test) || test(result)
+        case .Made(made) => made.args.iter().any(test)
+        default => false
+    }
+}
+fn any_type_of_bound<F: fn(Type) -> bool>(bound: *const Bound, test: F) -> bool {
+    bound.interface_.args.iter().any(test) || bound.members.iter().any(member => member.own.iter().any(test) || test(member.type_))
+}
+
+/// A shape with what is known about everything inside of it, so that nobody has to search a type that is nested deeply.
+private struct TypeEntry { shape: Shape, is_generic: bool, has_member_type: bool }
+
 /// Every type once. Several threads can use it at the same time. A shape never moves.
 struct Types {
-    private blocks: [BLOCK_COUNT]Atomic<?*Shape>
+    private blocks: [BLOCK_COUNT]Atomic<?*TypeEntry>
     private lock: Mutex
     // The lock protects these.
     private numbers: HashMap<Shape, u32>
@@ -201,8 +223,8 @@ struct Types {
 
 implement Types {
     fn init(a: dyn Allocator = default()) -> Types {
-        var blocks: [BLOCK_COUNT]Atomic<?*Shape> = uninit
-        for &block in blocks { *block = Atomic<?*Shape>.init(.None) }
+        var blocks: [BLOCK_COUNT]Atomic<?*TypeEntry> = uninit
+        for &block in blocks { *block = Atomic<?*TypeEntry>.init(.None) }
         var types = Types {
             blocks, lock: Mutex.init(), numbers: HashMap.init(a), count: 0, memory: GrowingArena.init(65536, a), allocator: a
         }
@@ -213,9 +235,14 @@ implement Types {
     }
 
     /// What a type is. The result stays valid until this is freed.
-    fn shape(self: *const Self, type_: Type) -> *const Shape {
+    fn shape(self: *const Self, type_: Type) -> *const Shape { &self.entry(type_).shape }
+    /// Whether the type depends on a type parameter.
+    fn is_generic(self: *const Self, type_: Type) -> bool { self.entry(type_).is_generic }
+    /// Whether the type is a member type, or contains one.
+    fn has_member_type(self: *const Self, type_: Type) -> bool { self.entry(type_).has_member_type }
+    private fn entry(self: *const Self, type_: Type) -> *const TypeEntry {
         let (block, index) = place_of(type_.number)
-        // Whoever passed the type to this thread did so after the shape was written.
+        // Whoever passed the type to this thread did so after the entry was written.
         self.blocks[block].load(.Acquire)!.offset(index)
     }
 
@@ -227,14 +254,28 @@ implement Types {
         self.count += 1
         let (block, index) = place_of(self.count)
         let start = self.blocks[block].load(.Relaxed) ?? {
-            let start = self.memory.create_slice_uninit<Shape>(FIRST_BLOCK << (block as! u32)).ptr()
+            let start = self.memory.create_slice_uninit<TypeEntry>(FIRST_BLOCK << (block as! u32)).ptr()
             self.blocks[block].store(start, .Release)
             start
         }
         let copy = self.copy(shape)
-        *start.offset(index) = copy
+        *start.offset(index) = self.entry_for(copy)
         self.numbers.set(copy, self.count)
         Type { number: self.count }
+    }
+
+    /// The types inside of a shape were added before it, so they already have their entries.
+    private fn entry_for(self: *const Self, shape: Shape) -> TypeEntry {
+        let (is_parameter, is_member) = match shape {
+            case .Parameter(_) | .Open(_, _) | .Expansion(_, _) => (true, false)
+            case .Member(_) => (false, true)
+            default => (false, false)
+        }
+        TypeEntry {
+            shape
+            is_generic: is_parameter || any_type_in(&shape, type_ => self.is_generic(type_))
+            has_member_type: is_member || any_type_in(&shape, type_ => self.has_member_type(type_))
+        }
     }
 
     private fn copy(self: *Self, shape: Shape) -> Shape {

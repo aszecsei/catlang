@@ -1,0 +1,79 @@
+// What is known about a type without a search.
+
+import model.{
+    BOOL, Bound, DeclarationId, I32, MadeType, MemberType, MemberValue, ModuleId, NO_TYPES, Named, ParameterId, STRING, Shape
+    Shared, Type, UNIT
+}
+import std.{GrowingArena}
+
+/// Every shape that can contain a type, with this one in each place of it.
+private fn shapes_around(part: Type, shared: *Shared, a: dyn Allocator) -> []const Shape {
+    let types = a.create_slice_uninit<Type>(2)
+    types[0] = I32
+    types[1] = part
+    let id = shared.core("Option")
+    let name = shared.name("Item")
+    let (named, plain) = (Named { id, args: types }, Named { id, args: [] })
+    let (own, value) = (a.create_slice_uninit<MemberValue>(1), a.create_slice_uninit<MemberValue>(1))
+    own[0] = MemberValue { name, own: types, type_: I32 }
+    value[0] = MemberValue { name, own: [], type_: part }
+    let shapes = a.create_slice_uninit<Shape>(16)
+    shapes[0] = .Tuple(types)
+    shapes[1] = .Pointer(part, true)
+    shapes[2] = .Slice(part, false)
+    shapes[3] = .Array(part, 4)
+    shapes[4] = .Struct(named)
+    shapes[5] = .Enum(named)
+    shapes[6] = .Join(types)
+    shapes[7] = .Dyn(Bound { interface_: named, members: [] }, false)
+    shapes[8] = .Dyn(Bound { interface_: plain, members: own }, false)
+    shapes[9] = .Dyn(Bound { interface_: plain, members: value }, false)
+    shapes[10] = .CFunction(types, UNIT)
+    shapes[11] = .CFunction([], part)
+    shapes[12] = .Const(part)
+    shapes[13] = .Made(MadeType { kind: .Function, function: .Main, args: types })
+    shapes[14] = .Pack(types)
+    shapes[15] = .Pointer(shared.pointer(part, false), false)
+    shapes
+}
+private fn parameter(shared: *Shared) -> Type {
+    let empty = shared.name("")
+    let owner = DeclarationId {
+        owner: ModuleId { library: empty, path: shared.name("main") }, block: empty, block_number: 0, name: shared.name("f"), number: 0
+    }
+    shared.add(.Parameter(ParameterId { owner, number: 0, name: shared.name("T") }))
+}
+
+@test
+fn a_type_depends_on_the_type_parameters_inside_of_it() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var shared = Shared.init(&arena)
+    let type_ = parameter(&shared)
+    for part in [type_, shared.add(.Open(0, shared.name("T"))), shared.add(.Expansion(I32, type_))] {
+        assert(shared.types.is_generic(part), "a type parameter depends on itself")
+        for shape in shapes_around(part, &shared, &arena) { assert(shared.types.is_generic(shared.add(shape)), "the type contains it") }
+    }
+    for part in [I32, STRING, UNIT, NO_TYPES] {
+        assert(!shared.types.is_generic(part), "this is a known type")
+        for shape in shapes_around(part, &shared, &arena) { assert(!shared.types.is_generic(shared.add(shape)), "all types in it are known") }
+    }
+}
+
+@test
+fn a_member_type_is_found_in_every_type_around_it() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var shared = Shared.init(&arena)
+    let (interface_, name) = (Named { id: shared.core("Iterator"), args: [] }, shared.name("Item"))
+    let known = shared.add(.Member(MemberType { of: BOOL, interface_, name, own: [] }))
+    let generic = shared.add(.Member(MemberType { of: parameter(&shared), interface_, name, own: [] }))
+    assert(!shared.types.is_generic(known) && shared.types.is_generic(generic), "only the second one mentions a type parameter")
+    for part in [known, generic] {
+        assert(shared.types.has_member_type(part), "this is a member type")
+        for shape in shapes_around(part, &shared, &arena) { assert(shared.types.has_member_type(shared.add(shape)), "the type contains it") }
+    }
+    for part in [I32, parameter(&shared)] {
+        for shape in shapes_around(part, &shared, &arena) { assert(!shared.types.has_member_type(shared.add(shape)), "there is none") }
+    }
+}

@@ -30,7 +30,8 @@ export import typed.{
 }
 export import types.{
     Bound, FunctionId, FunctionUse, IntKind, MadeKind, MadeType, MemberType, MemberValue, Named, ParameterId, SELF, Shape, Type, Types
-    integer_type, BOOL, CHAR, F32, F64, I32, I64, NEVER, NO_TYPES, STRING, U8, U16, U32, U64, UNIT, UNKNOWN, USIZE
+    any_type_in, any_type_of_bound, integer_type, BOOL, CHAR, F32, F64, I32, I64, NEVER, NO_TYPES, STRING, U8, U16, U32, U64, UNIT, UNKNOWN
+    USIZE
 }
 export import values.{
     Address, AddressBase, AddressPart, CheckedProgram, Constant, Evaluated, Failure, ProgramParts, ProgramTest, Size, TestFrame
