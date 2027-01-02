@@ -13,7 +13,9 @@ struct Measure {
     /// Whether the checker should have replaced a part, such as a type parameter.
     is_unknown: bool
 }
-let MOST_PARTS: u32 = 10000
+/// How often the types of a function can grow on the way to a copy of it.
+let MOST_GROWTH: u32 = 64
+private let MOST_PARTS: u32 = 10000
 
 struct Measures { shared: *Shared, known: HashMap<Type, Measure> }
 
@@ -53,6 +55,12 @@ implement Measures {
         }
         self.known.set(type_, result)
         result
+    }
+    /// Whether types have grown so much that they would never stop.
+    fn are_too_large(self: *Self, args: Type) -> bool {
+        let measure = self.of(args)
+        // The list of the type arguments is one of the types inside each other.
+        measure.depth > MOST_GROWTH + 1 || measure.count >= MOST_PARTS
     }
     private fn add(self: *Self, result: *Measure, type_: Type) -> () {
         let inner = self.of(type_)

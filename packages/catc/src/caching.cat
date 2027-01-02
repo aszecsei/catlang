@@ -1,0 +1,61 @@
+// `catc cache`: what the compiler keeps for the next runs, and how to get rid of it.
+
+import driver.{CacheEntry, EntryKind, cache_entries, delete_entry, user_cache}
+import std.{Args, GrowingArena, List, file_exists, folder_exists, print, print_error, unix_time}
+import std.iterators
+import std.sorting
+
+fn manage(given: Args) -> i32 {
+    var words = given
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    let command = words.next() ?? ""
+    if command != "show" && command != "clean" || words.next() != .None {
+        print_error("usage: catc cache show | clean")
+        return 1
+    }
+    let folder = user_cache(&arena) ?? {
+        print_error("there is no folder for the cache. The environment variable CATC_CACHE can name one")
+        return 1
+    }
+    var entries = cache_entries(folder, &arena)
+    if command == "show" { show(folder, entries.items(), &arena) } else { clean(folder, entries.items(), &arena) }
+}
+
+private fn show(folder: string, entries: []CacheEntry, a: dyn Allocator) -> i32 {
+    print(folder)
+    for (kind, name) in [(EntryKind.Program, "programs"), (.Package, "versions of std, math, and core.cat"), (.Object, "compiled C files")] {
+        var (count, size) = (usize(0), u64(0))
+        for entry in entries { if entry.kind == kind {
+            count += 1
+            size += entry.size
+        } }
+        print(f"{megabytes(size):>8.1} MB in {count} {name}")
+    }
+    entries.sort_by(entry => entry.used_at)
+    for &entry in entries {
+        if entry.program == "" { continue }
+        let days = (unix_time() - entry.used_at) / (24 * 60 * 60)
+        let used = match days {
+            case 0 => "today"
+            case 1 => "yesterday"
+            default => f"{days} days ago".to_string(a)
+        }
+        print(f"{megabytes(entry.size):>8.1} MB, used {used}: {entry.program}")
+    }
+    0
+}
+private fn megabytes(bytes: u64) -> f64 { bytes as! f64 / 1000000.0 }
+
+private fn clean(folder: string, entries: []const CacheEntry, a: dyn Allocator) -> i32 {
+    var (count, size) = (usize(0), u64(0))
+    for &entry in entries {
+        if !delete_entry(entry, a) { continue }
+        count += 1
+        size += entry.size
+    }
+    print(f"deleted {megabytes(size):.1} MB from {folder}")
+    if count == entries.len() { return 0 }
+    print_error(f"{entries.len() - count} of {entries.len()} folders and files could not be deleted, perhaps because another program uses them")
+    1
+}

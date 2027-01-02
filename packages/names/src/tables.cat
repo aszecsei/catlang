@@ -67,7 +67,7 @@ private fn read_table(context: *Context<Shared>, file: SourceFile, is_plain: boo
     let core_file = work.core_file()?
     var core: ?*const ModuleTable = .None
     if file != core_file { core = .Some(&work.ask<PlainTable>(core_file)?.modules[0]) }
-    let is_c = file.path == c_path(&work, work.session()?)
+    let is_c = file.path == c_path(&work, work.foundation()?)
     let tree = work.ask<OutlineOf>(file.path)?
     let a = work.a
     var reader = Reader { work, file, tree, is_plain, core, is_c, modules: List.init(a) }

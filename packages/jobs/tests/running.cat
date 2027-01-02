@@ -1,4 +1,4 @@
-import jobs.{Event, JobSystem, LockedAllocator}
+import jobs.{Event, JobSystem, LockedAllocator, PieceAllocator}
 import std.{Condition, Duration, GrowingArena, List, Mutex, Thread, sleep}
 import std.testing.{equal}
 
@@ -301,4 +301,22 @@ fn threads_get_a_large_stack() {
         dig(200000)
     })
     equal(depth, 200000)
+}
+
+@test
+fn threads_get_pieces_of_their_own() {
+    var pieces = PieceAllocator.init()
+    defer pieces.free()
+    let jobs = JobSystem.init(4)
+    defer jobs.free()
+    let a: dyn Allocator = &pieces
+    jobs.parallel_for(0..2000, 10, i => {
+        let first = a.create_slice(i % 300 * (i % 90), i)
+        let second = a.create(u32.wrap(i))
+        for number in first { equal(number, i) }
+        equal(*second, u32.wrap(i))
+        equal((second as! *u8).address() % 16, 0)
+        a.free_slice(first)
+        if i % 2 == 0 { a.free(second) }
+    })
 }

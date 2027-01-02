@@ -1,7 +1,7 @@
 // Where declarations are in their files, for messages of the running program and for debuggers.
 
 import base.{Name}
-import model.{CurrentSession, DeclarationId, ParsedFile, Session, Shared, SourceLines}
+import model.{CurrentSetting, DeclarationId, ParsedFile, Setting, Shared, SourceLines}
 import query.{Context}
 import sources.{find_item}
 import std.{List}
@@ -15,7 +15,7 @@ fn find_lines(context: *Context<Shared>, id: DeclarationId) -> ?SourceLines {
         // Somebody has asked for a declaration that an edit has removed.
         return SourceLines { path: work.name(""), shown: .None, short: work.name(""), first: 1, starts: [] }
     }
-    let session = work.ask<CurrentSession>(())?
+    let setting = work.ask<CurrentSetting>(())?
     let syntax = work.ask<ParsedFile>(file.path)?
     let node = syntax.tree.node(syntax.origins[item.element])
     let bytes = syntax.tree.text.bytes()
@@ -23,35 +23,35 @@ fn find_lines(context: *Context<Shared>, id: DeclarationId) -> ?SourceLines {
     for byte in bytes[..node.start] { if byte == 10 { first += 1 } }
     var starts = List<u32>.init(work.a)
     for (i, byte) in node.text().bytes().iter().enumerate() { if byte == 10 { starts.push(u32.wrap(i + 1)) } }
-    let short = work.name(short_path(session, context.shared, file.path, file.owner.library, work.a))
-    let shown: ?Name = if is_provided(session, context.shared, file.path) { .None } else { short }
+    let short = work.name(short_path(setting, context.shared, file.path, file.owner.library, work.a))
+    let shown: ?Name = if is_provided(setting, context.shared, file.path) { .None } else { short }
     SourceLines { path: file.path, shown, short, first, starts: starts.items() }
 }
 
 /// The path of a file that does not depend on where the program and its libraries are.
-fn short_path(session: *const Session, shared: *const Shared, file: Name, library: Name, a: dyn Allocator) -> string {
+fn short_path(setting: *const Setting, shared: *const Shared, file: Name, library: Name, a: dyn Allocator) -> string {
     let path = shared.text(file)
     let below = (folder: Name, shown: string) => {
         let inner = path_inside(path, shared.text(folder)) ?? path
         if shown == "" { inner } else { f"{shown}/{inner}".to_string(a) }
     }
-    if file == session.core { return "core.cat" }
+    if file == setting.core { return "core.cat" }
     let is_in = (folder: Name) => path_inside(path, shared.text(folder)) != .None
-    if is_in(session.std_folder) { return below(session.std_folder, "std") }
-    for given in session.libraries {
+    if is_in(setting.std_folder) { return below(setting.std_folder, "std") }
+    for given in setting.libraries {
         let shown = shared.text(given.shown)
         if !is_in(given.folder) || shared.text(library) == "" { continue }
         return below(given.folder, if shown == "" { shared.text(library) } else { shown })
     }
-    if is_in(session.math_folder) { return below(session.math_folder, "math") }
-    below(session.folder, shared.text(session.shown))
+    if is_in(setting.math_folder) { return below(setting.math_folder, "math") }
+    below(setting.folder, shared.text(setting.shown))
 }
 
 /// Whether a file is provided with the compiler: core.cat, or one of `std` or `math`.
-fn is_provided(session: *const Session, shared: *const Shared, file: Name) -> bool {
+fn is_provided(setting: *const Setting, shared: *const Shared, file: Name) -> bool {
     let path = shared.text(file)
-    file == session.core || path_inside(path, shared.text(session.std_folder)) != .None
-        || path_inside(path, shared.text(session.math_folder)) != .None
+    file == setting.core || path_inside(path, shared.text(setting.std_folder)) != .None
+        || path_inside(path, shared.text(setting.math_folder)) != .None
 }
 
 /// The part of a path below a folder. `.None` if it is somewhere else.

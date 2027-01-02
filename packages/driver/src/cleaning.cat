@@ -1,0 +1,209 @@
+// Keeps the cache of the user from growing forever.
+//
+// The cache has three kinds of entries: a folder for each program, a folder for each set of shared results, and the objects, each of
+// which is an entry of its own. The file `used` in a folder has the date of its last use, and an object has this date itself.
+//
+// Somebody can choose a folder for the cache that has other files too. So an entry needs a name that only the compiler gives, a folder also
+// needs its file `used`, and only files with known names are deleted in it. Links are left alone, because they lead to somewhere else.
+//
+// Another run can use an entry while it is deleted. It then finds out what is missing again, as with every cache.
+
+import caches.{is_number}
+import std.{
+    FileLock, IoError, List, create_folder, delete_file, delete_folder, environment_variable, file_exists, file_info, program_path, read_file, read_folder
+    unix_time, write_file
+}
+import std.iterators
+import std.math.{min}
+import std.sorting
+import std.text
+
+private let DAY: i64 = 24 * 60 * 60
+private let MOST_MEGABYTES: u64 = 5 * 1024
+private let MOST_DAYS: u64 = 30
+
+enum EntryKind { Program, Package, Object }
+implement Equal for EntryKind
+
+struct CacheEntry {
+    kind: EntryKind
+    path: string
+    size: u64
+    /// The time in seconds at which something has used it. It can be a day too early.
+    used_at: i64
+    /// The path of the program. Empty for the other kinds, and if nobody knows it.
+    program: string
+}
+
+/// What the cache can keep.
+struct Limits {
+    bytes: u64
+    /// An entry goes if nothing has used it for so many seconds.
+    seconds: i64
+}
+
+/// Two environment variables can change the limits.
+fn limits(a: dyn Allocator) -> Limits {
+    let number = (name: string, usual: u64) => u64.parse(environment_variable(name, a) ?? "") ?? usual
+    Limits {
+        bytes: min(number("CATC_CACHE_SIZE", MOST_MEGABYTES), 1 << 40) * 1024 * 1024
+        seconds: i64.wrap(min(number("CATC_CACHE_DAYS", MOST_DAYS), 1 << 40)) * DAY
+    }
+}
+
+/// The first line of `used`.
+private let MARK = "a folder of the cache of catc"
+
+/// Notes that a run uses a folder in the cache, at most once a day. `program` is the path of its program.
+fn record_use(folder: string, program: string, a: dyn Allocator) {
+    let path = f"{folder}/used".to_string(a)
+    if let .Ok(info) = file_info(path) { if unix_time() - seconds_of(info.changed) < DAY { return } }
+    _ = create_folder(folder)
+    _ = write_file(path, f"{MARK}\n{program}\n{program_path()}\n".to_string(a).bytes())
+}
+
+/// Everything in the cache, except for what another run is about to finish.
+fn cache_entries(user: string, a: dyn Allocator) -> List<CacheEntry> {
+    var all = List<CacheEntry>.init(a)
+    for (name, kind) in [("programs", EntryKind.Program), ("packages", EntryKind.Package)] {
+        let parent = f"{user}/{name}".to_string(a)
+        if let .Ok(found) = read_folder(parent, a) {
+            for entry in found.items() {
+                if !entry.is_folder || entry.is_link || !is_number(entry.name, 32) { continue }
+                if let own = folder_entry(f"{parent}/{entry.name}".to_string(a), kind, a) { all.push(own) }
+            }
+        }
+    }
+    let objects = f"{user}/objects".to_string(a)
+    if let .Ok(found) = read_folder(objects, a) {
+        for entry in found.items() {
+            if entry.is_folder || entry.is_link { continue }
+            var parts = entry.name.split('.')
+            let first = parts.next() ?? ""
+            if !is_number(first, 32) { continue }
+            let (kind, rest) = (parts.next() ?? "", parts.next())
+            let is_complete = kind == "o" && rest == .None
+            // Only what the compiler and Clang make here.
+            if !is_complete && kind != "o" && kind != "probe" && !is_number(kind, 16) { continue }
+            let path = f"{objects}/{entry.name}".to_string(a)
+            // This one goes together with its object.
+            if kind == "o" && rest == "sum" && parts.next() == .None && file_exists(f"{objects}/{first}.o".to_string(a)) { continue }
+            if let .Ok(info) = file_info(path) {
+                let used_at = seconds_of(info.changed)
+                // A run that was stopped leaves the other files behind.
+                if !is_complete && unix_time() - used_at < DAY { continue }
+                all.push(CacheEntry { kind: .Object, path, size: info.size, used_at: if is_complete { used_at } else { 0 }, program: "" })
+            }
+        }
+    }
+    all
+}
+
+/// `.None` if the folder is not one of the compiler.
+private fn folder_entry(path: string, kind: EntryKind, a: dyn Allocator) -> ?CacheEntry {
+    let note = match read_file(f"{path}/used".to_string(a), a) {
+        case .Ok(bytes) => string.from_utf8(bytes)?
+        case .Err(_) => return .None
+    }
+    var lines = note.split('\n')
+    if lines.next() != MARK { return .None }
+    let program = lines.next() ?? ""
+    var (size, newest, used) = (u64(0), i64(0), Option<i64>.None)
+    if let .Ok(found) = read_folder(path, a) {
+        for file in found.items() {
+            let info = match file_info(f"{path}/{file.name}".to_string(a)) {
+                case .Ok(info) => info
+                case .Err(_) => continue
+            }
+            let time = seconds_of(info.changed)
+            size += info.size
+            if time > newest { newest = time }
+            if file.name == "used" { used = .Some(time) }
+        }
+    }
+    CacheEntry { kind, path, size, used_at: used ?? newest, program: if kind == .Program { program } else { "" } }
+}
+
+/// Cleans the cache if nobody has done it for a day.
+fn clean_if_due(user: string, a: dyn Allocator) {
+    let mark = f"{user}/catc-cleaned".to_string(a)
+    if is_recent(mark) { return }
+    // Nothing is old in a cache that is new.
+    if !file_exists(mark) {
+        _ = write_file(mark, [])
+        return
+    }
+    let lock = match FileLock.try_acquire(f"{user}/catc-lock".to_string(a)) {
+        case .Ok(.Some(lock)) => lock
+        default => return
+    }
+    defer lock.free()
+    if is_recent(mark) { return }
+    _ = write_file(mark, [])
+    _ = clean(user, limits(a), unix_time(), a)
+}
+private fn is_recent(path: string) -> bool {
+    match file_info(path) {
+        case .Ok(info) => unix_time() - seconds_of(info.changed) < DAY
+        case .Err(_) => false
+    }
+}
+
+/// Deletes the entries that nothing has used for a long time. If the rest is still too large, this goes on with the ones whose last use
+/// was the longest time ago, until a fifth of the space is free. Those of today stay. Gives the number of deleted entries.
+fn clean(user: string, most: Limits, now: i64, a: dyn Allocator) -> usize {
+    var entries = cache_entries(user, a)
+    let ordered = entries.items()
+    ordered.sort_by(entry => entry.used_at)
+    var size: u64 = 0
+    for entry in ordered { size += entry.size }
+    let wanted = if size > most.bytes { most.bytes / 5 * 4 } else { u64.MAX }
+    var count: usize = 0
+    for &entry in ordered {
+        let age = now - entry.used_at
+        if age < DAY || age <= most.seconds && size <= wanted { break }
+        if delete_entry(entry, a) {
+            size -= entry.size
+            count += 1
+        }
+    }
+    count
+}
+
+/// Gives `false` if something is left, which can be a file that is not one of the compiler.
+fn delete_entry(entry: *const CacheEntry, a: dyn Allocator) -> bool {
+    if entry.kind == .Object {
+        _ = delete_file(f"{entry.path}.sum".to_string(a))
+        return is_done(delete_file(entry.path))
+    }
+    let found = match read_folder(entry.path, a) {
+        case .Ok(found) => found
+        case .Err(_) => return false
+    }
+    // Nothing uses the values without the graph and the answers. `used` is the last one, so a later run can go on after a failure.
+    for step in 0..3 {
+        for file in found.items() {
+            if !file.is_folder && !file.is_link && step_of(file.name) == step { _ = delete_file(f"{entry.path}/{file.name}".to_string(a)) }
+        }
+    }
+    is_done(delete_folder(entry.path))
+}
+/// When to delete a file in the folder of an entry. `.None` for one that the compiler does not make.
+private fn step_of(name: string) -> ?i32 {
+    var parts = name.split('.')
+    let first = parts.next()?
+    match first {
+        case "graph" | "last-check" | "last-run" | "last-build" | "last-emit-c" | "last-emit-units" => 0
+        case "lock" => 1
+        case "used" => 2
+        default => if is_number(first, 16) || is_number(first, 32) { .Some(1) } else { .None }
+    }
+}
+private fn is_done(result: Result<(), IoError>) -> bool {
+    match result {
+        case .Ok(_) => true
+        case .Err(_) => false
+    }
+}
+
+private fn seconds_of(nanoseconds: i64) -> i64 { nanoseconds / 1000000000 }

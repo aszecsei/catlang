@@ -506,7 +506,8 @@ fn main() {
 }
 """, encoding="utf-8")
     check("a `global thread var` without a system", run(folder / "copies.cat"), (0, "3\n", ""))
-    check("its C code", [line.split()[:2] for line in (folder / "copies.c").read_text(encoding="utf-8").splitlines() if re.search(in_c("copies", "counts") + " = ", line)],
+    # In one file, `CAT_DEFINE` means `static`.
+    check("its C code", [line.replace("CAT_DEFINE", "static").split()[:2] for line in (folder / "copies.c").read_text(encoding="utf-8").splitlines() if re.search(in_c("copies", "counts") + " = ", line)],
           [["static", "CAT_EACH_THREAD"]])
     (folder / "shared.cat").write_text("global thread var shared: []i32 = [0]\nfn main() {}\n", encoding="utf-8")
     code, _, err = catc("check", "shared.cat", "--platform", "toy", "--no-system", folder=folder)

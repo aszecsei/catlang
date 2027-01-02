@@ -1,0 +1,176 @@
+// A hash table in which many threads can search while one adds something. Searching takes no lock, because most threads only ask for
+// what is there already, and a lock that all of them need would make them wait for each other all the time.
+
+import fast_text.{load, load_short}
+import std.{GrowingArena}
+
+private struct TableEntry<K, V> { hash: u64, key: K, value: V }
+
+/// A table that is too small is replaced. Another thread can still search in it, so it stays until the end.
+private struct Slots<K, V> { entries: []Atomic<?*TableEntry<K, V>>, before: ?*Slots<K, V> }
+
+private let FIRST_SIZE: usize = 16
+
+/// The values stay where they are, and nothing is ever removed on its own.
+struct Table<K: Hash + Equal, V> {
+    private slots: Atomic<?*Slots<K, V>>
+    private count: usize
+    private memory: GrowingArena  // of everything
+}
+
+implement<K: Hash + Equal, V> Table<K, V> {
+    fn init(a: dyn Allocator = default()) -> Table<K, V> {
+        Table { slots: Atomic<?*Slots<K, V>>.init(.None), count: 0, memory: GrowingArena.init(4096, a) }
+    }
+
+    fn len(self: *const Self) -> usize { self.count }
+
+    /// Any thread can call this at any time. It can miss what another thread adds at the same moment.
+    fn find(self: *const Self, key: K) -> ?*V {
+        let slots = self.slots.load(.Acquire)?
+        find_in(slots, &key, hash_of(&key))
+    }
+
+    /// Adds a key that is not there. `make` gives the value, from the key that the table keeps. Only one thread at a time can call
+    /// this, so the caller needs a lock.
+    fn add<F: fn(*const K) -> V>(self: *Self, key: K, make: F) -> *V {
+        self.reserve(1)
+        self.count += 1
+        let entry = self.memory.create_uninit<TableEntry<K, V>>()
+        entry.hash = hash_of(&key)
+        entry.key = key
+        entry.value = make(&entry.key)
+        put(self.slots.load(.Relaxed)!, entry)
+        &entry.value
+    }
+
+    /// Makes space for this many more entries. The caller needs a lock, as for `add`.
+    fn reserve(self: *Self, count: usize) {
+        let old = self.slots.load(.Relaxed)
+        let size = if let slots = old { slots.entries.len() } else { usize(0) }
+        // At least half of the slots are free, so a search ends soon.
+        var wanted = if size == 0 { FIRST_SIZE } else { size }
+        while (self.count + count) * 2 > wanted { wanted *= 2 }
+        if wanted == size { return }
+        let slots = self.memory.create(Slots<K, V> {
+            entries: self.memory.create_slice_uninit<Atomic<?*TableEntry<K, V>>>(wanted), before: old
+        })
+        for &slot in slots.entries { *slot = Atomic<?*TableEntry<K, V>>.init(.None) }
+        if let before = old { for &slot in before.entries { if let entry = slot.load(.Relaxed) { put(slots, entry) } } }
+        self.slots.store(.Some(slots), .Release)
+    }
+
+    /// All values, in no order. Only while nobody adds something.
+    fn values(self: *const Self) -> TableValues<K, V> { TableValues { slots: self.slots.load(.Relaxed), index: 0 } }
+
+    /// Only while nobody uses it.
+    fn clear(self: *Self) {
+        self.slots.store(.None, .Relaxed)
+        self.count = 0
+        self.memory.free_all()
+    }
+}
+implement<K: Hash + Equal, V> Free for Table<K, V> {
+    fn free(self) {
+        var table = self
+        table.clear()
+    }
+}
+
+struct TableValues<K, V> { private slots: ?*Slots<K, V>, private index: usize }
+implement<K, V> Iterator for TableValues<K, V> {
+    type Item = *V
+    fn next(self: *Self) -> ?*V {
+        let slots = self.slots?
+        while self.index < slots.entries.len() {
+            self.index += 1
+            if let entry = slots.entries[self.index - 1].load(.Relaxed) { return &entry.value }
+        }
+        return .None
+    }
+}
+
+/// The value is in the first free slot at or after the one that its hash selects. The number of slots is a power of two.
+private fn find_in<K: Equal, V>(slots: *const Slots<K, V>, key: *const K, hash: u64) -> ?*V {
+    let mask = slots.entries.len() - 1
+    var i = usize.wrap(hash) & mask
+    while let entry = slots.entries[i].load(.Acquire) {
+        if entry.hash == hash && entry.key == *key { return &entry.value }
+        i = (i + 1) & mask
+    }
+    return .None
+}
+private fn put<K, V>(slots: *Slots<K, V>, entry: *TableEntry<K, V>) {
+    let mask = slots.entries.len() - 1
+    var i = usize.wrap(entry.hash) & mask
+    while slots.entries[i].load(.Relaxed) != .None { i = (i + 1) & mask }
+    slots.entries[i].store(.Some(entry), .Release)
+}
+
+private struct KeyHasher { state: u64 }
+implement Hasher for KeyHasher {
+    fn write_bytes(self: *Self, bytes: []const u8) { self.state = add_bytes(self.state, bytes) }
+}
+private fn hash_of<K: Hash>(key: *const K) -> u64 {
+    var hasher = KeyHasher { state: 0 }
+    key.hash(&hasher)
+    hasher.state ^ hasher.state >> 32
+}
+
+private let FACTOR: u64 = 0x9E3779B97F4A7C15
+
+/// Adds the bytes to a hash, eight at a time.
+fn add_bytes(start: u64, bytes: []const u8) -> u64 {
+    var hash = start +% FACTOR *% u64(bytes.len())
+    var i: usize = 0
+    while bytes.len() - i >= 8 {
+        hash = (hash ^ hash >> 32 ^ load(bytes.ptr().offset(i))) *% FACTOR
+        i += 8
+    }
+    if i < bytes.len() { hash = (hash ^ hash >> 32 ^ load_short(bytes.ptr().offset(i), bytes.len() - i)) *% FACTOR }
+    hash
+}
+
+module tests {
+    import std.{List, Mutex, Thread}
+    import std.testing.{equal}
+
+    @test
+    fn values_stay_where_they_are() {
+        var table = Table<(u32, string), u32>.init()
+        defer table.free()
+        assert(table.find((1, "a")) == .None, "nothing is there yet")
+        let first = table.add((1, "a"), key => key.0)
+        for i in 2..u32(2000) { _ = table.add((i, "a"), key => key.0 * 2) }
+        assert(table.find((1, "a"))! == first, "the first value has not moved")
+        for i in 2..u32(2000) { equal(*table.find((i, "a"))!, i * 2) }
+        assert(table.find((5, "b")) == .None && table.find((2000, "a")) == .None, "other keys")
+        equal(table.len(), 1999)
+        var sum: u32 = 0
+        for value in table.values() { sum += *value }
+        equal(sum, 1999 * 2000 - 1)
+        table.clear()
+        assert(table.len() == 0 && table.find((1, "a")) == .None, "nothing is left")
+        equal(*table.add((1, "a"), _ => 7), 7)
+    }
+
+    @test
+    fn threads_search_while_one_adds() {
+        var table = Table<u32, u32>.init()
+        defer table.free()
+        var threads = List<Thread<bool>>.init()
+        defer threads.free()
+        for _ in 0..4 {
+            threads.push(Thread.start([&table] () => {
+                for i in 0..u32(20000) {
+                    // Whoever finds a key finds all that were there before it.
+                    while table.find(i) == .None {}
+                    if *table.find(i / 2)! != i / 2 + 1 { return false }
+                }
+                true
+            }))
+        }
+        for i in 0..u32(20000) { _ = table.add(i, key => *key + 1) }
+        for thread in threads { assert(thread.join(), "a wrong value") }
+    }
+}

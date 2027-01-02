@@ -1,6 +1,9 @@
 //! Connects the questions about a program to the packages that answer them, and makes programs with Clang.
 
 export import libraries.{Imports, Libraries, LibraryFolder, read_libraries}
-export import linking.{Linking, libraries_line, libraries_of, link, linked_libraries}
-export import options.{Options}
-export import program.{Opened, open}
+export import caches.{new_product, user_cache}
+export import cleaning.{CacheEntry, EntryKind, cache_entries, clean_if_due, delete_entry}
+export import last.{Answer}
+export import linking.{Linking, libraries_line, libraries_of, link, linked_libraries, units_line, units_of}
+export import options.{Cache, Options}
+export import program.{Opened, Question, open}

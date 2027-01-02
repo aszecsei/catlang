@@ -35,9 +35,26 @@ implement Display for IoError
 
 fn read_file(path: string, a: dyn Allocator = default()) -> Result<[]u8, IoError>
 fn write_file(path: string, bytes: []const u8) -> Result<(), IoError>
+
+owned struct FileReader { ... }
+
+implement FileReader {
+    fn open(path: string) -> Result<FileReader, IoError>
+    fn read_at(self: *Self, position: u64, buffer: []u8) -> Result<usize, IoError>
+}
+implement Free for FileReader
 ```
 
 `read_file` gives the whole contents of a file, and the caller frees them with `free_slice`. `write_file` creates the file, or replaces its contents. The folder must exist.
+
+A `FileReader` reads parts of a large file. `read_at` fills `buffer` with the bytes from `position`, and gives their number. The number is smaller than the buffer only if the file ends before. Only one thread at a time can use a `FileReader`:
+
+```
+var file = FileReader.open("sounds.pack")?
+defer file.free()
+var header: [16]u8 = uninit
+let count = file.read_at(0, header[..])?
+```
 
 | `IoError` | Meaning |
 | --- | --- |

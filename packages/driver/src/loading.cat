@@ -1,7 +1,7 @@
 // Files and folders, and where the parts of a program are.
 
 import base.{Name}
-import model.{FileContents, FolderContents, FolderEntry, Library, Session, Shared}
+import model.{FileContents, FolderContents, FolderEntry, Foundation, Library, Session, Setting, Shared}
 import options.{Options}
 import std.{List, file_name, folder_exists, full_path, parent_folder, print_error, program_path, read_file, read_folder}
 import std.build.{is_platform}
@@ -83,13 +83,17 @@ fn describe(path: string, options: *const Options, shared: *Shared, a: dyn Alloc
     if let base = options.platform.base { platforms.push(shared.name(base)) }
     let sizes = options.platform.sizes()
     Session {
-        folder: if !is_folder { shared.name(parent_folder(shared.text(full))) } else { full }
-        file: if !is_folder { .Some(shared.name(file_name(shared.text(full)))) } else { .None }
-        is_missing: false, imports: names_in(options.libraries.of_program, shared, a), shown: shared.name(options.libraries.shown)
-        libraries, std_folder: provided("std"), math_folder: provided("math"), core: provided("core/core.cat")
-        is_test: options.has_tests, tested: options.tested.map(name => shared.name(name)), platforms: platforms.items()
-        long_bits: sizes.long, address_bits: sizes.address, wide_bits: sizes.wide, is_release: options.is_release
-        checks_overflow: options.checks_overflow, evaluation_steps: options.evaluation_steps, has_system: options.platform.has_system
-        has_lines: options.has_lines
+        setting: Setting {
+            foundation: Foundation {
+                std_folder: provided("std"), math_folder: provided("math"), core: provided("core/core.cat")
+                platforms: platforms.items(), long_bits: sizes.long, address_bits: sizes.address, wide_bits: sizes.wide
+                evaluation_steps: options.evaluation_steps, has_system: options.platform.has_system
+            }
+            folder: if !is_folder { shared.name(parent_folder(shared.text(full))) } else { full }
+            file: if !is_folder { .Some(shared.name(file_name(shared.text(full)))) } else { .None }, is_missing: false
+            imports: names_in(options.libraries.of_program, shared, a), shown: shared.name(options.libraries.shown)
+            libraries, is_test: options.has_tests, tested: options.tested.map(name => shared.name(name))
+        }
+        is_release: options.is_release, checks_overflow: options.checks_overflow, has_lines: options.has_lines
     }
 }

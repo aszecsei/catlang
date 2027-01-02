@@ -1,14 +1,15 @@
 // Connects the queries about names to the functions that find their answers.
 
 import model.{
-    CurrentRoots, CurrentSession, FileContents, FileText, FolderContents, FolderEntries, LinesOf, MeaningOf, MemberOf, OutlineOf
-    ParsedFile, PlaceOfModule, PlainTable, ResolutionOf, ResolvedTreeOf, ScopeOf, Shared, SourceOf, TableOf, WholeProgram
+    Choice, CurrentFoundation, CurrentRoots, CurrentSession, CurrentSetting, FileContents, FileText, FolderContents, FolderEntries, IsChosen, LinesOf, MeaningOf, MemberOf, NameMistakesIn, OutlineOf
+    ParsedFile, PlaceOfModule, PlainTable, ResolutionOf, ResolvedTreeOf, ScopeOf, Shared, SourceOf, SyntaxMistakesIn, TableOf, WholeProgram
 }
 import base.{Name}
+import findings.{find_mistakes_in, find_syntax_mistakes}
 import lines.{find_lines}
 import modules.{find_module, find_program}
 import parsing.{find_outline, find_syntax}
-import query.{Engine}
+import query.{Context, Engine}
 import resolver.{find_resolution, find_resolved_tree}
 import roots.{find_roots}
 import scopes.{find_meaning, find_member, find_scope}
@@ -25,6 +26,9 @@ fn add_queries(
     engine.add_input_from<FileText>(read_text)
     engine.add_input_from<FolderEntries>(read_folder)
     engine.add_input<CurrentSession>()
+    engine.add_query<CurrentSetting>((context, key) => context.ask<CurrentSession>(())?.setting)
+    engine.add_query<CurrentFoundation>((context, key) => context.ask<CurrentSession>(())?.setting.foundation)
+    engine.add_query<IsChosen>(find_choice)
     engine.add_query<ParsedFile>(find_syntax)
     engine.add_query<OutlineOf>(find_outline)
     engine.add_query<CurrentRoots>(find_roots)
@@ -39,4 +43,14 @@ fn add_queries(
     engine.add_query<LinesOf>(find_lines)
     engine.add_query<ResolutionOf>(find_resolution)
     engine.add_query<ResolvedTreeOf>(find_resolved_tree)
+    engine.add_query<NameMistakesIn>(find_mistakes_in)
+    engine.add_query<SyntaxMistakesIn>(find_syntax_mistakes)
+}
+
+private fn find_choice(context: *Context<Shared>, key: Choice) -> ?bool {
+    let session = context.ask<CurrentSession>(())?
+    match key {
+        case .Release => session.is_release
+        case .ChecksOverflow => session.checks_overflow
+    }
 }

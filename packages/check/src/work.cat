@@ -6,9 +6,8 @@
 import base.{Id, Name}
 import declarations.{place_in_program}
 import model.{
-    Bound, Code, Contents, CurrentSession, DeclarationId, Expression, FunctionId, GlobalId, InnerFunction, Mistake, Named, Parameter
-    ParameterId, Resolution
-    ResolutionOf, ResolvedNode, SELF, Session, Shape, Shared, Step, Type, Value, Variable
+    Bound, Code, Contents, CurrentFoundation, DeclarationId, Expression, Foundation, FunctionId, GlobalId, InnerFunction, Mistake, Named
+    Parameter, ParameterId, Resolution, ResolutionOf, ResolvedNode, SELF, Shape, Shared, Step, Type, Value, Variable
 }
 import model.{readable}
 import query.{Context, Query}
@@ -54,7 +53,7 @@ struct Checker {
     shared: *Shared
     /// For the result, and for everything that only this query needs.
     a: dyn Allocator
-    session: *const Session
+    foundation: *const Foundation
 
     /// The declaration that is checked.
     at: DeclarationId
@@ -268,7 +267,7 @@ fn start_inferring(is_circle: bool, a: dyn Allocator) -> Inferring {
 fn start_checker(context: *Context<Shared>, at: DeclarationId) -> ?Checker {
     let a = context.allocator
     Checker {
-        context, shared: context.shared, a, session: context.ask<CurrentSession>(())?, at, names: context.ask<ResolutionOf>(at.whole())?
+        context, shared: context.shared, a, foundation: context.ask<CurrentFoundation>(())?, at, names: context.ask<ResolutionOf>(at.whole())?
         parameters: [], self_type: .None, block: .None, around: .None, is_thorough: false, step: .Signatures, mistakes: List.init(a)
         warnings: List.init(a)
         is_stopped: false, opens: List.init(a), stand_ins: HashMap.init(a), any_arguments: HashMap.init(a), required: HashMap.init(a)

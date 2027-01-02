@@ -21,7 +21,7 @@ export import text.{Lines, Split, StringBuilder}
 export import math.{min, max, clamp, lerp, OrderedFloat}
 export import random.{Random, RandomNumber, RandomSource}
 export import system.{
-    Args, args, program_path, Instant, Duration, sleep, unix_time, IoError, read_file, write_file,
+    Args, args, program_path, Instant, Duration, sleep, unix_time, IoError, read_file, FileReader, write_file,
     read_line, read_char, read_input
 }
 export import files.{

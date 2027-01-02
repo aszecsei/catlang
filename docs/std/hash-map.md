@@ -42,6 +42,7 @@ implement<K: Hash + Equal, V> HashMap<K, V> {
     fn get_ref(self: *const Self, key: K) -> ?*const V
 
     fn get_or_add(self: *Self, key: K, value: V) -> *V
+    fn reserve(self: *Self, count: usize)
     fn remove(self: *Self, key: K) -> ?V
     fn clear(self: *Self)
 
@@ -69,6 +70,7 @@ implement<K: Hash + Equal, V> Store<K> for HashMap<K, V> {
 | `contains(key)` | whether the map has the key |
 | `get_ref(key)` | a pointer to the value, to change it in place, or `.None` if the key is missing |
 | `get_or_add(key, value)` | adds the key with `value` if it is missing, and gives a pointer to the value in either case |
+| `reserve(count)` | makes space for this many more keys, which makes adding them faster |
 | `remove(key)` | removes the key and gives its value, or `.None` if it was missing |
 | `clear()` | removes every key, and keeps the memory for new ones |
 | `entries()` | an iterator of pairs of a key and a pointer to its value |

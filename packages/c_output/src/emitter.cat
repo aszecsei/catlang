@@ -3,13 +3,17 @@
 import base.{Fingerprint, Name}
 import literals.{literal, readable}
 import model.{
-    Address, CodeOf, DeclarationId, FunctionId, FunctionUse, GlobalId, LinesOf, LocalSlot, Lowered, ModuleId, NO_TYPES, Session, Shared
-    SourceLines, Type
+    Address, CodeOf, DeclarationId, Foundation, FunctionId, FunctionUse, GlobalId, LinesOf, LocalSlot, Lowered, ModuleId, NO_TYPES, Shared
+    SourceLines, TableFor, Type
 }
 import query.{Context, Query}
-import std.{HashMap, HashSet, List, StringBuilder}
+import steps
+import std.{HashMap, HashSet, List, StringBuilder, max}
+import std.iterators
 import std.text
 import types.{CType}
+import units.{Form, HasTable, Piece, UnitCode, table_fingerprint}
+import values
 
 /// If the query has to stop, `is_stopped` is true, and everything that is written from then on has no meaning.
 struct Emitter {
@@ -17,7 +21,8 @@ struct Emitter {
     shared: *Shared
     /// For everything that the finished text does not need.
     a: dyn Allocator
-    session: *const Session
+    foundation: *const Foundation
+    form: Form
     is_stopped: bool
 
     types: HashMap<Type, *CType>
@@ -25,18 +30,21 @@ struct Emitter {
     plains: HashMap<Type, Type>
     sized: HashSet<Type>
     functions: HashMap<FunctionUse, string>
-    /// The tables that exist.
-    tables: HashMap<(Type, Type), string>
+    /// `.None` for a table that the program does not have.
+    tables: HashMap<(Type, Type), ?string>
     /// The value that is written now.
     value: FunctionUse
-    /// The memory of values that the program can change, because a pointer without `const` leads there.
-    changing: HashSet<(FunctionUse, u32)>
+    /// What the unit uses, in the order in which it was named first. `finish` declares it.
+    used_functions: List<FunctionUse>
+    used_values: List<FunctionUse>
+    used_tables: List<(Type, Type)>
 
-    // The parts of the program, in their order. A pointer needs only the declaration of a type, and the definitions are in the order
-    // in which they need each other.
-    declarations: StringBuilder
-    definitions: StringBuilder
-    prototypes: StringBuilder
+    // The parts of the unit, in their order. A pointer needs only the declaration of a type, and the definitions are in the order in
+    // which they need each other.
+    declarations: List<Piece>
+    definitions: List<Piece>
+    prototypes: List<Piece>
+    variables: List<Piece>
     data: StringBuilder
     code: StringBuilder
 
@@ -61,17 +69,23 @@ struct Emitter {
 }
 struct Label { number: u32, name: string, is_used: bool }
 
+private fn copy(pieces: []const Piece, a: dyn Allocator) -> []const Piece {
+    let all = a.create_slice_uninit<Piece>(pieces.len())
+    for (i, piece) in pieces.iter().enumerate() { all[i] = Piece { name: piece.name.to_string(a), text: piece.text.to_string(a) } }
+    all
+}
+
 /// What a debugger shows as the file of code that the compiler writes.
 private let NO_FILE = "<generated>"
 
 implement Emitter {
-    fn init(context: *Context<Shared>, session: *const Session, a: dyn Allocator) -> Emitter {
+    fn init(context: *Context<Shared>, foundation: *const Foundation, form: Form, a: dyn Allocator) -> Emitter {
         Emitter {
-            context, shared: context.shared, a, session, is_stopped: false, types: HashMap.init(a), plains: HashMap.init(a)
+            context, shared: context.shared, a, foundation, form, is_stopped: false, types: HashMap.init(a), plains: HashMap.init(a)
             sized: HashSet.init(a), functions: HashMap.init(a), tables: HashMap.init(a)
-            value: FunctionUse { function: .Main, args: NO_TYPES }, changing: HashSet.init(a)
-            declarations: StringBuilder.init(a), definitions: StringBuilder.init(a), prototypes: StringBuilder.init(a)
-            data: StringBuilder.init(a), code: StringBuilder.init(a), body: StringBuilder.init(a), depth: 1, slots: [], names: []
+            value: FunctionUse { function: .Main, args: NO_TYPES }, used_functions: List.init(a)
+            used_values: List.init(a), used_tables: List.init(a), declarations: List.init(a), definitions: List.init(a)
+            prototypes: List.init(a), variables: List.init(a), data: StringBuilder.init(a), code: StringBuilder.init(a), body: StringBuilder.init(a), depth: 1, slots: [], names: []
             result: NO_TYPES, lines: .None, extra: List.init(a), count: 0, labels: List.init(a), offset: 0, marked: "", expected: ("", 0)
         }
     }
@@ -96,6 +110,7 @@ implement Emitter {
         let name = if code.steps == .None && code.linkage == .OnlyHere { self.keep(f"cat_{self.shared.text(code.name)}") }
             else { self.keep(f"{self.path_of(use_.function)}{self.readable(code.name)}_{self.hash(self.shared.fingerprint(use_))}") }
         self.functions.set(use_, name)
+        self.used_functions.push(use_)
         name
     }
     /// The name of a global variable, or of a `const` expression.
@@ -107,6 +122,7 @@ implement Emitter {
         }
         let name = self.keep(f"{self.path_of(use_.function)}{own}_{self.hash(self.shared.fingerprint(use_))}")
         self.functions.set(use_, name)
+        self.used_values.push(use_)
         name
     }
     fn storage_name(self: *Self, use_: FunctionUse, number: u32) -> string { self.keep(f"{self.value_name(use_)}_{number}") }
@@ -125,7 +141,60 @@ implement Emitter {
     }
 
     /// The table with the functions of a type for a `dyn` type. `.None` if no value has it.
-    fn table(self: *Self, content: Type, dyn_type: Type) -> ?string { self.tables[self.shared.table_key(content, dyn_type)] }
+    fn table(self: *Self, content: Type, dyn_type: Type) -> ?string {
+        let key = self.shared.table_key(content, dyn_type)
+        if let known = self.tables[key] { return known }
+        // The text has no meaning if the query has to stop.
+        let exists = self.ask<HasTable>(key) ?? return ""
+        if !*exists {
+            self.tables.set(key, .None)
+            return .None
+        }
+        let name = self.table_name(key)
+        self.tables.set(key, name)
+        self.used_tables.push(key)
+        name
+    }
+    fn table_name(self: *const Self, key: (Type, Type)) -> string { self.keep(f"table_{self.hash(table_fingerprint(key, self.shared))}") }
+
+    // --- Declarations ---
+
+    /// Declares everything that the unit uses. A declaration can need others.
+    fn finish(self: *Self, a: dyn Allocator) -> UnitCode {
+        var (functions, values, tables) = (usize(0), usize(0), usize(0))
+        while true {
+            if functions < self.used_functions.len() {
+                self.declare_function(self.used_functions[functions])
+                functions += 1
+            } else if values < self.used_values.len() {
+                self.declare_value(self.used_values[values])
+                values += 1
+            } else if tables < self.used_tables.len() {
+                self.declare_table(self.used_tables[tables])
+                tables += 1
+            } else { break }
+        }
+        UnitCode {
+            declarations: copy(self.declarations.items(), a), definitions: copy(self.definitions.items(), a)
+            prototypes: copy(self.prototypes.items(), a), variables: copy(self.variables.items(), a)
+            data: self.data.text().to_string(a), code: self.code.text().to_string(a)
+        }
+    }
+    private fn declare_table(self: *Self, key: (Type, Type)) {
+        let functions = self.ask<TableFor>(key) ?? return
+        let name = self.table_name(key)
+        let count = max(functions.len(), 1)
+        self.variables.push(Piece { name, text: self.keep(f"CAT_DECLARE const cat_function {name}[{count}];\n") })
+    }
+    fn write_table(self: *Self, key: (Type, Type)) {
+        let name = self.table(key.0, key.1) ?? return
+        let functions = *(self.ask<TableFor>(key) ?? return)
+        f"CAT_DEFINE const cat_function {name}[] = {{ ".display(&self.data)
+        for (i, use_) in functions.iter().enumerate() {
+            f"{if i > 0 { ", " } else { "" }}(cat_function){self.function_name(use_)}".display(&self.data)
+        }
+        self.data.write(if functions.len() == 0 { "0 };\n" } else { " };\n" })
+    }
 
     // --- Lines ---
 
@@ -138,7 +207,7 @@ implement Emitter {
 
     /// Tells Clang which line of the program the next line of C belongs to, unless it knows that already.
     private fn write_directive(self: *Self, out: *StringBuilder) {
-        if !self.session.has_lines { return }
+        if !self.form.has_lines { return }
         let (file, line) = match self.lines {
             case .Some(lines) => (self.shared.text(lines.path), lines.line(self.offset))
             case .None => if self.expected.0 == NO_FILE { self.expected } else { (NO_FILE, 1) }

@@ -279,6 +279,19 @@ int32_t cat_sys_open(const uint8_t *path, bool is_for_writing, void **file) {
     return *file ? 0 : errno ? errno : EIO;
 }
 size_t cat_sys_read(void *file, uint8_t *buffer, size_t size) { return fread(buffer, 1, size, file); }
+/* Reads from a place in a file, which can be farther than its end. */
+int32_t cat_sys_read_at(void *file, uint64_t position, uint8_t *buffer, size_t size, size_t *count) {
+    *count = 0;
+    errno = 0;
+    clearerr(file);
+#ifdef _WIN32
+    if (position > INT64_MAX || _fseeki64(file, (int64_t)position, SEEK_SET) != 0) return errno ? errno : EINVAL;
+#else
+    if (position > INT64_MAX || fseeko(file, (off_t)position, SEEK_SET) != 0) return errno ? errno : EINVAL;
+#endif
+    *count = fread(buffer, 1, size, file);
+    return ferror((FILE *)file) ? errno ? errno : EIO : 0;
+}
 int32_t cat_sys_read_error(void *file) { return ferror((FILE *)file) ? errno ? errno : EIO : 0; }
 int32_t cat_sys_write(void *file, const uint8_t *bytes, size_t size) {
     errno = 0;

@@ -5,22 +5,26 @@ import emitter.{Emitter}
 import literals.{float_text, integer_text, string_parts}
 import model.{Address, AddressPart, CodeOf, Constant, ContentsOf, FunctionUse, NO_TYPES, Type, UNIT, ValueOf}
 import places.{Placed, is_f32}
-import std.{StringBuilder}
+import std.{List, StringBuilder}
 import std.iterators
 import std.text
 import types
+import units.{ChangingMemoryOf, Piece}
+
+/// A variable in C: `start`, then its name, and then `end`.
+private struct Variable { name: string, type_: Type, start: string, end: string, is_thread: bool }
 
 implement Emitter {
     // --- Memory that the program can change ---
 
     /// Notes the memory of values to which a pointer without `const` leads.
-    fn find_changing(self: *Self, use_: FunctionUse) {
+    fn find_changing(self: *Self, use_: FunctionUse, found: *List<(FunctionUse, u32)>) {
         let code = self.ask<CodeOf>(use_) ?? return
         let result = self.ask<ValueOf>(use_) ?? return
-        if let value = result.value { self.follow(use_, code.result, value) }
-        for (type_, value) in result.storage { self.follow(use_, type_, value) }
+        if let value = result.value { self.follow(use_, code.result, value, found) }
+        for (type_, value) in result.storage { self.follow(use_, type_, value, found) }
     }
-    private fn follow(self: *Self, use_: FunctionUse, type_: Type, value: Constant) -> () {
+    private fn follow(self: *Self, use_: FunctionUse, type_: Type, value: Constant, found: *List<(FunctionUse, u32)>) -> () {
         match value {
             case .Parts(parts) => {
                 match self.type_(type_).kind {
@@ -33,13 +37,13 @@ implement Emitter {
                             case .Array(real, _) => real
                             default => inner
                         }
-                        for part in parts { self.follow(use_, real, part) }
+                        for part in parts { self.follow(use_, real, part, found) }
                     }
-                    default => self.follow_fields(use_, type_, 0, parts)
+                    default => self.follow_fields(use_, type_, 0, parts, found)
                 }
             }
-            case .Variant(variant, parts) => self.follow_fields(use_, type_, variant, parts)
-            case .Joined(inner, parts) => { for part in parts { self.follow(use_, inner, part) } }
+            case .Variant(variant, parts) => self.follow_fields(use_, type_, variant, parts, found)
+            case .Joined(inner, parts) => { for part in parts { self.follow(use_, inner, part, found) } }
             case .Pointer(address) | .Slice(address, _) | .Dyn(address, _) => {
                 let is_const = match *self.shared.shape(self.shared.without_const(type_)) {
                     case .Pointer(_, is_const) | .Slice(_, is_const) | .Dyn(_, is_const) => is_const
@@ -47,8 +51,8 @@ implement Emitter {
                 }
                 if is_const { return }
                 match address.base {
-                    case .Storage(number) => self.changing.add((use_, number))
-                    case .StorageOf(other, number) => self.changing.add((other, number))
+                    case .Storage(number) => found.push((use_, number))
+                    case .StorageOf(other, number) => found.push((other, number))
                     default => {}
                 }
             }
@@ -56,10 +60,12 @@ implement Emitter {
         }
     }
     /// The type with its `const` decides, and not the one in C.
-    private fn follow_fields(self: *Self, use_: FunctionUse, type_: Type, variant: u32, parts: []const Constant) -> () {
+    private fn follow_fields(
+        self: *Self, use_: FunctionUse, type_: Type, variant: u32, parts: []const Constant, found: *List<(FunctionUse, u32)>
+    ) -> () {
         if parts.len() == 0 { return }
         let fields = self.real_fields(type_, variant)
-        for (i, part) in parts.iter().enumerate() { if i < fields.len() { self.follow(use_, fields[i], part) } }
+        for (i, part) in parts.iter().enumerate() { if i < fields.len() { self.follow(use_, fields[i], part, found) } }
     }
     private fn real_fields(self: *Self, type_: Type, variant: u32) -> []const Type {
         let contents = self.ask<ContentsOf>(self.shared.without_const(type_)) ?? return []
@@ -69,58 +75,72 @@ implement Emitter {
         types
     }
 
-    // --- Declarations ---
+    // --- Variables ---
 
-    /// The variables can refer to each other, so all of them are declared first. Nothing else can contain the address of a variable
-    /// that each thread has for itself.
-    fn write_values(self: *Self, uses: []const FunctionUse) {
-        for use_ in uses { self.each_value(use_, (place, _, _) => { f"{place};\n".display(&self.data) }, false) }
-        for use_ in uses {
-            self.each_value(use_, (place, type_, value) => { f"{place} = {self.start(type_, value)};\n".display(&self.data) }, true)
-        }
+    /// The values can refer to each other, so all of them are declared before the first one gets its contents.
+    fn declare_value(self: *Self, use_: FunctionUse) {
+        var text = StringBuilder.init(self.a)
+        self.each_value(use_, [&text] (variable, _) => {
+            let Variable { name, type_, start, end } = variable
+            if variable.is_thread && self.is_far_apart(type_) {
+                let t = self.c_type(type_)
+                f"#ifdef __APPLE__\nCAT_DEFINE {t} *{name}_place(void);\n#define {name} (*{name}_place())\n#else\n".display(&text)
+                f"CAT_DECLARE {start}{name};\n#endif\n".display(&text)
+            } else { f"CAT_DECLARE {start}{name}{end};\n".display(&text) }
+        })
+        self.variables.push(Piece { name: self.value_name(use_), text: text.text() })
     }
-    private fn each_value<F: fn(string, Type, Constant)>(self: *Self, use_: FunctionUse, action: F, is_last: bool) {
+    fn write_value(self: *Self, use_: FunctionUse) {
+        self.each_value(use_, (variable, value) => {
+            let text = self.keep(f"CAT_DEFINE {variable.start}{variable.name}{variable.end} = {self.start(variable.type_, value)};\n")
+            if variable.is_thread && self.is_far_apart(variable.type_) { self.write_place(variable, text, value) } else { self.data.write(text) }
+        })
+    }
+    private fn each_value<F: fn(Variable, Constant)>(self: *Self, use_: FunctionUse, action: F) {
         let code = self.ask<CodeOf>(use_) ?? return
         let result = self.ask<ValueOf>(use_) ?? return
         self.value = use_
         for (i, (type_, value)) in result.storage.iter().enumerate() {
             if !self.has_value(type_) { continue }
             let number = u32.wrap(i)
-            let end = if self.changing.contains((use_, number)) { "" } else { " const" }
-            action(self.keep(f"static {self.c_type(type_)}{end} {self.storage_name(use_, number)}"), type_, value)
+            let can_change = (self.ask<ChangingMemoryOf>(use_) ?? return).iter().any(other => other == number)
+            let start = self.keep(f"{self.c_type(type_)} {if can_change { "" } else { "const " }}")
+            action(Variable { name: self.storage_name(use_, number), type_, start, end: "", is_thread: false }, value)
         }
         if !self.has_value(code.result) { return }
         let value = result.value ?? return
-        let (name, type_) = (self.value_name(use_), self.c_type(code.result))
-        let variable = code.variable ?? {
-            action(self.keep(f"static {type_} const {name}"), code.result, value)
+        let (name, c_type) = (self.value_name(use_), self.c_type(code.result))
+        let found = code.variable ?? {
+            action(Variable { name, type_: code.result, start: self.keep(f"{c_type} const "), end: "", is_thread: false }, value)
             return
         }
-        if variable.is_thread {
-            if is_last { self.write_thread_variable(name, code.result, self.start(code.result, value)) }
+        if found.is_thread {
+            action(Variable { name, type_: code.result, start: self.keep(f"CAT_EACH_THREAD {c_type} "), end: "", is_thread: true }, value)
             return
         }
         // Something outside of the program can need what is in a section, so it stays even if the program does not use it.
-        let section = match variable.section {
+        let end = match found.section {
             case .Some(section) => self.keep(f" __attribute__((used, section(\"{self.shared.text(section)}\")))")
             case .None => ""
         }
-        action(self.keep(f"static {type_}{if variable.can_change { "" } else { " const" }} {name}{section}"), code.result, value)
+        let start = self.keep(f"{c_type} {if found.can_change { "" } else { "const " }}")
+        action(Variable { name, type_: code.result, start, end, is_thread: false }, value)
     }
 
     /// macOS gives the variable of a thread an address that is a multiple of 16, also if its type has a larger alignment. There, such a
     /// variable gets more memory than it needs, and takes the part with the right address.
-    private fn write_thread_variable(self: *Self, name: string, type_: Type, value: string) {
+    private fn is_far_apart(self: *Self, type_: Type) -> bool { self.size(type_).1 > 16 && self.foundation.has_system }
+    private fn write_place(self: *Self, variable: Variable, ordinary: string, value: Constant) {
+        let Variable { name, type_, start: _, end: _, is_thread: _ } = variable
         let t = self.c_type(type_)
         let alignment = self.size(type_).1
-        let ordinary = self.keep(f"static CAT_EACH_THREAD {t} {name} = {value};\n")
-        if alignment <= 16 || !self.session.has_system { return self.data.write(ordinary) }
-        f"#ifdef __APPLE__\nstatic {t} const {name}_start = {value};\nstatic {t} *{name}_place(void) {{\n".display(&self.data)
+        f"#ifdef __APPLE__\nstatic {t} const {name}_start = {self.start(type_, value)};\n".display(&self.data)
+        f"CAT_DEFINE {t} *{name}_place(void) {{\n".display(&self.data)
         f"    static CAT_EACH_THREAD char memory[sizeof({t}) + {alignment - 1}];\n".display(&self.data)
         self.data.write("    static CAT_EACH_THREAD bool has_started;\n")
         f"    {t} *place = ({t} *)(((uintptr_t)memory + {alignment - 1}) / {alignment} * {alignment});\n".display(&self.data)
         f"    if (!has_started) {{ has_started = true; memcpy(place, &{name}_start, sizeof({t})); }}\n".display(&self.data)
-        f"    return place;\n}}\n#define {name} (*{name}_place())\n#else\n{ordinary}#endif\n".display(&self.data)
+        f"    return place;\n}}\n#else\n{ordinary}#endif\n".display(&self.data)
     }
 
     // --- Starting values ---

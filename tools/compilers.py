@@ -1,7 +1,9 @@
 """The compiler that the suites test. Each suite starts it as a program, so it can be any one with the command line of `catc`."""
+import atexit
 import os
 import shutil
 import subprocess
+import tempfile
 import xml.etree.ElementTree as xml
 from pathlib import Path
 
@@ -21,6 +23,12 @@ IS_CATLANG = CATC.suffix != ".dll"
 TESTED = CATC if IS_CATLANG else CATLANG
 # The compiler in F# also exists next to `purr`. Its language server then knows packages.
 CATC_WITH_PURR = ROOT / "purr/bin/Release/net10.0/catc.dll" if CATC == FSHARP else CATC
+
+
+# The suites do not use the cache of the user, and leave nothing in it. All programs that one of them starts share this one.
+if "CATC_CACHE" not in os.environ:
+    os.environ["CATC_CACHE"] = tempfile.mkdtemp(prefix="catc-cache-")
+    atexit.register(shutil.rmtree, os.environ["CATC_CACHE"], ignore_errors=True)
 
 
 def own_version():

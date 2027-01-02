@@ -2,6 +2,7 @@
 
 import calls.{find_code, find_table}
 import model.{CodeOf, PartsOfProgram, Shared, SizeOfType, TableFor}
+import needs.{NeedsOf, OutsideOf, find_needs, find_outside}
 import parts.{find_parts}
 import query.{Engine}
 import sizes.{find_size}
@@ -11,5 +12,7 @@ fn add_queries(engine: *Engine<Shared>) {
     engine.add_query<CodeOf>(find_code)
     engine.add_query<TableFor>(find_table)
     engine.add_query<SizeOfType>(find_size)
+    engine.add_query<NeedsOf>(find_needs)
+    engine.add_query<OutsideOf>(find_outside)
     engine.add_query<PartsOfProgram>(find_parts)
 }

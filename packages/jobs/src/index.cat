@@ -1,6 +1,7 @@
 //! Runs many small jobs on all processors. Each thread has a queue of its own, and steals from the others when it is empty.
 
 export import locked.{LockedAllocator}
+export import pieces.{PieceAllocator}
 import latch.{Latch}
 import pool.{Pool, Worker}
 import std.{cpu_count}

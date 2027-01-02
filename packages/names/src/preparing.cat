@@ -1,0 +1,56 @@
+// Asks many questions at the same time, before something asks for one answer after the other.
+
+import base.{Name}
+import model.{
+    CurrentSetting, DeclarationId, FolderEntries, ModuleId, NameMistakesIn, ParsedFile, PlaceOfModule, ResolutionOf, ScopeOf, Shared, SourceFile, SyntaxMistakesIn, TableOf
+}
+import query.{Reading}
+import std.{HashSet, List, file_extension}
+import std.iterators
+
+/// Asks for the names in all modules of a library that its index.cat leads to. `core.cat` is a library too. A store can then keep the answers. `a` should be an
+/// arena. `.None` if somebody wants to edit.
+fn prepare_library(reading: *const Reading<Shared>, shared: *Shared, library: string, a: dyn Allocator) -> ?() {
+    let name = shared.name(library)
+    let start = *reading.ask<PlaceOfModule>((ModuleId { library: name, path: name }, false))? ?? return .Some(())
+    var (files, seen) = (List<SourceFile>.init(a), HashSet<SourceFile>.init(a))
+    let add = [&files, &seen] (file: SourceFile) => {
+        if seen.contains(file) { return }
+        seen.add(file)
+        files.push(file)
+    }
+    add(start.file)
+    var declarations = List<DeclarationId>.init(a)
+    var next: usize = 0
+    while next < files.len() {
+        let table = reading.ask<TableOf>(files[next])?
+        for file in table.files { add(file) }
+        for file in reading.ask<ScopeOf>(files[next])?.files { add(file) }
+        for module_ in table.modules { for item in module_.items { declarations.push(item.id) } }
+        next += 1
+    }
+    // All processors can work on this.
+    if !reading.prepare_all<ResolutionOf>(declarations.items()) { return .None }
+    for file in files {
+        _ = reading.ask<SyntaxMistakesIn>(file.path)?
+        _ = reading.ask<NameMistakesIn>(file)?
+    }
+    return .Some(())
+}
+
+/// Reads the files in the folder of a program at the same time. Without this, each one would wait for the one before it.
+fn prepare_files(reading: *const Reading<Shared>, shared: *Shared, a: dyn Allocator) -> ?() {
+    let setting = reading.ask<CurrentSetting>(())?
+    if setting.file != .None || setting.is_missing { return .Some(()) }
+    var (folders, files) = (List<Name>.init(a), List<Name>.init(a))
+    folders.push(setting.folder)
+    while let folder = folders.pop() {
+        for entry in reading.ask<FolderEntries>(folder)?.entries {
+            let path = shared.name(f"{shared.text(folder)}/{shared.text(entry.name)}".to_string(a))
+            if entry.is_folder {
+                if !setting.libraries.iter().any(library => library.folder == path) { folders.push(path) }
+            } else if file_extension(shared.text(path)) == ".cat" { files.push(path) }
+        }
+    }
+    if reading.prepare_new<ParsedFile>(files.items()) { .Some(()) } else { .None }
+}

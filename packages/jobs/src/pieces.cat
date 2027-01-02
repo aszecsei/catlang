@@ -1,0 +1,87 @@
+// An allocator for many threads that need many small pieces of memory.
+//
+// The heap of the system has locks that all threads share, and a thread that wants a piece often waits for another one. Here each thread
+// takes a large block from the heap once in a while, and cuts its pieces from that.
+
+import std.{List, Mutex}
+
+/// Pieces have 16, 32, 48, ... bytes up to `SMALL`, and then 2, 4, 8, ... KB up to `LARGEST`. The heap gives larger ones.
+private let STEP: usize = 16
+private let SMALL: usize = 1024
+private let LARGEST: usize = 128 * 1024
+private let SMALL_CLASSES: usize = 65
+private let CLASSES: usize = 72
+private let BLOCK_SIZE: usize = 1024 * 1024
+
+/// A free piece, which refers to another one with the same size.
+private struct FreePiece { next: ?*FreePiece }
+
+/// What a thread has. It is for the allocator with the number `owner`, and worth nothing for another one.
+private struct Own { owner: u64, free: [CLASSES]?*FreePiece, next: ?*u8, rest: usize }
+private global thread var own = Own { owner: 0, free: default(), next: .None, rest: 0 }
+private global var last_number = Atomic<u64>.init(0)
+
+/// A piece that another thread has freed can be used by the one that freed it. The blocks stay until the end.
+owned struct PieceAllocator {
+    private number: u64
+    private lock: Mutex
+    private blocks: List<[]u8>  // the lock protects this
+    private backing: dyn Allocator
+}
+
+implement PieceAllocator {
+    fn init(backing: dyn Allocator = default()) -> PieceAllocator {
+        PieceAllocator { number: last_number.add(1, .Relaxed) + 1, lock: Mutex.init(), blocks: List.init(backing), backing }
+    }
+
+    /// A new block for this thread. What is left of its last one is too small for the next piece, and stays unused.
+    private fn refill(self: *Self) -> ?() {
+        let block = slice_from(self.backing.alloc(BLOCK_SIZE, STEP)?, BLOCK_SIZE)
+        self.lock.with(() => { self.blocks.push(block) })
+        own.next = .Some(block.ptr())
+        own.rest = BLOCK_SIZE
+        return .Some(())
+    }
+}
+implement Allocator for PieceAllocator {
+    fn alloc(self: *Self, size: usize, align: usize) -> ?*u8 {
+        if size > LARGEST { return self.backing.alloc(size, align) }
+        assert(align <= STEP, "a piece cannot have a larger alignment than 16 bytes")
+        if own.owner != self.number { own = Own { owner: self.number, free: default(), next: .None, rest: 0 } }
+        let (class, needed) = class_of(size)
+        if let piece = own.free[class] {
+            own.free[class] = piece.next
+            return piece as! *u8
+        }
+        if own.rest < needed { self.refill()? }
+        let start = own.next!
+        own.next = start.offset(needed)
+        own.rest -= needed
+        start
+    }
+    fn free_bytes(self: *Self, ptr: *u8, size: usize) {
+        if size > LARGEST { return self.backing.free_bytes(ptr, size) }
+        if size == 0 || own.owner != self.number { return }
+        let (class, _) = class_of(size)
+        let piece = ptr as! *FreePiece
+        *piece = FreePiece { next: own.free[class] }
+        own.free[class] = .Some(piece)
+    }
+}
+/// The number of a size, and the bytes that its pieces have.
+@inline
+private fn class_of(size: usize) -> (usize, usize) {
+    if size <= SMALL {
+        let class = (size + STEP - 1) / STEP
+        return (class, class * STEP)
+    }
+    let bits = 64 - u64(size - 1).leading_zeros()
+    (SMALL_CLASSES + usize(bits) - 11, usize(1) << bits)
+}
+implement Free for PieceAllocator {
+    fn free(self) {
+        let PieceAllocator { blocks, backing } = self
+        for block in blocks { backing.free_slice(block) }
+        blocks.free()
+    }
+}

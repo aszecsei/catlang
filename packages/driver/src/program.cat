@@ -1,56 +1,207 @@
 // A program that questions can be asked about.
 
+import base.{Encoder, Fingerprint}
 import c_output
+import c_output.{CFile}
+import caches.{Folders, folders_of, identity_of, write_identity}
 import check
+import cleaning.{record_use}
 import evaluate
 import instances
-import jobs.{JobSystem}
+import jobs.{JobSystem, PieceAllocator}
+import last.{Answer, Sources, find_last, keep_last}
+import linking.{clang_path, compile_options}
 import loading.{describe, load_folder, load_text}
 import lower
-import model.{CodeInC, CurrentSession, Mistake, PartsOfProgram, ProgramCheck, Session, Shared, SourceFile}
+import model.{CurrentSession, FileText, FolderEntries, Mistake, PartsOfProgram, ProgramCheck, Session, Shared, SourceFile}
 import names
-import names.{Findings, PlacedMistake, find_names, path_inside, place_mistakes}
+import names.{Findings, PlacedMistake, PlacedUse, find_names, find_uses, path_inside, place_mistakes, prepare_files}
+import objects.{clang_version, make_program, object_key}
 import options.{Options}
-import query.{Engine, Reading}
-import std.{GrowingArena, List, cpu_count, folder_exists, join_paths, parent_folder}
+import packages.{has_results, prepare_results, shared_results}
+import query.{Engine, EngineOptions, Reading, Stored}
+import std.{
+    GrowingArena, Instant, List, StringBuilder, Thread, cpu_count, environment_variable, folder_exists, full_path, join_paths, parent_folder
+    print_error, stderr, unix_time
+}
+import std.build.{DEBUG}
+import std.text
 
 /// The queries go through the tree of a declaration, whose depth has a limit.
 private let STACK_SIZE: usize = 64 * 1024 * 1024
+
+/// What a run is for. If this is nothing but the messages, the exit code, and the program that is made, the next run with the same
+/// question gives the same answer as long as nothing has changed.
+struct Question {
+    /// A word for each kind of question, as a part of the name of a file.
+    name: string
+    /// Everything that the answer depends on besides the options and the files of the program.
+    details: string = ""
+    /// Whether the run makes a program with Clang.
+    needs_clang: bool = false
+}
 
 struct Opened {
     reading: *const Reading<Shared>
     shared: *Shared
     session: *const Session
     options: *const Options
+    jobs: *const JobSystem
     a: dyn Allocator
     /// The folder of the program as the user has written it.
     given: string
+    /// `.None` if nothing is kept for the next run.
+    folders: ?Folders
+    /// What `clang --version` says. Another thread asks for it.
+    private clang: ?Thread<string>
+    private version: *?string
+    /// The body puts here what the next run has to know.
+    report: *Report
+}
+private struct RecordingWriter { copy: *StringBuilder }
+implement Writer for RecordingWriter {
+    fn write(self: *Self, text: string) {
+        stderr().write(text)
+        self.copy.write(text)
+    }
+}
+struct Report {
+    /// What was written to the error output.
+    messages: StringBuilder
+    product: string
+    /// The paths of the files that were made.
+    made: List<string>
+    /// Whether the answer depends on something that is not known here, such as a library in C.
+    is_uncertain: bool
 }
 
-/// Calls `body` with the program at a path, and gives its result. `.None` if there is no such program, after a message.
-fn open<T, F: fn(*const Opened) -> T>(path: string, options: *const Options, body: F) -> ?T {
-    var shared = Shared.init()
-    defer shared.free()
-    let jobs = JobSystem.init(cpu_count(), default(), STACK_SIZE)
-    defer jobs.free()
-    var engine = Engine<Shared>.init(&shared, &jobs)
-    defer engine.free()
-    connect(&engine)
-
+/// Calls `body` with the program at a path, and gives its exit code. It is 1 if there is no such program, after a message. Without a
+/// question, `body` always runs. `a` is for the text in the answer.
+fn open<F: fn(*const Opened) -> i32>(path: string, options: *const Options, question: ?Question, a: dyn Allocator, body: F) -> Answer {
+    let began = unix_time()
     var arena = GrowingArena.init()
     defer arena.free_all()
-    let session = describe(path, options, &shared, &arena)?
+    // The system frees everything at the end of the program, in much less time than it takes to free each result. A debug build does it
+    // anyway, to find out what has been forgotten.
+    var pieces = PieceAllocator.init()
+    defer pieces.free()
+    let memory: dyn Allocator = if DEBUG { default() } else { &pieces }
+    let shared = memory.create(Shared.init(memory))
+    defer if DEBUG {
+        shared.free()
+        memory.free(shared)
+    }
+    let failed = Answer { code: 1, messages: "", product: "" }
+    let session = describe(path, options, shared, &arena) ?? return failed
+    let folders = folders_of(path, options, &arena)
+    if let all = folders { record_use(all.program, path_text(path, &arena), &arena) }
+    let key = if options.verifies_cache || options.has_counts || options.explained != .None { .None } else { key_of(question, path, options, &session, shared, &arena) }
+    if let (asked, known) = both(question, key) {
+        if let answer = find_last(folders!.program, asked.name, known, shared, &arena) {
+            if answer.messages != "" { stderr().write(answer.messages) }
+            return Answer { code: answer.code, messages: "", product: answer.product.to_string(a) }
+        }
+    }
+
+    // This takes as long as it takes to check a small program, so both happen at the same time.
+    let heap: dyn Allocator = default()
+    let needs_clang = folders != .None && question.map(asked => asked.needs_clang) == .Some(true)
+    let clang: ?Thread<string> = if needs_clang { .Some(Thread.start(() => clang_version(heap))) } else { .None }
+    var version: ?string = .None
+    defer if let thread = clang { heap.free_slice((version ?? thread.join()).bytes()) }
+
+    let jobs = JobSystem.init(options.threads ?? cpu_count(), default(), STACK_SIZE)
+    defer jobs.free()
+    let common: ?string = if let all = folders { shared_results(&all, &session, shared, &arena) } else { .None }
+    if let (all, folder) = both(folders, common) {
+        record_use(folder, "", &arena)
+        if !has_results(all.program, &arena) && !has_results(folder, &arena) {
+            var first = Engine<Shared>.init(shared, &jobs)
+            defer first.free()
+            connect(&first)
+            prepare_results(&first, folder, &session, shared, &arena)
+        }
+    }
+    let engine = memory.create(Engine<Shared>.init(
+        shared, &jobs, EngineOptions { measures: options.has_counts, verifies: options.verifies_cache, explains: options.explained }, memory
+    ))
+    defer if DEBUG { memory.take(engine).free() }
+    connect(engine)
+    let started = Instant.now()
+    if let all = folders { _ = engine.open_store(all.program, identity_of(&arena), common) }
+    let opened = Instant.now()
+
     {
         let edit = engine.edit()
         defer edit.free()
         edit.set<CurrentSession>((), session)
     }
-    let reading = engine.read()
-    defer reading.free()
-    body(&Opened {
-        reading: &reading, shared: &shared, session: &session, options, a: &arena
-        given: if folder_exists(path) { path } else { parent_folder(path) }
-    })
+    var report = Report { messages: StringBuilder.init(&arena), product: "", made: List.init(&arena), is_uncertain: false }
+    let code = {
+        let reading = engine.read()
+        defer reading.free()
+        body(&Opened {
+            reading: &reading, shared, session: &session, options, jobs: &jobs, a: &arena
+            given: if folder_exists(path) { path } else { parent_folder(path) }, folders, clang, version: &version, report: &report
+        })
+    }
+    let asked = Instant.now()
+    for mistake in engine.mistakes() { print_error(f"the cache is wrong: {mistake}") }
+    if engine.mistakes().len() > 0 { return failed }
+    // A program does not need its cache, so a failure is no mistake.
+    _ = engine.save()
+    if let (asked, known) = both(question, key) {
+        if !report.is_uncertain {
+            var (files, folders_read) = (engine.used_inputs<FileText>(&arena), engine.used_inputs<FolderEntries>(&arena))
+            var programs = List<string>.init(&arena)
+            if asked.needs_clang { if let clang = clang_path(&arena) { programs.push(clang) } }
+            let sources = Sources { files: files.items(), folders: folders_read.items(), programs: programs.items(), made: report.made.items() }
+            let answer = Answer { code, messages: report.messages.text(), product: report.product }
+            _ = keep_last(folders!.program, asked.name, known, answer, sources, began, shared, &arena)
+        }
+    }
+    for reason in engine.reasons() { print_error(reason) }
+    if options.has_counts {
+        show_counts(engine)
+        print_error(f"open {(opened - started).seconds() * 1000.0:.1} ms, ask {(asked - opened).seconds() * 1000.0:.1} ms, save {(Instant.now() - asked).seconds() * 1000.0:.1} ms")
+    }
+    Answer { code, messages: "", product: report.product.to_string(a) }
+}
+private fn path_text(path: string, a: dyn Allocator) -> string {
+    match full_path(path, a) {
+        case .Ok(full) => full
+        case .Err(_) => path
+    }
+}
+private fn both<A, B>(first: ?A, second: ?B) -> ?(A, B) { (first?, second?) }
+
+/// Everything besides the files that an answer depends on. Messages have the path as the user has written it. `.None` if the answer is
+/// not kept.
+private fn key_of(
+    question: ?Question, path: string, options: *const Options, session: *const Session, shared: *Shared, a: dyn Allocator
+) -> ?Fingerprint {
+    let asked = question?
+    if options.cache == .Off { return .None }
+    var out = Encoder.init(a)
+    write_identity(&out)
+    out.write_text(asked.name)
+    out.write_text(asked.details)
+    out.write_text(path)
+    session.write(shared, &out)
+    if asked.needs_clang {
+        out.write_fingerprint(object_key(compile_options(options, a), "", a))
+        for name in ["PATH", "CATC_CLANG", "LIB", "LIBRARY_PATH"] { out.write_text(environment_variable(name, a) ?? "") }
+    }
+    out.fingerprint()
+}
+
+private fn show_counts(engine: *const Engine<Shared>) {
+    for number in usize(0)..engine.kinds.len() {
+        let kind = engine.kinds[number] ?? continue
+        let counts = engine.counts(number)
+        if counts.ran + counts.reused + counts.loaded == 0 { continue }
+        print_error(f"{kind.info().name:<24} ran {counts.ran:>7}, reused {counts.reused:>7}, loaded {counts.loaded:>7}, {counts.seconds * 1000.0:>8.1} ms")
+    }
 }
 
 /// Every query, with the package that answers it.
@@ -66,15 +217,21 @@ private fn connect(engine: *Engine<Shared>) {
 // Nobody edits a program that is open, so every question has an answer.
 implement Opened {
     /// What the names mean, and the mistakes in them.
-    fn names(self: *const Self) -> Findings { find_names(self.reading, self.a)! }
+    fn names(self: *const Self) -> Findings {
+        prepare_files(self.reading, self.shared, self.a)!
+        find_names(self.reading, self.a)!
+    }
+    fn uses(self: *const Self) -> []const PlacedUse { find_uses(self.reading, self.a)! }
 
     /// All mistakes in the program, from the ones in the names.
     fn mistakes(self: *const Self, names: []const PlacedMistake) -> []const PlacedMistake {
         // Nothing is known about a declaration that the parser has not understood.
         if names.len() > 0 && names[0].step == .Paths { return names }
+        if names.len() == 0 { check.prepare_check(self.reading, self.shared, self.a)! }
         let found = self.reading.ask<ProgramCheck>(())!.mistakes
         let all = place_mistakes(self.reading, names, found, self.a)!
         if all.len() > 0 { return all }
+        if !self.session.is_test { instances.prepare_functions(self.reading, self.shared, self.a)! }
         place_mistakes(self.reading, [], self.reading.ask<PartsOfProgram>(())!.mistakes, self.a)!
     }
 
@@ -90,7 +247,24 @@ implement Opened {
         evaluate.run_program(self.reading, self.shared, text, errors)!
     }
 
-    fn code(self: *const Self) -> string { *self.reading.ask<CodeInC>(())! }
+    /// The program as one file in C, and as several.
+    fn code(self: *const Self) -> string { c_output.program_in_c(self.reading, self.shared, self.a)! }
+    fn files(self: *const Self) -> []const CFile { c_output.files_in_c(self.reading, self.shared, self.a)! }
+
+    /// Makes a program from the files, with the libraries of `linked_libraries`. Gives the exit code, after the messages. `.None` if
+    /// there is no place for the objects, and nothing has happened.
+    fn make(self: *const Self, names: []const string, output: string) -> ?i32 {
+        let folders = self.folders ?? panic("only a run with a cache makes a program from several files")
+        let version = *self.version ?? {
+            let text = self.clang!.join()
+            *self.version = .Some(text)
+            text
+        }
+        make_program(self.files(), names, self.options, version, output, folders.objects, self.errors(), self.jobs, self.options.has_counts, self.a)
+    }
+
+    /// Writes to the error output, and records the messages for the next run.
+    fn errors(self: *const Self) -> dyn Writer { self.a.create(RecordingWriter { copy: &self.report.messages }) }
 
     /// The libraries in `@link`.
     fn libraries(self: *const Self) -> []const string {

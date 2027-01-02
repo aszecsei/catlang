@@ -8,6 +8,7 @@ import model.{
 import std.{StringBuilder}
 import std.iterators
 import std.text
+import units.{Piece}
 
 enum Kind {
     /// Its values take no memory, and C does not see them.
@@ -153,7 +154,7 @@ implement Emitter {
     private fn name_of(self: *Self, type_: *const CType) -> string {
         let named = (start: string) => {
             let name = self.keep(f"{start}_{self.type_hash(type_.type_)}")
-            f"typedef struct {name} {name};\n".display(&self.declarations)
+            self.declarations.push(Piece { name, text: self.keep(f"typedef struct {name} {name};\n") })
             name
         }
         match type_.kind {
@@ -191,7 +192,8 @@ implement Emitter {
                 }
                 let inner = self.type_(result)
                 let end = if inner.has_value() { inner.name } else { "void" }
-                f"typedef {end} (*{name})({if parameters.len() == 0 { "void" } else { text.text() }});\n".display(&self.declarations)
+                let all = if parameters.len() == 0 { "void" } else { text.text() }
+                self.declarations.push(Piece { name, text: self.keep(f"typedef {end} (*{name})({all});\n") })
                 name
             }
             default => panic("only the type of a C function has this form")
@@ -245,11 +247,13 @@ implement Emitter {
             case .Some(contents) => contents.pack
             case .None => .None
         }
-        if let pack = pack { f"#pragma pack(push, {pack})\n".display(&self.definitions) }
-        f"struct {type_.name} {{ {text.text()} }}".display(&self.definitions)
-        if let alignment = alignment { f" __attribute__((aligned({alignment})))".display(&self.definitions) }
-        self.definitions.write(";\n")
-        if pack != .None { self.definitions.write("#pragma pack(pop)\n") }
+        var whole = StringBuilder.init(self.a)
+        if let pack = pack { f"#pragma pack(push, {pack})\n".display(&whole) }
+        f"struct {type_.name} {{ {text.text()} }}".display(&whole)
+        if let alignment = alignment { f" __attribute__((aligned({alignment})))".display(&whole) }
+        whole.write(";\n")
+        if pack != .None { whole.write("#pragma pack(pop)\n") }
+        self.definitions.push(Piece { name: type_.name, text: whole.text() })
     }
     private fn write_fields(self: *Self, fields: []const FieldContents, out: *StringBuilder) -> () {
         var is_empty = true
@@ -284,7 +288,9 @@ implement Emitter {
         if !self.sized.contains(plain) {
             self.sized.add(plain)
             let name = self.c_type(plain)
-            f"_Static_assert(sizeof({name}) == {size.size} && _Alignof({name}) == {size.alignment}, \"size\");\n".display(&self.definitions)
+            let text = self.keep(f"_Static_assert(sizeof({name}) == {size.size} && _Alignof({name}) == {size.alignment}, \"size\");\n")
+            // The name of a check is different from that of every type.
+            self.definitions.push(Piece { name: self.keep(f"size of {name}"), text })
         }
         (size.size, size.alignment)
     }

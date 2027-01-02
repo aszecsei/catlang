@@ -1,8 +1,18 @@
-// Connects the query for the C code to the function that writes it.
+// Connects each query to the function that answers it.
 
-import model.{CodeInC, Shared}
-import program.{find_c}
+import model.{Shared}
+import program.{find_changing, find_unit}
 import query.{Engine}
+import units
+import units.{AllUnits, ChangingMemory, ChangingMemoryOf, HasTable, PartsOfUnit, UnitInC, UnitsOfProgram}
 
 /// Adds everything that this package knows. It needs the packages `names`, `check`, `evaluate`, and `instances`.
-fn add_queries(engine: *Engine<Shared>) { engine.add_query<CodeInC>(find_c) }
+fn add_queries(engine: *Engine<Shared>) {
+    engine.add_query<AllUnits>(units.find_all_units)
+    engine.add_query<UnitsOfProgram>(units.find_units)
+    engine.add_query<PartsOfUnit>(units.find_parts)
+    engine.add_query<HasTable>(units.find_has_table)
+    engine.add_query<ChangingMemory>(find_changing)
+    engine.add_query<ChangingMemoryOf>(units.find_changing_of)
+    engine.add_query<UnitInC>(find_unit)
+}

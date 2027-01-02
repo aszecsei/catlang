@@ -23,7 +23,7 @@ The queries in [`model`](../model) are what other packages can ask:
 | `TestsOfProgram`, `TestBody` | the tests of a program with what runs around them, and the code around one test |
 | `WhyMissing`, `WhyEndless` | the reason why there is no function or no size, for a message |
 
-`queries.cat` has the ones that only this package asks.
+`queries.cat` has the ones that only this package asks. `prepare_check` checks the declarations of a program on all processors, before `ProgramCheck` asks for them one by one.
 
 ## The modules
 

@@ -4,7 +4,7 @@ import base.{Id, Name}
 import hints.{find_hint}
 import measures.{Measures}
 import model.{
-    CurrentRoots, CurrentSession, DeclarationId, FunctionUse, Mistake, NO_TYPES, Place, PlaceOfModule, Shared, SignatureOf, TableOf, ValueOf
+    CurrentRoots, CurrentFoundation, DeclarationId, FunctionUse, Mistake, NO_TYPES, Place, PlaceOfModule, Shared, SignatureOf, TableOf, ValueOf
 }
 import query.{Context}
 import std.{HashMap, HashSet, List}
@@ -65,7 +65,7 @@ fn find_system_uses(context: *Context<Shared>, measures: *Measures, uses: []cons
         }
     }
 
-    let platform = shared.text(context.ask<CurrentSession>(())?.platforms[0])
+    let platform = shared.text(context.ask<CurrentFoundation>(())?.platforms[0])
     var found = HashMap<(DeclarationId, u32), string>.init(a)
     for use_ in outside {
         if !need.contains(use_.used) { continue }

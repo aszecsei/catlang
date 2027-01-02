@@ -3,6 +3,16 @@
 import libraries.{Libraries}
 import platforms.{Platform, Tools}
 
+/// Where the results of a run are kept for the next one.
+enum Cache {
+    /// In the cache of the user, which all programs share.
+    OfUser
+    /// In this folder, which has nothing else in it.
+    Folder(string)
+    Off
+}
+implement Equal for Cache
+
 struct Options {
     platform: Platform
     libraries: Libraries
@@ -21,4 +31,13 @@ struct Options {
     has_console: bool = true
     /// Where to look for C libraries.
     folders: []const string = []
+    cache: Cache = .OfUser
+    /// Whether to compute every result again that the cache has, and to compare them. This takes longer than without a cache.
+    verifies_cache: bool = false
+    /// A part of the name of a declaration. The run says why it has worked on it again.
+    explained: ?string = .None
+    /// How many threads work at the same time. `.None` for one on each processor. The result is always the same.
+    threads: ?usize = .None
+    /// Whether to say on the error output what each query did.
+    has_counts: bool = false
 }

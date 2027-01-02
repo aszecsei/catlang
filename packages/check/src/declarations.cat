@@ -3,7 +3,7 @@
 import base.{Name}
 import model.{
     DeclarationId, GlobalId, GlobalKind, Item, ModuleId, ModuleTable, ParameterId, PlaceOfModule, Resolution, ResolvedTreeOf
-    ResolutionOf, ResolvedNode, SELF, ScopeOf, Shared, SourceFile, TableOf, Target, Type, UNKNOWN, Value, WholeProgram, CurrentSession
+    ResolutionOf, ResolvedNode, SELF, ScopeOf, Shared, SourceFile, TableOf, Target, Type, UNKNOWN, Value, WholeProgram, CurrentFoundation
 }
 import queries.{
     AllBlocks, Blocks, Declared, DeclaredAs, DeclaredInterface, DeclaredMember, ImplementationsOf, InterfacesWith, MembersOf
@@ -209,7 +209,7 @@ fn find_interface(context: *Context<Shared>, id: GlobalId) -> ?DeclaredInterface
 fn all_files(context: *Context<Shared>) -> ?[]const SourceFile {
     let core = context.shared.name("core.cat")
     var files = List<SourceFile>.init(context.allocator)
-    files.push(SourceFile { path: context.ask<CurrentSession>(())?.core, owner: ModuleId { library: core, path: core } })
+    files.push(SourceFile { path: context.ask<CurrentFoundation>(())?.core, owner: ModuleId { library: core, path: core } })
     for file in context.ask<WholeProgram>(())?.files { files.push(file) }
     files.items()
 }

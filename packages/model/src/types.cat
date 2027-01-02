@@ -1,8 +1,8 @@
 // What a value can be. A program has each type only once, so two types are equal if their numbers are.
 
-import base.{Name}
+import base.{Decoder, Encoder, Name, Table}
 import ids.{DeclarationId, GlobalId, ModuleId, Shared}
-import std.{GrowingArena, HashMap, List, Mutex}
+import std.{GrowingArena, List, Mutex, min}
 import std.iterators
 
 /// The number of a type in `Types`. Like a `Name`, it is another one in the next run, so it must never be sorted by or written.
@@ -208,17 +208,19 @@ fn any_type_of_bound<F: fn(Type) -> bool>(bound: *const Bound, test: F) -> bool 
 }
 
 /// A shape with what is known about everything inside of it, so that nobody has to search a type that is nested deeply.
-private struct TypeEntry { shape: Shape, is_generic: bool, has_member_type: bool }
+private struct TypeEntry { shape: Shape, is_generic: bool, has_member_type: bool, size: u32 }
+
+/// A type with at least this many types inside of it is large. The number decides how a type is written.
+private let LARGE: u32 = 8
 
 /// Every type once. Several threads can use it at the same time. A shape never moves.
 struct Types {
     private blocks: [BLOCK_COUNT]Atomic<?*TypeEntry>
     private lock: Mutex
     // The lock protects these.
-    private numbers: HashMap<Shape, u32>
+    private numbers: Table<Shape, u32>  // which every thread can search
     private count: u32
     private memory: GrowingArena
-    private allocator: dyn Allocator
 }
 
 implement Types {
@@ -226,7 +228,7 @@ implement Types {
         var blocks: [BLOCK_COUNT]Atomic<?*TypeEntry> = uninit
         for &block in blocks { *block = Atomic<?*TypeEntry>.init(.None) }
         var types = Types {
-            blocks, lock: Mutex.init(), numbers: HashMap.init(a), count: 0, memory: GrowingArena.init(65536, a), allocator: a
+            blocks, lock: Mutex.init(), numbers: Table<Shape, u32>.init(a), count: 0, memory: GrowingArena.init(65536, a)
         }
         let first: []const Shape = [.Unknown, .Unit, .Never, .Bool, .Char, .String, .F32, .F64, .Pack([])]
         for shape in first { _ = types.add(shape) }
@@ -240,17 +242,34 @@ implement Types {
     fn is_generic(self: *const Self, type_: Type) -> bool { self.entry(type_).is_generic }
     /// Whether the type is a member type, or contains one.
     fn has_member_type(self: *const Self, type_: Type) -> bool { self.entry(type_).has_member_type }
+    /// Whether the type has many others inside of it, where the same one counts each time.
+    fn is_large(self: *const Self, type_: Type) -> bool { self.entry(type_).size >= LARGE }
     private fn entry(self: *const Self, type_: Type) -> *const TypeEntry {
         let (block, index) = place_of(type_.number)
         // Whoever passed the type to this thread did so after the entry was written.
         self.blocks[block].load(.Acquire)!.offset(index)
     }
 
+    // For storing_types.cat. Only this file knows the numbers.
+    fn write_known(self: *const Self, type_: Type, out: *Encoder) -> bool { out.write_known(.Types, type_.number) }
+    fn remember_written(self: *const Self, type_: Type, out: *Encoder) { out.remember(.Types, type_.number) }
+    fn read_known(self: *const Self, from: *Decoder) -> ??Type {
+        if let number = from.read_known(.Types)? { return .Some(.Some(Type { number })) }
+        return .Some(.None)
+    }
+    fn remember_read(self: *const Self, type_: Type, from: *Decoder) { from.remember(.Types, type_.number) }
+    fn place_of_large(self: *const Self, type_: Type, out: *const Encoder) -> ?u32 { out.place_of_large(type_.number) }
+    fn remember_large(self: *const Self, type_: Type, out: *Encoder) { out.remember_large(type_.number) }
+    fn read_large(self: *const Self, from: *Decoder) -> ?Type { Type { number: from.read_large()? } }
+    fn remember_large(self: *const Self, type_: Type, from: *Decoder) { from.remember_large(type_.number) }
+
     /// The type with this shape. Its lists are copied if it is new.
     fn add(self: *Self, shape: Shape) -> Type {
+        if let number = self.numbers.find(shape) { return Type { number: *number } }
         self.lock.lock()
         defer self.lock.unlock()
-        if let number = self.numbers[shape] { return Type { number } }
+        // Another thread can have added it since.
+        if let number = self.numbers.find(shape) { return Type { number: *number } }
         self.count += 1
         let (block, index) = place_of(self.count)
         let start = self.blocks[block].load(.Relaxed) ?? {
@@ -260,8 +279,9 @@ implement Types {
         }
         let copy = self.copy(shape)
         *start.offset(index) = self.entry_for(copy)
-        self.numbers.set(copy, self.count)
-        Type { number: self.count }
+        let number = self.count
+        _ = self.numbers.add(copy, _ => number)
+        Type { number }
     }
 
     /// The types inside of a shape were added before it, so they already have their entries.
@@ -271,8 +291,13 @@ implement Types {
             case .Member(_) => (false, true)
             default => (false, false)
         }
+        var size: u32 = 0
+        _ = any_type_in(&shape, [&size] type_ => {
+            size = min(size + 1 + self.entry(type_).size, LARGE)
+            false
+        })
         TypeEntry {
-            shape
+            shape, size
             is_generic: is_parameter || any_type_in(&shape, type_ => self.is_generic(type_))
             has_member_type: is_member || any_type_in(&shape, type_ => self.has_member_type(type_))
         }

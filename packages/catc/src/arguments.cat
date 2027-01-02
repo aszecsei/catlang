@@ -6,6 +6,8 @@ import std.{List, folder_exists}
 import std.iterators
 import std.text
 
+private let MOST_THREADS: u32 = 1024
+
 /// What `--dump` can add to a check.
 enum Dump {
     /// A line for each use of a name in the program.
@@ -26,13 +28,15 @@ struct Arguments {
     options: Options
     /// Where the program or the C code goes.
     output: ?string
+    /// The folder for the C code in several files.
+    units: ?string
     dump: ?Dump
 }
 
 /// `.Err` has the message for the user. `a` should be an arena.
 fn read_arguments(words: []const string, a: dyn Allocator) -> Result<Arguments, string> {
     var result = Arguments {
-        files: List.init(a), options: Options { platform: this_computer(), libraries: Libraries.init(a) }, output: .None, dump: .None
+        files: List.init(a), options: Options { platform: this_computer(), libraries: Libraries.init(a) }, output: .None, units: .None, dump: .None
     }
     var folders = List<string>.init(a)
     let options = &result.options
@@ -48,17 +52,29 @@ fn read_arguments(words: []const string, a: dyn Allocator) -> Result<Arguments, 
             case "--check-overflow" => { options.checks_overflow = true }
             case "--no-console" => { options.has_console = false }
             case "-g" => { options.has_lines = true }
+            case "--verify-cache" => { options.verifies_cache = true }
+            case "--stats" => { options.has_counts = true }
             case "--evaluation-steps" => {
                 let steps = i64.parse(next ?? "") ?? return unknown(word, a)
                 if steps <= 0 { return unknown(word, a) }
                 options.evaluation_steps = steps as! u64
                 i += 1
             }
-            case "-o" | "-L" | "--cpu" | "--sysroot" | "--script" => {
+            case "--no-cache" => { options.cache = .Off }
+            case "--threads" => {
+                let count = u32.parse(next ?? "") ?? return unknown(word, a)
+                if count == 0 || count > MOST_THREADS { return .Err(f"--threads needs a number from 1 to {MOST_THREADS}".to_string(a)) }
+                options.threads = .Some(count)
+                i += 1
+            }
+            case "-o" | "-L" | "--units" | "--explain" | "--cache" | "--cpu" | "--sysroot" | "--script" => {
                 let value = next ?? return unknown(word, a)
                 match word {
                     case "-o" => { result.output = value }
+                    case "--explain" => { options.explained = .Some(value) }
+                    case "--units" => { result.units = value }
                     case "-L" => folders.push(value)
+                    case "--cache" => { options.cache = .Folder(value) }
                     case "--cpu" => { options.tools.cpu = value }
                     case "--sysroot" => { options.tools.sysroot = value }
                     default => { options.tools.script = value }

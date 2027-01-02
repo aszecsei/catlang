@@ -15,7 +15,7 @@ import std.{GrowingArena, HashSet, List}
 fn find_kept(context: *Context<Shared>, use_: FunctionUse) -> ??Lowered {
     let code = context.ask<CodeOf>(use_)?
     let steps = code.steps ?? return .Some(.None)
-    var arena = GrowingArena.init()
+    var arena = GrowingArena.init(4096)
     defer arena.free_all()
     var choosing = Choosing { context, scratch: &arena, code, assigned: List.init(&arena), undecided: HashSet.init(&arena), has_changed: false }
     let kept = choosing.list(steps)?

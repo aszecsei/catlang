@@ -7,8 +7,8 @@ import instances
 import jobs.{JobSystem}
 import lower
 import model.{
-    BodyOf, CurrentSession, FileContents, FileText, FolderContents, FolderEntry, GlobalId, ProgramCheck, Session, Shared, TableOf
-    WholeProgram
+    BodyOf, CurrentSession, FileContents, FileText, FolderContents, FolderEntry, GlobalId, ProgramCheck, Session, Foundation, Setting, Shared
+    TableOf, WholeProgram
 }
 import names.{add_queries, find_names, place_mistakes}
 import query.{Engine}
@@ -144,10 +144,16 @@ fn with_program<F: fn(*const Checked)>(main: string, a: dyn Allocator, body: F) 
         let edit = engine.edit()
         defer edit.free()
         edit.set<CurrentSession>((), Session {
-            folder: shared.name("/program"), file: .None, is_missing: false, imports: .None, shown: shared.name("")
-            libraries: [], std_folder: shared.name(STD), math_folder: shared.name("../../math"), core: shared.name(CORE)
-            is_test: false, tested: .None, platforms: [shared.name("linux")], long_bits: 64, address_bits: 64, wide_bits: 64
-            is_release: false, checks_overflow: false, evaluation_steps: 10000000
+            setting: Setting {
+                foundation: Foundation {
+                    std_folder: shared.name(STD), math_folder: shared.name("../../math"), core: shared.name(CORE)
+                    platforms: [shared.name("linux")], long_bits: 64, address_bits: 64, wide_bits: 64
+                    evaluation_steps: 10000000
+                }
+                folder: shared.name("/program"), file: .None, is_missing: false, imports: .None, shown: shared.name("")
+                libraries: [], is_test: false, tested: .None
+            }
+            is_release: false, checks_overflow: false
         })
     }
     body(&Checked { engine: &engine, shared: &shared, a })

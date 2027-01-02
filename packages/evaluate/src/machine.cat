@@ -10,8 +10,8 @@ import memory.{
     text_of, wide_units
 }
 import model.{
-    CodeOf, CurrentSession, DeclarationId, FunctionId, FunctionUse, GlobalId, LinesOf, Lowered, NO_TYPES, Operator, Place, Shared
-    TableFor, Type, UNIT, ValueOf
+    CodeOf, CurrentFoundation, DeclarationId, FunctionId, FunctionUse, GlobalId, IsChosen, LinesOf, Lowered, NO_TYPES, Operator
+    Place, Shared, TableFor, Type, UNIT, ValueOf
 }
 import natives
 import std.{HashMap, List, StringBuilder}
@@ -109,8 +109,8 @@ struct Machine {
 implement Machine {
     /// `.None` if the evaluation has to end. Without an `output`, this is an evaluation during compilation.
     fn init(asker: Asker, shared: *Shared, output: ?Output, a: dyn Allocator) -> ?Machine {
-        let session = asker.ask<CurrentSession>(())?
-        let layouts = Layouts.init(asker, shared, if output == .None { session.address_bits } else { 64 }, a)
+        let foundation = asker.ask<CurrentFoundation>(())?
+        let layouts = Layouts.init(asker, shared, if output == .None { foundation.address_bits } else { 64 }, a)
         var number_layouts: [8]Layout = uninit
         for number in 0..u8(8) {
             let integer = number as! Number
@@ -122,7 +122,7 @@ implement Machine {
         let no_code = const Instruction { op: .Stop, kind: 0, a: 0, b: 0, c: 0, more: 0 }
         Machine {
             asker, shared, a, layouts, memory: Memory.init(default()), is_compiling: output == .None
-            is_release: session.is_release, step_limit: if output == .None { session.evaluation_steps } else { ~u64(0) }, output
+            is_release: *asker.ask<IsChosen>(.Release)?, step_limit: if output == .None { foundation.evaluation_steps } else { ~u64(0) }, output
             outcome: .Running, functions: List.init(a), function_numbers: HashMap.init(a), tables: List.init(a)
             table_numbers: HashMap.init(a), table_functions: List.init(a), texts: HashMap.init(a), values: HashMap.init(a), storages: HashMap.init(a)
             kept_layouts: List.init(a), nothing: a.create(nothing), number_layouts, frames: List.init(a), stacks: List.init(a)

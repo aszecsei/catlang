@@ -1,22 +1,25 @@
-// How types of declarations, code, and values are written. The store on disk does not have these values, only the fingerprints of what is
-// written here, so nothing reads them.
+// How types of declarations, code, and values are written. Each `read` takes the parts in the order of its `write`.
 
-import base.{BigInt, Decoder, Encoder, Id}
+import base.{BigInt, Decoder, Encoder, Id, Name}
 import declared.{
     BitsPosition, Contents, FieldContents, Form, GlobalVariable, Linkage, Parameter, Signature, TypeParameter, VariantContents
 }
-import lowered.{Action, Compute, LocalSlot, Lowered, Operand, PlaceBase, PlaceOf, PlacePart, StopReason}
+import lowered.{Action, Compute, LocalSlot, Lowered, Operand, PlaceBase, PlaceOf, PlacePart, Repeated, StopReason}
 import typed.{
     Arm, Body, Code, DeferKind, Expression, ExpressionKind, InnerFunction, Operation, Operator, Overflow, RangeLoop, SliceParts
     Statement, Variable
 }
 import values.{Address, AddressBase, AddressPart, CheckedProgram, Constant, Evaluated, Failure, ProgramParts, ProgramTest, Size, TestFrame, TestFunction}
-import ids.{Shared}
+import ids.{DeclarationId, GlobalId, Shared}
+import mistakes.{Mistake, Place}
 import query.{Stored}
 import std.{StringBuilder}
 import std.text
 import storing
 import storing_types
+import types.{Bound, FunctionUse, IntKind, ParameterId, Type}
+
+private fn get<T: Stored<Shared>>(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?T { T.read(from, shared, a) }
 
 implement Stored<Shared> for BigInt {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -34,11 +37,16 @@ implement Stored<Shared> for BigInt {
             }
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?BigInt { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?BigInt {
+        if from.read_bool()? { return .Some(BigInt.from_i64(from.read_i64()?)) }
+        let text = from.read_text()?
+        if text.bytes().len() == 0 || text.bytes()[0] != 45 { return BigInt.parse(text, 10, a) }
+        BigInt.parse(string.from_utf8(text.bytes()[1..])?, 10, a)?.negate(a)
+    }
 }
 implement<K> Stored<Shared> for Id<K> {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u32(self.number() as! u32) }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Id<K> { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Id<K> { Id<K>.from_number(from.read_u32()?) }
 }
 
 // --- declared.cat ---
@@ -50,7 +58,12 @@ implement Stored<Shared> for TypeParameter {
         self.is_maybe_owned.write(shared, out)
         self.decider.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TypeParameter { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TypeParameter {
+        TypeParameter {
+            id: get<ParameterId>(from, shared, a)?, bounds: get<[]const Bound>(from, shared, a)?
+            is_maybe_owned: get<bool>(from, shared, a)?, decider: get<?Type>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Parameter {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -60,7 +73,12 @@ implement Stored<Shared> for Parameter {
         self.is_pack.write(shared, out)
         self.is_params.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Parameter { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Parameter {
+        Parameter {
+            name: get<Name>(from, shared, a)?, type_: get<Type>(from, shared, a)?, has_default: get<bool>(from, shared, a)?
+            is_pack: get<bool>(from, shared, a)?, is_params: get<bool>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Linkage {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -73,7 +91,15 @@ implement Stored<Shared> for Linkage {
             case .ForC => out.write_u8(2)
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Linkage { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Linkage {
+        let value: Linkage = match from.read_u8()? {
+            case 0 => .OnlyHere
+            case 1 => .FromC(get<bool>(from, shared, a)?)
+            case 2 => .ForC
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for Signature {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -92,7 +118,17 @@ implement Stored<Shared> for Signature {
         self.section.write(shared, out)
         self.libraries.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Signature { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Signature {
+        Signature {
+            id: get<DeclarationId>(from, shared, a)?, type_parameters: get<[]const TypeParameter>(from, shared, a)?
+            outer_count: get<u32>(from, shared, a)?, parameters: get<[]const Parameter>(from, shared, a)?
+            result: get<?Type>(from, shared, a)?, has_self: get<bool>(from, shared, a)?
+            is_in_interface: get<bool>(from, shared, a)?, has_body: get<bool>(from, shared, a)?
+            is_private: get<bool>(from, shared, a)?, linkage: get<Linkage>(from, shared, a)?
+            is_inline: get<?bool>(from, shared, a)?, is_shared: get<bool>(from, shared, a)?
+            section: get<?Name>(from, shared, a)?, libraries: get<[]const (Name, ?FunctionUse)>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for FieldContents {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -102,7 +138,12 @@ implement Stored<Shared> for FieldContents {
         self.default_.write(shared, out)
         self.is_embedded.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FieldContents { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FieldContents {
+        FieldContents {
+            name: get<Name>(from, shared, a)?, type_: get<Type>(from, shared, a)?, is_private: get<bool>(from, shared, a)?
+            default_: get<?FunctionUse>(from, shared, a)?, is_embedded: get<bool>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for VariantContents {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -110,14 +151,23 @@ implement Stored<Shared> for VariantContents {
         self.fields.write(shared, out)
         self.has_names.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?VariantContents { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?VariantContents {
+        VariantContents {
+            name: get<Name>(from, shared, a)?, fields: get<[]const FieldContents>(from, shared, a)?
+            has_names: get<bool>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for BitsPosition {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.start.write(shared, out)
         self.count.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?BitsPosition { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?BitsPosition {
+        BitsPosition {
+            start: get<u32>(from, shared, a)?, count: get<u32>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Form {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -138,7 +188,18 @@ implement Stored<Shared> for Form {
             case .Join => out.write_u8(5)
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Form { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Form {
+        let value: Form = match from.read_u8()? {
+            case 0 => .Struct
+            case 1 => .Union
+            case 2 => .Bits(get<IntKind>(from, shared, a)?, get<[]const BitsPosition>(from, shared, a)?)
+            case 3 => .Enum
+            case 4 => .NumberedEnum(get<IntKind>(from, shared, a)?, get<[]const BigInt>(from, shared, a)?)
+            case 5 => .Join
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for Contents {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -148,7 +209,12 @@ implement Stored<Shared> for Contents {
         self.pack.write(shared, out)
         self.is_owned.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Contents { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Contents {
+        Contents {
+            form: get<Form>(from, shared, a)?, variants: get<[]const VariantContents>(from, shared, a)?
+            alignment: get<?u64>(from, shared, a)?, pack: get<?u64>(from, shared, a)?, is_owned: get<bool>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for GlobalVariable {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -158,7 +224,12 @@ implement Stored<Shared> for GlobalVariable {
         self.is_thread.write(shared, out)
         self.section.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?GlobalVariable { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?GlobalVariable {
+        GlobalVariable {
+            id: get<GlobalId>(from, shared, a)?, type_: get<Type>(from, shared, a)?, can_change: get<bool>(from, shared, a)?
+            is_thread: get<bool>(from, shared, a)?, section: get<?Name>(from, shared, a)?
+        }
+    }
 }
 
 // --- typed.cat ---
@@ -172,15 +243,25 @@ implement Stored<Shared> for Variable {
         self.is_hidden.write(shared, out)
         self.apart.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Variable { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Variable {
+        Variable {
+            name: get<Name>(from, shared, a)?, type_: get<Type>(from, shared, a)?, can_change: get<bool>(from, shared, a)?
+            start: get<u32>(from, shared, a)?, is_hidden: get<bool>(from, shared, a)?
+            apart: get<[]const Id<Expression>>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Overflow {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u8(u8(*self)) }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Overflow { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Overflow {
+        from.read_u8()? as Overflow
+    }
 }
 implement Stored<Shared> for Operator {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u8(u8(*self)) }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Operator { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Operator {
+        from.read_u8()? as Operator
+    }
 }
 implement Stored<Shared> for Expression {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -188,7 +269,12 @@ implement Stored<Shared> for Expression {
         self.type_.write(shared, out)
         self.offset.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Expression { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Expression {
+        Expression {
+            kind: get<ExpressionKind>(from, shared, a)?, type_: get<Type>(from, shared, a)?
+            offset: get<u32>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for ExpressionKind {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -492,7 +578,80 @@ implement Stored<Shared> for ExpressionKind {
             }
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ExpressionKind { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ExpressionKind {
+        let value: ExpressionKind = match from.read_u8()? {
+            case 0 => .Integer(get<BigInt>(from, shared, a)?)
+            case 1 => .Float(get<Name>(from, shared, a)?)
+            case 2 => .Bool(get<bool>(from, shared, a)?)
+            case 3 => .Text(get<Name>(from, shared, a)?)
+            case 4 => .CText(get<Name>(from, shared, a)?)
+            case 5 => .WideText(get<Name>(from, shared, a)?)
+            case 6 => .Char(get<u32>(from, shared, a)?)
+            case 7 => .Unit
+            case 8 => .Uninit
+            case 9 => .Local(get<u32>(from, shared, a)?)
+            case 10 => .Global(get<GlobalId>(from, shared, a)?)
+            case 11 => .Fixed(get<u32>(from, shared, a)?)
+            case 12 => .Part(get<Id<Expression>>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 70 => .Spread(get<Id<Expression>>(from, shared, a)?, get<Type>(from, shared, a)?)
+            case 71 => .PackElement(get<Id<Expression>>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 13 => .VariantPart(get<Id<Expression>>(from, shared, a)?, get<u32>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 14 => .HoldsVariant(get<Id<Expression>>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 15 => .VariantNumber(get<Id<Expression>>(from, shared, a)?)
+            case 16 => .IntoJoin(get<Id<Expression>>(from, shared, a)?)
+            case 17 => .HoldsType(get<Id<Expression>>(from, shared, a)?, get<Type>(from, shared, a)?)
+            case 18 => .FromJoin(get<Id<Expression>>(from, shared, a)?)
+            case 19 => .Follow(get<Id<Expression>>(from, shared, a)?)
+            case 20 => .Constant(get<Id<Expression>>(from, shared, a)?)
+            case 21 => .Element(get<Id<Expression>>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?, get<bool>(from, shared, a)?)
+            case 22 => .AddressOf(get<Id<Expression>>(from, shared, a)?)
+            case 23 => .Temporary(get<Id<Expression>>(from, shared, a)?)
+            case 24 => .TakeSlice(get<SliceParts>(from, shared, a)?)
+            case 25 => .Length(get<Id<Expression>>(from, shared, a)?)
+            case 26 => .FirstElement(get<Id<Expression>>(from, shared, a)?)
+            case 27 => .BytesOf(get<Id<Expression>>(from, shared, a)?)
+            case 28 => .FunctionPointer(get<FunctionUse>(from, shared, a)?)
+            case 29 => .CallPointer(get<Id<Expression>>(from, shared, a)?, get<[]const Id<Expression>>(from, shared, a)?)
+            case 30 => .BuildArray(get<[]const Id<Expression>>(from, shared, a)?)
+            case 31 => .Build(get<[]const (u32, Id<Expression>)>(from, shared, a)?)
+            case 32 => .BuildVariant(get<u32>(from, shared, a)?, get<[]const (u32, Id<Expression>)>(from, shared, a)?)
+            case 33 => .Negate(get<Id<Expression>>(from, shared, a)?, get<Overflow>(from, shared, a)?)
+            case 34 => .Not(get<Id<Expression>>(from, shared, a)?)
+            case 35 => .BitNot(get<Id<Expression>>(from, shared, a)?)
+            case 36 => .Arithmetic(get<Operation>(from, shared, a)?)
+            case 37 => .Compare(get<Operator>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?)
+            case 38 => .ShortCircuit(get<bool>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?)
+            case 39 => .Convert(get<Id<Expression>>(from, shared, a)?)
+            case 40 => .Fits(get<Id<Expression>>(from, shared, a)?, get<Type>(from, shared, a)?)
+            case 41 => .CastAddress(get<Id<Expression>>(from, shared, a)?)
+            case 42 => .PointsTo(get<Id<Expression>>(from, shared, a)?, get<Type>(from, shared, a)?)
+            case 43 => .Offset(get<Id<Expression>>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?)
+            case 44 => .SliceFrom(get<Id<Expression>>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?)
+            case 45 => .SizeOf(get<Type>(from, shared, a)?)
+            case 46 => .AlignmentOf(get<Type>(from, shared, a)?)
+            case 47 => .SameBits(get<Id<Expression>>(from, shared, a)?)
+            case 48 => .IntoField(get<Id<Expression>>(from, shared, a)?, get<Type>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 49 => .Wrap(get<Id<Expression>>(from, shared, a)?)
+            case 50 => .CheckedCast(get<Id<Expression>>(from, shared, a)?, get<bool>(from, shared, a)?)
+            case 51 => .Call(get<FunctionUse>(from, shared, a)?, get<[]const Id<Expression>>(from, shared, a)?)
+            case 52 => .CallValue(get<Id<Expression>>(from, shared, a)?, get<[]const Id<Expression>>(from, shared, a)?)
+            case 53 => .IntoDyn(get<Id<Expression>>(from, shared, a)?)
+            case 54 => .RefersTo(get<Id<Expression>>(from, shared, a)?, get<Type>(from, shared, a)?)
+            case 55 => .FromDyn(get<Id<Expression>>(from, shared, a)?)
+            case 56 => .Panic(get<Id<Expression>>(from, shared, a)?)
+            case 57 => .DisplayPanic(get<Id<Expression>>(from, shared, a)?)
+            case 58 => .Sequence(get<[]const Statement>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?)
+            case 59 => .Choose(get<Id<Expression>>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?)
+            case 60 => .While(get<u32>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?)
+            case 61 => .ForRange(get<RangeLoop>(from, shared, a)?)
+            case 62 => .Select(get<[]const Arm>(from, shared, a)?)
+            case 63 => .Return(get<Id<Expression>>(from, shared, a)?)
+            case 64 => .Break(get<u32>(from, shared, a)?)
+            case 65 => .Continue(get<u32>(from, shared, a)?)
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for SliceParts {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -502,7 +661,13 @@ implement Stored<Shared> for SliceParts {
         self.includes_end.write(shared, out)
         self.is_checked.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?SliceParts { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?SliceParts {
+        SliceParts {
+            whole: get<Id<Expression>>(from, shared, a)?, start: get<?Id<Expression>>(from, shared, a)?
+            end: get<?Id<Expression>>(from, shared, a)?, includes_end: get<bool>(from, shared, a)?
+            is_checked: get<bool>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Operation {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -512,7 +677,13 @@ implement Stored<Shared> for Operation {
         self.overflow.write(shared, out)
         self.is_checked.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Operation { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Operation {
+        Operation {
+            operator: get<Operator>(from, shared, a)?, left: get<Id<Expression>>(from, shared, a)?
+            right: get<Id<Expression>>(from, shared, a)?, overflow: get<Overflow>(from, shared, a)?
+            is_checked: get<bool>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for RangeLoop {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -523,7 +694,13 @@ implement Stored<Shared> for RangeLoop {
         self.includes_end.write(shared, out)
         self.body.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?RangeLoop { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?RangeLoop {
+        RangeLoop {
+            number: get<u32>(from, shared, a)?, variable: get<u32>(from, shared, a)?
+            start: get<Id<Expression>>(from, shared, a)?, end: get<Id<Expression>>(from, shared, a)?
+            includes_end: get<bool>(from, shared, a)?, body: get<Id<Expression>>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Arm {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -533,7 +710,13 @@ implement Stored<Shared> for Arm {
         self.body.write(shared, out)
         self.apart.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Arm { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Arm {
+        Arm {
+            test: get<?Id<Expression>>(from, shared, a)?, bindings: get<[]const (u32, Id<Expression>)>(from, shared, a)?
+            guard: get<?Id<Expression>>(from, shared, a)?, body: get<Id<Expression>>(from, shared, a)?
+            apart: get<[]const Id<Expression>>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Statement {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -559,11 +742,22 @@ implement Stored<Shared> for Statement {
             }
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Statement { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Statement {
+        let value: Statement = match from.read_u8()? {
+            case 0 => .Declare(get<u32>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?)
+            case 1 => .Store(get<Id<Expression>>(from, shared, a)?, get<Id<Expression>>(from, shared, a)?)
+            case 2 => .Evaluate(get<Id<Expression>>(from, shared, a)?)
+            case 3 => .Deferred(get<Id<Expression>>(from, shared, a)?, get<DeferKind>(from, shared, a)?)
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for DeferKind {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u8(u8(*self)) }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeferKind { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeferKind {
+        from.read_u8()? as DeferKind
+    }
 }
 implement Stored<Shared> for Code {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -571,7 +765,12 @@ implement Stored<Shared> for Code {
         self.result.write(shared, out)
         self.value.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Code { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Code {
+        Code {
+            parameters: get<[]const u32>(from, shared, a)?, result: get<Type>(from, shared, a)?
+            value: get<Id<Expression>>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for InnerFunction {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -581,7 +780,13 @@ implement Stored<Shared> for InnerFunction {
         self.code.write(shared, out)
         self.parameters.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?InnerFunction { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?InnerFunction {
+        InnerFunction {
+            name: get<Name>(from, shared, a)?, offset: get<u32>(from, shared, a)?
+            captures: get<[]const (Name, Type)>(from, shared, a)?, code: get<Code>(from, shared, a)?
+            parameters: get<[]const Type>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Body {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -596,7 +801,15 @@ implement Stored<Shared> for Body {
         self.warnings.write(shared, out)
         self.circle.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Body { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Body {
+        Body {
+            expressions: get<[]const Expression>(from, shared, a)?, variables: get<[]const Variable>(from, shared, a)?
+            code: get<?Code>(from, shared, a)?, fills: get<[]const (u32, Code)>(from, shared, a)?
+            inner: get<[]const InnerFunction>(from, shared, a)?, constants: get<[]const Code>(from, shared, a)?
+            globals: get<[]const (GlobalVariable, Code)>(from, shared, a)?, mistakes: get<[]const Mistake>(from, shared, a)?
+            warnings: get<[]const Mistake>(from, shared, a)?, circle: get<[]const FunctionUse>(from, shared, a)?
+        }
+    }
 }
 
 // --- lowered.cat ---
@@ -607,7 +820,11 @@ implement Stored<Shared> for LocalSlot {
         self.type_.write(shared, out)
         out.write_bool(self.is_known)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?LocalSlot { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?LocalSlot {
+        LocalSlot {
+            name: get<Name>(from, shared, a)?, type_: get<Type>(from, shared, a)?, is_known: get<bool>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Operand {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -653,7 +870,22 @@ implement Stored<Shared> for Operand {
             }
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Operand { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Operand {
+        let value: Operand = match from.read_u8()? {
+            case 0 => .Local(get<u32>(from, shared, a)?)
+            case 1 => .Integer(get<BigInt>(from, shared, a)?, get<Type>(from, shared, a)?)
+            case 2 => .Float(get<Name>(from, shared, a)?, get<Type>(from, shared, a)?)
+            case 3 => .Bool(get<bool>(from, shared, a)?)
+            case 4 => .Char(get<u32>(from, shared, a)?)
+            case 5 => .Text(get<Name>(from, shared, a)?)
+            case 6 => .CText(get<Name>(from, shared, a)?)
+            case 7 => .WideText(get<Name>(from, shared, a)?)
+            case 8 => .Unit
+            case 9 => .Uninit(get<Type>(from, shared, a)?)
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for PlaceOf {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -661,7 +893,12 @@ implement Stored<Shared> for PlaceOf {
         self.path.write(shared, out)
         self.type_.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?PlaceOf { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?PlaceOf {
+        PlaceOf {
+            base: get<PlaceBase>(from, shared, a)?, path: get<[]const PlacePart>(from, shared, a)?
+            type_: get<Type>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for PlaceBase {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -689,7 +926,17 @@ implement Stored<Shared> for PlaceBase {
             }
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?PlaceBase { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?PlaceBase {
+        let value: PlaceBase = match from.read_u8()? {
+            case 0 => .Local(get<u32>(from, shared, a)?)
+            case 1 => .Global(get<GlobalId>(from, shared, a)?)
+            case 2 => .Fixed(get<FunctionUse>(from, shared, a)?)
+            case 3 => .Target(get<Operand>(from, shared, a)?)
+            case 4 => .Element(get<Operand>(from, shared, a)?, get<Operand>(from, shared, a)?)
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for PlacePart {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -719,7 +966,17 @@ implement Stored<Shared> for PlacePart {
             }
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?PlacePart { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?PlacePart {
+        let value: PlacePart = match from.read_u8()? {
+            case 0 => .Field(get<u32>(from, shared, a)?)
+            case 1 => .VariantField(get<u32>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 2 => .Element(get<Operand>(from, shared, a)?)
+            case 3 => .Joined(get<Type>(from, shared, a)?)
+            case 4 => .Listed(get<u32>(from, shared, a)?, get<Type>(from, shared, a)?, get<bool>(from, shared, a)?)
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for StopReason {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -747,7 +1004,17 @@ implement Stored<Shared> for StopReason {
             case .Mistake => out.write_u8(4)
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?StopReason { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?StopReason {
+        let value: StopReason = match from.read_u8()? {
+            case 0 => .Message(get<Name>(from, shared, a)?)
+            case 1 => .Value(get<Operand>(from, shared, a)?)
+            case 2 => .Index(get<Operand>(from, shared, a)?, get<Operand>(from, shared, a)?)
+            case 3 => .Range(get<Operand>(from, shared, a)?, get<Operand>(from, shared, a)?, get<Operand>(from, shared, a)?, get<bool>(from, shared, a)?)
+            case 4 => .Mistake
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for Action {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -809,7 +1076,23 @@ implement Stored<Shared> for Action {
             }
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Action { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Action {
+        let value: Action = match from.read_u8()? {
+            case 0 => .Set(get<PlaceOf>(from, shared, a)?, get<Compute>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 1 => .Run(get<Compute>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 2 => .If(get<Operand>(from, shared, a)?, get<[]const Action>(from, shared, a)?, get<[]const Action>(from, shared, a)?)
+            case 3 => .Block(get<u32>(from, shared, a)?, get<[]const Action>(from, shared, a)?)
+            case 4 => .Loop(get<u32>(from, shared, a)?, get<[]const Action>(from, shared, a)?)
+            case 5 => .Leave(get<u32>(from, shared, a)?)
+            case 6 => .Return(get<Operand>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 7 => .Check(get<Operand>(from, shared, a)?, get<StopReason>(from, shared, a)?, get<bool>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 8 => .Stop(get<StopReason>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 9 => .Unreachable
+            case 10 => .Repeat(Repeated { decider: get<Type>(from, shared, a)?, slots: get<(u32, u32)>(from, shared, a)?, steps: get<[]const Action>(from, shared, a)? })
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for Compute {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -979,7 +1262,49 @@ implement Stored<Shared> for Compute {
             }
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Compute { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Compute {
+        let value: Compute = match from.read_u8()? {
+            case 0 => .Use(get<Operand>(from, shared, a)?)
+            case 1 => .Read(get<PlaceOf>(from, shared, a)?)
+            case 2 => .AddressOf(get<PlaceOf>(from, shared, a)?)
+            case 3 => .Negate(get<Operand>(from, shared, a)?)
+            case 4 => .Not(get<Operand>(from, shared, a)?)
+            case 5 => .BitNot(get<Operand>(from, shared, a)?)
+            case 6 => .Binary(get<Operator>(from, shared, a)?, get<Operand>(from, shared, a)?, get<Operand>(from, shared, a)?)
+            case 7 => .Fits(get<Operator>(from, shared, a)?, get<Operand>(from, shared, a)?, get<Operand>(from, shared, a)?)
+            case 8 => .Compare(get<Operator>(from, shared, a)?, get<Operand>(from, shared, a)?, get<Operand>(from, shared, a)?)
+            case 9 => .Convert(get<Operand>(from, shared, a)?)
+            case 10 => .HasValueIn(get<Operand>(from, shared, a)?, get<Type>(from, shared, a)?)
+            case 11 => .CastAddress(get<Operand>(from, shared, a)?)
+            case 12 => .PointsTo(get<Operand>(from, shared, a)?, get<Type>(from, shared, a)?)
+            case 13 => .Offset(get<Operand>(from, shared, a)?, get<Operand>(from, shared, a)?)
+            case 14 => .BuildSlice(get<Operand>(from, shared, a)?, get<Operand>(from, shared, a)?)
+            case 15 => .EmptySlice
+            case 16 => .BytesOf(get<Operand>(from, shared, a)?)
+            case 17 => .Length(get<Operand>(from, shared, a)?)
+            case 18 => .FirstElement(get<Operand>(from, shared, a)?)
+            case 19 => .SizeOf(get<Type>(from, shared, a)?)
+            case 20 => .AlignmentOf(get<Type>(from, shared, a)?)
+            case 21 => .SameBits(get<Operand>(from, shared, a)?)
+            case 22 => .Build(get<[]const (u32, Operand)>(from, shared, a)?)
+            case 23 => .BuildArray(get<[]const Operand>(from, shared, a)?)
+            case 24 => .BuildVariant(get<u32>(from, shared, a)?, get<[]const (u32, Operand)>(from, shared, a)?)
+            case 25 => .VariantNumber(get<PlaceOf>(from, shared, a)?)
+            case 26 => .HoldsVariant(get<PlaceOf>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 27 => .IntoJoin(get<Operand>(from, shared, a)?)
+            case 28 => .HoldsType(get<PlaceOf>(from, shared, a)?, get<Type>(from, shared, a)?)
+            case 29 => .Call(get<FunctionUse>(from, shared, a)?, get<[]const Operand>(from, shared, a)?)
+            case 30 => .CallPointer(get<Operand>(from, shared, a)?, get<[]const Operand>(from, shared, a)?)
+            case 31 => .CallValue(get<Operand>(from, shared, a)?, get<[]const Operand>(from, shared, a)?)
+            case 32 => .FunctionPointer(get<FunctionUse>(from, shared, a)?)
+            case 33 => .IntoDyn(get<Operand>(from, shared, a)?)
+            case 34 => .RefersTo(get<Operand>(from, shared, a)?, get<Type>(from, shared, a)?)
+            case 35 => .FromDyn(get<Operand>(from, shared, a)?)
+            case 36 => .CallTable(get<u32>(from, shared, a)?, get<[]const Operand>(from, shared, a)?)
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for Lowered {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -995,7 +1320,16 @@ implement Stored<Shared> for Lowered {
         self.variable.write(shared, out)
         self.start.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Lowered { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Lowered {
+        Lowered {
+            name: get<Name>(from, shared, a)?, source: get<?DeclarationId>(from, shared, a)?
+            slots: get<[]const LocalSlot>(from, shared, a)?, parameter_count: get<u32>(from, shared, a)?
+            result: get<Type>(from, shared, a)?, steps: get<?[]const Action>(from, shared, a)?
+            linkage: get<Linkage>(from, shared, a)?, is_inline: get<?bool>(from, shared, a)?
+            section: get<?Name>(from, shared, a)?, variable: get<?GlobalVariable>(from, shared, a)?
+            start: get<?u32>(from, shared, a)?
+        }
+    }
 }
 
 // --- values.cat ---
@@ -1063,14 +1397,38 @@ implement Stored<Shared> for Constant {
             }
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Constant { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Constant {
+        let value: Constant = match from.read_u8()? {
+            case 0 => .Uninit
+            case 1 => .Unit
+            case 2 => .Integer(get<BigInt>(from, shared, a)?)
+            case 3 => .Float(get<u64>(from, shared, a)?)
+            case 4 => .Bool(get<bool>(from, shared, a)?)
+            case 5 => .Char(get<u32>(from, shared, a)?)
+            case 6 => .Text(get<Name>(from, shared, a)?)
+            case 7 => .Parts(get<[]const Constant>(from, shared, a)?)
+            case 8 => .Bits(get<BigInt>(from, shared, a)?)
+            case 9 => .Variant(get<u32>(from, shared, a)?, get<[]const Constant>(from, shared, a)?)
+            case 10 => .Joined(get<Type>(from, shared, a)?, get<[]const Constant>(from, shared, a)?)
+            case 11 => .Pointer(get<Address>(from, shared, a)?)
+            case 12 => .Slice(get<Address>(from, shared, a)?, get<u64>(from, shared, a)?)
+            case 13 => .Function(get<FunctionUse>(from, shared, a)?)
+            case 14 => .Dyn(get<Address>(from, shared, a)?, get<Type>(from, shared, a)?)
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for Address {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.base.write(shared, out)
         self.path.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Address { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Address {
+        Address {
+            base: get<AddressBase>(from, shared, a)?, path: get<[]const AddressPart>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for AddressBase {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -1106,7 +1464,19 @@ implement Stored<Shared> for AddressBase {
             }
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?AddressBase { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?AddressBase {
+        let value: AddressBase = match from.read_u8()? {
+            case 0 => .Number(get<u64>(from, shared, a)?)
+            case 1 => .Global(get<GlobalId>(from, shared, a)?)
+            case 2 => .Fixed(get<FunctionUse>(from, shared, a)?)
+            case 3 => .Storage(get<u32>(from, shared, a)?)
+            case 4 => .StorageOf(get<FunctionUse>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 5 => .Text(get<Name>(from, shared, a)?)
+            case 6 => .WideText(get<Name>(from, shared, a)?)
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for AddressPart {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -1130,7 +1500,16 @@ implement Stored<Shared> for AddressPart {
             }
         }
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?AddressPart { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?AddressPart {
+        let value: AddressPart = match from.read_u8()? {
+            case 0 => .Field(get<u32>(from, shared, a)?)
+            case 1 => .VariantField(get<u32>(from, shared, a)?, get<u32>(from, shared, a)?)
+            case 2 => .Element(get<u64>(from, shared, a)?)
+            case 3 => .Joined(get<Type>(from, shared, a)?)
+            default => return .None
+        }
+        value
+    }
 }
 implement Stored<Shared> for Evaluated {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -1138,7 +1517,12 @@ implement Stored<Shared> for Evaluated {
         self.storage.write(shared, out)
         self.failure.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Evaluated { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Evaluated {
+        Evaluated {
+            value: get<?Constant>(from, shared, a)?, storage: get<[]const (Type, Constant)>(from, shared, a)?
+            failure: get<?Failure>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Failure {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -1146,7 +1530,12 @@ implement Stored<Shared> for Failure {
         self.cause.write(shared, out)
         self.circle.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Failure { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Failure {
+        Failure {
+            reason: get<string>(from, shared, a)?, cause: get<Place>(from, shared, a)?
+            circle: get<[]const FunctionUse>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for ProgramParts {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -1157,35 +1546,57 @@ implement Stored<Shared> for ProgramParts {
         self.libraries.write(shared, out)
         self.mistakes.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ProgramParts { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ProgramParts {
+        ProgramParts {
+            functions: get<[]const FunctionUse>(from, shared, a)?, globals: get<[]const GlobalId>(from, shared, a)?
+            constants: get<[]const FunctionUse>(from, shared, a)?, tables: get<[]const (Type, Type)>(from, shared, a)?
+            libraries: get<[]const Name>(from, shared, a)?, mistakes: get<[]const Mistake>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for TestFunction {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.id.write(shared, out)
         out.write_text(self.name)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TestFunction { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TestFunction {
+        TestFunction {
+            id: get<DeclarationId>(from, shared, a)?, name: get<string>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for TestFrame {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.setup.write(shared, out)
         self.teardown.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TestFrame { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TestFrame {
+        TestFrame {
+            setup: get<?TestFunction>(from, shared, a)?, teardown: get<?TestFunction>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for ProgramTest {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.test.write(shared, out)
         self.frames.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ProgramTest { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?ProgramTest {
+        ProgramTest {
+            test: get<TestFunction>(from, shared, a)?, frames: get<[]const TestFrame>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Size {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.size.write(shared, out)
         self.alignment.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Size { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Size {
+        Size {
+            size: get<u64>(from, shared, a)?, alignment: get<u64>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for CheckedProgram {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -1193,5 +1604,10 @@ implement Stored<Shared> for CheckedProgram {
         self.warnings.write(shared, out)
         self.main.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?CheckedProgram { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?CheckedProgram {
+        CheckedProgram {
+            mistakes: get<[]const Mistake>(from, shared, a)?, warnings: get<[]const Mistake>(from, shared, a)?
+            main: get<?DeclarationId>(from, shared, a)?
+        }
+    }
 }

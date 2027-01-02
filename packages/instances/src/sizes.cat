@@ -1,7 +1,7 @@
 // The size of every type, which is the same as in C. The output of C checks this.
 
 import model.{
-    Contents, ContentsOf, CurrentSession, FieldContents, IntKind, Shape, Shared, Size, SizeOfType, Type, VariantContents, integer_type
+    Contents, ContentsOf, CurrentFoundation, FieldContents, IntKind, Shape, Shared, Size, SizeOfType, Type, VariantContents, integer_type
 }
 import query.{Context}
 
@@ -10,15 +10,15 @@ private let NO_LIMIT = ~u64(0)
 
 /// A value without memory has the size 0 and the alignment 0.
 fn find_size(context: *Context<Shared>, type_: Type) -> ?Size {
-    let session = context.ask<CurrentSession>(())?
-    let address = u64(session.address_bits / 8)
-    let wide = Size { size: 8, alignment: session.wide_bits / 8 }
+    let foundation = context.ask<CurrentFoundation>(())?
+    let address = u64(foundation.address_bits / 8)
+    let wide = Size { size: 8, alignment: foundation.wide_bits / 8 }
     let pair = Size { size: 2 * address, alignment: address }
     match *context.shared.shape(type_) {
         case .Integer(kind) => match kind {
             case .I64 | .U64 => wide
             default => {
-                let size = u64(kind.bits(session.address_bits) / 8)
+                let size = u64(kind.bits(foundation.address_bits) / 8)
                 Size { size, alignment: size }
             }
         }

@@ -7,7 +7,7 @@ import ids.{DeclarationId, GlobalId, ModuleId, Shared}
 import mistakes.{Mistake, Place, Step}
 import query.{Stored}
 import resolved.{DeclarationSource, Local, LocalKind, Resolution, ResolvedNode, ResolvedTree, SourceLines, Span, Value}
-import session.{Library, Root, Roots, Session}
+import session.{Choice, Foundation, Library, Root, Roots, Session, Setting}
 import std.text
 import syntax.{Kind, SyntaxTree}
 import tables.{
@@ -22,8 +22,8 @@ private fn read_list<T: Stored<Shared>>(from: *Decoder, shared: *Shared, a: dyn 
 }
 
 implement Stored<Shared> for Name {
-    fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_text(shared.text(*self)) }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Name { shared.name(from.read_text()?) }
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { shared.names.write(*self, out) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Name { shared.names.read(from) }
 }
 
 // --- Ids ---
@@ -87,41 +87,64 @@ private fn read_name(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ??Nam
     if from.read_bool()? { return .Some(.Some(Name.read(from, shared, a)?)) }
     return .Some(.None)
 }
-implement Stored<Shared> for Session {
+implement Stored<Shared> for Foundation {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.std_folder.write(shared, out)
+        self.math_folder.write(shared, out)
+        self.core.write(shared, out)
+        self.platforms.write(shared, out)
+        out.write_u32(self.long_bits)
+        out.write_u32(self.address_bits)
+        out.write_u32(self.wide_bits)
+        out.write_u64(self.evaluation_steps)
+        out.write_bool(self.has_system)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Foundation {
+        Foundation {
+            std_folder: Name.read(from, shared, a)?, math_folder: Name.read(from, shared, a)?, core: Name.read(from, shared, a)?
+            platforms: read_list<Name>(from, shared, a)?, long_bits: from.read_u32()?, address_bits: from.read_u32()?
+            wide_bits: from.read_u32()?, evaluation_steps: from.read_u64()?, has_system: from.read_bool()?
+        }
+    }
+}
+implement Stored<Shared> for Setting {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.foundation.write(shared, out)
         self.folder.write(shared, out)
         self.file.write(shared, out)
         out.write_bool(self.is_missing)
         self.imports.write(shared, out)
         self.shown.write(shared, out)
         self.libraries.write(shared, out)
-        self.std_folder.write(shared, out)
-        self.math_folder.write(shared, out)
-        self.core.write(shared, out)
         out.write_bool(self.is_test)
         self.tested.write(shared, out)
-        self.platforms.write(shared, out)
-        out.write_u32(self.long_bits)
-        out.write_u32(self.address_bits)
-        out.write_u32(self.wide_bits)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Setting {
+        Setting {
+            foundation: Foundation.read(from, shared, a)?
+            folder: Name.read(from, shared, a)?, file: read_name(from, shared, a)?, is_missing: from.read_bool()?
+            imports: read_imports(from, shared, a)?, shown: Name.read(from, shared, a)?
+            libraries: read_list<Library>(from, shared, a)?
+            is_test: from.read_bool()?, tested: read_name(from, shared, a)?
+        }
+    }
+}
+implement Stored<Shared> for Session {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.setting.write(shared, out)
         out.write_bool(self.is_release)
         out.write_bool(self.checks_overflow)
-        out.write_u64(self.evaluation_steps)
-        out.write_bool(self.has_system)
         out.write_bool(self.has_lines)
     }
     fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Session {
         Session {
-            folder: Name.read(from, shared, a)?, file: read_name(from, shared, a)?, is_missing: from.read_bool()?
-            imports: read_imports(from, shared, a)?, shown: Name.read(from, shared, a)?
-            libraries: read_list<Library>(from, shared, a)?
-            std_folder: Name.read(from, shared, a)?, math_folder: Name.read(from, shared, a)?, core: Name.read(from, shared, a)?
-            is_test: from.read_bool()?, tested: read_name(from, shared, a)?
-            platforms: read_list<Name>(from, shared, a)?, long_bits: from.read_u32()?, address_bits: from.read_u32()?
-            wide_bits: from.read_u32()?, is_release: from.read_bool()?, checks_overflow: from.read_bool()?
-            evaluation_steps: from.read_u64()?, has_system: from.read_bool()?, has_lines: from.read_bool()?
+            setting: Setting.read(from, shared, a)?, is_release: from.read_bool()?, checks_overflow: from.read_bool()?, has_lines: from.read_bool()?
         }
     }
+}
+implement Stored<Shared> for Choice {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u8(u8(*self)) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Choice { from.read_u8()? as Choice }
 }
 implement Stored<Shared> for Root {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {

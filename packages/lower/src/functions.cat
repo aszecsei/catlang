@@ -15,7 +15,7 @@ import steps.{Steps}
 import verify.{verify}
 
 fn find_lowered(context: *Context<Shared>, function: FunctionId) -> ?Lowered {
-    var arena = GrowingArena.init()
+    var arena = GrowingArena.init(4096)
     defer arena.free_all()
     let writer = Writing { context, shared: context.shared, scratch: &arena }
     let lowered = match function {

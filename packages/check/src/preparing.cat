@@ -1,0 +1,30 @@
+// Checks the declarations of a program at the same time. The queries for the whole program would ask for one after the other.
+
+import model.{BodyOf, CurrentSetting, DeclarationId, Mistake, Shared, TableOf, WholeProgram}
+import programs.{is_own}
+import queries.{CheckOf, LostIn}
+import query.{Reading}
+import std.{List}
+import std.iterators
+
+/// This asks only for what the program needs anyway: if there is a mistake, nothing after it. `a` should be an arena. `.None` if
+/// somebody wants to edit.
+fn prepare_check(reading: *const Reading<Shared>, shared: *Shared, a: dyn Allocator) -> ?() {
+    let setting = reading.ask<CurrentSetting>(())?
+    var declarations = List<DeclarationId>.init(a)
+    for file in reading.ask<WholeProgram>(())?.files {
+        if !is_own(shared, setting, file) { continue }
+        for module_ in reading.ask<TableOf>(file)?.modules { for item in module_.items { declarations.push(item.id) } }
+    }
+    let all = reading.new_keys<CheckOf>(declarations.items(), a)
+    if !reading.prepare_all<CheckOf>(all) { return .None }
+    for id in all { if reading.ask<CheckOf>(id)?.iter().any(mistake => mistake.step != .Bodies) { return .Some(()) } }
+
+    let bodies = reading.new_keys<BodyOf>(declarations.items(), a)
+    if !reading.prepare_all<BodyOf>(bodies) { return .None }
+    for id in bodies {
+        let body = reading.ask<BodyOf>(id)?
+        if body.mistakes.len() > 0 || body.circle.len() > 0 { return .Some(()) }
+    }
+    if reading.prepare_new<LostIn>(declarations.items()) { .Some(()) } else { .None }
+}

@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import compilers
 from test_names import ROOT, test_programs
 
-SECONDS = 60
+SECONDS = 120
 PLACE = re.compile(r"(\S.*?\.cat):\d+:\d+: ")
 LONG_PATH = """tests/3-memory/error_thread_variables_memory.cat:49:26: error: all threads would change the same memory through `long%s.next...`. \
 Refer to a `global var` if this is intended

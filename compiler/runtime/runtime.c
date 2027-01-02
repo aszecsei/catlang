@@ -52,6 +52,21 @@ int memcmp(const void *a, const void *b, size_t size);
 #define CAT_PREFIX(prefix) CAT_TEXT_OF(prefix)
 #define CAT_SYMBOL(name) CAT_PREFIX(__USER_LABEL_PREFIX__) name
 
+/* A program can be one file or several. In several, only the first one has the variables below, and every other part is there once. */
+#if defined CAT_UNIT
+#define CAT_STATE extern
+#define CAT_DECLARE extern
+#define CAT_DEFINE
+#elif defined CAT_MAIN_UNIT
+#define CAT_STATE
+#define CAT_DECLARE extern
+#define CAT_DEFINE
+#else
+#define CAT_STATE static
+#define CAT_DECLARE static
+#define CAT_DEFINE static
+#endif
+
 typedef struct {
     const uint8_t *ptr;
     size_t len;
@@ -62,7 +77,7 @@ enum { CAT_STOPPED = 2 };
 
 #ifdef CAT_DEBUG
 /* The line that is running, for a message about code that has no line of its own. The compiler keeps it up to date. */
-static CAT_EACH_THREAD const char *cat_where;
+CAT_STATE CAT_EACH_THREAD const char *cat_where;
 /* At the start of a function, this makes the line of its caller the running one again when the function returns. */
 #define CAT_KEEP_WHERE __attribute__((cleanup(cat_return_to))) const char *cat_caller = cat_where
 __attribute__((always_inline)) static inline void cat_return_to(const char **caller) { cat_where = *caller; }
@@ -70,7 +85,7 @@ static void cat_start_heap(void);
 #endif
 
 /* Restores the terminal, if the program has changed it. A message can be read only afterwards. */
-static void (*cat_before_stop)(void);
+CAT_STATE void (*cat_before_stop)(void);
 static void cat_restore_before_stop(void) {
     if (cat_before_stop) cat_before_stop();
 }
@@ -92,9 +107,9 @@ __declspec(dllimport) void __stdcall Sleep(unsigned long);
 
 /* What does not fit is left out. */
 enum { CAT_MOST_MESSAGE = 2000 };
-static CAT_EACH_THREAD char cat_message[CAT_MOST_MESSAGE];
-static CAT_EACH_THREAD size_t cat_message_length;
-static CAT_EACH_THREAD bool cat_is_message;
+CAT_STATE CAT_EACH_THREAD char cat_message[CAT_MOST_MESSAGE];
+CAT_STATE CAT_EACH_THREAD size_t cat_message_length;
+CAT_STATE CAT_EACH_THREAD bool cat_is_message;
 
 static unsigned long __stdcall cat_show_message(void *text) {
     wchar_t path[1024];
@@ -109,8 +124,8 @@ typedef struct {
     char text[1024];
     size_t length;
 } cat_log;
-static cat_log cat_output_log, cat_error_log;
-static void *cat_log_lock;
+CAT_STATE cat_log cat_output_log, cat_error_log;
+CAT_STATE void *cat_log_lock;
 
 /* Sends the start of the text, and keeps the rest. */
 static void cat_send_log(cat_log *log, size_t length) {
@@ -148,8 +163,8 @@ static void cat_finish_log(void) {
 
 #endif
 
-static int cat_argument_count;
-static char **cat_arguments;
+CAT_STATE int cat_argument_count;
+CAT_STATE char **cat_arguments;
 
 static void cat_start(int argument_count, char **arguments) {
     cat_argument_count = argument_count;
@@ -220,7 +235,7 @@ static cat_string cat_text(const char *text) {
 }
 
 /* How many messages this thread has begun. There are several if displaying one stops the program too. */
-static CAT_EACH_THREAD int cat_panic_count;
+CAT_STATE CAT_EACH_THREAD int cat_panic_count;
 
 /* `where` is a file and a line, or NULL for code of core.cat. */
 static void cat_begin_panic(const char *where) {
@@ -256,7 +271,7 @@ _Noreturn static void cat_panic(const char *where, cat_string message) {
 }
 
 /* The line of the `panic` or `assert` that calls `core_panic`. */
-static CAT_EACH_THREAD const char *cat_panic_where;
+CAT_STATE CAT_EACH_THREAD const char *cat_panic_where;
 static bool cat_core_begin_panic(void) {
     cat_begin_panic(cat_panic_where);
     return cat_panic_count <= 2;
@@ -289,7 +304,7 @@ _Noreturn static void cat_fail_range(const char *where, size_t start, size_t sto
 }
 
 /* The address of every value of type (), which has no memory of its own. */
-static char cat_nothing;
+CAT_STATE char cat_nothing;
 
 static bool cat_string_equal(cat_string a, cat_string b) {
     return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
@@ -383,10 +398,10 @@ typedef struct {
     size_t pages;      /* how many pages the next record is away */
 } cat_record;
 
-static uint8_t *cat_heap;
-static cat_record *cat_records;
-static size_t cat_page_count;
-static size_t cat_next_page;
+CAT_STATE uint8_t *cat_heap;
+CAT_STATE cat_record *cat_records;
+CAT_STATE size_t cat_page_count;
+CAT_STATE size_t cat_next_page;
 
 #ifdef _WIN32
 

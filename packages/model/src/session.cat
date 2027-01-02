@@ -12,8 +12,30 @@ struct Library {
     shown: Name
 }
 
-/// The program to compile, and everything besides the files that decides what it means.
-struct Session {
+/// What programs with the same compiler for the same platform have in common. Much of what is known about the libraries of the
+/// compiler depends only on this, so all these programs can share it.
+struct Foundation {
+    /// The folders of `std` and `math`, which every program has, and the file core.cat.
+    std_folder: Name
+    math_folder: Name
+    core: Name
+    /// The platform, and the one that it is based on.
+    platforms: []const Name
+    /// The bits of `long` in C, on which the module `std.c` depends.
+    long_bits: u32
+    /// The bits of an address, and the alignment of a number with 64 bits.
+    address_bits: u32
+    wide_bits: u32
+    /// How many steps one value can take at compile time.
+    evaluation_steps: u64
+    /// Whether the platform has an operating system, with a standard library of C.
+    has_system: bool = true
+}
+
+/// The program to compile, and everything besides the files that decides what its names and types mean. What is in `Session` besides
+/// this has an effect on fewer things, and a query for the whole `Session` runs again when any of it is another one.
+struct Setting {
+    embed foundation: Foundation
     /// The folder of the program. Its files are found there also if the program is a single file.
     folder: Name
     /// The name of the file, if the program starts with one. Otherwise, all modules in the folder belong to it.
@@ -24,31 +46,24 @@ struct Session {
     imports: ?[]const (Name, Name)
     shown: Name
     libraries: []const Library
-    /// The folders of `std` and `math`, which every program has, and the file core.cat.
-    std_folder: Name
-    math_folder: Name
-    core: Name
     /// Whether it is a program of tests.
     is_test: bool
     /// The library whose tests are a part of the program too.
     tested: ?Name
-    /// The platform, and the one that it is based on.
-    platforms: []const Name
-    /// The bits of `long` in C, on which the module `std.c` depends.
-    long_bits: u32
-    /// The bits of an address, and the alignment of a number with 64 bits.
-    address_bits: u32
-    wide_bits: u32
+}
+
+struct Session {
+    embed setting: Setting
     is_release: bool
     /// Whether an operation with integers stops the program if the result does not fit.
     checks_overflow: bool
-    /// How many steps one value can take at compile time.
-    evaluation_steps: u64
-    /// Whether the platform has an operating system, with a standard library of C.
-    has_system: bool = true
     /// Whether the C code says which line of the program each part of it belongs to.
     has_lines: bool = false
 }
+/// A part of `Session`, for a query that needs nothing else of it.
+enum Choice: u8 { Release, ChecksOverflow }
+implement Equal for Choice
+implement Hash for Choice
 
 /// Where the modules of the program or of a library are, and what they can import.
 struct Root {

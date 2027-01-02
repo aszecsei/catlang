@@ -2,10 +2,11 @@
 
 import base.{Decoder, Encoder}
 import model.{
-    DeclarationId, FileContents, FolderContents, FolderEntry, GlobalId, Mistake, ModuleId, Place, ResolvedNode, ResolvedTree, Shared, Target
+    DeclarationId, FileContents, FolderContents, FolderEntry, GlobalId, I32, Mistake, ModuleId, Place, ResolvedNode, ResolvedTree, Shared
+    Target, Type
 }
 import query.{Stored}
-import std.{GrowingArena, StringBuilder}
+import std.{GrowingArena, List, StringBuilder}
 import std.testing.{equal}
 import syntax.{Kind}
 
@@ -15,7 +16,10 @@ private fn again<T: Stored<Shared>>(value: T, shared: *Shared, a: dyn Allocator)
     value.write(shared, &out)
     var other = Shared.init(a)
     _ = other.name("another first name")
+    _ = other.pointer(I32, true)
+    var (large, large_part) = (List<u32>.init(a), List<u32>.init(a))
     var from = Decoder.init(out.bytes())
+    from.use_large(&large)
     let copy = T.read(&from, &other, a)!
     assert(from.is_complete(), "nothing is left")
     var second = Encoder.init(a)
@@ -23,9 +27,13 @@ private fn again<T: Stored<Shared>>(value: T, shared: *Shared, a: dyn Allocator)
     equal(second.bytes(), out.bytes())
     for length in 0..out.bytes().len() {
         var part = Decoder.init(out.bytes()[..length])
+        large_part.clear()
+        part.use_large(&large_part)
         assert(T.read(&part, shared, a) == .None || !part.is_complete(), "something is missing")
     }
     var same = Decoder.init(out.bytes())
+    large.clear()
+    same.use_large(&large)
     T.read(&same, shared, a)!
 }
 
@@ -49,6 +57,32 @@ fn a_resolved_tree_comes_back() {
     var text = StringBuilder.init(&arena)
     copy.write_lines(&shared, &text)
     equal(text.text(), "Block\n  String \"a\"\n  NameValue = module std.text\n  NameValue = std.text.trim\n  NameValue = i32\n  NameValue = local 7\n  NameValue = type 1\n  NameValue = unknown missing\n")
+}
+
+@test
+fn a_large_type_is_written_once() {
+    var arena = GrowingArena.init()
+    defer arena.free_all()
+    var shared = Shared.init(&arena)
+    var all = List<Type>.init(&arena)
+    // The last one contains a trillion types if the same one counts each time.
+    var last = shared.pointer(I32, false)
+    for _ in 0..40 {
+        last = shared.tuple([last, last])
+        all.push(last)
+        all.push(shared.pointer(last, true))
+    }
+    let types: []const Type = all.items()
+    assert(again(types, &shared, &arena) == types, "every type is the same")
+
+    var (one, two) = (Encoder.init(&arena), Encoder.init(&arena))
+    last.write(&shared, &one)
+    types.write(&shared, &two)
+    assert(one.bytes().len() < 1000, "a part is written once")
+    let length = two.bytes().len()
+    two.start_value()
+    last.write(&shared, &two)
+    equal(two.bytes()[length..], one.bytes())
 }
 
 @test

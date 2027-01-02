@@ -67,12 +67,12 @@ fn main() {
 | `engine.add_input<Q>()`, `engine.add_query<Q>(find)` | connect a declaration to its answers. The function can be in a package that the declaration does not know |
 | `engine.add_input_from<Q>(load)` | an input whose values are loaded when a query asks for them, such as a file |
 | `engine.edit()` | gives an `Edit`, whose `set` changes inputs. It stops everybody who reads, and waits for them |
-| `engine.read()` | gives a `Reading`, whose `ask` gives a pointer to a value. `ask_all` finds many at the same time |
+| `engine.read()` | gives a `Reading`, whose `ask` gives a pointer to a value. `ask_all` finds many at the same time, `prepare_all` does not read their values, and `prepare_new` asks only for those about which nothing is known |
 | `Context<S>` | what a query can use while it runs: `ask`, `shared`, and the `allocator` for its result |
 | `Circle` | the queries that need each other, for `Query.in_circle` |
-| `engine.open_store(folder, identity)`, `engine.save()` | use the results of an earlier run, and write them for the next one |
+| `engine.open_store(folder, identity, base)`, `engine.save()` | use the results of an earlier run, and write them for the next one. An empty folder starts with the results in `base` |
 | `engine.counts<Q>()` | how often a query ran, how often a result was still right, and how often a value came from the disk |
-| `EngineOptions` | `verifies` runs every query again whose result seems right, and `mistakes()` has the differences. `measures` adds the times to `counts` |
+| `EngineOptions` | `verifies` runs every query again whose result seems right, and `mistakes()` has the differences. `measures` adds the times to `counts`. `explains` is a part of a key, and `reasons()` then says why each query with such a key ran again |
 
 ## Rules for a query
 
@@ -101,6 +101,8 @@ A result that is only on disk has no value in memory. Its fingerprint is enough 
 
 ## Threads
 
+A thread that looks for a result takes no lock, and neither does one that looks for a name or a type. `Table` of [`base`](../base) makes this possible. Only something new needs a lock. Give the engine an allocator without one lock for all threads as well, such as `PieceAllocator` of [`jobs`](../jobs). With locks, 32 threads were slower than one.
+
 Only one thread works on a result, and others that need it sleep until it is finished. Before a thread sleeps, it looks whether the other one waits for it, directly or through more threads. If so, their queries need each other. It then computes the result itself, and finds the circle.
 
 A thread that waits could also run other jobs. This was the first design, and it was much slower. The other jobs are above the queries that wait on the stack, and often need one of their results, which then has to be computed a second time.
@@ -125,6 +127,7 @@ The file `graph` has everything except the values. The files `<16 digits>.values
 - A damaged or missing file is never a mistake. What it had is computed again.
 - The checksum of the graph finds damage, but it is no protection against somebody who writes a wrong graph on purpose. The engine refuses one with impossible numbers, and cannot notice every other lie.
 - `identity` stands for everything besides the inputs that results depend on, such as the version of the compiler and its options. A graph with another one counts as missing.
+- A folder that starts with the results of a base refers to the values there, and never changes them. If the base is gone later, its values are missing.
 - Several programs can use the same folder. The last one that saves wins, and nobody waits to read.
 - A result that nobody needed in the last 8 runs that saved something is left out. A file of the engine that the graph does not name is deleted after a day.
 - Revisions are numbers with 32 bits. A graph that has reached half of them is not used any more, and the next run starts again at 1.

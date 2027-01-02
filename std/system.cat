@@ -16,6 +16,7 @@ extern "C" {
     private fn cat_sys_open(path: *const u8, is_for_writing: bool, file: *?*()) -> i32
     private fn cat_sys_read(file: *(), buffer: *u8, size: usize) -> usize
     private fn cat_sys_read_error(file: *()) -> i32
+    private fn cat_sys_read_at(file: *(), position: u64, buffer: *u8, size: usize, count: *usize) -> i32
     private fn cat_sys_write(file: *(), bytes: *const u8, size: usize) -> i32
     private fn cat_sys_close(file: *()) -> i32
     private fn cat_sys_error_kind(code: i32) -> i32
@@ -154,6 +155,26 @@ fn read_file(path: string, a: dyn Allocator = default()) -> Result<[]u8, IoError
         }
     }
     bytes
+}
+
+/// A file that is open, for reading parts of it. Only one thread at a time can use it.
+owned struct FileReader { private file: *() }
+
+implement FileReader {
+    fn open(path: string) -> Result<FileReader, IoError> { FileReader { file: open_file(path, false)? } }
+
+    /// Fills `buffer` with the bytes from `position`, and gives their number. It is smaller only if the file ends before.
+    fn read_at(self: *Self, position: u64, buffer: []u8) -> Result<usize, IoError> {
+        var count: usize = 0
+        check_io(cat_sys_read_at(self.file, position, buffer.ptr(), buffer.len(), &count))?
+        count
+    }
+}
+implement Free for FileReader {
+    fn free(self) {
+        let FileReader { file } = self
+        _ = cat_sys_close(file)
+    }
 }
 
 fn write_file(path: string, bytes: []const u8) -> Result<(), IoError> {

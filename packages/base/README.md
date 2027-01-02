@@ -6,6 +6,7 @@ What every part of the CatLang compiler needs. This package knows nothing about 
 | --- | --- |
 | `IdList<K, T>`, `Id<K>` | a list whose indexes have a type, so that an index of one list cannot be used for another |
 | `Interner`, `Name` | gives equal texts the same small number. Several threads can use it at the same time |
+| `Table<K, V>` | a hash table in which many threads can search without a lock while one adds something |
 | `BigInt` | an integer of any size |
 | `parse_f64(text)`, `parse_f32(text)` | the nearest number, on every platform, or `.None` if the text is not a number or the number is too large |
 | `bits_of(value)`, `float_of(bits)` | the bits of an `f64`, and the reverse |

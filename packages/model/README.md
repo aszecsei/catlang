@@ -7,6 +7,7 @@ What the parts of the compiler tell each other: ids, the values of queries, and 
 | `Shared` | gives names their texts. All queries of an engine share one |
 | `ModuleId`, `GlobalId`, `DeclarationId` | the path of a module, of everything with one name in it, and of one declaration |
 | `Session`, `Library`, `Roots` | what the command line decides, and what follows from it for the program and each library |
+| `Setting`, `Foundation`, `Choice` | parts of the `Session`. A query should ask only for the part that it needs, because it runs again when that is another one. `Foundation` does not depend on the program |
 | `Mistake`, `Place`, `Step` | a message, where it belongs, and which other mistakes it hides |
 | `FileContents`, `FolderContents` | what is on disk, or why nobody can read it |
 | `FileTable`, `FileScope`, `Meaning`, `Member` | what a file declares, what its imports mean, and what a name means in a module or in another one |

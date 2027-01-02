@@ -1,20 +1,40 @@
 // How the answers of the queries in queries.cat are written. Nothing keeps these values on disk, so nothing reads them.
 
-import base.{Decoder, Encoder}
-import model.{Shared}
+import base.{Decoder, Encoder, Name}
+import model.{Bound, Contents, DeclarationId, GlobalId, GlobalKind, Mistake, ParameterId, Shared, Type, TypeParameter}
 import query.{Stored}
 import queries.{
-    Alias, Blocks, Declared, DeclaredInterface, DeclaredMember, Fitting, Header, Inferred, InferredMember, Requirements, StatedType, TypeInfo
+    Alias, Blocks, CheckStep, Declared, DeclaredInterface, DeclaredMember, FileCheck, Fitting, Header, Inferred, InferredMember, Requirements, StatedType, TypeInfo
     TypeUse
 }
 
+private fn get<T: Stored<Shared>>(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?T { T.read(from, shared, a) }
+
+implement Stored<Shared> for CheckStep {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) { out.write_u8(u8(*self)) }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?CheckStep { from.read_u8()? as CheckStep }
+}
+implement Stored<Shared> for FileCheck {
+    fn write(self: *const Self, shared: *Shared, out: *Encoder) {
+        self.mistakes.write(shared, out)
+        self.warnings.write(shared, out)
+    }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?FileCheck {
+        FileCheck { mistakes: get<[]const Mistake>(from, shared, a)?, warnings: get<[]const Mistake>(from, shared, a)? }
+    }
+}
 implement Stored<Shared> for Declared {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.kind.write(shared, out)
         self.ids.write(shared, out)
         self.is_private.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Declared { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Declared {
+        Declared {
+            kind: get<GlobalKind>(from, shared, a)?, ids: get<[]const DeclarationId>(from, shared, a)?
+            is_private: get<bool>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for DeclaredInterface {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -26,21 +46,36 @@ implement Stored<Shared> for DeclaredInterface {
         self.functions.write(shared, out)
         self.has_requirements.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeclaredInterface { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeclaredInterface {
+        DeclaredInterface {
+            id: get<GlobalId>(from, shared, a)?, declaration: get<DeclarationId>(from, shared, a)?
+            self_type: get<Type>(from, shared, a)?, parameters: get<[]const Type>(from, shared, a)?
+            members: get<[]const DeclaredMember>(from, shared, a)?, functions: get<[]const DeclarationId>(from, shared, a)?
+            has_requirements: get<bool>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for DeclaredMember {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.id.write(shared, out)
         self.parameters.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeclaredMember { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?DeclaredMember {
+        DeclaredMember {
+            id: get<DeclarationId>(from, shared, a)?, parameters: get<[]const Type>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for StatedType {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.type_.write(shared, out)
         self.is_circle.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?StatedType { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?StatedType {
+        StatedType {
+            type_: get<Type>(from, shared, a)?, is_circle: get<bool>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for TypeUse {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -49,8 +84,15 @@ implement Stored<Shared> for TypeUse {
         self.args.write(shared, out)
         self.outer.write(shared, out)
         self.is_member.write(shared, out)
+        self.can_be_owned.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TypeUse { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TypeUse {
+        TypeUse {
+            name: get<Name>(from, shared, a)?, declared: get<[]const Type>(from, shared, a)?
+            args: get<[]const Type>(from, shared, a)?, outer: get<[]const (Type, Type)>(from, shared, a)?
+            is_member: get<bool>(from, shared, a)?, can_be_owned: get<bool>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Requirements {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -58,7 +100,12 @@ implement Stored<Shared> for Requirements {
         self.is_maybe_owned.write(shared, out)
         self.is_circle.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Requirements { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Requirements {
+        Requirements {
+            bounds: get<[]const Bound>(from, shared, a)?, is_maybe_owned: get<bool>(from, shared, a)?
+            is_circle: get<bool>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Header {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -71,7 +118,14 @@ implement Stored<Shared> for Header {
         self.members.write(shared, out)
         self.functions.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Header { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Header {
+        Header {
+            id: get<DeclarationId>(from, shared, a)?, parameters: get<[]const Type>(from, shared, a)?
+            bound: get<?Bound>(from, shared, a)?, target: get<Type>(from, shared, a)?
+            is_automatic: get<bool>(from, shared, a)?, field: get<?Name>(from, shared, a)?
+            members: get<[]const DeclaredMember>(from, shared, a)?, functions: get<[]const DeclarationId>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Blocks {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -79,22 +133,38 @@ implement Stored<Shared> for Blocks {
         self.methods.write(shared, out)
         self.interfaces.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Blocks { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Blocks {
+        Blocks {
+            implementations: get<[]const (GlobalId, DeclarationId)>(from, shared, a)?
+            methods: get<[]const (Name, (DeclarationId, DeclarationId))>(from, shared, a)?
+            interfaces: get<[]const (Name, (GlobalId, bool))>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Fitting {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.function.write(shared, out)
         self.result.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Fitting { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Fitting {
+        Fitting {
+            function: get<DeclarationId>(from, shared, a)?, result: get<Type>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Alias {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
         self.parameters.write(shared, out)
         self.meaning.write(shared, out)
         self.is_circle.write(shared, out)
+        self.uses.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Alias { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Alias {
+        Alias {
+            parameters: get<[]const Type>(from, shared, a)?, meaning: get<Type>(from, shared, a)?
+            is_circle: get<bool>(from, shared, a)?, uses: get<[]const TypeUse>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for TypeInfo {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -102,7 +172,12 @@ implement Stored<Shared> for TypeInfo {
         self.contents.write(shared, out)
         self.circle.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TypeInfo { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?TypeInfo {
+        TypeInfo {
+            parameters: get<[]const Type>(from, shared, a)?, contents: get<Contents>(from, shared, a)?
+            circle: get<[]const GlobalId>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for Inferred {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -110,7 +185,12 @@ implement Stored<Shared> for Inferred {
         self.mistakes.write(shared, out)
         self.circle.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Inferred { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?Inferred {
+        Inferred {
+            result: get<Type>(from, shared, a)?, mistakes: get<[]const Mistake>(from, shared, a)?
+            circle: get<[]const DeclarationId>(from, shared, a)?
+        }
+    }
 }
 implement Stored<Shared> for InferredMember {
     fn write(self: *const Self, shared: *Shared, out: *Encoder) {
@@ -118,5 +198,10 @@ implement Stored<Shared> for InferredMember {
         self.result.write(shared, out)
         self.mistakes.write(shared, out)
     }
-    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?InferredMember { return .None }
+    fn read(from: *Decoder, shared: *Shared, a: dyn Allocator) -> ?InferredMember {
+        InferredMember {
+            id: get<DeclarationId>(from, shared, a)?, result: get<Type>(from, shared, a)?
+            mistakes: get<[]const Mistake>(from, shared, a)?
+        }
+    }
 }

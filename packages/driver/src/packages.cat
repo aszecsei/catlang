@@ -1,0 +1,56 @@
+// The results for the libraries that come with the compiler. They are the same for every program, so all programs share them.
+//
+// They come from a program without any files. A program that has no results of its own starts with these, as if it had been empty in its
+// last run. Everything that is different is then found in the same way as after an edit, so this cannot change what a program means.
+
+import base.{Encoder}
+import caches.{Folders, identity_of, write_identity}
+import model.{CurrentSession, ProgramCheck, Session, Shared}
+import names.{prepare_library}
+import query.{Engine}
+import std.{file_exists}
+
+/// The same settings for a program without files. Only what the results for the libraries depend on stays.
+private fn without_program(session: *const Session, shared: *Shared, folder: string, a: dyn Allocator) -> Session {
+    var setting = session.setting
+    setting.folder = shared.name(f"{folder}/none".to_string(a))
+    setting.file = .None
+    setting.is_missing = true
+    setting.imports = .None
+    setting.shown = shared.name("")
+    setting.libraries = []
+    setting.is_test = false
+    setting.tested = .None
+    Session { setting, is_release: session.is_release, checks_overflow: false }
+}
+
+/// The folder for the results that a program can start with. `.None` if the user has no folder for a cache.
+fn shared_results(folders: *const Folders, session: *const Session, shared: *Shared, a: dyn Allocator) -> ?string {
+    let user = folders.user?
+    var out = Encoder.init(a)
+    write_identity(&out)
+    without_program(session, shared, "", a).write(shared, &out)
+    f"{user}/packages/{out.fingerprint()}".to_string(a)
+}
+
+/// Finds the results, unless they are there. The engine has to be new, with all queries.
+fn prepare_results(engine: *Engine<Shared>, folder: string, session: *const Session, shared: *Shared, a: dyn Allocator) {
+    _ = engine.open_store(folder, identity_of(a))
+    {
+        let edit = engine.edit()
+        defer edit.free()
+        edit.set<CurrentSession>((), without_program(session, shared, folder, a))
+    }
+    {
+        let reading = engine.read()
+        defer reading.free()
+        // Nobody edits, so these have answers.
+        for library in ["core.cat", "std", "math"] { prepare_library(&reading, shared, library, a)! }
+        _ = reading.ask<ProgramCheck>(())
+    }
+    // If nothing can be written, the next program tries it again.
+    _ = engine.save()
+}
+
+/// Whether a folder has results, of a program or of the libraries.
+fn has_results(folder: string, a: dyn Allocator) -> bool { file_exists(f"{folder}/graph".to_string(a)) }
