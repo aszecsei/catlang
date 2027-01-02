@@ -380,7 +380,7 @@ If the two compilers disagree about the syntax, [the grammar](../docs/grammar.md
 
 Only the compiler in CatLang keeps its results for the next run. [`packages/driver`](../packages/driver#the-cache) describes the folders, and [`packages/query`](../packages/query) how it knows which results are still right.
 
-`test_cache.py` checks that a cache changes nothing but the time. It compares runs with a cache and runs without one, for all test programs, for edits, for random changes, for damaged files, and for many runs at once. It also checks how many results each edit computes again, because these numbers do not depend on the computer. `--minutes 60` tries new random changes for an hour, and the nightly run does this too. A failure shows its seed. Run `catc check --verify-cache` to see which query gave a wrong result.
+`test_cache.py` checks that a cache changes nothing but the time. It compares runs with a cache and runs without one, for all test programs, for edits, for random changes, for damaged files, and for many runs at once. It also checks how many results each edit computes again, because these numbers do not depend on the computer. `--minutes 60` tries new random changes for an hour, and the nightly run does this too. With a debug build of the compiler, `dev.py` runs an eighth of the longest tests, and the nightly run does all of them. A failure shows its seed. Run `catc check --verify-cache` to see which query gave a wrong result.
 
 The suites give the compiler a temporary cache, and not the one of the user. `CATC_CACHE` names another folder.
 

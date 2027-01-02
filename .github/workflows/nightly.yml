@@ -110,6 +110,25 @@ jobs:
       - name: Look for wrong results in the cache
         run: python tools/test_cache.py --minutes 240
 
+  # CI does an eighth of this, because a debug build is so much slower.
+  cache-debug:
+    name: Cache with a debug build
+    needs: check
+    if: needs.check.outputs.is-new == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Choose the .NET 10 SDK
+        run: dotnet new globaljson --sdk-version 10.0.100 --roll-forward latestFeature
+      - name: Build the compilers
+        run: python tools/dev.py --compiler cat-debug catc --version
+      - name: Look for overflow, wrong uses of memory, and leaks
+        run: CATLANG_CATC="$PWD/packages/catc/build/stage2/debug/catc" python tools/test_cache.py
+
   publish:
     name: Publish
     needs: [check, ci, long]

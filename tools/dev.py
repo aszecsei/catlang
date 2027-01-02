@@ -67,11 +67,15 @@ def build():
     if done.returncode:
         sys.exit(done.stdout + done.stderr)
     if is_catlang():
-        bootstrap.build(compilers.own_version(), is_debug=os.environ[compilers.VARIABLE] == str(compilers.CATLANG_DEBUG))
+        bootstrap.build(compilers.own_version(), is_debug=is_debug())
 
 
 def is_catlang():
     return os.environ.get(compilers.VARIABLE) in (str(compilers.CATLANG), str(compilers.CATLANG_DEBUG))
+
+
+def is_debug():
+    return os.environ.get(compilers.VARIABLE) == str(compilers.CATLANG_DEBUG)
 
 
 def test(args):
@@ -88,6 +92,9 @@ def test(args):
 
     failed = []
     all = CATLANG_SUITES if is_catlang() else suites("--all" in args)
+    if is_debug():
+        # With a debug build, the whole suite takes over half an hour on four processors. The nightly run does all of it.
+        all = [(name, [*command, "--part", "8"] if name == "cache" else command) for name, command in all]
     left_out = set() if is_catlang() else {"terminal", "highlighting"} - {name for name, _ in all}
     if "--docs" in args:
         all, left_out = [suite for suite in all if suite[0] in DOCUMENT_SUITES], set()

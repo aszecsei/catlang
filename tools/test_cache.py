@@ -11,9 +11,10 @@ Each test compares runs that use a cache with one that has none: the messages, t
     kept       when a run can give the last answer again, and when something has changed that is easy to miss
     cleaning   what is deleted from the cache, and that nothing else is
 
-Usage: python tools/test_cache.py [--minutes N] [--seed N] [name of a test ...]
+Usage: python tools/test_cache.py [--minutes N] [--part N] [--seed N] [name of a test ...]
 
-`--minutes` is how long the random changes go on, instead of for a fixed number of changes.
+`--minutes` is how long the random changes go on, instead of for a fixed number of changes. `--part 8` does an eighth of the work in
+`programs`, `random`, and `damage`, which take the longest. This is for a debug build of the compiler, which is several times as slow.
 """
 import argparse
 import os
@@ -95,7 +96,7 @@ def test_programs_of_suite(folder, args):
                 check_program(path, folder)
             except AssertionError as error:
                 failures.append(str(error))
-        all = list(test_programs())
+        all = list(test_programs())[::args.part]
         list(pool.map(one, all))
     if failures:
         raise AssertionError("\n".join(failures[:5]) + f"\n{len(failures)} programs have another result")
@@ -187,14 +188,14 @@ def change(text, chance):
     return "\n".join(lines)
 
 
-def random_changes(name, folder, seed, until):
+def random_changes(name, folder, seed, until, most):
     chance = random.Random(f"{seed} {name}")
     program, cache = folder / name, folder / f"cache-{name}"
     shutil.copytree(ROOT / "tests" / name, program)
     files = sorted(program.rglob("*.cat"))
     saved = {file: file.read_text(encoding="utf-8") for file in files}
     count = 0
-    while time.monotonic() < until if until else count < RANDOM_CHANGES:
+    while time.monotonic() < until if until else count < most:
         file = chance.choice(files)
         file.write_text(change(file.read_text(encoding="utf-8"), chance), encoding="utf-8", newline="\n")
         count += 1
@@ -212,12 +213,13 @@ def test_random(folder, args):
     names = sorted(p.parent.relative_to(ROOT / "tests").as_posix() for p in (ROOT / "tests").rglob("main.cat")
                    if len(list(p.parent.rglob("*.cat"))) > 1 and "options:" not in p.read_text(encoding="utf-8").split("\n", 1)[0])
     until = time.monotonic() + args.minutes * 60 if args.minutes else 0
+    most = max(1, RANDOM_CHANGES // args.part)
     with ThreadPoolExecutor(WORKERS) as pool:
         if until:
             chosen = random.Random(args.seed).sample(names, min(len(names), WORKERS))
         else:
             chosen = names
-        total = sum(pool.map(lambda name: random_changes(name, folder, args.seed, until), chosen))
+        total = sum(pool.map(lambda name: random_changes(name, folder, args.seed, until, most), chosen))
     return f"{total} changes with --seed {args.seed}"
 
 
@@ -252,7 +254,8 @@ def test_damage(folder, args):
     chance = random.Random(args.seed)
     program, cache = generated(folder, 1500), folder / "cache"
     clean = answers(program, [], None)
-    for number in range(60):
+    times, during = max(1, 60 // args.part), max(1, 20 // args.part)
+    for number in range(times):
         compare("before the damage", clean, answers(program, [], cache))
         # With the last answer, the run would not look at the other files.
         for last in cache.glob("program/last-*"):
@@ -270,12 +273,12 @@ def test_damage(folder, args):
     thread = threading.Thread(target=destroy)
     thread.start()
     try:
-        for number in range(20):
+        for number in range(during):
             compare(f"damage while the program is compiled, run {number}", clean, answers(program, [], cache))
     finally:
         is_over.set()
         thread.join()
-    return "60 times, and 20 runs during the damage"
+    return f"{times} times, and {during} runs during the damage"
 
 
 def test_together(folder, args):
@@ -570,6 +573,7 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument("--minutes", type=float)
+    parser.add_argument("--part", type=int, default=1)
     parser.add_argument("--seed", type=int, default=int(time.time()))
     parser.add_argument("tests", nargs="*", choices=[*TESTS, []])
     args = parser.parse_args()
