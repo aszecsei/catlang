@@ -1,15 +1,18 @@
-// What the last run has answered, and which files it read. If none of them has changed, the next run gives the same answer without
-// the graph of all results, whose size depends on the program.
+// What the last run has answered, and what it read. If all of this is still the same, the next run gives the same answer without the graph
+// of all results, which takes longer to read.
 //
-// The size and the time of a file tell whether it has changed. They cannot tell apart two changes at almost the same time, so nothing is
-// kept if a file was changed shortly before the run, or during it.
+// The files and folders are read again and compared with what the run has read, and not with what was there at its end. So a change during
+// the run counts too, and one that leaves the size and the date of a file alone.
 
-import base.{Decoder, Encoder, Fingerprint, seal, unseal}
-import std.{FileInfo, IoError, List, create_folder, file_info, read_file, read_folder, replace_file}
+import base.{Decoder, Encoder, Fingerprint, Name, fingerprint_of, seal, unseal}
+import loading.{load_folder, load_text}
+import model.{Shared}
+import query.{Stored}
+import std.{FileInfo, IoError, create_folder, file_info, read_file, replace_file}
 
 private let MAGIC: u32 = 0x4C544143  // "CATL"
-private let VERSION: u32 = 2
-/// Some file systems count in steps of 2 seconds.
+private let VERSION: u32 = 3
+/// How old a program has to be, so that its date tells whether it is still the same. Some file systems count in steps of 2 seconds.
 private let SECONDS_BEFORE: i64 = 2
 
 struct Answer {
@@ -22,14 +25,17 @@ struct Answer {
 
 /// What an answer depends on.
 struct Sources {
-    files: []const string
-    folders: []const string
+    /// The files and the folders, with the fingerprints of what the run has read there.
+    files: []const (Name, Fingerprint)
+    folders: []const (Name, Fingerprint)
+    /// Programs that the run has used, which are too large to be read each time. Their size and their date have to be the same.
+    programs: []const string
     /// Files that the run itself has made. They have to be there as it left them.
     made: []const string
 }
 
 /// The answer to the same question, which `key` stands for, if everything is as it was. `a` should be an arena.
-fn find_last(folder: string, question: string, key: Fingerprint, a: dyn Allocator) -> ?Answer {
+fn find_last(folder: string, question: string, key: Fingerprint, shared: *Shared, a: dyn Allocator) -> ?Answer {
     let bytes = match read_file(path_of(folder, question, a), a) {
         case .Ok(bytes) => bytes
         case .Err(_) => return .None
@@ -38,21 +44,27 @@ fn find_last(folder: string, question: string, key: Fingerprint, a: dyn Allocato
     if from.read_u32()? != MAGIC || from.read_u32()? != VERSION || from.read_fingerprint()? != key { return .None }
     let answer = Answer { code: from.read_i32()?, messages: from.read_text()?, product: from.read_text()? }
     for _ in 0..from.read_length(20)? {
-        let path = from.read_text()?
-        let (size, changed) = (from.read_u64()?, from.read_i64()?)
-        let info = info_of(path)?
-        if info.size != size || info.changed != changed { return .None }
+        let info = info_of(from.read_text()?)?
+        if info.size != from.read_u64()? || info.changed != from.read_i64()? { return .None }
     }
-    for _ in 0..from.read_length(20)? { if listing_of(from.read_text()?, a) != from.read_fingerprint()? { return .None } }
+    for _ in 0..from.read_length(20)? {
+        let path = from.read_text()?
+        // Something like a pipe has another size, and must not be read.
+        if info_of(path)?.size != from.read_u64()? || content_of(path, a)? != from.read_fingerprint()? { return .None }
+    }
+    for _ in 0..from.read_length(20)? {
+        if fingerprint_of_value(load_folder(shared.name(from.read_text()?), shared, a), shared, a) != from.read_fingerprint()? { return .None }
+    }
+    for _ in 0..from.read_length(20)? {
+        if fingerprint_of_value(load_text(shared.name(from.read_text()?), shared, a), shared, a) != from.read_fingerprint()? { return .None }
+    }
     if from.is_complete() { .Some(answer) } else { .None }
 }
 
-/// Keeps an answer, unless one of the files that it depends on is too new. `started` is the time in seconds at which
-/// the run began.
+/// Keeps an answer. `started` is the time in seconds at which the run began.
 fn keep_last(
-    folder: string, question: string, key: Fingerprint, answer: Answer, sources: Sources, started: i64, a: dyn Allocator
+    folder: string, question: string, key: Fingerprint, answer: Answer, sources: Sources, started: i64, shared: *Shared, a: dyn Allocator
 ) -> Result<(), IoError> {
-    let Sources { files, folders, made } = sources
     var out = Encoder.init(a)
     defer out.free()
     out.write_u32(MAGIC)
@@ -61,20 +73,27 @@ fn keep_last(
     out.write_i32(answer.code)
     out.write_text(answer.messages)
     out.write_text(answer.product)
-    out.write_length(files.len() + made.len())
-    for i in 0..files.len() + made.len() {
-        let is_made = i >= files.len()
-        let path = if is_made { made[i - files.len()] } else { files[i] }
+    out.write_length(sources.programs.len())
+    for path in sources.programs {
         let info = info_of(path) ?? { return .Ok(()) }
-        if !is_made && info.changed / 1000000000 >= started - SECONDS_BEFORE { return .Ok(()) }
+        if info.changed / 1000000000 >= started - SECONDS_BEFORE { return .Ok(()) }
         out.write_text(path)
         out.write_u64(info.size)
         out.write_i64(info.changed)
     }
-    out.write_length(folders.len())
-    for path in folders {
+    out.write_length(sources.made.len())
+    for path in sources.made {
+        let (info, content) = (info_of(path) ?? { return .Ok(()) }, content_of(path, a) ?? { return .Ok(()) })
         out.write_text(path)
-        out.write_fingerprint(listing_of(path, a))
+        out.write_u64(info.size)
+        out.write_fingerprint(content)
+    }
+    for inputs in [sources.folders, sources.files] {
+        out.write_length(inputs.len())
+        for (path, content) in inputs {
+            out.write_text(shared.text(path))
+            out.write_fingerprint(content)
+        }
     }
     seal(&out)
     create_folder(folder)?
@@ -88,23 +107,19 @@ private fn info_of(path: string) -> ?FileInfo {
         case .Err(_) => .None
     }
 }
-/// What is in a folder. One that does not exist, or that nobody can read, has a listing too.
-private fn listing_of(path: string, a: dyn Allocator) -> Fingerprint {
+private fn content_of(path: string, a: dyn Allocator) -> ?Fingerprint {
+    match read_file(path, a) {
+        case .Ok(bytes) => {
+            defer a.free_slice(bytes)
+            fingerprint_of(bytes)
+        }
+        case .Err(_) => .None
+    }
+}
+/// The one that the engine has for the value of an input.
+private fn fingerprint_of_value<T: Stored<Shared>>(value: T, shared: *Shared, a: dyn Allocator) -> Fingerprint {
     var out = Encoder.init(a)
     defer out.free()
-    match read_folder(path) {
-        case .Ok(found) => {
-            defer found.free()
-            out.write_bool(true)
-            for entry in found.items() {
-                out.write_text(entry.name)
-                out.write_bool(entry.is_folder)
-            }
-        }
-        case .Err(error) => {
-            out.write_bool(false)
-            out.write_text(error.to_string(a))
-        }
-    }
+    value.write(shared, &out)
     out.fingerprint()
 }

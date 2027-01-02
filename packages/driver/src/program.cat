@@ -1,6 +1,6 @@
 // A program that questions can be asked about.
 
-import base.{Encoder, Fingerprint, Name}
+import base.{Encoder, Fingerprint}
 import c_output
 import c_output.{CFile}
 import caches.{Folders, folders_of, identity_of, write_identity}
@@ -58,6 +58,13 @@ struct Opened {
     /// The body puts here what the next run has to know.
     report: *Report
 }
+private struct RecordingWriter { copy: *StringBuilder }
+implement Writer for RecordingWriter {
+    fn write(self: *Self, text: string) {
+        stderr().write(text)
+        self.copy.write(text)
+    }
+}
 struct Report {
     /// What was written to the error output.
     messages: StringBuilder
@@ -90,7 +97,7 @@ fn open<F: fn(*const Opened) -> i32>(path: string, options: *const Options, ques
     if let all = folders { record_use(all.program, path_text(path, &arena), &arena) }
     let key = if options.verifies_cache || options.has_counts || options.explained != .None { .None } else { key_of(question, path, options, &session, shared, &arena) }
     if let (asked, known) = both(question, key) {
-        if let answer = find_last(folders!.program, asked.name, known, &arena) {
+        if let answer = find_last(folders!.program, asked.name, known, shared, &arena) {
             if answer.messages != "" { stderr().write(answer.messages) }
             return Answer { code: answer.code, messages: "", product: answer.product.to_string(a) }
         }
@@ -145,16 +152,12 @@ fn open<F: fn(*const Opened) -> i32>(path: string, options: *const Options, ques
     _ = engine.save()
     if let (asked, known) = both(question, key) {
         if !report.is_uncertain {
-            let texts = [&arena] (names: List<Name>) => {
-                var all = List<string>.init(&arena)
-                for name in names { all.push(shared.text(name)) }
-                all
-            }
-            var files = texts(engine.used_keys<FileText>(&arena))
-            if asked.needs_clang { if let clang = clang_path(&arena) { files.push(clang) } }
-            let sources = Sources { files: files.items(), folders: texts(engine.used_keys<FolderEntries>(&arena)).items(), made: report.made.items() }
+            var (files, folders_read) = (engine.used_inputs<FileText>(&arena), engine.used_inputs<FolderEntries>(&arena))
+            var programs = List<string>.init(&arena)
+            if asked.needs_clang { if let clang = clang_path(&arena) { programs.push(clang) } }
+            let sources = Sources { files: files.items(), folders: folders_read.items(), programs: programs.items(), made: report.made.items() }
             let answer = Answer { code, messages: report.messages.text(), product: report.product }
-            _ = keep_last(folders!.program, asked.name, known, answer, sources, began, &arena)
+            _ = keep_last(folders!.program, asked.name, known, answer, sources, began, shared, &arena)
         }
     }
     for reason in engine.reasons() { print_error(reason) }
@@ -248,16 +251,20 @@ implement Opened {
     fn code(self: *const Self) -> string { c_output.program_in_c(self.reading, self.shared, self.a)! }
     fn files(self: *const Self) -> []const CFile { c_output.files_in_c(self.reading, self.shared, self.a)! }
 
-    /// Makes a program from the files, with the libraries of `linked_libraries`. Gives the exit code, after the messages.
-    fn make(self: *const Self, names: []const string, output: string) -> i32 {
+    /// Makes a program from the files, with the libraries of `linked_libraries`. Gives the exit code, after the messages. `.None` if
+    /// there is no place for the objects, and nothing has happened.
+    fn make(self: *const Self, names: []const string, output: string) -> ?i32 {
         let folders = self.folders ?? panic("only a run with a cache makes a program from several files")
         let version = *self.version ?? {
             let text = self.clang!.join()
             *self.version = .Some(text)
             text
         }
-        make_program(self.files(), names, self.options, version, output, folders.objects, self.jobs, self.options.has_counts, self.a)
+        make_program(self.files(), names, self.options, version, output, folders.objects, self.errors(), self.jobs, self.options.has_counts, self.a)
     }
+
+    /// Writes to the error output, and records the messages for the next run.
+    fn errors(self: *const Self) -> dyn Writer { self.a.create(RecordingWriter { copy: &self.report.messages }) }
 
     /// The libraries in `@link`.
     fn libraries(self: *const Self) -> []const string {

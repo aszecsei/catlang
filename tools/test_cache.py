@@ -8,6 +8,8 @@ Each test compares runs that use a cache with one that has none: the messages, t
     damage     files in the cache that are cut off, changed, or gone, also while a program is compiled
     together   many runs with the same cache at the same time
     built      `build` and `run`, the C units of a program, and the objects in the cache
+    kept       when a run can give the last answer again, and when something has changed that is easy to miss
+    cleaning   what is deleted from the cache, and that nothing else is
 
 Usage: python tools/test_cache.py [--minutes N] [--seed N] [name of a test ...]
 
@@ -35,13 +37,13 @@ RANDOM_CHANGES = 12  # for each program
 COUNTS = re.compile(r"^(.*?)\s+ran +(\d+), reused +(\d+), loaded +(\d+)")
 
 
-def run(words, cache, env=None, given=b""):
+def run(words, cache, env=None, given=b"", folder=None):
     """The exit code, the output, and the messages. `cache` is a folder, or `None` for a run without one."""
     command = [*compilers.command(compilers.TESTED), *map(str, words)]
     options = ["--no-cache"] if cache is None else ["--cache", str(cache / "program")]
     # What follows `--` is for the program.
     at = command.index("--") if "--" in command else len(command)
-    done = subprocess.run(command[:at] + options + command[at:], capture_output=True, input=given, timeout=SECONDS,
+    done = subprocess.run(command[:at] + options + command[at:], capture_output=True, input=given, timeout=SECONDS, cwd=folder,
                           env={**os.environ, "CATC_CACHE": str((cache or Path(tempfile.gettempdir())) / "user"), **(env or {})})
     return done.returncode, done.stdout, done.stderr
 
@@ -221,7 +223,7 @@ def test_random(folder, args):
 
 def damage(cache, chance):
     """Makes one file in the cache wrong, in a way that a disk or another program could."""
-    files = [file for file in sorted(cache.rglob("*")) if file.is_file() and file.name not in ("lock", "cleaned")]
+    files = [file for file in sorted(cache.rglob("*")) if file.is_file() and file.name not in ("lock", "catc-lock", "catc-cleaned")]
     if not files:
         return "nothing"
     file = chance.choice(files)
@@ -252,7 +254,7 @@ def test_damage(folder, args):
     clean = answers(program, [], None)
     for number in range(60):
         compare("before the damage", clean, answers(program, [], cache))
-        # The date of a file that `last-check` names would tell that nothing has changed.
+        # With the last answer, the run would not look at the other files.
         for last in cache.glob("program/last-*"):
             last.unlink()
         what = ", ".join(damage(cache, chance) for _ in range(chance.randrange(1, 4)))
@@ -343,11 +345,24 @@ def test_built(folder, args):
         code, out, text = run(["build", program, "-o", output], cache)
         assert code == 1 and b"missing_function" in text, f"the linker should miss a function, but gave {(code, out, text)}"
 
-    # C code in a file. The answer is kept only if the files of the program are old enough, and has to notice when the C code is gone.
+    # An object with other contents that the linker accepts as well.
+    other.write_text('import std.{print}\nfn double(value: i32) -> i32 {\n    print("hello")\n    value\n}\n', encoding="utf-8")
+    expected = (3, b"word\nhello\nhello\nhello\n2\n", b"")
+    for step in ["new", "damaged", "again"]:
+        if step == "damaged":
+            objects = [file for file in cache.glob("user/objects/*.o") if b"hello" in file.read_bytes()]
+            assert objects, "an object has the text of the program"
+            for object in objects:
+                object.write_bytes(object.read_bytes().replace(b"hello", b"world"))
+            for last in cache.glob("program/last-*"):
+                last.unlink()
+        found = run(["run", program, "--", "word"], cache)
+        assert sorted(found[1].split()) == sorted(expected[1].split()) and found[0] == 3, f"an object with another text, {step}: `run` gave {found}"
+
+    # C code in a file. The answer has to notice when the C code is gone.
     write("value * 5")
     written = folder / "made.c"
     clean = run(["emit-c", program], None)
-    time.sleep(3)
     for step in ["new", "again", "changed", "gone", "again"]:
         if step == "changed":
             written.write_text("int other;\n", encoding="utf-8")
@@ -372,7 +387,7 @@ def test_built(folder, args):
     env = {"CATC_CACHE": str(cache / "user")}
     days = 24 * 60 * 60
     old, new = sorted(cache.glob("user/objects/*.o"))[:2]
-    for file, age in [(old, 31 * days), (new, 2 * days), (cache / "user/cleaned", 2 * days)]:
+    for file, age in [(old, 31 * days), (new, 2 * days), (cache / "user/catc-cleaned", 2 * days)]:
         os.utime(file, (time.time() - age, time.time() - age))
     run(["check", program], cache)
     assert not old.exists() and new.exists(), "only the object that nothing has used for 31 days should go"
@@ -389,8 +404,166 @@ def test_built(folder, args):
     return "programs that are built"
 
 
+def test_kept(folder, args):
+    cache = folder / "cache"
+
+    def program(name, **files):
+        (folder / name).mkdir()
+        for file, text in files.items():
+            source = folder / name / f"{file}.cat"
+            source.write_text(text, encoding="utf-8")
+            # A compiler could decide not to trust files that are new.
+            os.utime(source, (time.time() - 1000, time.time() - 1000))
+        return folder / name
+
+    def both(name, words, place=None):
+        """Two runs with the cache have to say the same as one without."""
+        clean = run(words, None, folder=place)
+        for number in (1, 2):
+            found = run(words, cache, folder=place)
+            assert found == clean, f"{name}, run {number}: without a cache, this gave {clean}, but now {found}"
+        return clean
+
+    # Another text with the same length and the same date.
+    source = program("dates", main="import std.{print}\nfn main() { print(1) }\n") / "main.cat"
+    times = source.stat()
+    assert both("a program", ["check", source.parent])[0] == 0
+    assert (cache / "program/last-check").exists(), "`check` should keep its answer"
+    source.write_text(source.read_text(encoding="utf-8").replace("print(1)", "pront(1)"), encoding="utf-8")
+    os.utime(source, ns=(times.st_atime_ns, times.st_mtime_ns))
+    assert both("a change that leaves the date alone", ["check", source.parent])[0] == 1
+
+    # A file that appears while Clang compiles what the compiler has read before.
+    for attempt in range(5):
+        place, own = program(f"late{attempt}", main="fn main() {}\n"), folder / f"late-cache{attempt}"
+        words = ["build", place, "-o", folder / "late.exe"]
+        command = [*compilers.command(compilers.TESTED), *map(str, words), "--cache", str(own / "program")]
+        first = subprocess.Popen(command, env={**os.environ, "CATC_CACHE": str(own / "user")}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while first.poll() is None and not list(own.glob("user/objects/*.c")):
+            time.sleep(0.001)
+        (place / "broken.cat").write_text("fn broken() { missing() }\n", encoding="utf-8")
+        is_during = first.poll() is None
+        first.wait(SECONDS)
+        found = run(words, own)
+        assert found[0] == 1 and b"missing" in found[2], f"a file that was added during a build: the next one gave {found}"
+        if is_during:
+            break
+    else:
+        raise AssertionError("every build was over before the file was there")
+
+    # What a run could not write, the next one can.
+    small = program("small", main="fn main() {}\n")
+    target = folder / "new/small.c"
+    for name, words in [("emit-c", ["-o", target]), ("--units", ["--units", folder / "file/units"])]:
+        (folder / "file").write_text("", encoding="utf-8")
+        assert both(f"{name} into a folder that is missing", ["emit-c", small, *words])[0] == 1
+    target.parent.mkdir()
+    (folder / "file").unlink()
+    (folder / "file").mkdir()
+    assert run(["emit-c", small, "-o", target], cache) == (0, b"", b"") and target.exists(), "`emit-c -o` should work after the folder is there"
+    assert run(["emit-c", small, "--units", folder / "file/units"], cache) == (0, b"", b""), "`emit-c --units` should work after the folder is there"
+    # One file and several are other questions, also with the same name.
+    assert both("a file with the name of a folder", ["emit-c", small, "-o", folder / "file/units"])[0] == 1
+    both("tests without an operating system", ["emit-c", small, "--tests", "--platform", "toy", "--no-system", "-o", folder / "tests.c"])
+
+    # A target without `.exe`, also on Windows.
+    options = [] if os.name != "nt" else ["--platform", "toy", "--no-system", "--target", "x86_64-unknown-linux-gnu"]
+    if os.name != "nt" or shutil.which("ld.lld"):
+        assert run(["emit-c", small, "--units", folder / "parts", *options], cache) == (0, b"", b"")
+        command = [*compilers.command(compilers.TESTED), "link", "parts", *options]
+        done = subprocess.run(command, capture_output=True, timeout=SECONDS, cwd=folder)
+        assert done.returncode == 0 and (folder / "parts.out").is_file(), f"`link` of a folder without `-o` gave {done}"
+
+    if shutil.which("ld.lld"):
+        # The linker warns that the program has no start.
+        words = ["build", small, "--platform", "toy", "--no-system", "--target", "x86_64-unknown-linux-gnu", "-o", folder / "bare.elf"]
+        code, _, text = both("a warning of the linker", words)
+        assert code == 0 and b"_start" in text, f"the linker should warn, but gave {code}: {text}"
+        # Its script, which can include others.
+        script = folder / "game.ld"
+        words = ["build", small, "--platform", "toy", "--no-system", "--target", "x86_64-unknown-linux-gnu", "--script", script, "-o", folder / "game.elf"]
+        script.write_text("SECTIONS { .text 0x100000 : { *(.text*) } }\n", encoding="utf-8")
+        assert both("a script of the linker", words)[0] == 0
+        script.write_text("nonsense;\n", encoding="utf-8")
+        # Not after a run without a cache, which deletes the program.
+        found = run(words, cache)
+        assert found[0] == 1 and b"nonsense" in found[2], f"a wrong script of the linker gave {found}"
+
+    # A cache that cannot be written. The program runs as without one.
+    (folder / "no-folder").write_text("", encoding="utf-8")
+    speaking = program("speaking", main='import std.{print}\nfn main() { print("here") }\n')
+    for words, expected in [(["check", speaking], b""), (["build", speaking, "-o", folder / "speaking.exe"], b""), (["run", speaking], b"here\n")]:
+        for _ in range(2):
+            found = subprocess.run([*compilers.command(compilers.TESTED), *map(str, words)], capture_output=True, timeout=SECONDS,
+                                   env={**os.environ, "CATC_CACHE": str(folder / "no-folder")})
+            assert (found.returncode, found.stdout, found.stderr) == (0, expected, b""), f"`{words[0]}` with a cache that cannot be written gave {found}"
+    return "the last answers"
+
+
+def test_cleaning(folder, args):
+    user, program = folder / "user", folder / "main.cat"
+    program.write_text("fn main() {}\n", encoding="utf-8")
+    days = 24 * 60 * 60
+
+    def catc(*words):
+        done = subprocess.run([*compilers.command(compilers.TESTED), *map(str, words)], capture_output=True, timeout=SECONDS,
+                              env={**os.environ, "CATC_CACHE": str(user)})
+        assert done.returncode == 0 and not done.stderr, f"{words} gave {done}"
+
+    def foreign(*, is_old):
+        """Files of somebody else, in places and with names that are almost those of a cache."""
+        number = "0123456789abcdef" * 2
+        files = [user / "packages/other_project/notes.txt", user / "programs/other/graph", user / f"packages/{number}/notes.txt",
+                 user / f"programs/{number}/used", user / "objects/mine.o", user / "objects/mine.c", user / f"objects/{number}.txt",
+                 user / "cleaned", user / "lock", folder / "elsewhere/graph", folder / "elsewhere/used"]
+        for file in files:
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("mine\n", encoding="utf-8")
+        # A link to a folder that looks like one of the compiler.
+        link = user / f"programs/{number[::-1]}"
+        (folder / "elsewhere/used").write_text("a folder of the cache of catc\n", encoding="utf-8")
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(folder / "elsewhere"), str(link))
+        else:
+            link.symlink_to(folder / "elsewhere")
+        if is_old:
+            for file in files:
+                os.utime(file, (time.time() - 100 * days, time.time() - 100 * days))
+        return files
+
+    for way in ["by hand", "after a run"]:
+        catc("build", program, "-o", folder / "made.exe")
+        own = [path for path in [*user.glob("programs/*"), *user.glob("packages/*"), *user.glob("objects/*.o")]]
+        assert len(own) >= 3, f"a build should leave something in each part of the cache, but there is only {own}"
+        # A file of somebody else stays in a folder of the compiler too.
+        mine = next(iter(user.glob("packages/*"))) / "notes.txt"
+        mine.write_text("mine\n", encoding="utf-8")
+        theirs = [mine, *foreign(is_old=True)]
+        if way == "by hand":
+            subprocess.run([*compilers.command(compilers.TESTED), "cache", "clean"], capture_output=True, timeout=SECONDS,
+                           env={**os.environ, "CATC_CACHE": str(user)})
+        else:
+            for file in [*user.rglob("*")]:
+                if file.is_file():
+                    os.utime(file, (time.time() - 100 * days, time.time() - 100 * days))
+            # This run uses only the entry of its own program, which is another one.
+            (folder / "second.cat").write_text("fn main() {}\n", encoding="utf-8")
+            catc("check", folder / "second.cat", "--cache", folder / "second")
+        lost = [str(file) for file in theirs if not file.exists()]
+        assert not lost, f"cleaning {way} deleted files that are not in the cache: {lost}"
+        left = [str(path) for path in own if path.is_file() or path.is_dir() and {file.name for file in path.iterdir()} - {"notes.txt"}]
+        if way == "after a run":
+            # The results for the libraries are in use again.
+            left = [path for path in left if "packages" not in path]
+        assert not left, f"cleaning {way} should delete what the compiler has made, but left {left}"
+        (user / "programs" / ("0123456789abcdef" * 2)[::-1]).rename(folder / f"link {way}")
+        shutil.rmtree(user)
+    return "by hand and after a run"
+
+
 TESTS = {"programs": test_programs_of_suite, "edits": test_edits, "random": test_random, "damage": test_damage, "together": test_together,
-         "built": test_built}
+         "built": test_built, "kept": test_kept, "cleaning": test_cleaning}
 
 
 def main():

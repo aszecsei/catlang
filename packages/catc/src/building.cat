@@ -17,10 +17,12 @@ private fn ready<F: fn(*const Opened) -> i32>(path: string, arguments: *const Ar
     checked(path, arguments, question, a, (program, _) => {
         // Their mistakes can be found without starting them.
         let platform = &arguments.options.platform
-        if arguments.options.has_tests && !platform.has_system {
-            return fail(f"the platform `{platform.name}` has no operating system, and tests need one to start")
-        }
-        body(program)
+        let code = if arguments.options.has_tests && !platform.has_system {
+            fail(f"the platform `{platform.name}` has no operating system, and tests need one to start")
+        } else { body(program) }
+        // The report does not have every message of a failure here, such as of a file that cannot be written. The next run can also succeed.
+        if code != 0 { program.report.is_uncertain = true }
+        code
     })
 }
 
@@ -31,8 +33,8 @@ fn build(path: string, arguments: *const Arguments, a: dyn Allocator) -> i32 {
         case .Err(error) => return fail(f"{output}: {error}")
     }
     ready(path, arguments, Question { name: "build", details: full, needs_clang: true }, a, program => {
-        let code = compile(program, arguments, output)
-        keep(program, full, code)
+        program.report.made.push(full)
+        compile(program, arguments, output)
     }).code
 }
 
@@ -40,16 +42,13 @@ fn run_program(path: string, arguments: *const Arguments, words: []const string,
     var is_temporary = false
     let answer = ready(path, arguments, Question { name: "run", needs_clang: true }, a, [&is_temporary] program => {
         let end = extension(&arguments.options.platform)
-        let output = match program.folders {
-            case .Some(folders) => new_product(folders.program, end, program.a)
-            case .None => {
-                is_temporary = true
-                temporary(end, program.a) ?? return 1
-            }
-        }
-        let code = compile(program, arguments, output)
+        let kept = if let folders = program.folders { new_product(folders.program, end, program.a) } else { .None }
+        is_temporary = kept == .None
+        let output = kept ?? temporary(end, program.a) ?? return 1
         program.report.product = output
-        keep(program, output, code)
+        program.report.made.push(output)
+        if is_temporary { program.report.is_uncertain = true }
+        compile(program, arguments, output)
     })
     defer if is_temporary && answer.product != "" { _ = delete_file(answer.product) }
     if answer.code != 0 { return answer.code }
@@ -67,9 +66,10 @@ fn interpret(path: string, arguments: *const Arguments) -> i32 {
 
 fn emit(path: string, arguments: *const Arguments, a: dyn Allocator) -> i32 {
     // The C code itself is no part of an answer, so only a run that writes files can have the same one again.
-    let question: ?Question = match arguments.units ?? arguments.output {
-        case .Some(place) => if let .Ok(full) = full_path(place, a) { .Some(Question { name: "emit-c", details: full }) } else { .None }
-        case .None => .None
+    let (name, place) = if arguments.units != .None { ("emit-units", arguments.units) } else { ("emit-c", arguments.output) }
+    let question: ?Question = match full_path(place ?? "", a) {
+        case .Ok(full) => if place != .None { .Some(Question { name, details: full }) } else { .None }
+        case .Err(_) => .None
     }
     ready(path, arguments, question, a, program => {
         let libraries = linked_libraries(&arguments.options.platform, program.libraries(), program.a)
@@ -129,30 +129,34 @@ fn link_code(files: []const string, arguments: *const Arguments, a: dyn Allocato
     var parts = List<string>.init(a)
     for name in units_of(code, a) ?? [] { parts.push(join_paths(parent_folder(source), name, a)) }
     for part in files[1..] { parts.push(part) }
-    let output = arguments.output ?? f"{file_stem(files[0])}{extension(&arguments.options.platform)}".to_string(a)
+    let end = extension(&arguments.options.platform)
+    // The program cannot have the name of the folder itself.
+    let output = arguments.output ?? if folder_exists(files[0]) {
+        f"{file_name(full_path(files[0], a) ?? files[0])}{if end == "" { ".out" } else { end }}".to_string(a)
+    } else { f"{file_stem(files[0])}{end}".to_string(a) }
     match names {
         case .Some(names) => link(Linking { options: &arguments.options, parts: parts.items() }, names, source, output, a)
         case .None => fail(f"{source} does not begin like the C code of `emit-c`")
     }
 }
 
-/// Records what has become of the program at a path. Clang and the linker write their messages themselves, so a run in which they have
-/// failed is not kept. Gives `code`.
-private fn keep(program: *const Opened, path: string, code: i32) -> i32 {
-    if code == 0 { program.report.made.push(path) } else { program.report.is_uncertain = true }
-    code
-}
-
 private fn compile(program: *const Opened, arguments: *const Arguments, output: string) -> i32 {
     let libraries = linked_libraries(&arguments.options.platform, program.libraries(), program.a)
-    // A library of the user can change without a change in the program.
-    if program.libraries().iter().any(name => name != "cat_system") || arguments.options.folders.len() > 0 { program.report.is_uncertain = true }
+    // These can change without a change in the program: a library of the user, the script of the linker with the files that it includes, and
+    // the headers and libraries of another system.
+    let tools = &arguments.options.tools
+    let has_own_tools = tools.script != .None || tools.sysroot != .None
+    if program.libraries().iter().any(name => name != "cat_system") || arguments.options.folders.len() > 0 || has_own_tools {
+        program.report.is_uncertain = true
+    }
     // Clang can optimize a program better that is one file, and the script of a linker can name its parts.
-    if program.folders != .None && !arguments.options.is_release && arguments.options.platform.has_system { return program.make(libraries, output) }
+    if program.folders != .None && !arguments.options.is_release && arguments.options.platform.has_system && !has_own_tools {
+        if let code = program.make(libraries, output) { return code }
+    }
     let source = temporary(".c", program.a) ?? return 1
     defer { _ = delete_file(source) }
     if !write(source, program.code()) { return 1 }
-    link(Linking { options: &arguments.options }, libraries, source, output, program.a)
+    link(Linking { options: &arguments.options }, libraries, source, output, program.errors(), program.a)
 }
 
 private fn fail(message: dyn const Display) -> i32 {

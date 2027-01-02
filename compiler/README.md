@@ -405,7 +405,7 @@ The compiler in CatLang has a cache. `python tools/dev.py --compiler cat measure
 | --- | --- |
 | check without a cache | 0.26 s |
 | write the C code without a cache, and with only one thread | 0.33 s and 0.83 s |
-| check, or write the C code into a file, if nothing has changed | 0.01 s |
+| check, or write the C code into a file, if nothing has changed | 0.02 s |
 | check after a change in one function, and until the first message about a mistake in it | 0.11 s and 0.05 s |
 | write the C code after a change in one function | 0.15 s |
 | check after a change of one signature | 0.12 s |

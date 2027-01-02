@@ -172,14 +172,14 @@ implement<S> Engine<S> {
         self.circles.clear()
     }
 
-    /// The keys of an input whose values this run has read or set. Only valid while nobody reads.
-    fn used_keys<Q: Query<S>>(self: *const Self, a: dyn Allocator) -> List<Q.Key> {
+    /// The keys of an input whose values this run has read or set, with the fingerprints of these values. Only valid while nobody reads.
+    fn used_inputs<Q: Query<S>>(self: *const Self, a: dyn Allocator) -> List<(Q.Key, Fingerprint)> {
         var nodes = List<*Node>.init(a)
         defer nodes.free()
         self.kind(Q.info().number).add_nodes(&nodes)
-        var keys = List<Q.Key>.init(a)
-        for node in nodes { if node.is_set { keys.push(*(node.key as! *const Q.Key)) } }
-        keys
+        var inputs = List<(Q.Key, Fingerprint)>.init(a)
+        for node in nodes { if node.is_set { inputs.push((*(node.key as! *const Q.Key), node.fingerprint)) } }
+        inputs
     }
 
     /// What happened since the engine was made.

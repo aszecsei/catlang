@@ -31,7 +31,7 @@ Only this compiler keeps its results for the next run. The README of [`driver`](
 | `--threads <n>` | uses this many threads. The answer is always the same |
 | `--stats` | says how often each query ran, how many results were still right, and how long it took |
 | `--explain <text>` | says why each query ran again whose key contains the text, such as the name of a function |
-| `emit-c --units <folder>` | writes the C code as several files. `link <folder>` makes a program from them |
+| `emit-c --units <folder>` | writes the C code as several files. `link <folder>` makes a program from them. Without `-o`, its name is the one of the folder with `.exe` or `.out` |
 | `cache show`, `cache clean` | says what is in the cache of the user, and empties it |
 
 The program finds `std`, `math`, and the folder `core` next to itself, where `tools/dev.py` puts them. `--version` prints the file `version.txt` from there.
