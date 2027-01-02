@@ -1,0 +1,31 @@
+// An alias can use another one several times, so a few of them are enough for a type that is nested very deeply. The compiler must not
+// need much longer for each level.
+import std.{print}
+
+struct Next<T> { next: ?*T }
+type Next2<T> = Next<Next<T>>
+type Next4<T> = Next2<Next2<T>>
+type Next8<T> = Next4<Next4<T>>
+type Next16<T> = Next8<Next8<T>>
+type Next32<T> = Next16<Next16<T>>
+type Next64<T> = Next32<Next32<T>>
+type Next128<T> = Next64<Next64<T>>
+type Next256<T> = Next128<Next128<T>>
+type Next512<T> = Next256<Next256<T>>
+type Next1024<T> = Next512<Next512<T>>
+
+struct Pair<A, B> { first: ?*A, second: ?*B }
+type Pairs2<T> = Pair<Pair<T, T>, Pair<T, T>>
+type Pairs4<T> = Pairs2<Pairs2<T>>
+type Pairs8<T> = Pairs4<Pairs4<T>>
+
+fn main() {
+    let deep: ?*Next1024<i32> = .None
+    print(deep == .None)                    //> true
+    var number = 5
+    var last: Next<i32> = Next { next: &number }
+    let short: Next2<i32> = Next { next: &last }
+    print(*short.next!.next!)               //> 5
+    let wide: ?*Pairs8<i32> = .None
+    print(wide == .None)                    //> true
+}

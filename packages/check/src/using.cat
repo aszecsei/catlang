@@ -7,7 +7,7 @@ import implementing
 import model.{Bound, GlobalId, NEVER, Shape, Type, UNIT}
 import owning
 import queries.{InterfacesWith, TypeUse}
-import replacing
+import replacing.{Replaced}
 import std.iterators
 import std.text
 import work.{Checker, Meanings, Typed}
@@ -49,13 +49,16 @@ implement Checker {
         }
         return .Some(())
     }
-    /// Checks the types in the meaning of an alias.
-    fn check_alias_uses(self: *Self, offset: u32, name: string, uses: []const TypeUse, meanings: Meanings) -> ?() {
+    /// Checks the types in the meaning of an alias. Most of them are parts of each other, so `finished` keeps what they are for the
+    /// type arguments of the alias.
+    fn check_alias_uses(
+        self: *Self, offset: u32, name: string, uses: []const TypeUse, meanings: Meanings, finished: *Replaced
+    ) -> ?() {
         for use_ in uses {
             let outer = self.a.create_slice_uninit<(Type, Type)>(use_.outer.len())
-            for i in 0..outer.len() { outer[i] = (use_.outer[i].0, self.replace(use_.outer[i].1, meanings)?) }
+            for i in 0..outer.len() { outer[i] = (use_.outer[i].0, self.replace(use_.outer[i].1, meanings, finished)?) }
             var copy = use_
-            copy.args = self.replace(use_.args, meanings)?
+            copy.args = self.replace(use_.args, meanings, finished)?
             copy.outer = outer
             self.check_use(offset, &copy, name)?
         }

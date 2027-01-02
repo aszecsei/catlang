@@ -192,6 +192,8 @@ struct TypeUse {
     /// Whether the type arguments can be owned. For an alias, its meaning says this.
     can_be_owned: bool = false
 }
+implement Equal for TypeUse
+implement Hash for TypeUse
 struct AliasOf {}
 implement Query<Shared> for AliasOf {
     type Key = GlobalId

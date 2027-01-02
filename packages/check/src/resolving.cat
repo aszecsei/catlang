@@ -18,9 +18,9 @@ import queries.{
     RequirementsOf
 }
 import query.{Context}
-import replacing
+import replacing.{Replaced}
 import signatures
-import std.{List}
+import std.{HashSet, List}
 import std.iterators
 import std.sorting
 import std.text
@@ -395,8 +395,9 @@ implement Checker {
                 let types = self.group_arguments(node, name, alias.parameters, given)?
                 let meanings = self.meanings(alias.parameters, types)
                 self.check_use(self.start_of(node), &TypeUse { name: id.name, declared: alias.parameters, args: types, can_be_owned: true })?
-                self.check_alias_uses(self.start_of(node), name, alias.uses, meanings)?
-                let meaning = self.replace(alias.meaning, meanings)?
+                var finished = Replaced.init(self.a)
+                self.check_alias_uses(self.start_of(node), name, alias.uses, meanings, &finished)?
+                let meaning = self.replace(alias.meaning, meanings, &finished)?
                 self.refuse_owned_inside(self.start_of(node), meaning)?
                 if self.is_thorough { self.require_end(self.start_of(node), meaning)? }
                 meaning
@@ -656,5 +657,13 @@ fn find_alias(context: *Context<Shared>, id: GlobalId) -> ?Alias {
     c.alias_uses = .Some(&uses)
     let meaning = c.resolve(node)
     if c.is_stopped { return .None }
-    Alias { parameters: c.parameters, meaning: meaning ?? UNKNOWN, is_circle: false, uses: uses.items() }
+    // An alias that occurs twice in the meaning of another one brings its uses twice.
+    var seen = HashSet<TypeUse>.init(c.a)
+    var different = List<TypeUse>.init(c.a)
+    for use_ in uses {
+        if seen.contains(use_) { continue }
+        seen.add(use_)
+        different.push(use_)
+    }
+    Alias { parameters: c.parameters, meaning: meaning ?? UNKNOWN, is_circle: false, uses: different.items() }
 }
